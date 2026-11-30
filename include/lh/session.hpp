@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "lh/log_level.hpp"
+#include "lh/types.hpp"
 
 namespace lh {
 
@@ -249,6 +250,8 @@ struct SessionOptions {
   std::string preinitDirectory;
   // Live USB: also record every raw report to this .lhraw (replayable).
   std::string capturePath;
+  // Live USB: always keep the last few minutes of raw reports here (SaveRecentCapture); empty: off.
+  std::string recentCaptureDir;
   // 1.0 and 2.0 base stations together, from the start (SetMixedLight changes it). In a replay
   // it sorts the recorded LH1 pulses; the light modes are the recording's.
   MixedLightOptions mixedLight;
@@ -312,8 +315,13 @@ class Session {
     int firmware = 0;            // openhouse: the dongle's firmware, 0 unknown
     uint32_t radio = 0;          // openhouse: the slot's device radio firmware, 0 unknown
     bool firmwareOld = false, radioOld = false;   // older than what this driver came with
+    // openhouse, on a main with repeaters in use (else -1): answers per second taken from a repeater, their
+    // share of the slot's answers, and the loss there would be without them (lossPercent is with them)
+    double viaRepeaterPerSec = -1, viaRepeaterPercent = -1, lossAlonePercent = -1;
   };
   virtual std::vector<Receiver> Receivers() const = 0;
+  // openhouse: the role and repeater status of each Doorman Dongle whose firmware has repeaters.
+  virtual std::vector<DoormanRepeaterStatus> DoormanDongles() const { return {}; }
   // Stores a name on an openhouse slot ("OHDG-.../3"); false if there's no such slot.
   virtual bool SetReceiverName(const std::string& receiver, const std::string& name) = 0;
   // Pairing mode on a receiver for `seconds` (0 leaves it); false if not plugged in.
@@ -327,6 +335,12 @@ class Session {
   // Live USB: starts recording every raw report to this .lhraw (replayable with
   // `lhtool session`), or stops with an empty path. False when there is nothing to record.
   virtual bool SetCapture(const std::string& path) = 0;
+  // Live USB with recentCaptureDir: the last minutes (Options::recentCaptureDir) as a .lhraw at path.
+  virtual bool SaveRecentCapture(const std::string& path, std::string* error) {
+    (void)path;
+    if (error) *error = "no recent capture here";
+    return false;
+  }
   // Index only. Returns true when queued, not a hardware acknowledgement.
   // Replay/disabled devices return false. Frequency 0 selects a default.
   virtual bool Haptic(const std::string& serial, double frequency, double amplitude, double duration) = 0;

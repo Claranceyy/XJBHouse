@@ -221,9 +221,14 @@ class SessionImpl final : public Session, public InputSinkBase {
         o.devicesOnDongle = r.devicesOnDongle;
         o.name = r.name; o.keepsName = r.keepsName;
         o.firmware = r.firmware; o.radio = r.radio; o.firmwareOld = r.firmwareOld; o.radioOld = r.radioOld;
+        o.viaRepeaterPerSec = r.viaRepeaterPerSec; o.viaRepeaterPercent = r.viaRepeaterPercent;
+        o.lossAlonePercent = r.lossAlonePercent;
         out.push_back(o);
       }
     return out;
+  }
+  std::vector<DoormanRepeaterStatus> DoormanDongles() const override {
+    return usb_ ? usb_->DoormanRepeaters() : std::vector<DoormanRepeaterStatus>();
   }
   bool SetCapture(const std::string& path) override {
 #ifdef LH_RUNTIME_USB
@@ -234,6 +239,15 @@ class SessionImpl final : public Session, public InputSinkBase {
     (void)path;
     return false;
 #endif
+  }
+  bool SaveRecentCapture(const std::string& path, std::string* error) override {
+#ifdef LH_RUNTIME_USB
+    if (usb_) return usb_->SaveRecentCapture(path, error);
+#else
+    (void)path;
+#endif
+    if (error) *error = "no USB devices here";
+    return false;
   }
   bool SetReceiverName(const std::string& receiver, const std::string& name) override {
     return usb_ && usb_->SetReceiverName(receiver, name);
@@ -501,6 +515,7 @@ bool SessionImpl::Start(std::string* error) {
     usb::UsbTransportOptions o;
     o.steamLighthouseConfigDir = options_.steamConfigDir;
     o.capturePath = options_.capturePath;
+    o.recentCaptureDir = options_.replayPath.empty() ? options_.recentCaptureDir : std::string();
     o.onCommandResult = [this](const usb::DeviceCommandResult& result) {
       // A power-off is rare and worth seeing in the host log whatever happened to it.
       const bool routine = std::string(result.status) == "written" && !result.powerOff;
@@ -665,14 +680,22 @@ void SessionImpl::OnDeviceAttached(const DeviceId& id, const std::string& config
   d.preinitConnected = false;
   d.info.serial = id;
   d.lastData = now_;
+  // A device that (re)connects starts in its default light mode: the mode is chosen and sent again, here and
+  // not only with its first IMU sample. A Shiftall FlipVR on a Doorman Dongle sends nothing, IMU included,
+  // until the host's mode and verbosity reach it (as on a cable), so it waited for us and we for its IMU.
+  d.lightMode = -1;
   if (config.empty() || (wasAttached && d.tracker && d.info.configJson == config)) {
-    if (d.tracker) Emit(SessionEventType::DeviceConnected, id, id + " connected");
+    if (d.tracker) {
+      Emit(SessionEventType::DeviceConnected, id, id + " connected");
+      UpdateLightMode(id, d);
+    }
     return;
   }
   // A radio reconnect is a new timestamp/protocol epoch, even when the device
   // JSON is identical; never take the duplicate-attach shortcut above for it.
   Emit(SessionEventType::Log, id, id + (wasAttached ? ": reattached with a new radio epoch" : ": attached"));
   if (SetUpDevice(id, config) && !configJson.empty()) UpdatePreinit(id, configJson);
+  if (d.tracker) UpdateLightMode(id, d);
 }
 
 bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
@@ -1209,6 +1232,7 @@ void SessionImpl::Process(const DeviceId& id, Device& d) {
   }
   if (newIdentity) PushIdentities();
   for (const auto& [config, dynamic] : decoded) ObserveBaseConfig(id, config, dynamic);
+  room_.SetClock(now_);
   d.tracker->Process();
   ShareMultiLayout(id, d);
   TakeKeyframes(d);

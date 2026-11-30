@@ -18,6 +18,7 @@
 //   LH_CAPTURE=/path/dir records a diagnostic session while running in the host:
 //   input.lhraw (raw USB, replayable with lhviz/lhtool), driver.jsonl (every pose
 //   handed to the host, haptic events, session events) and lighthousedb.json.
+#include <zlib.h>
 #include <openvr_driver.h>
 
 #include <Eigen/Geometry>
@@ -129,22 +130,38 @@ IVRDriverInput* ComponentInput() {
   return input;
 }
 
-// LH_CAPTURE's driver.jsonl: what the host was given, on the session's host clock.
+// LH_CAPTURE's driver.jsonl (and Record session's recording-*.driver.jsonl.gz, gzip-compressed): what the host
+// was given, on the session's host clock.
 class Recorder {
  public:
   bool Open(const std::string& path) {
     std::lock_guard lock(mutex_);
-    file_ = std::fopen(path.c_str(), "w");
-    return file_ != nullptr;
+    CloseLocked();
+    if (path.size() > 3 && path.compare(path.size() - 3, 3, ".gz") == 0) {
+#ifdef _WIN32
+      gz_ = gzopen_w(std::filesystem::u8path(path).wstring().c_str(), "wb1");
+#else
+      gz_ = gzopen(path.c_str(), "wb1");
+#endif
+      on_ = gz_ != nullptr;
+    } else {
+      file_ = std::fopen(path.c_str(), "w");
+      on_ = file_ != nullptr;
+    }
+    return on_;
   }
   void Close() {
     std::lock_guard lock(mutex_);
-    if (file_) std::fclose(file_);
-    file_ = nullptr;
+    CloseLocked();
   }
-  bool On() const { return file_ != nullptr; }
+  bool On() const { return on_; }
   void Line(const std::string& json) {
     std::lock_guard lock(mutex_);
+    if (gz_) {
+      gzwrite(gz_, json.data(), unsigned(json.size()));
+      gzputc(gz_, '\n');
+      return;
+    }
     if (!file_) return;
     std::fputs(json.c_str(), file_);
     std::fputc('\n', file_);
@@ -160,8 +177,17 @@ class Recorder {
     return out + "\"";
   }
  private:
+  void CloseLocked() {
+    if (file_) std::fclose(file_);
+    if (gz_) gzclose(gz_);
+    file_ = nullptr;
+    gz_ = nullptr;
+    on_ = false;
+  }
   std::mutex mutex_;
   std::FILE* file_ = nullptr;
+  gzFile gz_ = nullptr;
+  std::atomic<bool> on_{false};
   uint64_t lines_ = 0;
 };
 Recorder g_recorder;
@@ -1239,6 +1265,10 @@ class Provider : public IServerTrackedDeviceProvider {
         options.capturePath = captureDir + "/input.lhraw";  // a replay already is one
       }
     }
+    // The last few minutes, always (openhouse-overlay's Save last 5 minutes): a problem is usually over by the
+    // time Record session is turned on. LH_NO_RECENT_CAPTURE=1: off.
+    if (options.replayPath.empty() && !std::getenv("LH_NO_RECENT_CAPTURE"))
+      options.recentCaptureDir = lh::platform::DataDirectory() + "/recordings/recent";
     // Keep the host's chaperone frame separate from our optimizable room frame.
     std::string reference;
     if (const char* p = std::getenv("LH_REFERENCE_DB")) reference = p;
@@ -1289,6 +1319,9 @@ class Provider : public IServerTrackedDeviceProvider {
     ApplyTuning(true);
     Log("openhouse " + std::string(lh::kVersion) + ": liblh session started (" + std::string(options.replayPath.empty() ? "live USB" : "replay " + options.replayPath) +
         "); head-mounted displays: tracked by us, displayed through the stock driver when one is present");
+    // A testing switch: it holds the filter only 20 ms behind the IMU, so light that comes later is dropped.
+    if (std::getenv("LH_STOCK_FILTER"))
+      Log("LH_STOCK_FILTER is set: running the stock filter (light more than 20 ms late is dropped). Remove it unless you're testing");
     Log(std::string("input components through ") +
         (ComponentInput() != VRDriverInput() ? "IVRDriverInput_005" : IVRDriverInput_Version));
     // SteamVR's dongle pairing menu: ours owns the dongles (registered before the stock
@@ -1406,8 +1439,41 @@ class Provider : public IServerTrackedDeviceProvider {
 
   const char* const* GetInterfaceVersions() override { return k_InterfaceVersions; }
 
+  // RunFrame is on SteamVR's main thread: a stall in it is a stall of SteamVR's frame. The slow-call log only
+  // takes 100 ms and more; a frame is 11 ms at 90 Hz, and shorter stalls showed only as stutter (a Pimax with
+  // CustomHeadsetOpenVR). Every 10 s with any over a frame: how many, the longest, and the stock driver's share.
+  struct FrameStats {
+    double since = -1, longest = 0, longestStock = 0;
+    int calls = 0, overFrame = 0, over20 = 0, stockOverFrame = 0;
+  } frameStats_;
+  void CountRunFrame(double took, double stock) {
+    auto& f = frameStats_;
+    const double now = SteadyNow();
+    if (f.since < 0) f.since = now;
+    ++f.calls;
+    f.overFrame += took > 0.011;
+    f.over20 += took > 0.02;
+    f.stockOverFrame += stock > 0.011;
+    if (took > f.longest) { f.longest = took; f.longestStock = stock; }
+    if (now - f.since < 10) return;
+    if (f.overFrame) {
+      char text[200];
+      std::snprintf(text, sizeof text, "RunFrame (10 s): %d of %d calls over 11 ms, %d over 20 ms, longest %.0f ms (stock driver %.0f ms); "
+                    "stock driver over 11 ms in %d", f.overFrame, f.calls, f.over20, f.longest * 1000, f.longestStock * 1000, f.stockOverFrame);
+      Log(f.longest >= 0.1 ? lh::LogLevel::Warn : lh::LogLevel::Info, text);  // a warning at the slow-call limit only
+    }
+    f = FrameStats{};
+    f.since = now;
+  }
+
   void RunFrame() override {
     SlowCall slow("RunFrame");
+    const double frameStart = SteadyNow();
+    double stockTook = 0;
+    struct Counted {
+      Provider* self; const double& start; const double& stock;
+      ~Counted() { self->CountRunFrame(SteadyNow() - start, stock); }
+    } counted{this, frameStart, stockTook};
     VREvent_t event;
     while (VRServerDriverHost()->PollNextEvent(&event, sizeof(event))) {
       stock_.PushEvent(event);  // the stock driver (headset display) sees the host's events too
@@ -1426,7 +1492,9 @@ class Provider : public IServerTrackedDeviceProvider {
       else stock_.Load(path, context_, [](const std::string& text) { Log(text); });
     }
     slow.Step("events, stock load");
+    const double stockStart = SteadyNow();
     stock_.RunFrame();
+    stockTook = SteadyNow() - stockStart;
     slow.Step("stock driver");
     if (session_) {
       std::string expected;
@@ -1453,10 +1521,10 @@ class Provider : public IServerTrackedDeviceProvider {
     return {};
   }
 
-  // Only leaving standby reaches the stock driver: it powers the headset's panels back up
-  // there (the headset's own EnterStandby, through DeviceProxy, turned them off). Without
-  // it a headset that went to sleep stayed dark. Its provider EnterStandby isn't
-  // forwarded: it would power off controllers it doesn't own here.
+  // Both standby calls reach the stock driver. Entering turns the headset's panels off: SteamVR
+  // calls it first when quitting, and without it the panels stayed lit for the seconds SteamVR
+  // spends closing apps. Leaving powers them back up (a headset that went to sleep stayed dark
+  // without it). It sees only the headset, so it has no controllers of ours to power off.
   bool ShouldBlockStandbyMode() override { return false; }
   // SteamVR calls this first when it quits, Cleanup later. The devices are powered off
   // here, as the stock driver does: if vrserver goes down on its way out, Cleanup may
@@ -1465,6 +1533,8 @@ class Provider : public IServerTrackedDeviceProvider {
     SlowCall slow("EnterStandby");
     Log("SteamVR entering standby");
     PowerOffForExit("SteamVR entering standby");
+    stock_.EnterStandby();
+    slow.Step("stock driver");
   }
 
   // SteamVR's "Turn off controllers when exiting SteamVR" (power/powerOffOnExit, default
@@ -1623,7 +1693,8 @@ class Provider : public IServerTrackedDeviceProvider {
         lastTelemetry_ = now;
         g_telemetry.PublishState(now, snapshot_, updates, session_->Receivers(),
                                  {roomPublisher_.Settled(), roomPublisher_.Epoch(), lh::openvr::RoomSettle::kMaxSigma,
-                                  session_->RoomResets()});
+                                  session_->RoomResets()},
+                                 session_->DoormanDongles());
       }
       for (const auto& u : updates) {
         auto found = devices_.find(u.serial);
@@ -1795,10 +1866,10 @@ class Provider : public IServerTrackedDeviceProvider {
   bool replay_ = false;
   std::string referencePath_;
   lh::openvr::RawAlignment setUpAlignment_;  // SteamVR's universes with Room Setup done
-  std::set<const lh::openvr::RawAlignment*> trimLogged_;
+  std::set<std::pair<const lh::openvr::RawAlignment*, int>> trimLogged_;
   // Once a session per alignment: how far SteamVR's level was from ours (it glides to ours).
   void LogLevelTrim(const lh::openvr::RawAlignment& a) {
-    if (a.LevelTrimDegrees() < 0 || a.RoomId().empty() || !trimLogged_.insert(&a).second) return;
+    if (a.LevelTrimDegrees() < 0 || a.RoomId().empty() || !trimLogged_.insert({&a, a.LevelTrimDecisions()}).second) return;
     char text[160];
     std::snprintf(text, sizeof text, "SteamVR's universe %s is %.2f deg off level: levelling it to our room", a.RoomId().c_str(),
                   a.LevelTrimDegrees());
@@ -2020,6 +2091,7 @@ class Provider : public IServerTrackedDeviceProvider {
     j["recording"] = !recording_.empty();
     j["recordingPath"] = recording_;
     j["reportBusy"] = !reportDone_.load();
+    j["recentCapture"] = !replay_ && !std::getenv("LH_NO_RECENT_CAPTURE");
     {
       std::lock_guard lock(reportMutex_);
       j["report"] = {{"count", reportCount_}, {"path", lastReport_}, {"error", lastReportError_}};
@@ -2127,6 +2199,21 @@ class Provider : public IServerTrackedDeviceProvider {
       *error = on ? "recording needs the USB devices (not available here)" : "couldn't stop";
       return false;
     }
+    if (cmd == "saveRecent") {
+      // The last minutes as a recording, and a bug report with it.
+      if (!session_ || replay_) { *error = "nothing recorded here"; return false; }
+      if (!reportDone_) { *error = "a bug report is still being saved"; return false; }
+      const std::time_t t = std::time(nullptr);
+      char name[64];
+      std::strftime(name, sizeof name, "recording-%Y%m%d-%H%M%S-last.lhraw", std::localtime(&t));
+      const std::string dir = lh::platform::DataDirectory() + "/recordings";
+      std::error_code ec;
+      std::filesystem::create_directories(dir, ec);
+      if (!session_->SaveRecentCapture(dir + "/" + name, error)) return false;
+      Log("saved the last minutes: " + dir + "/" + name + "; saving the bug report");
+      SaveReport(dir + "/" + name);
+      return true;
+    }
     if (cmd == "calibrate") return Calibrate(j, error);
     if (cmd == "resetRoom") {
       Log("room reset from openhouse-overlay");
@@ -2226,6 +2313,19 @@ class Provider : public IServerTrackedDeviceProvider {
                     b.sigma * 1000, b.observations);
       out += line;
     }
+    out += "\nreceivers:\n";
+    if (session_)
+      for (const auto& r : session_->Receivers()) {
+        std::snprintf(line, sizeof line, "  %s %s%s%s: %s, %.1f kB/s, %.0f frames/s", r.serial.c_str(), r.kind.c_str(),
+                      r.slot >= 0 ? " slot " : "", r.slot >= 0 ? std::to_string(r.slot).c_str() : "",
+                      r.connected.empty() ? "nothing connected" : r.connected.c_str(), r.kBytesPerSec, r.framesPerSec);
+        out += line;
+        if (r.lossPercent >= 0) { std::snprintf(line, sizeof line, ", loss %.1f %%", r.lossPercent); out += line; }
+        if (r.rssiDongle || r.rssiDevice) { std::snprintf(line, sizeof line, ", RSSI %d/%d dBm", r.rssiDongle, r.rssiDevice); out += line; }
+        if (r.firmware) { std::snprintf(line, sizeof line, ", firmware 0x%04X", unsigned(r.firmware)); out += line; }
+        if (r.radio) { std::snprintf(line, sizeof line, ", radio 0x%08X", unsigned(r.radio)); out += line; }
+        out += "\n";
+      }
     return out;
   }
   double lastTuning_ = -1e300;
@@ -2403,12 +2503,16 @@ class Provider : public IServerTrackedDeviceProvider {
         if (!ec && session_->SetCapture(dir + "/" + name)) {
           recording_ = dir + "/" + name;
           Log("recording to " + recording_);
+          // What SteamVR was given alongside (a replay shows what tracking does with the data, this what the user
+          // saw); not when LH_CAPTURE already writes it.
+          if (!g_recorder.On() && g_recorder.Open(DriverLogFor(recording_))) recorderForRecording_ = true;
         } else {
           Log("cannot record to " + dir);
           recordWanted_ = false;
         }
       } else {
         session_->SetCapture("");
+        if (recorderForRecording_) { g_recorder.Close(); recorderForRecording_ = false; }
         Log("recording stopped: " + recording_ + "; saving the bug report");
         SaveReport(recording_);
         recording_.clear();
@@ -2416,6 +2520,10 @@ class Provider : public IServerTrackedDeviceProvider {
     }
   }
   bool recordWanted_ = false;
+  bool recorderForRecording_ = false;  // g_recorder opened for Record session (not LH_CAPTURE)
+  static std::string DriverLogFor(const std::string& recording) {
+    return recording.substr(0, recording.size() - std::string(".lhraw").size()) + ".driver.jsonl.gz";
+  }
 };
 
 Provider g_provider;

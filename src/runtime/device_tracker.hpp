@@ -11,6 +11,7 @@
 //     on any located base.
 #pragma once
 
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 
@@ -179,6 +180,7 @@ class DeviceTracker {
   std::vector<std::shared_ptr<const Keyframe>> keyframes_;
   double lastKeyframe_ = -1e300;
   bool lh1Keyframes_ = true;  // SetLh1Keyframes
+  bool lh2KeyframesOff_ = std::getenv("LH_NO_LH2_KEYFRAMES") != nullptr;  // A/B: the old gate for 2.0 light
   bool lh1SweepCheck_ = false;  // SetLh1SweepCheck
   uint64_t foreignSweepSamples_ = 0;
   RotorOffset rotorOffset_;  // SetRotorReference
@@ -186,6 +188,18 @@ class DeviceTracker {
   std::map<uint32_t, double> lastFrame_;  // last sweep time per base
   std::optional<double> preferLocatedSince_;
   uint64_t framesHandled_ = 0;
+  // Light diagnostics, logged as a summary (LogLightDiagnostics): what became of each light frame handed to
+  // the filter, how far behind the IMU the light was, and how long a processing pass took. For tracking that
+  // loses the light live though its recording replays fine (late light the filter has already passed).
+  struct LightDiagnostics {
+    double since = -1;                 // host seconds (steady) the window started
+    int frames = 0, used = 0, late = 0, other = 0, resets = 0;
+    double lateMaxMs = 0;              // how far the latest late frame was behind the filter
+    std::vector<float> behindImuMs;    // each frame's light behind the newest IMU sample
+    double processMaxMs = 0, processSumMs = 0;
+    int processCalls = 0, imu = 0;
+  } lightDiag_;
+  void LogLightDiagnostics(bool force);
   int backwardPulses_ = 0;  // consecutive pulses timestamped behind the filter
   // Output stage (UpdateOutput)
   bool predictOutput_ = true, smoothOutput_ = true;
@@ -215,6 +229,7 @@ class DeviceTracker {
   int reacquireBurst_ = 0;                 // reacquires since the tracker last settled
   std::map<uint32_t, std::deque<std::pair<double, int>>> recentUsed_;  // (sync time, sensors) of used frames, 0.5 s
   std::optional<double> switchedAt_;
+  double handedOverAt_ = -1e9;  // the last switch of primary base: its correction glides (UpdateOutput)
   double acquiredAt_ = 0;
   double firstTrackedAt_ = 0;  // first acquire since this device attached (keyframe votes)
   static constexpr double kVoteSettle = 10;  // s from it before its keyframes may vote a base moved

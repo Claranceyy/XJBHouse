@@ -322,6 +322,95 @@ TEST(RawAlignment, LevelsSmallDifferencesOnceOurLevelSettlesAndNeverDrifts) {
   EXPECT_TRUE((alignment.RawFromWorld() * Eigen::Isometry3d(turn)).isApprox(anchorRaw, 1e-9));
 }
 
+// A room reset makes a new room with its own level: the frame is levelled to it again, not left with the
+// trim decided against the old room (the view stayed tilted until SteamVR restarted).
+TEST(RawAlignment, LevelsAgainAfterARoomReset) {
+  const auto path = (std::filesystem::temp_directory_path() / ("lh-test-rawalign4-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  {
+    std::ofstream f(path);
+    f << R"({"known_universes": [{"id": "77", "tilt": {"pitch": 0.035, "roll": 0.0},
+             "base_stations": [{"base_serial_number": 1,
+               "target_pose": {"pose": [0, 0, 0, 1, 1, 2, 3], "variance": 0}}]}],
+           "base_stations": [{"config": {"serialNumber": 1, "baseCalibration": [0,0,0,0,0,0,0,0,0,0,0,0,0,0]},
+             "dynamic_states": [{"dynamic_state": {"reset_count": 1}}]}]})";
+  }
+  lh::openvr::RawAlignment alignment;
+  std::string error;
+  ASSERT_TRUE(alignment.Load(path, &error)) << error;
+  std::filesystem::remove(path);
+  lh::SessionSnapshot snapshot;
+  snapshot.roomId = "room-a";
+  lh::BaseStationState base;
+  base.id = 1; base.known = base.seen = base.origin = true;
+  base.worldFromBase.orientation = {1, 0, 0, 0};
+  snapshot.bases.push_back(base);
+  snapshot.levelSettled = true;
+  const auto tilt = [&] { return std::acos(std::clamp((alignment.RawFromWorld().rotation() * Eigen::Vector3d::UnitY()).y(), -1.0, 1.0)); };
+  for (int i = 0; i <= 100; ++i) { snapshot.hostTime = 0.1 * i; ASSERT_TRUE(alignment.Update(snapshot)); }
+  ASSERT_LT(tilt(), 1e-6);
+  // reset: a new room, whose level puts the same base 1.5 deg differently; still learning its level
+  snapshot.roomId = "room-b";
+  snapshot.levelSettled = false;
+  const Eigen::Quaterniond turn(Eigen::AngleAxisd(0.026, Eigen::Vector3d::UnitZ()));
+  snapshot.bases[0].worldFromBase.orientation = {turn.w(), turn.x(), turn.y(), turn.z()};
+  for (int i = 0; i < 50; ++i) { snapshot.hostTime += 0.1; ASSERT_TRUE(alignment.Update(snapshot)); }
+  EXPECT_GT(tilt(), 0.02) << "the old room's trim, until the new level settles";
+  snapshot.levelSettled = true;
+  for (int i = 0; i < 100; ++i) { snapshot.hostTime += 0.1; ASSERT_TRUE(alignment.Update(snapshot)); }
+  EXPECT_LT(tilt(), 1e-6) << "levelled to the new room";
+  EXPECT_EQ(alignment.LevelTrimDecisions(), 2);
+}
+
+// A level read at a passing moment (after a room reset: 16.5 deg, while the new room agreed with the old one to
+// 0.4 deg) isn't glided to: a large trim waits for a second look that agrees.
+TEST(RawAlignment, ALargeLevelIsTakenOnlyWhenASecondLookAgrees) {
+  const auto path = (std::filesystem::temp_directory_path() / ("lh-test-rawalign5-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  {
+    std::ofstream f(path);
+    f << R"({"known_universes": [{"id": "77", "tilt": {"pitch": 0.0, "roll": 0.0},
+             "base_stations": [{"base_serial_number": 1,
+               "target_pose": {"pose": [0, 0, 0, 1, 1, 2, 3], "variance": 0}}]}],
+           "base_stations": [{"config": {"serialNumber": 1, "baseCalibration": [0,0,0,0,0,0,0,0,0,0,0,0,0,0]},
+             "dynamic_states": [{"dynamic_state": {"reset_count": 1}}]}]})";
+  }
+  lh::openvr::RawAlignment alignment;
+  std::string error;
+  ASSERT_TRUE(alignment.Load(path, &error)) << error;
+  std::filesystem::remove(path);
+  lh::SessionSnapshot snapshot;
+  snapshot.roomId = "room-a";
+  lh::BaseStationState base;
+  base.id = 1; base.known = base.seen = base.origin = true;
+  base.worldFromBase.orientation = {1, 0, 0, 0};
+  snapshot.bases.push_back(base);
+  snapshot.levelSettled = true;
+  const auto tilt = [&] { return std::acos(std::clamp((alignment.RawFromWorld().rotation() * Eigen::Vector3d::UnitY()).y(), -1.0, 1.0)); };
+  for (int i = 0; i <= 50; ++i) { snapshot.hostTime = 0.1 * i; ASSERT_TRUE(alignment.Update(snapshot)); }
+  ASSERT_LT(tilt(), 1e-6);
+  // reset: the new room settles while, for a moment, its origin reads 16 deg off; then it agrees again
+  snapshot.roomId = "room-b";
+  const Eigen::Quaterniond off(Eigen::AngleAxisd(0.28, Eigen::Vector3d::UnitZ()));
+  snapshot.bases[0].worldFromBase.orientation = {off.w(), off.x(), off.y(), off.z()};
+  snapshot.hostTime += 0.1;
+  ASSERT_TRUE(alignment.Update(snapshot));
+  snapshot.bases[0].worldFromBase.orientation = {1, 0, 0, 0};
+  double worst = 0;
+  for (int i = 0; i < 300; ++i) {
+    snapshot.hostTime += 0.1;
+    ASSERT_TRUE(alignment.Update(snapshot));
+    worst = std::max(worst, tilt());
+  }
+  EXPECT_LT(worst, 1e-6) << "never tilted toward the passing 16 deg";
+  EXPECT_NEAR(alignment.LevelTrimDegrees(), 0.0, 1e-6);
+  // a large difference that lasts is taken (a base moved since SteamVR saw it), once confirmed
+  snapshot.roomId = "room-c";
+  const Eigen::Quaterniond moved(Eigen::AngleAxisd(0.07, Eigen::Vector3d::UnitZ()));
+  snapshot.bases[0].worldFromBase.orientation = {moved.w(), moved.x(), moved.y(), moved.z()};
+  for (int i = 0; i < 300; ++i) { snapshot.hostTime += 0.1; ASSERT_TRUE(alignment.Update(snapshot)); }
+  EXPECT_NEAR(alignment.LevelTrimDegrees(), 4.01, 0.05);
+  EXPECT_LT(tilt(), 1e-6);
+}
+
 // A room whose level never settles still gets SteamVR's frame levelled, after a wait.
 TEST(RawAlignment, LevelsAfterAWaitWhenOurLevelNeverSettles) {
   const auto path = (std::filesystem::temp_directory_path() / ("lh-test-rawalign3-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
@@ -612,7 +701,17 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   base.sigma = 0.017;
   snapshot.bases.push_back(base);
   snapshot.roomId = "steamvr-1";
-  server.PublishState(2.0, snapshot, {}, {}, {false, 3, 0.005});
+  // Doorman slots: a main with repeater 0 in use, and a repeater of it plugged in here too.
+  std::vector<lh::Session::Receiver> receivers(2);
+  receivers[0].serial = "OHDG-A/0"; receivers[0].slot = 0; receivers[0].lossPercent = 10;
+  receivers[0].viaRepeaterPerSec = 40; receivers[0].viaRepeaterPercent = 4.4; receivers[0].lossAlonePercent = 15;
+  receivers[1].serial = "OHDG-B/0"; receivers[1].slot = 0;
+  std::vector<lh::DoormanRepeaterStatus> dongles(2);
+  dongles[0].serial = "OHDG-A"; dongles[0].role = 0; dongles[0].mask = 1; dongles[0].netBase = 0x21436587;
+  dongles[0].repeaters = {{0, true, 0.1, 60, 55}};
+  dongles[1].serial = "OHDG-B"; dongles[1].role = 1; dongles[1].mainBase = 0x21436587; dongles[1].mainSerial = "OHDG-A";
+  dongles[1].following = true; dongles[1].heardPerSec[2] = 100; dongles[1].heardRssi[2] = -62;
+  server.PublishState(2.0, snapshot, {}, receivers, {false, 3, 0.005}, dongles);
   server.Log(2.1, lh::LogLevel::Debug, "", "[multi] chatter");
   auto next = readLines(2);
   ASSERT_GE(next.size(), 2u);
@@ -621,6 +720,19 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   EXPECT_FALSE(next[0]["room"]["settled"].get<bool>());
   EXPECT_NEAR(next[0]["bases"][0]["sigma"].get<double>(), 0.017, 1e-9);
   EXPECT_EQ(next[0]["bases"][0]["channel"], "3");
+  const auto& rx = next[0]["receivers"];
+  EXPECT_EQ(rx[0]["lossAlone"], 15);
+  EXPECT_EQ(rx[0]["viaRepeater"], 40);
+  EXPECT_FALSE(rx[1].contains("viaRepeater"));
+  const auto& dj = next[0]["dongles"];
+  ASSERT_EQ(dj.size(), 2u);
+  EXPECT_EQ(dj[0]["serial"], "OHDG-A");
+  EXPECT_EQ(dj[0]["role"], "main");
+  EXPECT_EQ(dj[0]["netBase"], "21436587");
+  EXPECT_EQ(dj[0]["repeaters"][0]["answersPerSec"], 55);
+  EXPECT_EQ(dj[1]["role"], "repeater");
+  EXPECT_EQ(dj[1]["main"], "OHDG-A");
+  EXPECT_EQ(dj[1]["heard"], nlohmann::json::parse(R"([{"slot":2,"perSec":100.0,"rssi":-62}])"));
   EXPECT_EQ(next[1]["level"], "DEBUG");
   lh::net::Close(s);
   server.Stop();
@@ -1126,4 +1238,20 @@ TEST(Skeleton, OpenHandRestsByHowTheControllerIsHeld) {
   EXPECT_LT(spread(h.Current(false), rolled), spread(level, rolled) * 0.7);
   for (const auto& b : rolled)
     for (float v : {b.orientation.w, b.orientation.x, b.orientation.y, b.orientation.z}) EXPECT_TRUE(std::isfinite(v));
+}
+
+// Pushed right, the thumb tip goes right (the hand's +x). It went left (reported live).
+TEST(HandSkeletonTest, StickRightMovesThumbRight) {
+  const char* file = std::getenv("LH_HAND_POSES");
+  if (!file) GTEST_SKIP() << "set LH_HAND_POSES to Valve's installed vr_glove_right_poses.glb";
+  lh::openvr::HandSkeleton hand;
+  std::string error;
+  ASSERT_TRUE(hand.Load(file, false, &error)) << error;
+  auto tipX = [&](float x, bool controller) {
+    lh::ControllerInput in;
+    in.thumbstickTouch = true; in.thumbstickX = x;
+    return hand.Evaluate(in, controller)[26].position.v[0];
+  };
+  for (bool controller : {true, false})
+    EXPECT_GT(tipX(1, controller) - tipX(-1, controller), 0.005f) << (controller ? "with" : "without") << " controller";
 }

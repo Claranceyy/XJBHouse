@@ -4,6 +4,7 @@
 #include "tracking/lighthouse_model.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <set>
 #include <cmath>
 #include <cstdlib>
@@ -83,6 +84,7 @@ void DeviceTracker::SetImuDisabled(bool on) {
 }
 
 void DeviceTracker::ResetFilter() {
+  ++lightDiag_.resets;
   filter_ = std::make_unique<LighthouseDirect>(model_);
   refusedLit_ = 0;
   calibratedAt_ = 0;
@@ -131,8 +133,9 @@ void DeviceTracker::OnPulse(const LightPulse& pulse) {
 double DeviceTracker::Now() const { return latestImu_.value_or(filter_->Time()); }
 
 void DeviceTracker::Process() {
+  const auto processStart = std::chrono::steady_clock::now();
   ImuSample imu;
-  while (source_.PopImu(&imu)) filter_->OnImu(imu);
+  while (source_.PopImu(&imu)) { filter_->OnImu(imu); ++lightDiag_.imu; }
   OpticalFrame frame;
   while (source_.PopFrame(&frame)) { ++framesHandled_; HandleFrame(frame); }
   // Without light the filter runs on the IMU up to `inertialLag_` behind the newest
@@ -149,6 +152,39 @@ void DeviceTracker::Process() {
   SyncRoom();
   CheckHealth();
   UpdateOutput();
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - processStart).count();
+  lightDiag_.processMaxMs = std::max(lightDiag_.processMaxMs, ms);
+  lightDiag_.processSumMs += ms;
+  ++lightDiag_.processCalls;
+  LogLightDiagnostics(false);
+}
+
+// Every 10 s while light was dropped late or tracking was reset in the window, else every 60 s.
+void DeviceTracker::LogLightDiagnostics(bool force) {
+  auto& d = lightDiag_;
+  const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  if (d.since < 0) { d.since = now; return; }
+  const double span = now - d.since;
+  const bool troubled = d.late > 0 || d.resets > 0;
+  if (!force && !(span >= (troubled ? 10 : 60))) return;
+  if (d.frames || d.imu) {
+    std::vector<float> b = d.behindImuMs;
+    float p50 = 0, p95 = 0, mx = 0;
+    if (!b.empty()) {
+      std::sort(b.begin(), b.end());
+      p50 = b[b.size() / 2]; p95 = b[std::min(b.size() - 1, b.size() * 95 / 100)]; mx = b.back();
+    }
+    char text[400];
+    std::snprintf(text, sizeof text,
+                  "light diagnostics (%.0f s): %d frames, %d used, %d too late for the filter (up to %.0f ms behind it), %d not used "
+                  "otherwise, %d tracking resets; light behind the IMU median %.0f ms, p95 %.0f ms, max %.0f ms; %d IMU samples; "
+                  "processing %.2f ms per pass, max %.1f ms",
+                  span, d.frames, d.used, d.late, d.lateMaxMs, d.other, d.resets, p50, p95, mx, d.imu,
+                  d.processCalls ? d.processSumMs / d.processCalls : 0.0, d.processMaxMs);
+    Log(text);
+  }
+  d = {};
+  d.since = now;
 }
 
 // runtime::ForeignSweeps on a 1.0 frame: each sample against where the pose puts the frame's station's sweep.
@@ -285,9 +321,24 @@ void DeviceTracker::HandleFrame(const OpticalFrame& incoming) {
   }
   const int rejectsBefore = filter_->Filter().rejectCount;
   const double lastOpticalBefore = filter_->LastOpticalTime();
+  // (diagnostics: the frame's light time, against the filter's and the newest IMU's, before the update)
+  // The time the filter takes it at (its first hit): a 2.0 frame's sync is its revolution's start, about
+  // 10 ms before its second plane's light, which counted second-plane frames of one station as too late
+  // behind another's.
+  double lightTime = 0;
+  for (const auto& s : frame.samples) lightTime = lightTime > 0 ? std::min(lightTime, s.time + 0.5 * s.width) : s.time + 0.5 * s.width;
+  const double filterBefore = filter_->Time();
+  const bool wasBootstrapped = filter_->Bootstrapped();
   LighthouseDirect::RecoveryEvidence recovery;
   filter_->OnFrame(frame, &recovery);
   const bool usedLight = filter_->LastOpticalTime() != lastOpticalBefore;
+  ++lightDiag_.frames;
+  if (latestImu_ && lightTime > 0) lightDiag_.behindImuMs.push_back(float((*latestImu_ - lightTime) * 1000));
+  if (usedLight) ++lightDiag_.used;
+  else if (wasBootstrapped && lightTime > 0 && lightTime < filterBefore) {
+    ++lightDiag_.late;
+    lightDiag_.lateMaxMs = std::max(lightDiag_.lateMaxMs, (filterBefore - lightTime) * 1000);
+  } else ++lightDiag_.other;
   // A late sweep is skipped by PredictTo before it can supply rejection evidence.
   if (usedLight) {
     refusedLit_ = 0;
@@ -356,7 +407,18 @@ void DeviceTracker::CollectKeyframe(const OpticalFrame& frame) {
   if (frame.nominalSyncWidth > 0 && !lh1Keyframes_) { frameBuffer_.clear(); return; }
   const auto& f = filter_->Filter();
   const uint32_t primary = filter_->BaseSerial(0);
-  if (f.updateCount < 110 || Now() - filter_->LastOpticalTime() > 0.05) { frameBuffer_.clear(); return; }
+  // Light in the filter lately. Mixing light (both kinds together), measured from this frame's own time, not
+  // the newest IMU sample's: the sorted light comes ~65 ms behind the IMU (held back for the 2.0 stations'
+  // batched reports), so no keyframe was ever taken of it, and a 1.0 station too weakly seen to bootstrap on,
+  // which only the room solver could place, never was (four 2.0 stations and two 1.0: the second 1.0 one).
+  // 2.0 light alone comes as late: measured the same way, or a 2.0 room's solver never got a keyframe, its bases
+  // were placed only by one device's filter at a time (live: one locked 25 cm off, its light refused by every
+  // device; bases called off stuck at 141 mm for good, waiting on solves that never came).
+  double frameAt = frame.syncTime;
+  for (const auto& s : frame.samples) frameAt = std::min(frameAt > 0 ? frameAt : s.time, s.time);
+  const bool late = mixedScatter_[0] > 0 || (frame.nominalSyncWidth == 0 && !lh2KeyframesOff_);
+  const double lightAt = late ? frameAt : Now();
+  if (f.updateCount < 110 || std::abs(lightAt - filter_->LastOpticalTime()) > 0.05) { frameBuffer_.clear(); return; }
   if (!frameBuffer_.empty() && frameBuffer_.back().primary != primary) frameBuffer_.clear();
   // Pose of the device at time t from the filter state right now (the same
   // extrapolation the filter's residuals use, 0x376380).
@@ -398,6 +460,16 @@ void DeviceTracker::CollectKeyframe(const OpticalFrame& frame) {
   int complete = 0;
   for (const auto& [base, h] : hits) complete += h[0] >= 4 && h[1] >= 4;
   if (complete < 2) return;
+  // Mixing, only to place a base the room hasn't yet: refining placed ones on this light moved a well-placed
+  // 1.0 station 7 cm and called it knocked (its light then refused by every device, 24 cm off).
+  if (mixedScatter_[0] > 0) {
+    bool unplaced = false;
+    // Or one the room has stopped trusting for a while (RoomMap::Stuck: relearning, or called off at 141 mm): only
+    // a solve places it again, and without one it stayed unlearned for good (a user's 2.0 station, every session).
+    for (const auto& [base, h] : hits)
+      unplaced |= h[0] >= 4 && h[1] >= 4 && (!room_->Base(base) || room_->Stuck(base));
+    if (!unplaced) return;
+  }
   const Eigen::Vector3d v(f.x[3], f.x[4], f.x[5]), w(f.x[13], f.x[14], f.x[15]);
   // Very fast motion makes the per-sample poses less certain than the samples.
   if (filter_->Time() - lastKeyframe_ < 0.1 || v.norm() > 2.0 || w.norm() > 6.0) return;
@@ -748,6 +820,7 @@ void DeviceTracker::CheckHealth() {
       }
       ResetFilter();
       switchedAt_ = Now();
+      handedOverAt_ = Now();
       if (seed) {
         seed->carry = &*carry_;
         seed->calibrated = carry_->updateCount > 200;
@@ -907,7 +980,7 @@ void DeviceTracker::UpdateOutput() {
     output_ = raw;
     return;
   }
-  constexpr double kCoastTau = 0.12, kCoastAfter = 0.06;
+  constexpr double kCoastTau = 0.12, kCoastAfter = 0.06, kHandoverGlide = 0.06, kHandoverGlideFor = 0.5;
   const Eigen::Vector3d p = raw.worldFromImu.translation();
   const Eigen::Quaterniond q(raw.worldFromImu.rotation());
   if (!haveSmooth_) {
@@ -940,13 +1013,21 @@ void DeviceTracker::UpdateOutput() {
       if (Eigen::AngleAxisd(jumpQ).angle() > threshQ)
         offsetQ_ = offsetQ_ * jumpQ.conjugate();
       // Corrections over 10 cm glide 2.5x slower (they were jumps of a wrong pose).
-      const double tauP = offsetP_.norm() > 0.1 ? 2.5 * smoothPosition_ : smoothPosition_;
+      double tauP = offsetP_.norm() > 0.1 ? 2.5 * smoothPosition_ : smoothPosition_;
+      double tauQ = smoothRotation_;
+      // After a switch of primary base the new base's light moves the pose by what the two bases disagree on
+      // (a Beyond in a 4-base room: 10 mm median, up to 36 mm). That glides whatever the smoothing setting: at
+      // 5 ms each switch was a snap of the view (and back with the next), at the default 60 ms none showed.
+      if (Now() - handedOverAt_ < kHandoverGlideFor) {
+        tauP = std::max(tauP, kHandoverGlide);
+        tauQ = std::max(tauQ, kHandoverGlide);
+      }
       // The glide runs on output time: dt is filter time, and across a reacquire it
       // spans the whole dark gap, so a 41 cm correction went 37 % through in one frame
       // (vrchat-01: an 18 cm step).
       const double step = std::clamp(Now() - lastSmoothAt_, 0.0, dt);
       const double keepP = tauP > 0 ? std::exp(-step / tauP) : 0.0;
-      const double keepQ = smoothRotation_ > 0 ? std::exp(-step / smoothRotation_) : 0.0;
+      const double keepQ = tauQ > 0 ? std::exp(-step / tauQ) : 0.0;
       offsetP_ *= keepP;
       offsetQ_ = Eigen::Quaterniond::Identity().slerp(keepQ, offsetQ_);
     } else if (dt >= 0.25 || dt < -0.25) {
