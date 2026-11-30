@@ -59,6 +59,7 @@ struct PatternRule {
   std::vector<PatternPart> replace_parts;
   int max_slot = 0;
   size_t min_len = 0;
+  bool multiline = false;
 };
 
 // Extracts a normalized printf argument type signature so format translations can
@@ -150,6 +151,7 @@ bool ParsePattern(std::string_view match_str, std::string_view replace_str, Patt
   for (const auto& lit : rule.literals) rule.min_len += lit.size();
   // Require at least one non-empty literal so a bare "{1}" rule can't swallow everything.
   if (rule.min_len == 0) return false;
+  rule.multiline = (match_str.find('\n') != std::string_view::npos);
 
   // Parse replace template
   pos = 0;
@@ -420,9 +422,11 @@ struct Engine {
 
   bool TryMatchPatterns(std::string_view sv, std::string& out, int depth) const {
     if (sv.empty() || patterns.empty()) return false;
+    const bool has_nl = (sv.find('\n') != std::string_view::npos);
     std::array<std::string_view, 10> caps{};
     auto try_idx = [&](size_t idx) -> bool {
       const PatternRule& rule = patterns[idx];
+      if (has_nl && !rule.multiline) return false;
       if (!MatchRule(rule, sv, caps)) return false;
       out.clear();
       out.reserve(sv.size() + 32);

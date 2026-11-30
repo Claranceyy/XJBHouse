@@ -32,6 +32,7 @@ UI_FILES = [
     "apps/openhouse-viewer/log_view.cpp",
     "apps/lhviz/main.cpp",
     "src/common/ui_scale.hpp",
+    "src/common/doorman_boards.hpp",
 ]
 
 PRINTF_SPEC_RE = re.compile(

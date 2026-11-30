@@ -174,7 +174,13 @@ int RunDesktop() {
       scaleSave = true;
     }
     ui.Draw(ImGui::GetIO().DisplaySize.x, ImGui::GetIO().DisplaySize.y);
-    for (const auto& a : ui.TakeAlerts()) DesktopNotify(a);
+    for (const auto& a : ui.TakeAlerts()) {
+#ifdef OPENHOUSE_I18N
+      DesktopNotify(lh::i18n::Translate(a));
+#else
+      DesktopNotify(a);
+#endif
+    }
     ImGui::Render();
     int w, h;
     glfwGetFramebufferSize(window, &w, &h);
@@ -390,16 +396,21 @@ int RunOverlay() {
     ImGui::NewFrame();
     ui.Draw(float(kTextureWidth), float(kTextureHeight));
     for (const auto& a : ui.TakeAlerts()) {
+#ifdef OPENHOUSE_I18N
+      const std::string text = lh::i18n::Translate(a);
+#else
+      const std::string& text = a;
+#endif
 #ifdef _WIN32
       if (vr::IVRNotifications* n = vr::VRNotifications()) {
         vr::NotificationBitmap_t logo;
         logo.m_pImageData = const_cast<uint8_t*>(kLogoRgba);
         logo.m_nWidth = kLogoSize; logo.m_nHeight = kLogoSize; logo.m_nBytesPerPixel = 4;
         vr::VRNotificationId id = 0;
-        n->CreateNotification(main, 0, vr::EVRNotificationType_Transient, a.c_str(), vr::EVRNotificationStyle_Application, &logo, &id);
+        n->CreateNotification(main, 0, vr::EVRNotificationType_Transient, text.c_str(), vr::EVRNotificationStyle_Application, &logo, &id);
       }
 #else
-      DesktopNotify(a);
+      DesktopNotify(text);
 #endif
     }
     ImGui::Render();
