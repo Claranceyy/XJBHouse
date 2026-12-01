@@ -116,6 +116,15 @@ TEST(I18nTest, BuiltinPatternsWorkOnRealDynamicStrings) {
             "失败：无法访问无线模块（正被占用），请关闭 SteamVR 后重试");
   EXPECT_EQ(lh::i18n::Translate("Failed: couldn't reach the radio (refused: Access denied), close SteamVR and try again"),
             "失败：无法访问无线模块（被拒绝：Access denied），请关闭 SteamVR 后重试");
+  // Firmware auto-drop history & continuous channel diagnostics (debug mode)
+  EXPECT_EQ(lh::i18n::Translate("Firmware auto-drops: 3 (95 s paused)"),
+            "固件自动暂避：3 次（累计暂避 95 秒）");
+  EXPECT_EQ(lh::i18n::Translate("Applied diagnostic recommendation (10/16 allowed, 6 blocked) (driver applies in ~1 s)"),
+            "已应用诊断建议（已允许 10/16，已屏蔽 6 个）（驱动将在约 1 秒内生效）");
+  EXPECT_EQ(lh::i18n::Translate("Busy (-65/-78 dBm, 42%)"), "繁忙（-65/-78 dBm，繁忙 42%）");
+  EXPECT_EQ(lh::i18n::Translate("avg 4.2%, peak 18%"), "均值 4.2%，峰值 18%");
+  EXPECT_EQ(lh::i18n::Translate("3x (95 s)"), "3 次（95 秒）");
+  EXPECT_EQ(lh::i18n::Translate("(40 s paused)"), "（暂避 40 秒）");
 }
 
 }  // namespace
