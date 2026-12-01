@@ -33,6 +33,7 @@ UI_FILES = [
     "apps/lhviz/main.cpp",
     "src/common/ui_scale.hpp",
     "src/common/doorman_boards.hpp",
+    "src/common/doorman_channel_settings.hpp",
 ]
 
 PRINTF_SPEC_RE = re.compile(

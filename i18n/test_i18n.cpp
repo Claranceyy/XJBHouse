@@ -90,6 +90,32 @@ TEST(I18nTest, BuiltinPatternsWorkOnRealDynamicStrings) {
             "通用 nRF52840 1041EDCB 工作正常（固件 0030）");
   EXPECT_EQ(lh::i18n::Translate("48 (Holyiot 21017, bank A, watchdog)"),
             "48（Holyiot 21017，分区 A，看门狗）");
+  // Doorman channel policy, hop tuning, RF congestion scan, and Index DFU error reasons
+  EXPECT_EQ(lh::i18n::Translate("Blocked 2414 MHz (15/16 allowed) (driver applies in ~1 s)"),
+            "已屏蔽 2414 MHz（已允许 15/16）（驱动将在约 1 秒内生效）");
+  EXPECT_EQ(lh::i18n::Translate("Min active channels set to 5 (driver applies in ~1 s)"),
+            "最少活跃信道数已设为 5（驱动将在约 1 秒内生效）");
+  EXPECT_EQ(lh::i18n::Translate("Manual blacklist enabled for this dongle (driver applies in ~1 s)"),
+            "已为当前接收器启用手动黑名单（驱动将在约 1 秒内生效）");
+  EXPECT_EQ(lh::i18n::Translate("2404 MHz (hop #0)\nStatus: Active\nCurrent loss (2 s): 3%\nRolling ~60 s: avg 1.2%, peak 8%\nDongle RF: Busy (peak -65 dBm, avg -78 dBm, busy 42%)\nClick to block"),
+            "2404 MHz（跳频 #0）\n状态：活跃中\n当前丢包率（2 秒）：3%\n近约 60 秒统计：均值 1.2%，峰值 8%\n接收器射频：繁忙（峰值 -65 dBm，均值 -78 dBm，繁忙 42%）\n点击屏蔽此信道");
+  EXPECT_EQ(lh::i18n::Translate("Active on dongle: +5%, min auto, cutoff 20%, 25th-pct, locked"),
+            "接收器生效：+5%，最少 自动，全频上限 20%，25% 基准，已锁定");
+  EXPECT_EQ(lh::i18n::Translate("Active on dongle: +8%, min 5, cutoff 25%"),
+            "接收器生效：+8%，最少 5，全频上限 25%");
+  EXPECT_EQ(lh::i18n::Translate("Scanning 2.4 GHz band: pass 3 / 12 (pausing between passes to keep trackers linked)..."),
+            "正在扫描 2.4 GHz 频段：第 3 / 12 轮（轮次间短暂暂停以保持追踪器连接）...");
+  EXPECT_EQ(lh::i18n::Translate("Scanned 4 s ago (12 passes)  |  Clean 8, Fair 3, Busy 3, Crowded 2"),
+            "扫描于 4 秒前（共 12 轮）  |  干净 8，良好 3，繁忙 3，拥挤 2");
+  EXPECT_EQ(lh::i18n::Translate("2412 MHz\nPeak: -58 dBm  |  Avg: -74 dBm  |  Busy: 50%"),
+            "2412 MHz\n峰值：-58 dBm  |  均值：-74 dBm  |  繁忙：50%");
+  EXPECT_EQ(lh::i18n::Translate("Deep RF scan failed: the dongle didn't answer the scan"),
+            "深度射频扫描失败：接收器未响应扫描指令");
+  EXPECT_EQ(lh::i18n::Translate("5 channels"), "5 个信道");
+  EXPECT_EQ(lh::i18n::Translate("Failed: couldn't reach the radio (in use), close SteamVR and try again"),
+            "失败：无法访问无线模块（正被占用），请关闭 SteamVR 后重试");
+  EXPECT_EQ(lh::i18n::Translate("Failed: couldn't reach the radio (refused: Access denied), close SteamVR and try again"),
+            "失败：无法访问无线模块（被拒绝：Access denied），请关闭 SteamVR 后重试");
 }
 
 }  // namespace
