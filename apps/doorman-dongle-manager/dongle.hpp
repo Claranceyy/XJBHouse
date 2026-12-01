@@ -360,6 +360,8 @@ class DongleManager {
   DongleManager();
   ~DongleManager();
   void Poll(double now);
+  void SetPaused(bool paused);
+  bool Paused() const { return paused_; }
   const std::vector<std::shared_ptr<Dongle>>& Dongles() const { return dongles_; }
 
  private:
@@ -370,7 +372,7 @@ class DongleManager {
   std::mutex foundMutex_;
   std::vector<Found> found_;
   bool foundFresh_ = false;
-  std::atomic<bool> stop_{false};
+  std::atomic<bool> stop_{false}, paused_{false}, rescanNow_{false};
   std::thread scanner_;
 };
 

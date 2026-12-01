@@ -106,7 +106,7 @@ void DesktopNotify(const std::string& text) {
 #endif
 }
 
-int RunDesktop() {
+int RunDesktop(const std::string& initialPage = {}) {
   constexpr int kBaseW = 1280, kBaseH = 800;
   const bool snapshot = std::getenv("OPENHOUSE_OVERLAY_SNAPSHOT") != nullptr;
   lh::ui::ScaleChoice scaleChoice = lh::ui::LoadScaleChoice();
@@ -128,6 +128,7 @@ int RunDesktop() {
   ImGui_ImplGlfw_InitForOpenGL(window, true);
   ImGui_ImplOpenGL2_Init();
   Ui ui(TelemetryPort());
+  if (!initialPage.empty()) ui.SelectPage(initialPage);
   ui.SetLogo(UploadRgba(kLogoRgba, kLogoSize, kLogoSize));
   if (!snapshot) {
     ui.SetScaleDrawer([&] {
@@ -191,6 +192,7 @@ int RunDesktop() {
     if (SnapshotDue(++frame, w, h)) break;
     glfwSwapBuffers(window);
   }
+  glfwHideWindow(window);
   ui.SaveSettings();
   ImGui_ImplOpenGL2_Shutdown();
   ImGui_ImplGlfw_Shutdown();
@@ -292,6 +294,7 @@ int RunOverlay() {
   ImGui_ImplOpenGL2_Init();
   Ui ui(TelemetryPort());
   ui.SetInVR(true);
+  ui.SetDongleActive(false);
   ui.SetNameKeyboard([&](const char* current, uint64_t edit) {
 #ifdef OPENHOUSE_I18N
     const std::string title = lh::i18n::Translate("Tracker name");
@@ -307,6 +310,7 @@ int RunOverlay() {
   ui.SetLogo(UploadRgba(kLogoRgba, kLogoSize, kLogoSize));
 
   auto last = std::chrono::steady_clock::now();
+  double lastVisibleSec = -1e9;
   bool running = true;
   int notified = 0;   // the last notice shown in the headset (its generation)
   while (running) {
@@ -383,9 +387,16 @@ int RunOverlay() {
     if (wheelX != 0 || wheelY != 0) io.AddMouseWheelEvent(wheelX, wheelY);
     const auto now = std::chrono::steady_clock::now();
     const double seconds = std::chrono::duration<double>(now.time_since_epoch()).count();
+    const bool visible = overlay->IsOverlayVisible(main);
+    if (visible) {
+      lastVisibleSec = seconds;
+      ui.SetDongleActive(true);
+    } else if (seconds - lastVisibleSec > 8.0 && !ui.DongleBusy()) {
+      ui.SetDongleActive(false);
+    }
     ui.Poll(seconds);
     // Drawn only while the dashboard shows it; otherwise it keeps reading the driver, slowly.
-    if (!overlay->IsOverlayVisible(main)) {
+    if (!visible) {
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
       last = std::chrono::steady_clock::now();
       continue;
@@ -437,16 +448,17 @@ int RunOverlay() {
 int main(int argc, char** argv) {
   lh::crash::Install("openhouse-overlay");
   bool overlay = false;
-  std::string driverDir;
+  std::string driverDir, startPage;
   for (int i = 1; i < argc; ++i) {
     // --check and --driver take the rest of the line: the path may have come in pieces.
     if (!std::strcmp(argv[i], "--check")) return openhouse::overlay::RunDriverCheck(openhouse::overlay::JoinedPath(argc, argv, i + 1));
     if (!std::strcmp(argv[i], "--driver")) { driverDir = openhouse::overlay::JoinedPath(argc, argv, i + 1); break; }
+    if (!std::strcmp(argv[i], "--page") && i + 1 < argc) { startPage = argv[++i]; continue; }
     if (!std::strcmp(argv[i], "--overlay")) overlay = true;
   }
   if (!glfwInit()) { std::fprintf(stderr, "openhouse-overlay: no display\n"); return 1; }
   int rc = 0;
-  if (!overlay) rc = RunDesktop();
+  if (!overlay) rc = RunDesktop(startPage);
   else if (SteamVRRunning()) {
     // Its dialogs wait for the user: on their own thread, the overlay goes on meanwhile.
     if (!driverDir.empty()) std::thread([driverDir] { openhouse::overlay::RunDriverCheck(driverDir, true); }).detach();

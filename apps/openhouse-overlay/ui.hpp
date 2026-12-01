@@ -7,6 +7,7 @@
 #include <functional>
 #include <future>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -18,19 +19,27 @@
 #include "views.hpp"
 #include "update_check.hpp"
 
+namespace openhouse::dongle {
+class Ui;
+}
+
 namespace openhouse::overlay {
 
 class Ui {
  public:
   explicit Ui(int port);
+  ~Ui();
   // k: the pixel font at 13 * k px (sharp at whole multiples), sizes to match.
   static void SetUpImGui(float k);
   void SetLogo(uint64_t texture) { logo_ = texture; }  // an ImTextureID (GL texture)
   void SetScaleDrawer(std::function<void()> drawer) { drawScale_ = std::move(drawer); }
-  void SetInVR(bool inVR) { inVR_ = inVR; }
-  void SetNameKeyboard(std::function<bool(const char*, uint64_t)> keyboard) { nameKeyboard_ = std::move(keyboard); }
+  void SetInVR(bool inVR);
+  void SetNameKeyboard(std::function<bool(const char*, uint64_t)> keyboard);
   void CommitTrackerName(std::string_view name, uint64_t edit);
   void CancelTrackerName(uint64_t edit);
+  void SelectPage(std::string_view page);
+  void SetDongleActive(bool active);
+  bool DongleBusy() const;
 
   void Poll(double now);                // telemetry, replies
   void Draw(float width, float height);  // one frame, inside ImGui::NewFrame/Render
@@ -52,6 +61,8 @@ class Ui {
   void SetBaseChannel(BaseChannelChange change, bool automatic = false);
   void CancelBaseChannelChange(const std::string& error);
   void Dongles();
+  void DonglesTelemetry();
+  void WatchmanSection();
   struct RepeaterView {
     std::string key, name, main;   // key: short serial (or main/id); name "Pro Micro 1041EDCB"; main: its dongle's name
     bool wired = false, weak = false, notAnswering = false, useless = false, relaying = false;
@@ -98,10 +109,15 @@ class Ui {
   viewer::Detail detail_ = viewer::Detail::Basic;
   UpdateCheck update_;
   Page page_ = Page::Overview;
+  enum class RenameTarget { None, Tracker, DongleSlot };
+  RenameTarget renameTarget_ = RenameTarget::None;
   std::string selectedDevice_, selectedBase_, renameSerial_;
   std::array<char, 256> trackerName_{};
   std::function<bool(const char*, uint64_t)> nameKeyboard_;
   uint64_t renameConnection_ = 0, renameEdit_ = 0;
+#ifdef LH_ENABLE_DONGLE_UI
+  std::unique_ptr<openhouse::dongle::Ui> dongleUi_;
+#endif
   uint64_t reportCount_ = UINT64_MAX;  // the driver's report count last seen (MAX: none yet)
   std::string reportPath_, reportError_;
   bool showReport_ = false;

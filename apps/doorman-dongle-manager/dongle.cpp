@@ -1201,8 +1201,18 @@ DongleManager::~DongleManager() {
   if (g_dropping == 0) hid_exit();
 }
 
+void DongleManager::SetPaused(bool paused) {
+  const bool was = paused_.exchange(paused);
+  if (was && !paused) rescanNow_ = true;
+}
+
 void DongleManager::Scan() {
   while (!stop_) {
+    if (paused_) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      continue;
+    }
+    rescanNow_ = false;
     std::vector<Found> found;
     // Zero USB I/O on Windows (SetupAPI + CfgMgr32 via ListHid); sysfs on Linux.
     for (const auto& d : lh::usb::ScanDoormanDongles()) {
@@ -1213,11 +1223,22 @@ void DongleManager::Scan() {
       found_ = std::move(found);
       foundFresh_ = true;
     }
-    for (int i = 0; i < 20 && !stop_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    for (int i = 0; i < 20 && !stop_ && !rescanNow_ && !paused_; ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
 }
 
 void DongleManager::Poll(double) {
+  if (paused_) {
+    if (!dongles_.empty()) {
+      for (auto& d : dongles_) d->RequestStop();
+      for (auto& d : dongles_) DropLater(std::move(d));
+      dongles_.clear();
+    }
+    std::lock_guard lock(foundMutex_);
+    foundFresh_ = false;
+    return;
+  }
   for (auto it = dongles_.begin(); it != dongles_.end();) {
     if (!(*it)->Alive() && (*it)->Snapshot().error.empty()) { DropLater(std::move(*it)); it = dongles_.erase(it); }
     else ++it;

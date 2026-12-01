@@ -1,8 +1,9 @@
 #include <filesystem>
 #include "ui.hpp"
 #include "driver_check.hpp"
-
-#include "openvr_runtime.hpp"
+#ifdef LH_ENABLE_DONGLE_UI
+#include "../doorman-dongle-manager/ui.hpp"
+#endif
 
 #include <imgui.h>
 #include <nlohmann/json.hpp>
@@ -179,6 +180,27 @@ json Settings(const State& s) {
   json j = json::parse(s.settingsJson, nullptr, false);
   return j.is_object() ? j : json::object();
 }
+
+std::string FindSteamVRLogDir() {
+#ifdef _WIN32
+  const std::string local = lh::platform::Env("LOCALAPPDATA");
+  const auto vrpath = local.empty() ? std::filesystem::path()
+                                    : lh::platform::FsPath(local) / "openvr" / "openvrpaths.vrpath";
+#else
+  std::filesystem::path vrpath;
+  if (const std::string xdg = lh::platform::Env("XDG_CONFIG_HOME"); !xdg.empty())
+    vrpath = lh::platform::FsPath(xdg) / "openvr" / "openvrpaths.vrpath";
+  else if (const std::string home = lh::platform::Env("HOME"); !home.empty())
+    vrpath = lh::platform::FsPath(home) / ".config" / "openvr" / "openvrpaths.vrpath";
+#endif
+  if (vrpath.empty()) return {};
+  std::ifstream in(vrpath);
+  const auto j = json::parse(in, nullptr, false);
+  if (!j.is_object() || !j.contains("log") || !j.at("log").is_array()) return {};
+  for (const auto& r : j.at("log"))
+    if (r.is_string()) return r.get<std::string>();
+  return {};
+}
 }  // namespace
 
 Ui::Ui(int port) : client_(port) {
@@ -189,20 +211,28 @@ Ui::Ui(int port) : client_(port) {
     logs_.Filter().debug = j.value("debugLog", false);
   }
   update_.Start();
+#ifdef LH_ENABLE_DONGLE_UI
+  dongleUi_ = std::make_unique<openhouse::dongle::Ui>();
+  dongleUi_->SetExternalDriver(&client_);
+#endif
   // OPENHOUSE_OVERLAY_PAGE (testing, with OPENHOUSE_OVERLAY_SNAPSHOT): the page shown first.
   if (const char* page = std::getenv("OPENHOUSE_OVERLAY_PAGE")) {
     const std::string p = page;
-    if (p == "confirm") { offered_ = true; confirm_ = true; }  // the confirmation popup instead of the first one
-    page_ = p == "devices" ? Page::Devices : p == "bases" ? Page::Bases : p == "dongles" ? Page::Dongles : p == "map" ? Page::Map
-          : p == "settings" ? Page::Settings : p == "debug" ? Page::Debug : p == "about" ? Page::About : Page::Overview;
+    if (p == "confirm") { offered_ = true; confirm_ = true; page_ = Page::Overview; }
+    else SelectPage(p);
   }
 }
+
+Ui::~Ui() = default;
 
 void Ui::SaveSettings() const {
   const json j = {{"advanced", detail_ == viewer::Detail::Advanced}, {"debugLog", const_cast<Ui*>(this)->logs_.Filter().debug}};
   std::error_code ec;
   std::filesystem::create_directories(SettingsPath().parent_path(), ec);
   std::ofstream(SettingsPath()) << j.dump(2) << "\n";
+#ifdef LH_ENABLE_DONGLE_UI
+  if (dongleUi_) dongleUi_->SaveSettings();
+#endif
 }
 
 void Ui::SetUpImGui(float k) {
@@ -249,6 +279,62 @@ void Ui::SetUpImGui(float k) {
   style.FontScaleMain = k;
   lh::ui::ApplyTheme(k);
   style.Colors[ImGuiCol_ChildBg] = lh::ui::CardColor();   // bordered panels are cards over the snow
+#ifdef LH_ENABLE_DONGLE_UI
+  openhouse::dongle::Ui::SyncFonts(g_title, g_huge);
+#endif
+}
+
+void Ui::SetInVR(bool inVR) { inVR_ = inVR; }
+
+void Ui::SetNameKeyboard(std::function<bool(const char*, uint64_t)> keyboard) {
+  nameKeyboard_ = std::move(keyboard);
+#ifdef LH_ENABLE_DONGLE_UI
+  if (dongleUi_) {
+    if (nameKeyboard_) {
+      dongleUi_->SetNameKeyboard([this](const char* current) {
+        if (!nameKeyboard_) return false;
+        renameTarget_ = RenameTarget::DongleSlot;
+        renameSerial_.clear();
+        return nameKeyboard_(current, ++renameEdit_);
+      });
+    } else {
+      dongleUi_->SetNameKeyboard({});
+    }
+  }
+#endif
+}
+
+void Ui::SelectPage(std::string_view p) {
+  if (p == "overview") page_ = Page::Overview;
+  else if (p == "devices") page_ = Page::Devices;
+  else if (p == "bases") page_ = Page::Bases;
+  else if (p == "dongles") page_ = Page::Dongles;
+  else if (p == "map") page_ = Page::Map;
+  else if (p == "settings") page_ = Page::Settings;
+  else if (p == "debug") page_ = Page::Debug;
+  else if (p == "about") page_ = Page::About;
+  else if (p == "slots" || p == "radio" || p == "channels" || p == "timing" || p == "repeater") {
+    page_ = Page::Dongles;
+#ifdef LH_ENABLE_DONGLE_UI
+    if (dongleUi_) dongleUi_->SelectTab(p);
+#endif
+  }
+}
+
+void Ui::SetDongleActive(bool active) {
+#ifdef LH_ENABLE_DONGLE_UI
+  if (dongleUi_) dongleUi_->SetActive(active);
+#else
+  (void)active;
+#endif
+}
+
+bool Ui::DongleBusy() const {
+#ifdef LH_ENABLE_DONGLE_UI
+  return dongleUi_ && dongleUi_->Busy();
+#else
+  return false;
+#endif
 }
 
 // A wide, tall button: the main actions, easy to hit with a laser pointer.
@@ -274,6 +360,14 @@ void Ui::Send(const std::string& text, const std::string& what) {
 void Ui::Poll(double now) {
   now_ = now;
   client_.Poll(now);
+#ifdef LH_ENABLE_DONGLE_UI
+  if (dongleUi_) {
+    dongleUi_->Poll(now);
+    std::string dt;
+    bool derr = false;
+    if (dongleUi_->TakeToast(&dt, &derr)) Toast(dt, derr);
+  }
+#endif
   PollBaseChannels();
   for (const auto& r : client_.TakeReplies()) {
     const auto it = pending_.find(r.id);
@@ -346,8 +440,13 @@ void Ui::Sidebar(float height) {
                                {Page::Map, "Room map", Icon::Map},          {Page::Settings, "Settings", Icon::Settings},
                                {Page::Debug, "Debug", Icon::Debug},         {Page::About, "About", Icon::About}};
   // Tall rows (easy to hit with a laser pointer), as tall as fits above the room actions.
+  bool showDongleStatus = false;
+#ifdef LH_ENABLE_DONGLE_UI
+  showDongleStatus = dongleUi_ && (dongleUi_->HasDongles() || !client_.Connected());
+#endif
+  const float statusLines = showDongleStatus ? 3.2f : 2.2f;
   const float gap = 4 * lh::ui::Scale();
-  const float bottom = ImGui::GetTextLineHeightWithSpacing() * 2.2f + ImGui::GetFrameHeight() * 1.25f * 3 +
+  const float bottom = ImGui::GetTextLineHeightWithSpacing() * statusLines + ImGui::GetFrameHeight() * 1.25f * 3 +
                        ImGui::GetStyle().ItemSpacing.y * 5;
   const float room = ImGui::GetWindowHeight() - ImGui::GetCursorPosY() - bottom;
   const float rowHeight = std::clamp(room / float(std::size(items)) - gap, ImGui::GetFrameHeight(), ImGui::GetFrameHeight() * 1.3f);
@@ -358,11 +457,19 @@ void Ui::Sidebar(float height) {
   // Recording and the room reset, then the connection, at the bottom.
   const float line = ImGui::GetTextLineHeightWithSpacing();
   const float actions = ImGui::GetFrameHeight() * 1.25f * 3 + ImGui::GetStyle().ItemSpacing.y * 4;
-  ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), ImGui::GetWindowHeight() - line * 2.2f - actions));
+  ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), ImGui::GetWindowHeight() - line * statusLines - actions));
   RoomActions();
   ImGui::Separator();
-  Dot(client_.Connected() ? kGood : kBad);
-  ImGui::TextUnformatted(client_.Connected() ? "Connected" : "Not connected");
+#ifdef LH_ENABLE_DONGLE_UI
+  if (showDongleStatus) {
+    const bool dgOpen = dongleUi_ && dongleUi_->CurrentOpen();
+    Dot(dgOpen ? kGood : kOff);
+    ImGui::TextUnformatted(dgOpen ? "Dongle connected" : "No dongle");
+  }
+#endif
+  Dot(client_.Connected() ? kGood : (showDongleStatus ? kOff : kBad));
+  ImGui::TextUnformatted(client_.Connected() ? (showDongleStatus ? "Driver running" : "Connected")
+                                             : (showDongleStatus ? "Driver not running" : "Not connected"));
   ImGui::EndChild();
 }
 
@@ -393,7 +500,7 @@ void Ui::RoomActions() {
 }
 
 void Ui::CopyServerLog() {
-  const std::string dir = SteamVRLogDirectory();
+  const std::string dir = FindSteamVRLogDir();
   std::string text;
   if (!dir.empty()) {
     std::ifstream in(std::filesystem::u8path(dir + "/vrserver.txt"), std::ios::binary);
@@ -688,11 +795,25 @@ void Ui::Overview() {
 }
 
 void Ui::CancelTrackerName(uint64_t edit) {
-  if (edit == renameEdit_) renameSerial_.clear();
+  if (edit != renameEdit_) return;
+#ifdef LH_ENABLE_DONGLE_UI
+  if (renameTarget_ == RenameTarget::DongleSlot && dongleUi_) dongleUi_->CancelSlotName();
+#endif
+  renameTarget_ = RenameTarget::None;
+  renameSerial_.clear();
 }
 
 void Ui::CommitTrackerName(std::string_view name, uint64_t edit) {
-  if (renameSerial_.empty() || edit != renameEdit_) return;
+  if (edit != renameEdit_) return;
+#ifdef LH_ENABLE_DONGLE_UI
+  if (renameTarget_ == RenameTarget::DongleSlot) {
+    renameTarget_ = RenameTarget::None;
+    if (dongleUi_) dongleUi_->CommitSlotName(name);
+    return;
+  }
+#endif
+  renameTarget_ = RenameTarget::None;
+  if (renameSerial_.empty()) return;
   const std::string serial = std::move(renameSerial_);
   renameSerial_.clear();
   if (!client_.Connected() || renameConnection_ != client_.ConnectionGeneration()) {
@@ -714,6 +835,7 @@ void Ui::CommitTrackerName(std::string_view name, uint64_t edit) {
 
 void Ui::Devices() {
   Title("Devices", lh::ui::Icon::Tracker);
+  if (!client_.Connected()) { ImGui::TextDisabled("Not connected to the driver"); return; }
   const State& s = client_.Current();
   if (s.devices.empty()) { ImGui::TextDisabled("No devices"); return; }
   const float listWidth = ImGui::GetFontSize() * 20;
@@ -755,11 +877,13 @@ void Ui::Devices() {
   }
   if (d->role == "tracker") {
     if (BigButton("Rename tracker")) {
+      renameTarget_ = RenameTarget::Tracker;
       renameSerial_ = d->serial;
       renameConnection_ = client_.ConnectionGeneration();
       ++renameEdit_;
       if (nameKeyboard_) {
         if (!nameKeyboard_(d->name.c_str(), renameEdit_)) {
+          renameTarget_ = RenameTarget::None;
           renameSerial_.clear();
           Toast("Couldn't open SteamVR keyboard", true);
         }
@@ -771,6 +895,7 @@ void Ui::Devices() {
     if (!d->name.empty()) {
       ImGui::SameLine();
       if (BigButton("Clear name")) {
+        renameTarget_ = RenameTarget::Tracker;
         renameSerial_ = d->serial;
         renameConnection_ = client_.ConnectionGeneration();
         CommitTrackerName("", ++renameEdit_);
@@ -922,6 +1047,7 @@ void Ui::BaseChannelControls(const Base& base) {
 
 void Ui::Bases() {
   Title("Base stations", lh::ui::Icon::BaseStation);
+  if (!client_.Connected()) { ImGui::TextDisabled("Not connected to the driver"); return; }
   const State& s = client_.Current();
   if (s.bases.empty()) { ImGui::TextDisabled("No base stations"); return; }
   const float listWidth = ImGui::GetFontSize() * 20;
@@ -1132,8 +1258,53 @@ void Ui::CheckRepeaters(const State& s) {
   }
 }
 
+void Ui::WatchmanSection() {
+  if (!client_.Connected()) return;
+  const State& s = client_.Current();
+  std::vector<const Receiver*> watchman;
+  for (const auto& r : s.receivers)
+    if (r.slot < 0) watchman.push_back(&r);
+  if (watchman.empty()) return;
+  auto deviceName = [&](const std::string& serial) {
+    for (const auto& d : s.devices)
+      if (d.serial == serial) return DeviceName(d) + "  " + Short(serial);
+    return serial;
+  };
+  auto pairButton = [&](const Receiver& r) {
+    if (ImGui::SmallButton("Pair"))
+      Send(json{{"cmd", "pair"}, {"receiver", r.serial}, {"seconds", 30}}.dump(), "Pairing on " + r.serial);
+    Tip("Hold the device's power button until it blinks");
+  };
+  ImGui::Spacing();
+  if (ImGui::CollapsingHeader("Valve and HTC dongles", ImGuiTreeNodeFlags_DefaultOpen)) {
+    for (const Receiver* r : watchman) {
+      ImGui::PushID(r->serial.c_str());
+      ImGui::TextUnformatted(r->connected.empty() ? Short(r->serial).c_str() : deviceName(r->connected).c_str());
+      ImGui::SameLine();
+      pairButton(*r);
+      ImGui::PopID();
+    }
+  }
+}
+
 void Ui::Dongles() {
+#ifdef LH_ENABLE_DONGLE_UI
+  if (dongleUi_) {
+    if (dongleUi_->HasDongles()) {
+      dongleUi_->DrawEmbedded([this] { WatchmanSection(); });
+      return;
+    }
+    if (!client_.Connected() || client_.Current().receivers.empty()) {
+      dongleUi_->DrawEmbedded();
+      return;
+    }
+  }
+#endif
   Title("Dongles", lh::ui::Icon::Dongle);
+  DonglesTelemetry();
+}
+
+void Ui::DonglesTelemetry() {
   const State& s = client_.Current();
   if (s.receivers.empty()) { ImGui::TextDisabled("No dongles"); return; }
   const float em = ImGui::GetFontSize();

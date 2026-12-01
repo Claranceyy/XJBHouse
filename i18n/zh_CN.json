@@ -1122,9 +1122,16 @@
     "Dongle firmware 0x%04X uses fixed thresholds (+8%% / min 8). Update to 0x0034+ to tune live.": "接收器固件 0x%04X 使用固定阈值（+8%% / 最少 8 个），更新至 0x0034+ 后即可实时调节。",
     "Firmware auto-pause: %d channel(s) paused now, %d drop event(s) this session (amber dot on bars)": "固件自动暂避：当前暂避 %d 个信道，本次会话累计触发 %d 次（柱顶黄点标记）",
     "Debug scan running: %d s  |  %d RF passes, %d s tracking samples": "调试诊断进行中：%d 秒  |  射频扫描 %d 轮，实测追踪样本 %d 秒",
-    "Diagnostic summary (%d s, %d RF passes, %d s tracking): %d Clean, %d Fair, %d Busy, %d Crowded": "诊断总结（耗时 %d 秒，射频 %d 轮，实测 %d 秒）：干净 %d，良好 %d，繁忙 %d，拥挤 %d"
+    "Diagnostic summary (%d s, %d RF passes, %d s tracking): %d Clean, %d Fair, %d Busy, %d Crowded": "诊断总结（耗时 %d 秒，射频 %d 轮，实测 %d 秒）：干净 %d，良好 %d，繁忙 %d，拥挤 %d",
+    "No Doorman Dongle plugged in": "未插入 Doorman 接收器",
+    "Rename...": "重命名...",
+    "Update dongle firmware in openhouse-installer": "请在 openhouse-installer 安装器中更新接收器固件",
+    "This dongle firmware has no %s (update in openhouse-installer).": "当前接收器固件不支持%s（请在 openhouse-installer 安装器中更新固件）。",
+    "Can't use this dongle (%s): %s": "无法使用此接收器 (%s)：%s"
   },
   "patterns": [
+    { "match": "This dongle firmware has no {@1} (update in openhouse-installer).", "replace": "当前接收器固件不支持{@1}（请在 openhouse-installer 安装器中更新固件）。" },
+    { "match": "Can't use this dongle ({1}): {@2}", "replace": "无法使用此接收器 ({1})：{@2}" },
     { "match": "openhouse {1} is available (you have v{2}).", "replace": "发现新版 openhouse {1}（当前版本 v{2}）。" },
     { "match": "openhouse {1} is available", "replace": "发现新版 openhouse {1}" },
     { "match": "Update openhouse to {1}?", "replace": "确定要将 openhouse 更新到 {1} 吗？" },

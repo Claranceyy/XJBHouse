@@ -12,8 +12,11 @@
 #include <backends/imgui_impl_opengl2.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -21,12 +24,33 @@
 #include "common/desktop_identity.hpp"
 #include "common/ui_scale.hpp"
 #include "dongle_logo_rgba.h"
+#include "lh/telemetry.hpp"
 #include "logo_rgba.h"
 #include "ui.hpp"
+#include "../openhouse-overlay/ui.hpp"
+#ifdef OPENHOUSE_I18N
+#include "i18n.hpp"
+#endif
 
 namespace {
 using openhouse::overlay::kLogoRgba;
 using openhouse::overlay::kLogoSize;
+
+int TelemetryPort() {
+  const int port = lh::telemetry::PortFromEnvironment();
+  return port > 0 ? port : lh::telemetry::kDefaultPort;
+}
+
+void DesktopNotify(const std::string& text) {
+#ifndef _WIN32
+  std::string q = "'";
+  for (char c : text) q += c == '\'' ? std::string("'\\''") : std::string(1, c);
+  q += "'";
+  std::system(("notify-send openhouse " + q + " >/dev/null 2>&1 &").c_str());
+#else
+  (void)text;
+#endif
+}
 
 bool SnapshotDue(int frame, int w, int h) {
   const char* path = std::getenv("OPENHOUSE_DONGLE_SNAPSHOT");
@@ -56,10 +80,20 @@ GLuint UploadRgba(const uint8_t* rgba, int w, int h) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   lh::crash::Install("doorman-dongle-manager");
   if (!glfwInit()) { std::fprintf(stderr, "doorman-dongle-manager: no display\n"); return 1; }
-  constexpr int kBaseW = 1180, kBaseH = 760;
+  bool standaloneFirmware = false;
+  std::string initialPage = "dongles";
+  if (const char* envPage = std::getenv("OPENHOUSE_DONGLE_PAGE")) {
+    if (std::strcmp(envPage, "firmware") == 0) standaloneFirmware = true;
+    else if (*envPage) initialPage = std::strcmp(envPage, "overview") == 0 ? "dongles" : envPage;
+  }
+  for (int i = 1; i < argc; ++i) {
+    if (!std::strcmp(argv[i], "--firmware")) standaloneFirmware = true;
+    else if (!std::strcmp(argv[i], "--page") && i + 1 < argc) initialPage = argv[++i];
+  }
+  constexpr int kBaseW = 1280, kBaseH = 800;
   const bool snapshot = std::getenv("OPENHOUSE_DONGLE_SNAPSHOT") != nullptr;
   lh::ui::ScaleChoice scaleChoice = lh::ui::LoadScaleChoice();
   float activeScale = lh::ui::ResolveScale(scaleChoice, kBaseW, kBaseH, "OPENHOUSE_DONGLE_SCALE", snapshot);
@@ -78,11 +112,12 @@ int main() {
                  const_cast<unsigned char*>(openhouse::dongle::kDongleLogoRgba)};
   glfwSetWindowIcon(window, 1, &icon);
   ImGui::CreateContext();
-  openhouse::dongle::Ui::SetUpImGui(activeScale);
+  if (standaloneFirmware) openhouse::dongle::Ui::SetUpImGui(activeScale);
+  else openhouse::overlay::Ui::SetUpImGui(activeScale);
   ImGui_ImplGlfw_InitForOpenGL(window, true);
   ImGui_ImplOpenGL2_Init();
   int rc = 0;
-  {
+  if (standaloneFirmware) {
     openhouse::dongle::Ui ui;
     ui.SetLogo(UploadRgba(kLogoRgba, kLogoSize, kLogoSize));
     if (!snapshot) {
@@ -96,7 +131,6 @@ int main() {
     double next = glfwGetTime();
     int frame = 0;
     while (!glfwWindowShouldClose(window)) {
-      // 60 frames a second at most, 20 unfocused, none minimized (as openhouse-overlay)
       if (glfwGetWindowAttrib(window, GLFW_ICONIFIED)) {
         glfwWaitEventsTimeout(0.25);
         ui.Poll(glfwGetTime());
@@ -104,7 +138,6 @@ int main() {
       }
       const double interval = glfwGetWindowAttrib(window, GLFW_FOCUSED) ? 1.0 / 60 : 1.0 / 20;
       const double wait = next + interval - glfwGetTime();
-      // Wait on the window's events, not a sleep: Windows hears a click (a drag starting) at once.
       if (wait > 0) glfwWaitEventsTimeout(wait);
       else glfwPollEvents();
       next = glfwGetTime();
@@ -130,6 +163,74 @@ int main() {
         scaleSave = true;
       }
       ui.Draw(ImGui::GetIO().DisplaySize.x, ImGui::GetIO().DisplaySize.y);
+      ImGui::Render();
+      int w, h;
+      glfwGetFramebufferSize(window, &w, &h);
+      glViewport(0, 0, w, h);
+      glClearColor(0.067f, 0.075f, 0.098f, 1);
+      glClear(GL_COLOR_BUFFER_BIT);
+      ImGui_ImplOpenGL2_RenderDrawData(ImGui::GetDrawData());
+      if (SnapshotDue(++frame, w, h)) break;
+      glfwSwapBuffers(window);
+    }
+    glfwHideWindow(window);
+    ui.SaveSettings();
+  } else {
+    openhouse::overlay::Ui ui(TelemetryPort());
+    ui.SelectPage(initialPage);
+    ui.SetLogo(UploadRgba(kLogoRgba, kLogoSize, kLogoSize));
+    if (!snapshot) {
+      ui.SetScaleDrawer([&] {
+        if (lh::ui::DrawScaleCombo("##scale", scaleChoice, activeScale, kBaseW, kBaseH, window)) {
+          scaleDirty = true;
+          scaleSave = true;
+        }
+      });
+    }
+    double next = glfwGetTime();
+    int frame = 0;
+    while (!glfwWindowShouldClose(window) && !ui.QuitRequested()) {
+      // 60 frames a second at most, 20 unfocused, none minimized (as openhouse-overlay)
+      if (glfwGetWindowAttrib(window, GLFW_ICONIFIED)) {
+        glfwWaitEventsTimeout(0.25);
+        ui.Poll(glfwGetTime());
+        continue;
+      }
+      const double interval = glfwGetWindowAttrib(window, GLFW_FOCUSED) ? 1.0 / 60 : 1.0 / 20;
+      const double wait = next + interval - glfwGetTime();
+      // Wait on the window's events, not a sleep: Windows hears a click (a drag starting) at once.
+      if (wait > 0) glfwWaitEventsTimeout(wait);
+      else glfwPollEvents();
+      next = glfwGetTime();
+      if (scaleDirty && !snapshot) {
+        scaleDirty = false;
+        const float nextScale = lh::ui::ResolveScale(scaleChoice, kBaseW, kBaseH, "OPENHOUSE_DONGLE_SCALE", false, window);
+        if (std::fabs(nextScale - activeScale) > 0.001f) {
+          activeScale = nextScale;
+          lh::ui::ApplyWindowScale(window, kBaseW, kBaseH, activeScale);
+          openhouse::overlay::Ui::SetUpImGui(activeScale);
+        }
+        if (scaleSave) {
+          lh::ui::SaveScaleChoice(scaleChoice);
+          scaleSave = false;
+        }
+      }
+      ui.Poll(glfwGetTime());
+      ImGui_ImplOpenGL2_NewFrame();
+      ImGui_ImplGlfw_NewFrame();
+      ImGui::NewFrame();
+      if (!snapshot && lh::ui::HandleScaleShortcuts(scaleChoice, activeScale, kBaseW, kBaseH, window)) {
+        scaleDirty = true;
+        scaleSave = true;
+      }
+      ui.Draw(ImGui::GetIO().DisplaySize.x, ImGui::GetIO().DisplaySize.y);
+      for (const auto& a : ui.TakeAlerts()) {
+#ifdef OPENHOUSE_I18N
+        DesktopNotify(lh::i18n::Translate(a));
+#else
+        DesktopNotify(a);
+#endif
+      }
       ImGui::Render();
       int w, h;
       glfwGetFramebufferSize(window, &w, &h);

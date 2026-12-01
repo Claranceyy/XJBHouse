@@ -370,11 +370,19 @@ if(LH_BUILD_VIEWER)
                      apps/openhouse-overlay/driver_check.cpp
                      apps/openhouse-overlay/telemetry_client.cpp apps/openhouse-overlay/log_view.cpp
                      apps/openhouse-overlay/views.cpp)
-      target_include_directories(openhouse-overlay PRIVATE src ${OPENVR_INCLUDE_DIR})
+      target_include_directories(openhouse-overlay PRIVATE src apps/openhouse-overlay ${OPENVR_INCLUDE_DIR})
       if(LIGHTHOUSE_INCLUDE_DIR)
         target_compile_definitions(openhouse-overlay PRIVATE LH_CHECK_LIGHTHOUSE_ABI)
       endif()
       target_link_libraries(openhouse-overlay PRIVATE lh_common lh_report lh_imgui nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS})
+      if(LH_BUILD_USB)
+        target_sources(openhouse-overlay PRIVATE apps/doorman-dongle-manager/ui.cpp apps/doorman-dongle-manager/dongle.cpp)
+        target_compile_definitions(openhouse-overlay PRIVATE LH_ENABLE_DONGLE_UI=1)
+        target_link_libraries(openhouse-overlay PRIVATE lh_usb)
+        if(WIN32)
+          target_link_libraries(openhouse-overlay PRIVATE setupapi cfgmgr32)
+        endif()
+      endif()
       if(WIN32)
         target_link_libraries(openhouse-overlay PRIVATE winhttp shell32 winmm)
       endif()
@@ -408,14 +416,21 @@ if(LH_BUILD_VIEWER)
       target_link_options(openhouse-installer PRIVATE /ENTRY:mainCRTStartup)
     endif()
     install(TARGETS openhouse-installer RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-    # doorman-dongle-manager: the Doorman Dongle Manager (slots, pairing, radio telemetry, firmware).
-    # A desktop window; device names from the driver's telemetry when it runs.
+    # doorman-dongle-manager: desktop monitoring & Doorman Dongle control window (shares the unified
+    # tracking + 3D room map + Doorman radio/channel UI with openhouse-overlay).
     if(LH_BUILD_USB)
       add_executable(doorman-dongle-manager WIN32 apps/doorman-dongle-manager/main.cpp apps/doorman-dongle-manager/ui.cpp
-                     apps/doorman-dongle-manager/dongle.cpp apps/openhouse-overlay/telemetry_client.cpp src/common/nordic_dfu.cpp
+                     apps/doorman-dongle-manager/dongle.cpp src/common/nordic_dfu.cpp
+                     apps/openhouse-overlay/ui.cpp apps/openhouse-overlay/base_channels.cpp
+                     apps/openhouse-overlay/driver_check.cpp apps/openhouse-overlay/telemetry_client.cpp
+                     apps/openhouse-overlay/log_view.cpp apps/openhouse-overlay/views.cpp
                      apps/openhouse-overlay/update_check.cpp)
       target_include_directories(doorman-dongle-manager PRIVATE src src/transport/usb apps/openhouse-overlay)
-      target_link_libraries(doorman-dongle-manager PRIVATE lh_usb lh_common lh_imgui nlohmann_json::nlohmann_json)
+      target_compile_definitions(doorman-dongle-manager PRIVATE LH_ENABLE_DONGLE_UI=1 LH_DONGLE_FIRMWARE_UI=1)
+      if(LIGHTHOUSE_INCLUDE_DIR)
+        target_compile_definitions(doorman-dongle-manager PRIVATE LH_CHECK_LIGHTHOUSE_ABI)
+      endif()
+      target_link_libraries(doorman-dongle-manager PRIVATE lh_usb lh_common lh_report lh_imgui nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS})
       if(WIN32)
         target_link_libraries(doorman-dongle-manager PRIVATE winhttp shell32 setupapi cfgmgr32)
       endif()

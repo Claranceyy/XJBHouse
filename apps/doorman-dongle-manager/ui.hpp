@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -27,10 +28,23 @@ class Ui {
   Ui();
   ~Ui();
   static void SetUpImGui(float k);
+  static void SyncFonts(void* title, void* huge);
   void SetLogo(uint64_t texture) { logo_ = texture; }
   void SetScaleDrawer(std::function<void()> drawer) { drawScale_ = std::move(drawer); }
+  void SetExternalDriver(const viewer::TelemetryClient* driver) { externalDriver_ = driver; }
+  void SetActive(bool active) { manager_.SetPaused(!active); }
+  bool Busy() const;
+  bool HasDongles() const { return !manager_.Dongles().empty(); }
+  bool CurrentOpen() const;
+  void SelectTab(std::string_view tab);
+  void SetNameKeyboard(std::function<bool(const char*)> keyboard) { nameKeyboard_ = std::move(keyboard); }
+  void CommitSlotName(std::string_view name);
+  void CancelSlotName();
+  bool TakeToast(std::string* text, bool* error);
   void Poll(double now);
   void Draw(float width, float height);
+  void DrawEmbedded(const std::function<void()>& extraOverviewFooter = {},
+                    const std::function<void()>& emptyFallback = {});
   void SaveSettings();
 
  private:
@@ -75,6 +89,12 @@ class Ui {
   void Remember(const DongleState& d);
 
   viewer::TelemetryClient driver_;
+  const viewer::TelemetryClient* externalDriver_ = nullptr;
+  bool embeddedDraw_ = false;
+  bool toastFresh_ = false;
+  std::function<bool(const char*)> nameKeyboard_;
+  std::string keyboardDongle_;
+  int keyboardSlot_ = -1;
   Page page_ = Page::Overview;
   std::string dongle_;    // the selected dongle's serial
   int selectedSlot_ = 0;  // Radio page
@@ -117,22 +137,24 @@ class Ui {
   double toastUntil_ = 0, now_ = 0;
   uint64_t logo_ = 0;
   std::function<void()> drawScale_;
+  double lastSave_ = 0;
+#ifdef LH_DONGLE_FIRMWARE_UI
   // firmware update (UF2 drive copy), on a thread of its own
   char firmwarePath_[512] = {};
-  double lastSave_ = 0;
   std::thread updater_;
   std::atomic<bool> updating_{false};
   std::mutex updateMutex_;
   std::string updateStatus_;
   bool updateError_ = false;
-  // Channels page: user channel blacklist / whitelist and firmware hop tuning (OpenHouse settings.json)
-  lh::DoormanChannelPolicy channelPolicy_;
-  DiagMode diagMode_ = DiagMode::Hybrid;
-  bool diagSortWorst_ = true;
   void StartUpdate(std::shared_ptr<Dongle> d, const std::string& file, bool nordicDfu);
   void StartBankUpdate(std::shared_ptr<Dongle> d, const std::filesystem::path& dir, const lh::doorman_boards::Board& board,
                        const std::string& entry);
   static std::filesystem::path PackagedDongleDir();
+#endif
+  // Channels page: user channel blacklist / whitelist and firmware hop tuning (OpenHouse settings.json)
+  lh::DoormanChannelPolicy channelPolicy_;
+  DiagMode diagMode_ = DiagMode::Hybrid;
+  bool diagSortWorst_ = true;
   // Last, so it goes first: its dongle threads report into the members above until they're joined.
   DongleManager manager_;
 };

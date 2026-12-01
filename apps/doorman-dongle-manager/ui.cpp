@@ -15,9 +15,11 @@
 #include <functional>
 
 #include "common/dongle_bank.hpp"
+#ifdef LH_DONGLE_FIRMWARE_UI
 #include "common/dongle_firmware.hpp"
-#include "common/doorman_channel_settings.hpp"
 #include "common/nordic_dfu.hpp"
+#endif
+#include "common/doorman_channel_settings.hpp"
 #include "common/ui_scale.hpp"
 #include "common/ui_theme.hpp"
 #include "doorman_homes.hpp"
@@ -36,6 +38,7 @@ namespace fs = std::filesystem;
 
 ImFont* g_title = nullptr;
 ImFont* g_huge = nullptr;
+bool g_suppressTitle = false;
 
 // openhouse-overlay's colours
 const ImVec4 kGood{0.36f, 0.80f, 0.45f, 1}, kWarn{1.00f, 0.78f, 0.30f, 1}, kBad{1.00f, 0.42f, 0.40f, 1},
@@ -77,6 +80,7 @@ void Dot(const ImVec4& color, float radius = 5, bool frame = false) {
 
 // A page's title: large, with its icon before it.
 void Title(const char* text, lh::ui::Icon icon) {
+  if (g_suppressTitle) return;
   ImGui::PushFont(g_title);
   const float s = ImGui::GetTextLineHeight();
   const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -199,6 +203,7 @@ std::string Uptime(uint32_t ms) {
   return t;
 }
 
+#ifdef LH_DONGLE_FIRMWARE_UI
 // Folders of mounted UF2 drives (the dongle's update mode shows up as one).
 std::vector<fs::path> Uf2Drives() {
   std::vector<fs::path> out;
@@ -222,6 +227,7 @@ std::vector<fs::path> Uf2Drives() {
 #endif
   return out;
 }
+#endif
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------
@@ -248,7 +254,9 @@ Ui::Ui() : driver_(lh::telemetry::kDefaultPort) {
 }
 
 Ui::~Ui() {
+#ifdef LH_DONGLE_FIRMWARE_UI
   if (updater_.joinable()) updater_.join();
+#endif
 }
 
 void Ui::SaveSettings() {
@@ -304,6 +312,74 @@ void Ui::SetUpImGui(float k) {
   style.Colors[ImGuiCol_ChildBg] = lh::ui::CardColor();   // bordered panels are cards over the snow
 }
 
+void Ui::SyncFonts(void* title, void* huge) {
+  g_title = static_cast<ImFont*>(title);
+  g_huge = static_cast<ImFont*>(huge);
+}
+
+bool Ui::Busy() const {
+  for (const auto& d : manager_.Dongles()) {
+    const auto st = d->Snapshot();
+    if (st.pairing || st.scanTotal > 0 || st.diag.active) return true;
+  }
+  return false;
+}
+
+bool Ui::CurrentOpen() const {
+  for (const auto& d : manager_.Dongles())
+    if (d->Snapshot().open) return true;
+  return false;
+}
+
+void Ui::SelectTab(std::string_view tab) {
+  if (tab == "overview") page_ = Page::Overview;
+  else if (tab == "slots") page_ = Page::Slots;
+  else if (tab == "radio") page_ = Page::Radio;
+  else if (tab == "channels") page_ = Page::Channels;
+  else if (tab == "timing") page_ = Page::Timing;
+  else if (tab == "repeater") page_ = Page::Repeater;
+#ifdef LH_DONGLE_FIRMWARE_UI
+  else if (tab == "firmware") page_ = Page::Firmware;
+#endif
+}
+
+void Ui::CommitSlotName(std::string_view raw) {
+  if (keyboardDongle_.empty() || keyboardSlot_ < 0 || keyboardSlot_ >= kSlots) {
+    CancelSlotName();
+    return;
+  }
+  std::string name(raw);
+  while (!name.empty() && (name.front() == ' ' || name.front() == '\t')) name.erase(name.begin());
+  while (!name.empty() && (name.back() == ' ' || name.back() == '\t' || name.back() == '\r' || name.back() == '\n'))
+    name.pop_back();
+  std::shared_ptr<Dongle> target;
+  for (const auto& d : manager_.Dongles())
+    if (d->Serial() == keyboardDongle_) target = d;
+  const int slot = keyboardSlot_;
+  CancelSlotName();
+  if (!target) { Toast("Dongle unplugged", true, 3); return; }
+  const auto snap = target->Snapshot();
+  if (!snap.slots[slot].pairId.empty()) {
+    known_[snap.slots[slot].pairId].nickname = name;
+    knownDirty_ = true;
+  }
+  if (snap.names) target->SetName(slot, name, Report("Rename"));
+  else target->SetNickname(slot, name);
+}
+
+void Ui::CancelSlotName() {
+  keyboardDongle_.clear();
+  keyboardSlot_ = -1;
+}
+
+bool Ui::TakeToast(std::string* text, bool* error) {
+  if (!toastFresh_) return false;
+  toastFresh_ = false;
+  if (text) *text = toast_;
+  if (error) *error = toastError_;
+  return true;
+}
+
 std::shared_ptr<Dongle> Ui::Current() {
   const auto& all = manager_.Dongles();
   for (const auto& d : all)
@@ -317,6 +393,7 @@ void Ui::Toast(const std::string& text, bool error, double seconds) {
   toast_ = text;
   toastError_ = error;
   toastUntil_ = now_ + seconds;
+  toastFresh_ = true;
 }
 
 void Ui::Post(const std::string& text, bool ok, double seconds) {
@@ -355,7 +432,8 @@ void Ui::Remember(const DongleState& d) {
 void Ui::Poll(double now) {
   now_ = now;
   manager_.Poll(Now());
-  driver_.Poll(now);
+  if (!externalDriver_) driver_.Poll(now);
+  const viewer::TelemetryClient& drv = externalDriver_ ? *externalDriver_ : driver_;
   {
     std::lock_guard lock(resultsMutex_);
     for (const auto& r : results_) Toast(r.text, !r.ok, r.seconds);
@@ -363,11 +441,11 @@ void Ui::Poll(double now) {
   }
   // Names: the driver's (it knows which device is on which slot), then what we remember.
   std::map<std::string, std::string> driverModel;
-  if (driver_.Connected())
-    for (const auto& dev : driver_.Current().devices) driverModel[dev.serial] = dev.model;
+  if (drv.Connected())
+    for (const auto& dev : drv.Current().devices) driverModel[dev.serial] = dev.model;
   std::vector<DongleState> snapshots;
   for (const auto& d : manager_.Dongles()) {
-    d->SetAutoIdentify(!driver_.Connected());
+    d->SetAutoIdentify(!drv.Connected());
     const auto keep = keepModes_.find(d->Serial());
     d->SetKeepMode(keep != keepModes_.end() && TimingModeOffered(keep->second) ? keep->second : -1);   // other pins: ignored
     const DongleState st = d->Snapshot();
@@ -380,8 +458,8 @@ void Ui::Poll(double now) {
       const auto& s = st.slots[i];
       if (s.pairId.empty()) continue;
       Identity id;
-      if (driver_.Connected())
-        for (const auto& r : driver_.Current().receivers)
+      if (drv.Connected())
+        for (const auto& r : drv.Current().receivers)
           if (r.serial == st.serial + "/" + std::to_string(i) && !r.connected.empty()) {
             id = {r.connected, driverModel.count(r.connected) ? driverModel[r.connected] : "", "driver"};
           }
@@ -435,7 +513,13 @@ void Ui::Draw(float width, float height) {
         case Page::Channels: Channels(d); break;
         case Page::Timing: Timing(d); break;
         case Page::Repeater: Repeater(d); break;
-        case Page::Firmware: Firmware(d); break;
+        case Page::Firmware:
+#ifdef LH_DONGLE_FIRMWARE_UI
+          Firmware(d);
+#else
+          Overview(d);
+#endif
+          break;
         case Page::About: break;
       }
     }
@@ -592,8 +676,138 @@ void Ui::Sidebar(float height) {
   ImGui::Separator();
   Dot(s.open ? kGood : kBad);
   ImGui::TextUnformatted(s.open ? "Dongle connected" : "No dongle");
-  Dot(driver_.Connected() ? kGood : kOff);
-  ImGui::TextUnformatted(driver_.Connected() ? "Driver running" : "Driver not running");
+  const bool drvOn = externalDriver_ ? externalDriver_->Connected() : driver_.Connected();
+  Dot(drvOn ? kGood : kOff);
+  ImGui::TextUnformatted(drvOn ? "Driver running" : "Driver not running");
+  ImGui::EndChild();
+}
+
+void Ui::DrawEmbedded(const std::function<void()>& extraOverviewFooter,
+                      const std::function<void()>& emptyFallback) {
+  const auto& all = manager_.Dongles();
+  const auto cur = Current();
+  const DongleState s = cur ? cur->Snapshot() : DongleState{};
+
+  // Header row: title on the left, dongle selector / serial on the right.
+  {
+    const float y0 = ImGui::GetCursorPosY();
+    ImGui::PushFont(g_title);
+    const float titleH = ImGui::GetTextLineHeight();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    lh::ui::DrawIcon(ImGui::GetWindowDrawList(), lh::ui::Icon::Dongle, ImVec2(p.x + titleH / 2, p.y + titleH / 2),
+                     titleH * 0.85f, lh::ui::kAccent);
+    ImGui::Dummy(ImVec2(titleH, titleH));
+    ImGui::SameLine(0, titleH * 0.45f);
+    ImGui::TextUnformatted("Dongles");
+    ImGui::PopFont();
+
+    if (all.size() > 1) {
+      const auto label = [](const DongleState& st) {
+        return std::string("  ") + BoardWord(st.board) + " " + ShortSerial(st.serial);
+      };
+      const float comboW = ImGui::GetFontSize() * 16.0f;
+      const float fh = ImGui::GetFrameHeight();
+      ImGui::SameLine(std::max(ImGui::GetCursorPosX() + ImGui::GetStyle().ItemSpacing.x,
+                               ImGui::GetContentRegionMax().x - comboW));
+      ImGui::SetCursorPosY(y0 + std::max(0.f, (titleH - fh) * 0.5f));
+      const float r = ImGui::GetFontSize() * 0.26f;
+      std::string preview = label(s);
+      const ImVec4 previewColor = RoleColor(s);
+      ImDrawList* dl = ImGui::GetWindowDrawList();
+      const ImVec2 at = ImGui::GetCursorScreenPos();
+      ImGui::SetNextItemWidth(comboW);
+      const bool open = ImGui::BeginCombo("##dongle_embed", preview.c_str());
+      dl->AddCircleFilled(ImVec2(at.x + ImGui::GetStyle().FramePadding.x + r, at.y + fh / 2), r, U32(previewColor));
+      if (open) {
+        for (const auto& dg : all) {
+          const auto st = dg->Snapshot();
+          const ImVec2 ip = ImGui::GetCursorScreenPos();
+          if (ImGui::Selectable((label(st) + "##" + st.serial).c_str(), st.serial == dongle_)) dongle_ = st.serial;
+          ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(ip.x + r, ip.y + ImGui::GetTextLineHeight() / 2), r,
+                                                      U32(RoleColor(st)));
+        }
+        ImGui::EndCombo();
+      }
+    } else if (all.size() == 1) {
+      const std::string tag = std::string(BoardWord(s.board)) + "  " + s.serial;
+      const float tw = ImGui::CalcTextSize(tag.c_str()).x;
+      ImGui::SameLine(std::max(ImGui::GetCursorPosX() + ImGui::GetStyle().ItemSpacing.x,
+                               ImGui::GetContentRegionMax().x - tw));
+      ImGui::SetCursorPosY(y0 + std::max(0.f, (titleH - ImGui::GetTextLineHeight()) * 0.5f));
+      ImGui::TextDisabled("%s", tag.c_str());
+    }
+    ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), y0 + titleH + ImGui::GetStyle().ItemSpacing.y * 0.5f));
+  }
+
+  if (!cur) {
+    if (emptyFallback) emptyFallback();
+    else ImGui::TextDisabled("No Doorman Dongle plugged in");
+    return;
+  }
+
+  if (page_ == Page::About || page_ == Page::Firmware) page_ = Page::Overview;
+
+  // Sub-page tab bar: runtime monitoring & control pages only (no firmware flashing UI).
+  {
+    struct SubItem { Page page; const char* label; };
+    static const SubItem subItems[] = {
+        {Page::Overview, "Overview"}, {Page::Slots, "Slots"},       {Page::Radio, "Radio"},
+        {Page::Channels, "Channels"}, {Page::Timing, "Timing"},     {Page::Repeater, "Repeater"},
+    };
+    ImVec4 repeaterDot{0, 0, 0, 0};
+    if (s.haveRole && s.role == 0) {
+      for (int k = 0; k < kMaxRepeaters; ++k)
+        if (SocketState(s.relaySats[k], s.satMask & (1u << k), true) == Sock::Lost) repeaterDot = kBad;
+    }
+    {
+      std::lock_guard lock(resultsMutex_);
+      if (repeaterDot.w == 0 && !repeaterMade_.empty()) repeaterDot = kInfo;
+    }
+    const float btnH = ImGui::GetFrameHeight() * 1.15f;
+    const float padX = ImGui::GetFontSize() * 0.9f;
+    bool first = true;
+    for (const auto& item : subItems) {
+      if ((item.page == Page::Timing || item.page == Page::Repeater) && !s.extras && page_ != item.page) continue;
+      if (!first) ImGui::SameLine(0, ImGui::GetStyle().ItemSpacing.x * 0.65f);
+      first = false;
+      const bool active = page_ == item.page;
+      const float dotExtra = (item.page == Page::Repeater && repeaterDot.w > 0) ? ImGui::GetFontSize() * 0.8f : 0.f;
+      const float btnW = ImGui::CalcTextSize(item.label).x + padX * 2 + dotExtra;
+      if (active) PushTint(kInfo);
+      if (ImGui::Button(item.label, ImVec2(btnW, btnH))) page_ = item.page;
+      if (active) ImGui::PopStyleColor(3);
+      if (item.page == Page::Repeater && repeaterDot.w > 0) {
+        const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+        ImGui::GetWindowDrawList()->AddCircleFilled(
+            ImVec2(b.x - ImGui::GetFontSize() * 0.5f, (a.y + b.y) * 0.5f), ImGui::GetFontSize() * 0.25f, U32(repeaterDot));
+      }
+    }
+    ImGui::Separator();
+    ImGui::Spacing();
+  }
+
+  ImGui::BeginChild("dongle_subpage", ImVec2(0, 0));
+  struct TitleGuard {
+    bool* flag;
+    explicit TitleGuard(bool* f) : flag(f) { g_suppressTitle = true; *flag = true; }
+    ~TitleGuard() { g_suppressTitle = false; *flag = false; }
+  } guard(&embeddedDraw_);
+
+  const DongleState d = cur->Snapshot();
+  if (!d.open && !d.error.empty()) {
+    ImGui::TextColored(kBad, "Can't use this dongle (%s): %s", d.serial.c_str(), d.error.c_str());
+  } else {
+    switch (page_) {
+      case Page::Overview: Overview(d); break;
+      case Page::Slots: Slots(d); break;
+      case Page::Radio: Radio(d); break;
+      case Page::Channels: Channels(d); break;
+      case Page::Timing: Timing(d); break;
+      case Page::Repeater: Repeater(d); break;
+      default: Overview(d); break;
+    }
+  }
+  if (page_ == Page::Overview && extraOverviewFooter) extraOverviewFooter();
   ImGui::EndChild();
 }
 
@@ -839,16 +1053,27 @@ void Ui::SlotCard(const DongleState& d, int i, float width) {
     if (ImGui::MenuItem("Identify (read its name)")) dongle->Identify(i, Report("Identify"));
     ImGui::EndDisabled();
     ImGui::Separator();
-    ImGui::TextDisabled("Name");
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
-    if (ImGui::InputText("##name", rename_, sizeof rename_, ImGuiInputTextFlags_EnterReturnsTrue)) {
-      known_[s.pairId].nickname = rename_;
-      knownDirty_ = true;
-      if (dongle->Snapshot().names) dongle->SetName(i, rename_, Report("Rename"));
-      else dongle->SetNickname(i, rename_);
-      ImGui::CloseCurrentPopup();
+    if (nameKeyboard_) {
+      if (ImGui::MenuItem("Rename...")) {
+        keyboardDongle_ = d.serial;
+        keyboardSlot_ = i;
+        if (!nameKeyboard_(s.nickname.c_str())) {
+          CancelSlotName();
+          Toast("Couldn't open SteamVR keyboard", true, 4);
+        }
+      }
+    } else {
+      ImGui::TextDisabled("Name");
+      ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
+      if (ImGui::InputText("##name", rename_, sizeof rename_, ImGuiInputTextFlags_EnterReturnsTrue)) {
+        known_[s.pairId].nickname = rename_;
+        knownDirty_ = true;
+        if (dongle->Snapshot().names) dongle->SetName(i, rename_, Report("Rename"));
+        else dongle->SetNickname(i, rename_);
+        ImGui::CloseCurrentPopup();
+      }
+      ImGui::TextDisabled("Enter to save");
     }
-    ImGui::TextDisabled("Enter to save");
     ImGui::EndPopup();
   }
   char text[160];
@@ -989,7 +1214,8 @@ void Ui::ApplyChannelPolicy(const std::string& note) {
   // Single owner: while SteamVR's OpenHouse driver is running, it reloads settings.json within
   // 1 s and applies cmd 0x36 / cmd 0x30 atomically without racing this app. Outside SteamVR, apply
   // directly to plugged-in main dongles so edits take effect immediately.
-  const bool driverActive = driver_.Connected() || lh::platform::VrserverRunning();
+  const bool drvConnected = externalDriver_ ? externalDriver_->Connected() : driver_.Connected();
+  const bool driverActive = drvConnected || lh::platform::VrserverRunning();
   if (!driverActive) {
     std::vector<std::shared_ptr<Dongle>> dongles;
     for (const auto& dg : manager_.Dongles()) {
@@ -2001,11 +2227,15 @@ void UpdateChip(ImDrawList* dl, float x, float cy) {
   TextAt(dl, ImVec2(ca.x + fs * 0.5f, cy - lh / 2), kWarn, "Update");
 }
 
-// "This dongle firmware has no ..." and the button to the Firmware page: true when clicked.
-bool NeedsFirmware(const char* what) {
+// "This dongle firmware has no ..." and (when standalone firmware UI is active) the button to Firmware.
+bool NeedsFirmware(const char* what, bool canOpenFirmwarePage) {
   ImGui::Spacing();
   ImGui::AlignTextToFramePadding();
   Dot(kWarn, 5, true);
+  if (!canOpenFirmwarePage) {
+    ImGui::TextColored(kWarn, "This dongle firmware has no %s (update in openhouse-installer).", what);
+    return false;
+  }
   ImGui::TextColored(kWarn, "This dongle firmware has no %s.", what);
   ImGui::SameLine();
   return TintButton("Open firmware page", kAccent);
@@ -2335,7 +2565,12 @@ void Ui::Repeater(const DongleState& d) {
   RepeaterModals();
   DongleStrip(d);
   if (!d.extras) {
-    if (NeedsFirmware("repeater role")) page_ = Page::Firmware;
+#ifdef LH_DONGLE_FIRMWARE_UI
+    const bool canFw = !embeddedDraw_;
+#else
+    const bool canFw = false;
+#endif
+    if (NeedsFirmware("repeater role", canFw)) page_ = Page::Firmware;
     return;
   }
   if (!d.haveRole) {
@@ -2431,7 +2666,14 @@ void Ui::DongleStrip(const DongleState& d) {
     ImGui::SetNextItemAllowOverlap();
     if (ImGui::InvisibleButton("card", ImVec2(cw, ch))) {
       dongle_ = s.serial;
-      if (old) page_ = Page::Firmware;
+      if (old) {
+#ifdef LH_DONGLE_FIRMWARE_UI
+        if (!embeddedDraw_) page_ = Page::Firmware;
+        else Toast("Update dongle firmware in openhouse-installer", false, 4);
+#else
+        Toast("Update dongle firmware in openhouse-installer", false, 4);
+#endif
+      }
     }
     const bool hover = ImGui::IsItemHovered();
     if (hover) {
@@ -3159,7 +3401,12 @@ void Ui::Timing(const DongleState& d) {
   Title("Timing", Icon::Timing);
   if (!d.extras) {   // the nav item is hidden; this shows after switching dongles here
     Loadout(d, true);
-    if (NeedsFirmware("timing modes")) page_ = Page::Firmware;
+#ifdef LH_DONGLE_FIRMWARE_UI
+    const bool canFw = !embeddedDraw_;
+#else
+    const bool canFw = false;
+#endif
+    if (NeedsFirmware("timing modes", canFw)) page_ = Page::Firmware;
     return;
   }
   if (d.extras && !d.haveRole) {   // the role decides what this page is: wait for it
@@ -3223,7 +3470,12 @@ void Ui::Loadout(const DongleState& d, bool oldFw) {
     if (hover) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     if (clicked && clickable) {
       if (st == CardState::Locked) {
-        page_ = Page::Firmware;
+#ifdef LH_DONGLE_FIRMWARE_UI
+        if (!embeddedDraw_) page_ = Page::Firmware;
+        else Toast("Update dongle firmware in openhouse-installer", false, 4);
+#else
+        Toast("Update dongle firmware in openhouse-installer", false, 4);
+#endif
       } else {
         dongle->SetTimingMode(m, Report("Mode " + std::to_string(m)));
         if (keep >= 0) { keepModes_[d.serial] = m; knownDirty_ = true; }   // the pin follows the selection
@@ -3548,6 +3800,7 @@ void Ui::TimingForRepeater(const DongleState& d) {
   }
 }
 
+#ifdef LH_DONGLE_FIRMWARE_UI
 void Ui::Firmware(const DongleState& d) {
   Title("Firmware", lh::ui::Icon::Chip);
   const auto dongle = Current();
@@ -3726,6 +3979,7 @@ void Ui::StartUpdate(std::shared_ptr<Dongle> dongle, const std::string& file, bo
     updating_ = false;
   });
 }
+#endif
 
 void Ui::About() {
   Title("About", lh::ui::Icon::About);
