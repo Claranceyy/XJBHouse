@@ -457,6 +457,8 @@ RadioModel ModelFor(uint32_t hwid) {
       {0x84020109, "VIVE Tracker 3.0", RadioFamily::Newer},
       {0x81020006, "VIVE Pro Controller", RadioFamily::Newer},
       {0xf0000109, "Tundra Tracker", RadioFamily::Newer},
+      {0xe8000009, "Shiftall FlipVR Controller", RadioFamily::Newer},
+      {0xe8010009, "Shiftall GripVR Controller", RadioFamily::Newer},
       {0x84010004, "VIVE Tracker 1.0", RadioFamily::Tracker10},
       {0x81010500, "VIVE Controller", RadioFamily::Tracker10},
   };
@@ -496,6 +498,9 @@ fs::path StockRadioImage(const fs::path& steamvr, uint32_t hwid) {
   if (f.empty() && IndexControllerRadio(hwid)) f = StockRadioImageExact(steamvr, 0x110f0009);
   // A Tundra revision SteamVR has no entry for: Tundra's own radio file.
   if (f.empty() && TundraTracker(hwid)) f = StockRadioImageExact(steamvr, 0xf0000109);
+  // Shiftall's FlipVR and GripVR run Valve's radio build 1632527453, byte for byte Tundra's file (their own
+  // manifest names nrf52_20210924v1632527453.fw): without Shiftall's driver installed, Tundra's.
+  if (f.empty() && (hwid == 0xe8000009 || hwid == 0xe8010009)) f = StockRadioImageExact(steamvr, 0xf0000109);
   // HTC's 3.0 tracker (0x84020109) isn't in SteamVR's manifests, but it runs the Index controller's
   // radio build (1562882729), so it gets that file.
   if (f.empty() && (hwid >> 24) == 0x84 && ((hwid >> 16) & 0xff) >= 0x02) f = StockRadioImageExact(steamvr, 0x110f0009);
@@ -874,12 +879,14 @@ std::vector<std::string> FindIndexRadios() {
   return out;
 }
 
-// The "-RYB" radio carries the headset's Bluetooth (base station power): keep it. Then the lowest
-// serial, so the same one is picked every time.
+// A headset's radios come in a pair: "-RYB" carries the Bluetooth (base station power) and is never flashed;
+// the other one is. No "-RYB" beside it: not a headset's pair (another Valve receiver), nothing offered.
 std::string PickIndexRadio(const std::vector<std::string>& serials) {
+  const auto ryb = [](const std::string& s) { return s.size() >= 4 && s.compare(s.size() - 4, 4, "-RYB") == 0; };
+  if (std::none_of(serials.begin(), serials.end(), ryb)) return "";
   for (const auto& s : serials)
-    if (s.size() < 4 || s.compare(s.size() - 4, 4, "-RYB") != 0) return s;
-  return serials.empty() ? "" : serials.front();
+    if (!ryb(s)) return s;
+  return "";
 }
 
 std::string IndexRadioPackage(const std::string& steamvrRoot) {
@@ -898,20 +905,37 @@ std::string IndexRadioPackage(const std::string& steamvrRoot) {
   return std::string(u8.begin(), u8.end());
 }
 
+namespace {
+std::string g_dfuWhy;  // why TriggerIndexRadioDfu got nowhere, for FlashIndexRadio's error
+}  // namespace
+
 bool TriggerIndexRadioDfu(const std::string& serial) {
-  // Valve's "reboot into ISP" feature report; it can live on any of the radio's interfaces.
-  uint8_t report[64]{0xFF, 0x90, 0x04, 'z', 'o', 't', '!'};
+  // Valve's "reboot into ISP" feature report; it can live on any of the radio's interfaces. Windows takes a
+  // feature report only at the length the interface declares for it, which isn't the same on every radio:
+  // sent at 64 bytes and at 65.
+  uint8_t report[65]{0xFF, 0x90, 0x04, 'z', 'o', 't', '!'};
   bool sent = false;
+  int found = 0, opened = 0;
+  std::string refused;
   hid_device_info* list = hid_enumerate(kValve, kWatchmanV2);
-  for (hid_device_info* d = list; d; d = d->next) {
+  for (hid_device_info* d = list; d && !sent; d = d->next) {
     if (Upper(Narrow(d->serial_number)) != Upper(serial)) continue;
-    if (hid_device* h = hid_open_path(d->path)) {
-      sent |= hid_send_feature_report(h, report, sizeof report) >= 0;   // it resets: an error proves nothing
-      hid_close(h);
+    ++found;
+    hid_device* h = hid_open_path(d->path);
+    if (!h) continue;
+    ++opened;
+    for (size_t size : {size_t(64), size_t(65)}) {
+      if (hid_send_feature_report(h, report, size) >= 0) { sent = true; break; }   // it resets: an error proves nothing
+      if (const wchar_t* e = hid_error(h)) refused = Narrow(e);
     }
+    hid_close(h);
   }
   hid_free_enumeration(list);
-  return sent;
+  g_dfuWhy = sent ? "" : found == 0 ? "not found" : opened == 0 ? "in use" : "refused" + (refused.empty() ? "" : ": " + refused);
+  // The radio resets into its bootloader as it takes the command, often before the request completes: Windows then
+  // fails it ("a device attached to the system is not functioning", 0x1F). Reached is enough; whether it worked
+  // is whether the bootloader shows up (FlashIndexRadio waits for it).
+  return sent || opened > 0;
 }
 
 bool FlashIndexRadio(const std::string& serial, const std::function<bool()>& enterDfu, const std::string& imagePath,
@@ -950,13 +974,21 @@ bool FlashIndexRadio(const std::string& serial, const std::function<bool()>& ent
     if (!serial.empty() && match(p)) port = p.port;   // already in its bootloader
   if (port.empty()) {
     progress(0, "Restarting the radio into its bootloader");
-    if (!enterDfu()) { *error = "couldn't reach the radio, close SteamVR and try again"; return false; }
+    g_dfuWhy.clear();
+    if (!enterDfu()) {
+      *error = "couldn't reach the radio" + (g_dfuWhy.empty() ? "" : " (" + g_dfuWhy + ")") + ", close SteamVR and try again";
+      return false;
+    }
     for (int i = 0; i < 60 && port.empty(); ++i) {
       Sleep(250);
       for (const auto& p : dfu::FindValveBootloaders())
         if (match(p)) port = p.port;
     }
-    if (port.empty()) { *error = "the radio didn't come up in its bootloader, power cycle the headset and try again"; return false; }
+    if (port.empty()) {
+      *error = "the radio didn't come up in its bootloader" + (g_dfuWhy.empty() ? "" : " (" + g_dfuWhy + ")") +
+               ", power cycle the headset and try again";
+      return false;
+    }
     Sleep(500);   // let the port settle
   }
   // Only an Index radio: its bootloader's application starts at 0x26000 and the reference is Valve's radio.

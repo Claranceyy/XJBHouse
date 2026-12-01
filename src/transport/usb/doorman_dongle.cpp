@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
+#include <system_error>
 #include <utility>
 
 #include "device_config.hpp"
@@ -26,7 +28,7 @@ constexpr uint16_t kVid = 0x6767, kPid = 0x0727;
 constexpr double kExtraLatency = 0.0015;
 constexpr double kFeatureTimeout = 0.15;
 
-constexpr uint8_t kCmdChannels = 0x27, kCmdHome = 0x36, kCmdRadios = 0x38, kCmdRejoin = 0x33, kCmdSetName = 0x34, kCmdGetName = 0x35, kCmdPacked = 0x37, kCmdInfo = 0x01;
+constexpr uint8_t kCmdChannels = 0x27, kCmdHopTuning = 0x30, kCmdHome = 0x36, kCmdRadios = 0x38, kCmdRejoin = 0x33, kCmdSetName = 0x34, kCmdGetName = 0x35, kCmdPacked = 0x37, kCmdInfo = 0x01;
 constexpr size_t kNameMax = 59;   // what the dongle keeps (link.c DML_NAME_MAX)
 constexpr uint8_t kCmdRole = 0x3F, kCmdRepStatus = 0x3D, kCmdRelay = 0x3E;   // repeaters (ai/doorman/protocol.md)
 constexpr uint8_t kCmdDown = 0x21, kCmdStats = 0x23, kCmdPair = 0x24, kCmdSlots = 0x25, kCmdLive = 0x29, kCmdIdent = 0x2A;
@@ -69,22 +71,24 @@ bool RadioOutdated(uint32_t radio) {
   return false;
 }
 
-std::vector<DoormanDongleFound> FindDoormanDongles(const hid_device_info* list, std::map<std::string, int>* shared) {
-  // Every interface carries the dongle's USB serial: that groups them, whatever order hidapi lists them in.
+std::vector<DoormanDongleFound> FindDoormanDongles(const std::vector<HidEntry>& list, std::map<std::string, int>* shared) {
+  // Every interface carries the dongle's USB serial: that groups them, whatever order they're listed in.
   struct Listed { std::array<std::vector<std::string>, kDoormanInterfaces> paths; unsigned short firmware = 0; };
   std::map<std::string, Listed> bySerial;
-  for (const hid_device_info* d = list; d; d = d->next) {
-    if (d->vendor_id != kVid || d->product_id != kPid || !d->path) continue;
-    if (Narrow(d->product_string).rfind("Doorman ", 0) != 0) continue;   // "Doorman Dongle <board>", "Doorman Valve Index Radio"
-    if (d->interface_number < 0 || d->interface_number >= kDoormanInterfaces) continue;
-    auto& l = bySerial[Narrow(d->serial_number)];
-    l.paths[size_t(d->interface_number)].push_back(d->path);
-    l.firmware = std::max(l.firmware, d->release_number);
+  for (const HidEntry& d : list) {
+    if (d.vid != kVid || d.pid != kPid || d.path.empty()) continue;
+    // "Doorman Dongle <board>", "Doorman Valve Index Radio"; unknown (empty): taken
+    if (!d.product.empty() && Narrow(d.product.c_str()).rfind("Doorman ", 0) != 0) continue;
+    if (d.iface < 0 || d.iface >= kDoormanInterfaces) continue;
+    auto& l = bySerial[Narrow(d.serial.c_str())];
+    l.paths[size_t(d.iface)].push_back(d.path);
+    l.firmware = std::max(l.firmware, d.release);
   }
   std::vector<DoormanDongleFound> out;
   for (const auto& [usbSerial, found] : bySerial) {
     const std::string serial = "OHDG-" + usbSerial;
-    const int count = DoormanInterfaceCount(found.firmware);
+    // Version unknown (0, not in the listing): as many interfaces as are listed.
+    const int count = found.firmware ? DoormanInterfaceCount(found.firmware) : found.paths[4].empty() ? 4 : 5;
     size_t most = 0, fewest = SIZE_MAX;
     for (int i = 0; i < count; ++i) {
       most = std::max(most, found.paths[size_t(i)].size());
@@ -102,7 +106,29 @@ std::vector<DoormanDongleFound> FindDoormanDongles(const hid_device_info* list, 
   return out;
 }
 
+std::vector<DoormanDongleFound> FindDoormanDongles(const hid_device_info* list, std::map<std::string, int>* shared) {
+  std::vector<HidEntry> entries;
+  for (const hid_device_info* d = list; d; d = d->next) {
+    if (!d->path) continue;
+    HidEntry e;
+    e.path = d->path;
+    e.vid = d->vendor_id;
+    e.pid = d->product_id;
+    e.iface = d->interface_number;
+    if (d->serial_number) e.serial = d->serial_number;
+    e.release = d->release_number;
+    if (d->product_string) e.product = d->product_string;
+    entries.push_back(std::move(e));
+  }
+  return FindDoormanDongles(entries, shared);
+}
+
+bool g_doormanHidapiScan = false;
+
 std::vector<DoormanDongleFound> ScanDoormanDongles(std::map<std::string, int>* shared) {
+#ifdef _WIN32
+  if (!g_doormanHidapiScan) return FindDoormanDongles(ListHid(kVid), shared);
+#endif
   hid_device_info* list = hid_enumerate(kVid, kPid);
   auto found = FindDoormanDongles(list, shared);
   hid_free_enumeration(list);
@@ -130,18 +156,75 @@ DoormanDongle::DoormanDongle(std::string serial, IInputSink* sink, ReportDecoder
 
 DoormanDongle::~DoormanDongle() { Close(); }
 
+bool g_doormanNoOpenThread = false;
+
 namespace {
-// One dongle open at a time, as when the reader thread opened them: hid_open_path resets and sets
-// hidapi's process-wide error string.
+// One hid_open_path at a time: it resets and sets hidapi's process-wide error string, which
+// parallel opens would free twice.
 std::mutex g_openMutex;
+// ... but not for as long as a device takes to answer. On Windows, hid_open_path reads the
+// serial, manufacturer and product strings from the device last, after every write of that error
+// string: a dongle whose control requests time out (#158) takes 15 s per handle there, ~90 s per
+// dongle, and every other dongle waited that long to open. Still waiting after this long, an open
+// is in those reads (all before them is local), so the next one goes ahead. On Linux,
+// hid_open_path writes the error string after open() and one ioctl, which return at once: the
+// early release doesn't come into play there.
+constexpr auto kOpenAlone = std::chrono::seconds(1);
+// That order is hidapi 0.15's code, not something hidapi promises: with another version each open
+// holds the mutex for the whole call, as before.
+#if defined(HID_API_VERSION_MAJOR) && defined(HID_API_VERSION_MINOR) && HID_API_VERSION_MAJOR == 0 && HID_API_VERSION_MINOR == 15
+constexpr bool kReleaseEarly = true;
+#else
+constexpr bool kReleaseEarly = false;
+#endif
+
+// An open that took longer goes into `slow` ("interface 2 15.0 s"), with "(failed)" if it then
+// failed: that would mean it set the error string late, which the above says it doesn't.
+hid_device_* OpenPath(const std::string& path, const std::string& what, std::string* slow) {
+  using Clock = std::chrono::steady_clock;
+  std::unique_lock lock(g_openMutex);
+  std::promise<Clock::time_point> began;   // when the call starts on its thread
+  std::future<Clock::time_point> begun;
+  std::future<hid_device_*> open;
+  if constexpr (kReleaseEarly) {
+    try {
+      if (g_doormanNoOpenThread) throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+      begun = began.get_future();
+      open = std::async(std::launch::async, [&path, &began] {
+        began.set_value(Clock::now());
+        return hid_open_path(path.c_str());
+      });
+    } catch (const std::exception&) {   // no thread to run it on: opened below, as before
+    }
+  }
+  Clock::time_point start;
+  hid_device_* dev = nullptr;
+  if (open.valid()) {
+    // The second counts from the call's start: a thread that starts late doesn't let the mutex go
+    // before the call has even begun.
+    start = begun.get();
+    if (open.wait_until(start + kOpenAlone) == std::future_status::timeout) lock.unlock();
+    dev = open.get();
+  } else {
+    start = Clock::now();
+    dev = hid_open_path(path.c_str());   // the whole call under the mutex
+  }
+  const std::chrono::duration<double> took = Clock::now() - start;
+  if (took > kOpenAlone) {
+    char b[80];
+    std::snprintf(b, sizeof b, "%s%s %.1f s%s", slow->empty() ? "" : ", ", what.c_str(), took.count(), dev ? "" : " (failed)");
+    *slow += b;
+  }
+  return dev;
+}
 
 // Every interface of a dongle, or none (a slot on a missing interface would never be heard); with
 // writeHandle, a second handle on interface 0 for the writer thread too.
 void OpenInterfaces(const std::array<std::string, kDoormanInterfaces>& paths,
-                    std::array<hid_device_*, kDoormanInterfaces>* devs, hid_device_** writeDev, bool writeHandle) {
-  std::lock_guard lock(g_openMutex);
+                    std::array<hid_device_*, kDoormanInterfaces>* devs, hid_device_** writeDev, bool writeHandle,
+                    std::string* slow) {
   for (size_t i = 0; i < paths.size() && !paths[i].empty(); ++i) {
-    (*devs)[i] = hid_open_path(paths[i].c_str());
+    (*devs)[i] = OpenPath(paths[i], "interface " + std::to_string(i), slow);
     if (!(*devs)[i]) {
       for (auto& d : *devs) if (d) { hid_close(d); d = nullptr; }
       return;
@@ -150,7 +233,7 @@ void OpenInterfaces(const std::array<std::string, kDoormanInterfaces>& paths,
   }
   // Blocking: the writer thread waits in hid_write, not the reader. None: Send writes from the
   // reader thread, as before.
-  if (writeHandle) *writeDev = hid_open_path(paths[0].c_str());
+  if (writeHandle) *writeDev = OpenPath(paths[0], "writer", slow);
 }
 }  // namespace
 
@@ -159,12 +242,12 @@ bool DoormanDongle::Open(const DoormanDongleFound& found, double now) {
   if (opener_.joinable() || now < nextOpen_) return false;   // still opening, or tried less than 2 s ago
   nextOpen_ = now + 2.0;
   if (g_doormanInlineIo) {
-    OpenInterfaces(found.paths, &openedDevs_, &openedWriteDev_, false);
+    OpenInterfaces(found.paths, &openedDevs_, &openedWriteDev_, false, &openedSlow_);
     return TakeOpened();
   }
   openerDone_ = false;
   opener_ = std::thread([this, paths = found.paths] {
-    OpenInterfaces(paths, &openedDevs_, &openedWriteDev_, true);
+    OpenInterfaces(paths, &openedDevs_, &openedWriteDev_, true, &openedSlow_);
     openerDone_ = true;
   });
   return false;
@@ -175,6 +258,7 @@ bool DoormanDongle::TakeOpened() {
     if (!openerDone_) return false;
     opener_.join();
   }
+  if (!openedSlow_.empty()) log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": slow to open: " + std::exchange(openedSlow_, {}));
   if (!openedDevs_[0]) return false;   // not opened (all or nothing)
   devs_ = std::exchange(openedDevs_, {});
   dev_ = devs_[0];
@@ -187,12 +271,15 @@ bool DoormanDongle::TakeOpened() {
   for (auto& s : slots_) {
     s.used = s.active = s.noIdent = false; s.identSeq = -1; s.identTries = 0;
     s.relayedPs = s.takenPs = -1;
+    s.haveStats = s.logHave = false;   // a reopened dongle may have restarted: its link stats start over
   }
   for (int i = 0; i < kSlots; ++i) { frag_[i].clear(); packSeq_[i] = -1; }
   const uint8_t on = 1;
   Send(kCmdPacked, &on, 1);   // full stream reports; a dongle without it ignores the command and sends whole frames
   slotCount_ = 8;
   sentHome_ = -1;               // it may still have a home from before (until it's unplugged): told again
+  haveSentTuning_ = false;
+  chLogLastMask_ = 0; chLogSamples_ = 0; chLogLossSum_ = {}; chLogOnCount_ = {};
   Send(kCmdInfo, nullptr, 0);   // how many slots it has
   nextLive_ = 0;
   repFw_ = -1; roleTries_ = 0; roleSeq_ = -1; repSeq_ = {-1, -1, -1, -1}; readRole_ = true; nextRep_ = 0;
@@ -319,6 +406,11 @@ bool DoormanDongle::TakesHome(int channels) const {
   return fw >= 0x0030 || (fw >= 0x002F && channels >= 8);
 }
 
+void DoormanDongle::SetHopTuning(const DoormanChannelPolicy::HopTuning& tuning) {
+  std::lock_guard lock(mutex_);
+  wantTuning_ = tuning;
+}
+
 void DoormanDongle::Pump(double now) {
   if (!dev_ && !TakeOpened()) return;   // the transport opens it again when it's listed again
   if (writeFailed_) { Drop(); return; }   // unplugged: the writer saw it first
@@ -337,6 +429,43 @@ void DoormanDongle::Pump(double now) {
     char b[96];
     std::snprintf(b, sizeof b, ": home channels %04X", unsigned(home));
     log_(LogLevel::Info, "Doorman Dongle " + serial_ + b);
+  }
+  if (firmware_ > 0) {
+    DoormanChannelPolicy::HopTuning want;
+    { std::lock_guard lock(mutex_); want = wantTuning_; }
+    const DoormanChannelPolicy::HopTuning def{};
+    if (!haveSentTuning_ || want != sentTuning_) {
+      if (firmware_ >= 0x0034) {
+        const uint8_t flags = uint8_t(0x80u | (want.lowerQuartile ? 1u : 0u) | (want.lockManual ? 2u : 0u));
+        const uint8_t args[4] = {
+            uint8_t(std::clamp<int>(want.badPct, 2, 25)),
+            want.minOn == 0 ? uint8_t(0xFF) : uint8_t(std::clamp<int>(want.minOn, 3, kDoormanChannels)),
+            uint8_t(std::clamp<int>(want.everywherePct, 10, 50)),
+            flags,
+        };
+        Send(kCmdHopTuning, args, 4);
+        if (haveSentTuning_ || want != def) {
+          char minBuf[16];
+          if (want.minOn == 0) std::snprintf(minBuf, sizeof minBuf, "auto");
+          else std::snprintf(minBuf, sizeof minBuf, "%u", unsigned(args[1]));
+          char b[160];
+          std::snprintf(b, sizeof b, ": hop tuning bad=+%u%%, min=%s, everywhere=%u%%%s%s", unsigned(args[0]),
+                        minBuf, unsigned(args[2]), want.lowerQuartile ? ", clean-baseline" : "",
+                        want.lockManual ? ", locked" : "");
+          log_(LogLevel::Info, "Doorman Dongle " + serial_ + b);
+        }
+        sentTuning_ = want;
+        haveSentTuning_ = true;
+      } else {
+        if (want != def && !warnedOldTuning_) {
+          warnedOldTuning_ = true;
+          log_(LogLevel::Warn, "Doorman Dongle " + serial_ +
+                                   ": custom hop thresholds need firmware 0x0034+; update it in the openhouse installer");
+        }
+        sentTuning_ = want;
+        haveSentTuning_ = true;
+      }
+    }
   }
   if (now >= nextLive_) {
     nextLive_ = now + 0.25;
@@ -387,7 +516,30 @@ void DoormanDongle::Pump(double now) {
       s.logHave = true; s.logT = s.statsT;
       s.logPolls = s.polls; s.logOk = s.respOk; s.logBytes = s.bytesUp; s.logDrops = s.drops;
     }
-    if (!line.empty()) log_(LogLevel::Info, "Doorman Dongle " + serial_ + " link (30 s):" + line);
+    if (!line.empty()) {
+      log_(LogLevel::Info, "Doorman Dongle " + serial_ + " link (30 s):" + line);
+      if (chLogSamples_ > 0) {
+        uint16_t home = sentHome_ >= 0 ? uint16_t(sentHome_) : uint16_t(0xFFFF);
+        if (!TakesHome(DoormanPopcount(home))) home = 0xFFFF;
+        char hdr[96];
+        std::snprintf(hdr, sizeof hdr, " home %04X, mask %04X (%d/%d on), avg loss%%:", unsigned(home),
+                      unsigned(chLogLastMask_), DoormanPopcount(chLogLastMask_), DoormanPopcount(home));
+        std::string chLine = hdr;
+        for (int k = 0; k < kDoormanChannels; ++k) {
+          if (!((home >> k) & 1)) continue;
+          char e[24];
+          if (chLogOnCount_[size_t(k)] > 0) {
+            const double avg = double(chLogLossSum_[size_t(k)]) / chLogOnCount_[size_t(k)];
+            std::snprintf(e, sizeof e, " %d=%.0f", DoormanHopFreqMHz(k), avg);
+          } else {
+            std::snprintf(e, sizeof e, " %d=off", DoormanHopFreqMHz(k));
+          }
+          chLine += e;
+        }
+        log_(LogLevel::Info, "Doorman Dongle " + serial_ + " channels (30 s):" + chLine);
+      }
+    }
+    chLogSamples_ = 0; chLogLossSum_ = {}; chLogOnCount_ = {};
   }
   {   // names kept on the dongle: writes first, then every paired slot's every 2 s
     std::vector<std::pair<int, std::string>> writes;
@@ -596,6 +748,10 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
     statsSeq_ = -1;
     uint32_t v[15];
     std::memcpy(v, d, sizeof v);
+    // A dongle that restarted (reset, replugged) counts from 0 again: against the old totals the
+    // first rates came out as ~4e9 (140,000 kB/s, 143M drops/s in the 30 s line). Both start over.
+    if (v[0] < s.polls || v[1] < s.respOk || v[5] < s.framesUp || v[6] < s.bytesUp || v[7] < s.drops)
+      s.haveStats = s.logHave = false;
     if (s.haveStats && t > s.statsT) {
       const double dt = t - s.statsT;
       const uint32_t dp = v[0] - s.polls, dok = v[1] - s.respOk;
@@ -650,20 +806,31 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
     const int firmware = r[7] | r[8] << 8;
     if (firmware != firmware_) {
       firmware_ = firmware;
+      haveSentTuning_ = false;
       char b[160];
       std::snprintf(b, sizeof b, ": firmware 0x%04X%s", firmware,
                     DongleOutdated(firmware) ? " (older than this driver's; update it in the openhouse installer)" : "");
       log_(DongleOutdated(firmware) ? LogLevel::Warn : LogLevel::Info, "Doorman Dongle " + serial_ + b);
       if (firmware >= 0x002C) Send(kCmdRadios, nullptr, 0);   // the radios it remembers, devices off too
     }
-  } else if (r[0] == kCmdChannels && r[2] == 0) {
+  } else if (r[0] == kCmdChannels && r[2] == 0 && n >= 37) {
     ChannelReport c;
     c.mask = uint16_t(d[0] | d[1] << 8);
     for (int k = 0; k < kDoormanChannels; ++k) c.loss[size_t(k)] = d[18 + k];
+    chLogLastMask_ = c.mask;
+    ++chLogSamples_;
+    for (int k = 0; k < kDoormanChannels; ++k) {
+      if ((c.mask >> k) & 1) {
+        chLogLossSum_[size_t(k)] += c.loss[size_t(k)];
+        ++chLogOnCount_[size_t(k)];
+      }
+    }
     std::lock_guard lock(channelsMutex_);
     channels_ = c;
   } else if (r[0] == kCmdHome && r[2] != 0) {
     log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": home channels refused (status " + std::to_string(r[2]) + ")");
+  } else if (r[0] == kCmdHopTuning && r[2] != 0) {
+    log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": hop tuning refused (status " + std::to_string(r[2]) + ")");
   } else if (r[0] == kCmdRadios && r[2] == 0) {
     const int count = std::min<int>(d[0], kSlots);
     for (int i = 0; i < count; ++i) {

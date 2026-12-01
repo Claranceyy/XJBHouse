@@ -34,6 +34,7 @@
 #include "lh/input_sink.hpp"
 #include "lh/log_level.hpp"
 #include "doorman_homes.hpp"
+#include "hid_list.hpp"
 #include "raw_capture.hpp"
 
 struct hid_device_;
@@ -46,6 +47,10 @@ class ReportDecoder;
 // Tests: DoormanDongle opens the dongle and writes its commands from the calling thread (no opener
 // or writer thread), so what was opened and written can be checked right after a reader pass.
 extern bool g_doormanInlineIo;
+// Tests: ScanDoormanDongles lists through hid_enumerate (theirs, fake) on Windows too.
+extern bool g_doormanHidapiScan;
+// Tests: no thread can be started for a dongle's hid_open_path (as when std::async throws).
+extern bool g_doormanNoOpenThread;
 
 // The dongle's USB data interfaces: interface 0 carries commands and replies, slot s streams on
 // interface s % (its count) (dongle-fw usb_descriptors.c): five from firmware 0x002B, four before.
@@ -63,9 +68,15 @@ struct DoormanDongleFound {
 // serial is listed, wherever each is in the list. A serial carried by more than one interface
 // of a number (an empty serial counts as one) can't be matched: it is left out, and *shared
 // gets it with how many dongles share it.
+// An interface whose product string is known and isn't "Doorman ..." is left out; an unknown
+// (empty) one is taken, 6767:0727 being the Doorman's own.
+std::vector<DoormanDongleFound> FindDoormanDongles(const std::vector<HidEntry>& list,
+                                                   std::map<std::string, int>* shared = nullptr);
 std::vector<DoormanDongleFound> FindDoormanDongles(const hid_device_info* list,
                                                    std::map<std::string, int>* shared = nullptr);
-// hid_enumerate for the dongle's USB id, then FindDoormanDongles.
+// The dongle's USB id listed, then FindDoormanDongles. Windows: ListHid, which asks the devices
+// nothing (hid_enumerate reads each interface's strings from the dongle: one that stopped
+// answering them held every probe pass 60-75 s). Elsewhere hid_enumerate, which reads sysfs.
 std::vector<DoormanDongleFound> ScanDoormanDongles(std::map<std::string, int>* shared = nullptr);
 
 // Which dongle carries each device. A device paired to several dongles can show up on two at
@@ -125,6 +136,10 @@ class DoormanDongle {
   // Its firmware takes a home of `channels` (0x002F+; fewer than 8 needs 0x0030+). False until it
   // says its firmware. Any thread.
   bool TakesHome(int channels) const;
+  // Adaptive-hopping thresholds (cmd 0x30, firmware 0x0034+, RAM only). Sent once firmware is known
+  // and re-sent on every open. Any thread.
+  void SetHopTuning(const DoormanChannelPolicy::HopTuning& tuning);
+  bool TakesHopTuning() const { return firmware_ >= 0x0034; }
   int Firmware() const { return firmware_; }   // any thread; 0 until it says
   // Its channel report (cmd 0x27), asked every 2 s while `on` (the transport plans homes with it).
   // TakeChannels: the newest one not taken yet. Any thread.
@@ -253,6 +268,7 @@ class DoormanDongle {
   std::atomic<bool> openerDone_{false};
   std::array<hid_device_*, kDoormanInterfaces> openedDevs_{};   // the opener's result: every interface or none
   hid_device_* openedWriteDev_ = nullptr;
+  std::string openedSlow_;   // the opener's opens that took over a second, logged when it's taken
   bool TakeOpened();   // reader thread: the dongle, once the opener has opened it
   double nextOpen_ = 0, nextLive_ = 0, nextStats_ = 0, nextLinkLog_ = 0;
   int statsSlot_ = 0, statsSeq_ = -1;
@@ -267,10 +283,19 @@ class DoormanDongle {
   std::atomic<int> firmware_{0};        // the dongle's firmware version (info), 0 until it says
   std::atomic<uint16_t> wantHome_{0xFFFF};
   int sentHome_ = -1;                   // what it was told since it opened (-1: nothing yet)
+  DoormanChannelPolicy::HopTuning wantTuning_;   // under mutex_
+  DoormanChannelPolicy::HopTuning sentTuning_;   // reader thread
+  bool haveSentTuning_ = false;
+  bool warnedOldTuning_ = false;
   std::atomic<bool> watchChannels_{false};
   double nextChannels_ = 0;
   std::mutex channelsMutex_;
   std::optional<ChannelReport> channels_;
+  // 30 s per-channel log accumulators (reader thread only, populated from cmd 0x27).
+  uint16_t chLogLastMask_ = 0;
+  int chLogSamples_ = 0;
+  std::array<uint32_t, kDoormanChannels> chLogLossSum_{};
+  std::array<uint16_t, kDoormanChannels> chLogOnCount_{};
   int slotCount_ = 8;                   // the slots this dongle has (info byte 60, firmware 0x002A+); 8 until it says                 // packed reports (0x82): the next seq expected, -1 = not in step
 
   mutable std::mutex mutex_;          // featureWaits_, downlinks_, pairMs_, opened_, slot serials

@@ -343,6 +343,7 @@ class Doorman : public testing::Test {
 
   void SetUp() override {
     lh::usb::g_doormanInlineIo = true;   // what was opened and written is checked right after each pass
+    lh::usb::g_doormanNoOpenThread = false;
     fake::Reset();
     configs = fs::temp_directory_path() / ("lh-doorman-dongles-test-" + std::to_string(uint64_t(Now() * 1e6)));
     for (uint32_t id : {kA1, kA2, kB1}) {   // the fake Steam config cache: no config is read over the radio
@@ -406,6 +407,10 @@ class Doorman : public testing::Test {
 };
 
 // Every interface of two dongles, interleaved and out of order.
+// The scans below go through the fake hid_enumerate on Windows too (the build there lists with
+// ListHid, which would see the real devices).
+const bool kHidapiScan = (lh::usb::g_doormanHidapiScan = true);
+
 std::vector<fake::Interface> Interleaved() {
   std::vector<fake::Interface> out;
   for (int i : {3, 1, 0, 2}) {
@@ -458,6 +463,53 @@ TEST(DoormanFind, SharedOrMissingSerialsAreNotGuessed) {
   EXPECT_EQ(found[0].serial, "OHDG-TESTA");
   EXPECT_EQ(shared, (std::map<std::string, int>{{"OHDG-", 2}, {"OHDG-TWIN", 2}}));
   fake::Reset();
+}
+
+// What ListHid gives on Windows: no device asked, the product string and version as Windows kept
+// them at plug-in. A dongle that stopped answering string requests is listed all the same.
+lh::usb::HidEntry Listed(const std::string& path, const std::wstring& serial, int iface, uint16_t release,
+                         const std::wstring& product = L"Doorman Dongle Pro Micro") {
+  lh::usb::HidEntry e;
+  e.path = path;
+  e.vid = 0x6767;
+  e.pid = 0x0727;
+  e.iface = iface;
+  e.serial = serial;
+  e.release = release;
+  e.product = product;
+  return e;
+}
+
+TEST(DoormanFind, FromAListingWithoutDeviceIo) {
+  std::vector<lh::usb::HidEntry> list;
+  for (int i : {4, 2, 0, 3, 1}) list.push_back(Listed("N" + std::to_string(i), L"NEW", i, 0x0030));
+  for (int i : {1, 3, 0, 2}) list.push_back(Listed("O" + std::to_string(i), L"OLD", i, 0x002A));
+  // Product string not kept (empty): its USB id is the Doorman's own, so it's taken.
+  for (int i = 0; i < 4; ++i) list.push_back(Listed("Q" + std::to_string(i), L"QUIET", i, 0x002A, L""));
+  // Another product on the same USB id, and another PID: left out.
+  for (int i = 0; i < 4; ++i) list.push_back(Listed("X" + std::to_string(i), L"OTHER", i, 0x002A, L"Some Gadget"));
+  list.push_back(Listed("P0", L"PID", 0, 0x002A));
+  list.back().pid = 0x0728;
+  std::map<std::string, int> shared;
+  const auto found = lh::usb::FindDoormanDongles(list, &shared);
+  ASSERT_EQ(found.size(), 3u);
+  EXPECT_EQ(found[0].serial, "OHDG-NEW");
+  EXPECT_EQ(found[0].paths, (std::array<std::string, 5>{"N0", "N1", "N2", "N3", "N4"}));
+  EXPECT_EQ(found[1].serial, "OHDG-OLD");
+  EXPECT_EQ(found[1].paths, (std::array<std::string, 5>{"O0", "O1", "O2", "O3", ""}));
+  EXPECT_EQ(found[2].serial, "OHDG-QUIET");
+  EXPECT_TRUE(shared.empty());
+}
+
+TEST(DoormanFind, AListingWithoutTheVersionTakesTheInterfacesListed) {
+  // Version unknown (0): five interfaces when a fifth is listed, four otherwise.
+  std::vector<lh::usb::HidEntry> list;
+  for (int i = 0; i < 5; ++i) list.push_back(Listed("U" + std::to_string(i), L"FIVE", i, 0));
+  for (int i = 0; i < 4; ++i) list.push_back(Listed("V" + std::to_string(i), L"FOUR", i, 0));
+  const auto found = lh::usb::FindDoormanDongles(list, nullptr);
+  ASSERT_EQ(found.size(), 2u);
+  EXPECT_EQ(found[0].paths, (std::array<std::string, 5>{"U0", "U1", "U2", "U3", "U4"}));
+  EXPECT_EQ(found[1].paths, (std::array<std::string, 5>{"V0", "V1", "V2", "V3", ""}));
 }
 
 TEST_F(Doorman, TwoDonglesEnumeratedInterleavedEachReadItsOwnSlots) {
@@ -669,6 +721,185 @@ TEST_F(Doorman, ADongleTooOldForItsShareKeepsAllChannelsAndIsReported) {
   EXPECT_EQ(LastHome("B0"), 0xFFFF);
   EXPECT_EQ(LastHome("C0"), 0xFC00);
   EXPECT_EQ(sink.CountContaining("Doorman Dongle OHDG-TESTB: its firmware can't take its share"), 1u);
+}
+
+TEST(DoormanHomesPlan, GlobalBlacklistAppliesToSingleAndMultiDongles) {
+  lh::usb::DoormanHomePlanner planner;
+  lh::DoormanChannelPolicy policy;
+  policy.globalBlacklist = 0x000F;  // block lowest 4 hop channels (2404..2419 MHz, Wi-Fi ch 1)
+  planner.SetPolicy(policy);
+
+  // Single dongle gets all 12 clean channels (no blacklisted bits).
+  const auto one = planner.Homes({"A"}, 0);
+  ASSERT_EQ(one.size(), 1u);
+  EXPECT_EQ(one[0], 0xFFF0);
+
+  // Two dongles split the 12 clean channels 6 + 6, disjoint, no blacklisted bits.
+  const auto two = planner.Homes({"A", "B"}, 1);
+  ASSERT_EQ(two.size(), 2u);
+  EXPECT_EQ(two[0] & 0x000F, 0);
+  EXPECT_EQ(two[1] & 0x000F, 0);
+  EXPECT_EQ(two[0] & two[1], 0);
+  EXPECT_EQ(lh::usb::DoormanPopcount(two[0]), 6);
+  EXPECT_EQ(lh::usb::DoormanPopcount(two[1]), 6);
+  EXPECT_EQ(two[0] | two[1], 0xFFF0);
+
+  // Three dongles with only 12 clean channels (< 15) still stay strictly outside the blacklist.
+  const auto three = planner.Homes({"A", "B", "C"}, 2);
+  ASSERT_EQ(three.size(), 3u);
+  for (uint16_t h : three) {
+    EXPECT_EQ(h & 0x000F, 0);
+    EXPECT_GE(lh::usb::DoormanPopcount(h), 5);
+  }
+}
+
+TEST(DoormanHomesPlan, PerDongleWhitelistPinsAndLeavesRemainingForAuto) {
+  lh::usb::DoormanHomePlanner planner;
+  lh::DoormanChannelPolicy policy;
+  policy.dongles["A"] = {lh::DoormanChannelPolicy::Mode::Whitelist, 0xFC00};  // 6 upper channels
+  planner.SetPolicy(policy);
+
+  const auto homes = planner.Homes({"A", "B"}, 0);
+  ASSERT_EQ(homes.size(), 2u);
+  EXPECT_EQ(homes[0], 0xFC00);
+  EXPECT_EQ(homes[1], 0x03FF);  // remaining 10 channels, disjoint from A
+
+  // Even if A reports bad channels, a whitelisted dongle is pinned and never rebalanced.
+  for (double t = 10; t < 80; t += 2) {
+    planner.Observe("A", uint16_t(0xFC00 & ~0x7000), Flat(3), t);
+    planner.Observe("B", 0x03FF, Flat(3), t);
+    const auto h = planner.Homes({"A", "B"}, t);
+    EXPECT_EQ(h[0], 0xFC00);
+    EXPECT_EQ(h[1], 0x03FF);
+  }
+}
+
+TEST(DoormanHomesPlan, RebalanceNeverIntroducesBlacklistedChannels) {
+  lh::usb::DoormanHomePlanner planner;
+  lh::DoormanChannelPolicy policy;
+  policy.globalBlacklist = 0x000F;  // 2404..2419 MHz blocked
+  planner.SetPolicy(policy);
+
+  auto homes = planner.Homes({"A", "B"}, 0);  // 6 + 6 across 0xFFF0
+  ASSERT_EQ(homes, (std::vector<uint16_t>{0x03F0, 0xFC00}));
+  // A loses 3 of its 6 channels -> 3 good (< 4); B has 6 good (> 4).
+  for (double t = 10; t < 70; t += 2) {
+    planner.Observe("A", uint16_t(homes[0] & ~0x0070), Flat(3), t);
+    planner.Observe("B", homes[1], Flat(3), t);
+    homes = planner.Homes({"A", "B"}, t);
+  }
+  EXPECT_EQ(homes[0] & 0x000F, 0);
+  EXPECT_EQ(homes[1] & 0x000F, 0);
+  EXPECT_EQ(homes[0] & homes[1], 0);
+  EXPECT_EQ(lh::usb::DoormanPopcount(homes[0]), 6);
+  EXPECT_EQ(lh::usb::DoormanPopcount(homes[1]), 6);
+  EXPECT_NE(homes[0] & 0xFC00, 0);  // A received a spare from B
+}
+
+TEST(DoormanHomesPlan, InvalidPolicyBelowFiveChannelsFallsBackSafely) {
+  lh::usb::DoormanHomePlanner planner;
+  lh::DoormanChannelPolicy policy;
+  policy.globalBlacklist = 0xFFF0;  // leaves only 4 channels (< 5)
+  planner.SetPolicy(policy);
+  const auto h1 = planner.Homes({"A"}, 0);
+  EXPECT_EQ(h1, (std::vector<uint16_t>{0xFFFF}));
+  EXPECT_FALSE(planner.Change().empty());
+
+  lh::DoormanChannelPolicy wl;
+  wl.dongles["A"] = {lh::DoormanChannelPolicy::Mode::Whitelist, 0x0007};  // only 3 channels
+  planner.SetPolicy(wl);
+  const auto h2 = planner.Homes({"A"}, 1);
+  EXPECT_EQ(h2, (std::vector<uint16_t>{0xFFFF}));
+}
+
+TEST(DoormanHomesPlan, HopTuningLockManualFreezesRebalanceAndTuningOnlyKeepsHome) {
+  lh::usb::DoormanHomePlanner planner;
+  auto homes = planner.Homes({"A", "B"}, 0);
+  ASSERT_EQ(homes, (std::vector<uint16_t>{0x00FF, 0xFF00}));
+
+  // Enabling lockManual does not reset homes and prevents multi-dongle rebalancing.
+  lh::DoormanChannelPolicy locked;
+  locked.tuning.lockManual = true;
+  planner.SetPolicy(locked);
+  EXPECT_EQ(planner.Homes({"A", "B"}, 1), homes);
+  EXPECT_TRUE(planner.Change().empty());
+  for (double t = 10; t < 70; t += 2) {
+    planner.Observe("A", uint16_t(0x00FF & ~0x001F), Flat(3), t);  // only 3 good channels left
+    planner.Observe("B", 0xFF00, Flat(3), t);
+    EXPECT_EQ(planner.Homes({"A", "B"}, t), homes);
+    EXPECT_TRUE(planner.Change().empty());
+  }
+}
+
+std::vector<uint8_t> LastTuning(const std::string& path) {
+  std::lock_guard lock(fake::m);
+  std::vector<uint8_t> out;
+  for (const auto& h : fake::handles)
+    if (h->path == path)
+      for (const auto& w : h->written)
+        if (w.size() > 6 && w[1] == 0x30) out.assign(w.begin() + 3, w.begin() + 7);
+  return out;
+}
+
+TEST_F(Doorman, HopTuningSentOnFw0034AndWarnsOnceOnOlderFw) {
+  Plug("A", L"TESTA");
+  Plug("B", L"TESTB");
+  Step();
+  Queue("A0", Info(0x0034));
+  Queue("B0", Info(0x0032));
+  Step();
+  Step();
+  EXPECT_EQ(Sent("A0", 0x30), 1u);
+  EXPECT_EQ(LastTuning("A0"), (std::vector<uint8_t>{8, 0xFF, 20, 0x80}));
+  EXPECT_EQ(Sent("B0", 0x30), 0u);
+  EXPECT_EQ(sink.CountContaining("firmware 0x0034+"), 0u);
+
+  const size_t homeBefore = Sent("A0", 0x36);
+  lh::DoormanChannelPolicy policy;
+  policy.tuning.badPct = 5;
+  policy.tuning.minOn = 6;
+  policy.tuning.everywherePct = 25;
+  policy.tuning.lowerQuartile = true;
+  policy.tuning.lockManual = true;
+  transport->SetDoormanChannelPolicy(policy);
+  Step();
+  EXPECT_EQ(Sent("A0", 0x30), 2u);
+  EXPECT_EQ(LastTuning("A0"), (std::vector<uint8_t>{5, 6, 25, 0x83}));
+  EXPECT_EQ(Sent("A0", 0x36), homeBefore) << "tuning-only update must not reset home channels";
+  EXPECT_EQ(Sent("B0", 0x30), 0u);
+  EXPECT_EQ(sink.CountContaining("firmware 0x0034+"), 1u);
+
+  // Another tuning change updates A again without repeating the old-firmware warning for B.
+  policy.tuning.badPct = 4;
+  transport->SetDoormanChannelPolicy(policy);
+  Step();
+  EXPECT_EQ(Sent("A0", 0x30), 3u);
+  EXPECT_EQ(LastTuning("A0"), (std::vector<uint8_t>{4, 6, 25, 0x83}));
+  EXPECT_EQ(sink.CountContaining("firmware 0x0034+"), 1u);
+}
+
+TEST_F(Doorman, ChannelPolicyAppliesLiveAndSingleDonglePollsChannels) {
+  Plug("A", L"TESTA");
+  Step();
+  Queue("A0", Info(0x0032));
+  Step();
+  Connect("A", 0, kA1, 0b1);
+  Step();
+  EXPECT_EQ(LastHome("A0"), 0xFFFF);
+  EXPECT_GE(Sent("A0", 0x27), 1u);  // single dongle now polls cmd 0x27 for channel diagnostics
+
+  // Apply a blacklist live: cmd 0x36 is sent immediately on the next reader pass.
+  lh::DoormanChannelPolicy policy;
+  policy.globalBlacklist = 0x000F;
+  transport->SetDoormanChannelPolicy(policy);
+  Step();
+  EXPECT_EQ(LastHome("A0"), 0xFFF0);
+
+  // Switch to a per-dongle whitelist live.
+  policy.dongles["OHDG-TESTA"] = {lh::DoormanChannelPolicy::Mode::Whitelist, 0xFC00};
+  transport->SetDoormanChannelPolicy(policy);
+  Step();
+  EXPECT_EQ(LastHome("A0"), 0xFC00);
 }
 
 TEST_F(Doorman, UnplugOneOfTwoKeepsTheOtherAndReplugReopensIt) {
@@ -1146,6 +1377,56 @@ TEST_F(Doorman, ADongleThatOpensWhileUnpluggedOrStoppedIsNotSetUp) {
   for (const auto& h : fake::handles) EXPECT_TRUE(h->closed) << h->path;
 }
 
+// A dongle whose control requests time out (#158) is still listed, and opening it takes ~90 s
+// (Windows' hidapi reads every handle's strings, 15 s each). The other dongles must not wait for
+// it: with one such dongle at SteamVR's start, the rest opened 90 s late.
+TEST_F(Doorman, ADongleSlowToOpenDoesNotHoldUpTheOthersOpening) {
+#if !(defined(HID_API_VERSION_MAJOR) && defined(HID_API_VERSION_MINOR) && HID_API_VERSION_MAJOR == 0 && HID_API_VERSION_MINOR == 15)
+  GTEST_SKIP() << "with this hidapi version an open holds the mutex for the whole call (kReleaseEarly)";
+#endif
+  lh::usb::g_doormanInlineIo = false;   // opened on threads of their own, as in the driver
+  fake::Hang("B");
+  Plug("B", L"TESTB");
+  ASSERT_TRUE(WaitFor([&] { Step(); std::lock_guard lock(fake::m); return fake::hanging == 1; }));   // B's open is stuck
+  Plug("A", L"TESTA");
+  Plug("C", L"TESTC");
+  bool bStuck = false;   // when both had opened
+  ASSERT_TRUE(WaitFor([&] {
+    Step();
+    if (sink.Count("Doorman Dongle OHDG-TESTA opened") != 1 || sink.Count("Doorman Dongle OHDG-TESTC opened") != 1) return false;
+    std::lock_guard lock(fake::m);
+    bStuck = fake::hanging == 1;
+    return true;
+  })) << "A and C waited for B's open";
+  EXPECT_TRUE(bStuck) << "A and C opened only once B's open ended";
+  EXPECT_EQ(sink.Count("Doorman Dongle OHDG-TESTB opened"), 0u);
+
+  fake::Release();   // B answers again: it opens too
+  EXPECT_TRUE(WaitFor([&] { Step(); return sink.Count("Doorman Dongle OHDG-TESTB opened") == 1; }));
+  // B's slow open is logged; A's and C's wait for the lock isn't.
+  EXPECT_EQ(sink.CountContaining("Doorman Dongle OHDG-TESTB: slow to open: interface 0 "), 1u);
+  EXPECT_EQ(sink.CountContaining("slow to open"), 1u);
+  EXPECT_EQ(sink.CountContaining("(failed)"), 0u);
+  transport->Stop();
+  std::lock_guard lock(fake::m);
+  for (const auto& h : fake::handles) EXPECT_TRUE(h->closed) << h->path;
+}
+
+// With no thread to spare for an open (std::async throws std::system_error), the dongle is opened
+// with the mutex held for the whole call, as before; the exception doesn't end the opener thread
+// (and the driver with it).
+TEST_F(Doorman, ADongleOpensWhenNoThreadCanBeStartedForItsOpen) {
+  lh::usb::g_doormanInlineIo = false;
+  lh::usb::g_doormanNoOpenThread = true;
+  Plug("A", L"TESTA");
+  ASSERT_TRUE(WaitFor([&] { Step(); return sink.Count("Doorman Dongle OHDG-TESTA opened") == 1; }));
+  EXPECT_EQ(HandlesOf("A"), 5u);   // its four interfaces and the writer's
+  transport->Stop();
+  lh::usb::g_doormanNoOpenThread = false;
+  std::lock_guard lock(fake::m);
+  for (const auto& h : fake::handles) EXPECT_TRUE(h->closed) << h->path;
+}
+
 // A Watchman dongle that stopped answering (#149's case: two processes' device-info requests at
 // once wedged it, and every HID call on it then waited): starting must not wait for it, or
 // SteamVR aborts the driver while it loads. The others are set up right away, it's not opened a
@@ -1405,4 +1686,130 @@ TEST_F(Doorman, MainAndRepeaterStatusAndRates) {
   EXPECT_EQ(rb.heardRssi[0], -62);
   EXPECT_LT(b->viaRepeaterPerSec, 0);
   EXPECT_FALSE(transport->SetPairing("OHDG-TESTB/0", 1000));   // a repeater can't be a pairing target
+}
+
+namespace {
+// The seq of the last command `cmd` written to `path`.
+uint8_t LastSeq(const std::string& path, uint8_t cmd) {
+  std::lock_guard lock(fake::m);
+  for (auto h = fake::handles.rbegin(); h != fake::handles.rend(); ++h)
+    if ((*h)->path == path)
+      for (auto w = (*h)->written.rbegin(); w != (*h)->written.rend(); ++w)
+        if (w->size() > 3 && (*w)[1] == cmd) return (*w)[2];
+  return 0;
+}
+// Command 0x23's reply: a slot's counters since the dongle started.
+std::vector<uint8_t> LinkStats(uint8_t seq, uint32_t polls, uint32_t ok, uint32_t bytes, uint32_t drops) {
+  std::vector<uint8_t> r(63, 0);
+  r[0] = 0x23;
+  r[1] = seq;
+  uint32_t v[15] = {polls, ok, 0, 0, 0, 0, bytes, drops};
+  std::memcpy(r.data() + 3, v, sizeof v);
+  return r;
+}
+}  // namespace
+
+// A dongle that restarted (reset, replugged) counts from 0 again: the next 30 s line must not be
+// the new counts taken from the old (that came out as 143,000 kB/s and 143M drops/s).
+TEST_F(Doorman, ADongleThatRestartedStartsItsLinkStatsOver) {
+  Plug("A", L"TESTA");
+  Step();
+  Connect("A", 0, kA1, 0b1);
+  Queue("A0", Live(0b1, 0b1));   // slot 0 alone: every stats request is for it
+  Step();
+  const double t0 = t;
+  // At `at`: a pass (its 30 s line, if due, and a stats request), then the reply read 10 ms later.
+  const auto stats = [&](double at, uint32_t polls, uint32_t ok, uint32_t bytes, uint32_t drops) {
+    t = at;
+    Access::Pump(*transport, t);
+    Queue("A0", LinkStats(LastSeq("A0", 0x23), polls, ok, bytes, drops));
+    t += 0.01;
+    Access::Pump(*transport, t);
+  };
+  stats(t0 + 40, 1000, 990, 150000, 5);
+  stats(t0 + 70, 100, 98, 1000, 0);   // restarted
+  stats(t0 + 100, 3100, 3038, 151000, 0);
+  EXPECT_EQ(sink.CountContaining("link (30 s)"), 0u) << "the old counts taken from the new";
+  t = t0 + 130;
+  Access::Pump(*transport, t);
+  EXPECT_EQ(sink.CountContaining("link (30 s)"), 1u);
+  EXPECT_EQ(sink.CountContaining("link (30 s): slot 0: loss 2.0%, 5.0 kB/s, drops 0.0/s"), 1u);
+}
+
+// Replugged, a dongle starts from 0 too, but by its first stats reply its totals can already be past
+// the old ones (it had only just started before): its stats start over when it's opened again.
+TEST_F(Doorman, ADongleOpenedAgainStartsItsLinkStatsOver) {
+  Plug("A", L"TESTA");
+  Step();
+  Connect("A", 0, kA1, 0b1);
+  Queue("A0", Live(0b1, 0b1));
+  Step();
+  const double t0 = t;
+  const auto stats = [&](double at, uint32_t polls, uint32_t ok, uint32_t bytes, uint32_t drops) {
+    t = at;
+    Access::Pump(*transport, t);
+    Queue("A0", LinkStats(LastSeq("A0", 0x23), polls, ok, bytes, drops));
+    t += 0.01;
+    Access::Pump(*transport, t);
+  };
+  stats(t0 + 40, 100, 99, 1000, 0);
+  t = t0 + 50;
+  fake::Unplug("A");
+  Access::Pump(*transport, t);
+  ASSERT_EQ(sink.Count("Doorman Dongle OHDG-TESTA closed"), 1u);
+  Plug("A", L"TESTA");
+  for (int i = 0; i < 8 && !fake::Open("A0"); ++i) Step();
+  ASSERT_EQ(sink.Count("Doorman Dongle OHDG-TESTA opened"), 2u);
+  Queue("A0", Live(0b1, 0b1));
+  Step();
+  stats(t0 + 70, 2000, 1960, 100000, 0);   // up for 20 s: every total past the old ones
+  stats(t0 + 100, 5000, 4900, 250000, 0);
+  EXPECT_EQ(sink.CountContaining("link (30 s)"), 0u) << "the new counts taken from the old";
+  t = t0 + 130;
+  Access::Pump(*transport, t);
+  EXPECT_EQ(sink.CountContaining("link (30 s)"), 1u);
+  EXPECT_EQ(sink.CountContaining("link (30 s): slot 0: loss 2.0%, 5.0 kB/s, drops 0.0/s"), 1u);
+}
+
+namespace {
+std::vector<uint8_t> ChannelReply(uint8_t seq, uint16_t mask, const std::array<uint8_t, 16>& loss) {
+  std::vector<uint8_t> r(64, 0);
+  r[0] = 0x27;
+  r[1] = seq;
+  r[2] = 0;
+  r[3] = uint8_t(mask);
+  r[4] = uint8_t(mask >> 8);
+  for (int k = 0; k < 16; ++k) r[21 + k] = loss[size_t(k)];
+  return r;
+}
+}  // namespace
+
+TEST_F(Doorman, SingleDongleLogs30sChannelSummaryAlongsideLinkStats) {
+  Plug("A", L"TESTA");
+  Step();
+  Queue("A0", Info(0x0034));
+  Step();
+  Connect("A", 0, kA1, 0b1);
+  Queue("A0", Live(0b1, 0b1));
+  Step();
+  const double t0 = t;
+  const auto stats = [&](double at, uint32_t polls, uint32_t ok, uint32_t bytes, uint32_t drops) {
+    t = at;
+    Access::Pump(*transport, t);
+    Queue("A0", LinkStats(LastSeq("A0", 0x23), polls, ok, bytes, drops));
+    t += 0.01;
+    Access::Pump(*transport, t);
+  };
+  stats(t0 + 40, 1000, 990, 100000, 0);
+  stats(t0 + 70, 4000, 3930, 250000, 0);
+  // Feed a cmd 0x27 channel report inside the active [t0+70, t0+100] window: channels 0 and 1 off, rest at 4% loss.
+  std::array<uint8_t, 16> loss;
+  loss.fill(4);
+  Queue("A0", ChannelReply(LastSeq("A0", 0x27), 0xFFFC, loss));
+  t = t0 + 80;
+  Access::Pump(*transport, t);
+  t = t0 + 100;
+  Access::Pump(*transport, t);
+  EXPECT_EQ(sink.CountContaining("link (30 s): slot 0: loss 2.0%, 5.0 kB/s, drops 0.0/s"), 1u);
+  EXPECT_EQ(sink.CountContaining("channels (30 s): home FFFF, mask FFFC (14/16 on), avg loss%: 2404=off 2409=off 2414=4"), 1u);
 }
