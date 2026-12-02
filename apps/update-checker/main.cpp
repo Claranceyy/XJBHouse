@@ -70,7 +70,7 @@ std::string Env(const char* name) {
 }
 #endif
 
-constexpr const char* kReleases = "https://github.com/YusufOzmen01/openhouse/releases/latest";
+constexpr const char* kReleases = lh::kGithubReleasesPage;
 
 // "tag_name": "v1.0.1" out of the release JSON (no JSON library for one field).
 std::string TagName(const std::string& json) {
@@ -181,7 +181,7 @@ void ShowUpdate(const std::string& text) {
 // A newer release on GitHub than this build: tell the user.
 void CheckForUpdate() {
   if (std::getenv("OPENHOUSE_NO_UPDATE_CHECK")) { Log("update check off (OPENHOUSE_NO_UPDATE_CHECK)"); return; }
-  const std::string tag = TagName(lh::GithubGet("/repos/YusufOzmen01/openhouse/releases/latest"));
+  const std::string tag = TagName(lh::GithubGet(lh::kGithubReleasesLatestApi));
   if (tag.empty()) { Log("update check: no answer from GitHub"); return; }
   const lh::UpdateState state = lh::CheckRelease(tag, lh::GithubGet);
   Log("update check: latest " + tag + ", this is " + lh::kVersion +

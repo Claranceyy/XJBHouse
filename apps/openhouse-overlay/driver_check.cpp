@@ -49,7 +49,7 @@ constexpr const char* kInstaller = "openhouse-installer";
 #endif
 // A string only openhouse's driver contains (the installers check the same one).
 constexpr const char* kMarker = "liblh session started";
-constexpr const char* kReleases = "https://github.com/YusufOzmen01/openhouse/releases/latest";
+constexpr const char* kReleases = lh::kGithubReleasesPage;
 const char* kTitle = "openhouse";
 
 std::mutex g_mutex;
@@ -375,7 +375,7 @@ std::string NewerRelease() {
   if (std::getenv("OPENHOUSE_NO_UPDATE_CHECK")) { Log("update check off (OPENHOUSE_NO_UPDATE_CHECK)"); return {}; }
   // OPENHOUSE_TEST_NEWER=v9.9.9 (testing): as if that release were out.
   if (const char* test = std::getenv("OPENHOUSE_TEST_NEWER"); test && *test) { Log(std::string("test release ") + test); return test; }
-  const std::string tag = TagName(lh::GithubGet("/repos/YusufOzmen01/openhouse/releases/latest"));
+  const std::string tag = TagName(lh::GithubGet(lh::kGithubReleasesLatestApi));
   if (tag.empty()) { Log("update check: no answer from GitHub"); return {}; }
   const lh::UpdateState state = lh::CheckRelease(tag, lh::GithubGet);
   Log("update check: latest " + tag + ", this is " + lh::kVersion +
@@ -418,7 +418,7 @@ void ActOnNotice(NoticeAction action) {
     const bool replaced = n.kind == NoticeKind::Replaced, firmware = n.kind == NoticeKind::Firmware;
     // The changelog, while the installer does the rest.
     if (action == NoticeAction::Update && !replaced && !firmware)
-      OpenUrl(n.tag.empty() ? std::string(kReleases) : "https://github.com/YusufOzmen01/openhouse/releases/tag/" + n.tag);
+      OpenUrl(n.tag.empty() ? std::string(kReleases) : std::string(lh::kGithubReleaseTagPrefix) + n.tag);
     std::string error;
     const bool ok = StartInstaller(action == NoticeAction::Uninstall ? "--uninstall" : replaced ? "--repair" : firmware ? "--dongles" : "--update",
                                   &error);

@@ -7,6 +7,8 @@
 #include <string>
 #include <thread>
 
+#include "lh/github.hpp"
+
 namespace openhouse::overlay {
 
 class UpdateCheck {
@@ -16,13 +18,13 @@ class UpdateCheck {
   bool Busy() const { return busy_; }
   bool Done() const { return done_; }
   bool Disabled() const;
-  // After Done(): the latest tag ("v1.0.4"; "" if GitHub didn't answer), and whether it's newer.
+  // After Done(): the latest tag ("v1.0.5"; "" if GitHub didn't answer), and whether it's newer.
   std::string Latest() const;
   bool Newer() const { return newer_; }
   // Same version, and GitHub couldn't say whether this build's commit is older (a local commit).
   bool Unknown() const { return unknown_; }
 
-  static constexpr const char* kReleasesPage = "https://github.com/YusufOzmen01/openhouse/releases/latest";
+  static constexpr const char* kReleasesPage = lh::kGithubReleasesPage;
   static void OpenReleasesPage();
   // The latest release's own page (Latest()), or the releases page before the check is done.
   void OpenLatestRelease() const;

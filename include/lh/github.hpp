@@ -18,6 +18,12 @@
 
 namespace lh {
 
+inline constexpr const char* kGithubRepo = "Claranceyy/openhouse-CN";
+inline constexpr const char* kGithubReleasesLatestApi = "/repos/Claranceyy/openhouse-CN/releases/latest";
+inline constexpr const char* kGithubReleasesPage = "https://github.com/Claranceyy/openhouse-CN/releases/latest";
+inline constexpr const char* kGithubReleaseTagPrefix = "https://github.com/Claranceyy/openhouse-CN/releases/tag/";
+inline constexpr const char* kGithubReleaseDownloadPrefix = "https://github.com/Claranceyy/openhouse-CN/releases/download/";
+
 // path: "/repos/...". Only ours (a tag, commit hashes): anything that isn't a plain path is refused.
 inline std::string GithubGet(const std::string& path) {
   std::string body;

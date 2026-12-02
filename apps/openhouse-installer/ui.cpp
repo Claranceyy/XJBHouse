@@ -1445,7 +1445,7 @@ void Ui::SelfUpdatePage() {
     Wrapped(job_.Error().c_str());
     if (BigButton("Try again")) job_.Reset();
     ImGui::SameLine();
-    if (BigButton("Open releases page")) OpenInFileManager(Path("https://github.com/YusufOzmen01/openhouse/releases/latest"));
+    if (BigButton("Open releases page")) OpenInFileManager(Path(lh::kGithubReleasesPage));
     Back(Page::Home);
     return;
   }

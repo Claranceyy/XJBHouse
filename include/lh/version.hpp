@@ -6,11 +6,15 @@
 #include <cctype>
 #include <climits>
 #include <cstdlib>
+#include <cstring>
 #include <string>
+#include <vector>
+
+#include "lh/github.hpp"
 
 // The release this source is. Builds add -<commit>[-dirty] unless built with --release
 // (cmake/build_id.cmake): LH_VERSION_STRING is what every app shows.
-#define LH_VERSION_BASE "1.0.4"
+#define LH_VERSION_BASE "1.0.5"
 #if __has_include("lh/build_id.h")
 #include "lh/build_id.h"
 #endif
@@ -28,22 +32,34 @@ inline constexpr const char* kBuildCommit = LH_BUILD_COMMIT;
 // In the driver binary as is, so openhouse-installer can read which version is installed.
 inline constexpr const char* kVersionMarker = "openhouse-version:" LH_VERSION_STRING ";";
 
-// "v1.0.4", "1.0.4-rc1", "1.0" -> {major, minor, patch, rc}; missing parts are 0. A release
-// sorts after its release candidates: its rc is INT_MAX, so 1.0.4-rc1 < 1.0.4-rc2 < 1.0.4.
-// A build's -<commit> suffix doesn't count: 1.0.4-abc1234 is 1.0.4.
-inline std::array<int, 4> ParseVersion(std::string v) {
-  std::array<int, 4> out{0, 0, 0, INT_MAX};
+// "v1.0.5", "1.0.5-rc1", "1.0.5-zh1", "1.0.5.1" -> {major, minor, patch, rc, rev}; missing parts are 0.
+// A release sorts after its release candidates: its rc is INT_MAX, so 1.0.5-rc1 < 1.0.5 < 1.0.5-zh1 / 1.0.5.1.
+// A build's -<commit> suffix doesn't count: 1.0.5-abc1234 is 1.0.5.
+inline std::array<int, 5> ParseVersion(std::string v) {
+  std::array<int, 5> out{0, 0, 0, INT_MAX, 0};
   if (!v.empty() && (v[0] == 'v' || v[0] == 'V')) v.erase(0, 1);
   size_t i = 0;
-  for (int part = 0; part < 3 && i < v.size() && std::isdigit(static_cast<unsigned char>(v[i])); ++part) {
+  for (int part = 0; part < 4 && i < v.size() && std::isdigit(static_cast<unsigned char>(v[i])); ++part) {
     size_t end = i;
     while (end < v.size() && std::isdigit(static_cast<unsigned char>(v[end]))) ++end;
-    out[size_t(part)] = std::atoi(v.substr(i, end - i).c_str());
+    const int val = std::atoi(v.substr(i, end - i).c_str());
+    if (part < 3) out[size_t(part)] = val;
+    else out[4] = val;
     i = end;
     if (i < v.size() && v[i] == '.') ++i;
     else break;
   }
   if (const size_t rc = v.find("-rc", i); rc != std::string::npos) out[3] = std::atoi(v.c_str() + rc + 3);
+  for (const char* suffix : {"-zh", "-cn", "-r"}) {
+    const size_t pos = v.find(suffix, i);
+    if (pos == std::string::npos) continue;
+    size_t num = pos + std::strlen(suffix);
+    if (num < v.size() && v[num] == '.') ++num;
+    if (num < v.size() && std::isdigit(static_cast<unsigned char>(v[num]))) {
+      out[4] = std::atoi(v.c_str() + num);
+      break;
+    }
+  }
   return out;
 }
 
@@ -69,17 +85,32 @@ BuildOrder CompareBuilds(const std::string& a, const std::string& b, Get get) {
   const std::string ca = VersionCommit(a), cb = VersionCommit(b);
   if (ca.empty() && cb.empty()) return BuildOrder::Same;
   if (ca == cb) return BuildOrder::Same;   // same commit (one may be -dirty: can't tell those apart)
-  std::string tag = ca.empty() ? a : b;                  // the release side, when there is one
-  if (!tag.empty() && tag[0] != 'v' && tag[0] != 'V') tag = "v" + tag;
-  const std::string from = ca.empty() ? tag : ca, to = cb.empty() ? tag : cb;
-  const std::string json = get("/repos/YusufOzmen01/openhouse/compare/" + from + "..." + to);
-  const size_t key = json.find("\"status\"");
-  if (key == std::string::npos) return BuildOrder::Unknown;
-  const size_t colon = json.find(':', key);
-  const size_t open = colon == std::string::npos ? colon : json.find('"', colon + 1);
-  const size_t close = open == std::string::npos ? open : json.find('"', open + 1);
-  if (close == std::string::npos) return BuildOrder::Unknown;
-  const std::string status = json.substr(open + 1, close - open - 1);
+  auto parseStatus = [](const std::string& json) -> std::string {
+    const size_t key = json.find("\"status\"");
+    if (key == std::string::npos) return {};
+    const size_t colon = json.find(':', key);
+    const size_t open = colon == std::string::npos ? colon : json.find('"', colon + 1);
+    const size_t close = open == std::string::npos ? open : json.find('"', open + 1);
+    if (close == std::string::npos) return {};
+    return json.substr(open + 1, close - open - 1);
+  };
+  const std::string rawTag = ca.empty() ? a : b;         // the release side, when there is one
+  const bool hasV = !rawTag.empty() && (rawTag[0] == 'v' || rawTag[0] == 'V');
+  std::vector<std::string> candidates;
+  if (!ca.empty() && !cb.empty()) {
+    candidates.emplace_back();
+  } else if (hasV) {
+    candidates.push_back(rawTag);
+  } else {
+    candidates.push_back("v" + rawTag);
+    if (!rawTag.empty()) candidates.push_back(rawTag);   // fallback for tags without a leading 'v' (e.g. "1.0.5")
+  }
+  std::string status;
+  for (const auto& tag : candidates) {
+    const std::string from = ca.empty() ? tag : ca, to = cb.empty() ? tag : cb;
+    status = parseStatus(get(std::string("/repos/") + kGithubRepo + "/compare/" + from + "..." + to));
+    if (!status.empty()) break;
+  }
   if (status == "ahead") return BuildOrder::Newer;      // b has commits a lacks
   if (status == "behind") return BuildOrder::Older;
   if (status == "identical") return BuildOrder::Same;

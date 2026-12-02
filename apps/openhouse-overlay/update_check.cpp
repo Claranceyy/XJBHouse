@@ -47,7 +47,7 @@ void UpdateCheck::Start() {
   thread_ = std::thread([this] {
     // OPENHOUSE_TEST_NEWER=v9.9.9 (testing): as if that release were out.
     const char* test = std::getenv("OPENHOUSE_TEST_NEWER");
-    const std::string tag = test && *test ? std::string(test) : TagName(lh::GithubGet("/repos/YusufOzmen01/openhouse/releases/latest"));
+    const std::string tag = test && *test ? std::string(test) : TagName(lh::GithubGet(lh::kGithubReleasesLatestApi));
     {
       std::lock_guard lock(mutex_);
       latest_ = tag;
@@ -78,7 +78,7 @@ void UpdateCheck::OpenReleasesPage() {
 void UpdateCheck::OpenLatestRelease() const {
   const std::string tag = Latest();
   if (tag.empty()) OpenReleasesPage();
-  else Open("https://github.com/YusufOzmen01/openhouse/releases/tag/" + tag);
+  else Open(std::string(lh::kGithubReleaseTagPrefix) + tag);
 }
 
 void UpdateCheck::Open(const std::string& target) {

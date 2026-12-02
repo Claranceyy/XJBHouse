@@ -27,7 +27,7 @@ struct FakeGithub {
   }
 };
 std::string Compare(const std::string& from, const std::string& to) {
-  return "/repos/YusufOzmen01/openhouse/compare/" + from + "..." + to;
+  return std::string("/repos/") + lh::kGithubRepo + "/compare/" + from + "..." + to;
 }
 std::string Status(const std::string& s) { return "{\"url\":\"x\",\"status\": \"" + s + "\",\"ahead_by\":1}"; }
 
@@ -38,6 +38,10 @@ TEST(Version, ParseOrdersReleasesAfterTheirCandidates) {
   EXPECT_EQ(lh::ParseVersion("1.0.4-4d771af-dirty"), lh::ParseVersion("1.0.4"));
   EXPECT_EQ(lh::ParseVersion("1.0.4-rc1-4d771af"), lh::ParseVersion("1.0.4-rc1"));
   EXPECT_LT(lh::ParseVersion("1.0.9"), lh::ParseVersion("1.0.10"));
+  EXPECT_LT(lh::ParseVersion("v1.0.4"), lh::ParseVersion("v1.0.4-zh1"));
+  EXPECT_LT(lh::ParseVersion("v1.0.4-zh1"), lh::ParseVersion("v1.0.4-zh2"));
+  EXPECT_LT(lh::ParseVersion("v1.0.4-zh2"), lh::ParseVersion("1.0.5"));
+  EXPECT_LT(lh::ParseVersion("1.0.5"), lh::ParseVersion("1.0.5.1"));
 }
 
 TEST(Version, CommitOfABuild) {
@@ -77,9 +81,11 @@ TEST(Version, AReleaseIsItsTag) {
   g.replies[Compare("v1.0.4", "4d771af")] = Status("ahead");
   g.replies[Compare("4d771af", "v1.0.4")] = Status("ahead");
   g.replies[Compare("v1.0.4-rc1", "abcdef1")] = Status("behind");
+  g.replies[Compare("c88a7f7", "1.0.5")] = Status("behind");
   EXPECT_EQ(CompareBuilds("1.0.4", "1.0.4-4d771af", std::ref(g)), BuildOrder::Newer);
   EXPECT_EQ(CompareBuilds("1.0.4-4d771af", "v1.0.4", std::ref(g)), BuildOrder::Newer);   // the release came after the build
   EXPECT_EQ(CompareBuilds("1.0.4-rc1", "1.0.4-rc1-abcdef1", std::ref(g)), BuildOrder::Older);
+  EXPECT_EQ(CompareBuilds("1.0.5-c88a7f7", "1.0.5", std::ref(g)), BuildOrder::Older);     // plain tag without leading 'v'
 }
 
 TEST(Version, AnythingUnclearIsUnknown) {
