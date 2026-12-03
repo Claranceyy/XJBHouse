@@ -51,6 +51,8 @@
 
 ## 新手快速上手（4 步）
 
+> 首次打开 `xjbhouse.exe` 会自动弹出交互式新手引导向导（覆盖驱动注入、原装/Doorman 方案选择、接收器与手柄/追踪器刷机及配对避让），日常使用中也可随时点击顶栏 **「向导」** 重新打开。
+
 1. **下载并解压**  
    前往 [Releases](https://github.com/Claranceyy/openhouse-CN/releases) 下载 `xjbhouse-windows-x64.zip`，解压到**不含中文及特殊符号**的任意路径（如 `D:\XJBHouse`），双击运行 `xjbhouse.exe`。  
    > 国内网络若直接下载 GitHub 附件较慢，可使用任意 GitHub 下载加速镜像获取压缩包；解压后所有功能均可全程离线运行。

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookOpenIcon,
   CommandLineIcon,
   ComputerDesktopIcon,
   CpuChipIcon,
@@ -23,6 +24,7 @@ import {
   type VrInputEvent,
 } from './backend';
 import { PixelAuroraBackdrop, PixelClickSparks } from './components/PointerEffects';
+import { SetupGuideModal, type GuideStepId } from './components/SetupGuideModal';
 import { HBadge, HButton, PixelBrandMark } from './components/ui';
 import {
   EASE_MORPH,
@@ -64,6 +66,16 @@ interface ToastItem {
 
 const MAX_ACTIVE_TOASTS = 4;
 const MAX_RENDERED_TOASTS = 5;
+const ONBOARDING_KEY = 'xjb-onboarding-v1';
+const GUIDE_STEP_SET = new Set<GuideStepId>([
+  'welcome',
+  'driver',
+  'mode',
+  'dongle',
+  'radio',
+  'pair',
+  'done',
+]);
 
 const NAV_ITEMS: Array<{
   id: TabId;
@@ -206,6 +218,10 @@ export function App() {
   const [vrOverlayActive, setVrOverlayActive] = useState(false);
   const [vrOverlayVisible, setVrOverlayVisible] = useState(false);
 
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [guideTriggerEl, setGuideTriggerEl] = useState<HTMLElement | null>(null);
+  const [guideInitialStep, setGuideInitialStep] = useState<GuideStepId | undefined>(undefined);
+
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeq = useRef(1);
 
@@ -340,19 +356,50 @@ export function App() {
     }
   }, []);
 
-  const refreshInstallerStatus = useCallback(async (customPath?: string) => {
-    try {
-      const st = await callBridge<InstallerStatus>(
-        'installer.status',
-        customPath ? { steamvr: customPath } : {},
-      );
-      setInstallerStatus(st);
-      const vrActive = (st.runningRuntimes ?? []).some((p) => STEAMVR_PROCS.has(p.toLowerCase()));
-      setSteamvrRunning(vrActive);
-    } catch {
-      // ignore
-    }
+  const refreshInstallerStatus = useCallback(
+    async (customPath?: string): Promise<InstallerStatus | null> => {
+      try {
+        const st = await callBridge<InstallerStatus>(
+          'installer.status',
+          customPath ? { steamvr: customPath } : {},
+        );
+        setInstallerStatus(st);
+        const vrActive = (st.runningRuntimes ?? []).some((p) => STEAMVR_PROCS.has(p.toLowerCase()));
+        setSteamvrRunning(vrActive);
+        return st;
+      } catch {
+        return null;
+      }
+    },
+    [],
+  );
+
+  const refreshInstallerStatusVoid = useCallback(
+    async (customPath?: string) => {
+      await refreshInstallerStatus(customPath);
+    },
+    [refreshInstallerStatus],
+  );
+
+  const openGuide = useCallback((triggerEl?: HTMLElement | null, step?: GuideStepId) => {
+    setGuideTriggerEl(triggerEl ?? null);
+    setGuideInitialStep(step);
+    setGuideOpen(true);
   }, []);
+
+  const handleCloseGuide = useCallback(
+    (reason: 'completed' | 'dismissed') => {
+      try {
+        localStorage.setItem(ONBOARDING_KEY, reason);
+      } catch {
+        // ignore
+      }
+      setGuideOpen(false);
+      void refreshInstallerStatus();
+      void refreshDongles();
+    },
+    [refreshInstallerStatus, refreshDongles],
+  );
 
   const refreshSteamvrStatus = useCallback(async () => {
     try {
@@ -399,6 +446,14 @@ export function App() {
       }
     },
     [refreshDongles, refreshInstallerStatus],
+  );
+
+  const handleGuideNavigateTab = useCallback(
+    (tab: TabId, fwSubTab?: FwSubTab) => {
+      if (fwSubTab) setFwInitialSubTab(fwSubTab);
+      void switchTab(tab);
+    },
+    [switchTab],
   );
 
   useEffect(() => {
@@ -521,10 +576,19 @@ export function App() {
         }),
       );
 
-      await refreshInstallerStatus();
+      const st = await refreshInstallerStatus();
 
       const page = info.launch.initial_page?.toLowerCase() ?? '';
-      if (page === 'installer' || page === 'firmware' || page.startsWith('firmware:')) {
+      if (page === 'guide' || page.startsWith('guide:')) {
+        const rawStep = page.split(':')[1] as GuideStepId | undefined;
+        if (rawStep && GUIDE_STEP_SET.has(rawStep)) {
+          setGuideInitialStep(rawStep);
+        } else {
+          setGuideInitialStep('welcome');
+        }
+        setGuideTriggerEl(null);
+        setGuideOpen(true);
+      } else if (page === 'installer' || page === 'firmware' || page.startsWith('firmware:')) {
         const parts = page.split(':');
         const sub = parts[1] as FwSubTab | undefined;
         if (sub && ['existing', 'first', 'radio', 'basestation', 'devicetype'].includes(sub)) {
@@ -554,6 +618,26 @@ export function App() {
         }
       } else if (page === 'devices') {
         await switchTab('devices');
+      } else if (!info.launch.overlay_mode && !page) {
+        let onboardingSaved: string | null = null;
+        try {
+          onboardingSaved = localStorage.getItem(ONBOARDING_KEY);
+        } catch {
+          // ignore
+        }
+        if (!onboardingSaved) {
+          if (st?.installed) {
+            try {
+              localStorage.setItem(ONBOARDING_KEY, 'completed');
+            } catch {
+              // ignore
+            }
+          } else if (st !== null) {
+            setGuideTriggerEl(null);
+            setGuideInitialStep('welcome');
+            setGuideOpen(true);
+          }
+        }
       }
     })();
 
@@ -1126,6 +1210,16 @@ export function App() {
           </div>
 
           <HButton
+            variant="secondary"
+            size="xs"
+            title="打开首次使用与硬件配置向导"
+            onClick={(e) => openGuide(e.currentTarget)}
+          >
+            <BookOpenIcon className="size-3.5" />
+            向导
+          </HButton>
+
+          <HButton
             variant={vrOverlayActive ? 'soft' : 'secondary'}
             size="xs"
             onClick={async () => {
@@ -1189,7 +1283,7 @@ export function App() {
           {activeTab === 'firmware' && (
             <FirmwareView
               installerStatus={installerStatus}
-              refreshInstallerStatus={refreshInstallerStatus}
+              refreshInstallerStatus={refreshInstallerStatusVoid}
               pushLocalLog={pushLocalLog}
               toast={toast}
               initialSubTab={fwInitialSubTab}
@@ -1197,6 +1291,7 @@ export function App() {
               otaInfo={otaInfo}
               onOtaInfoChange={setOtaInfo}
               appVersion={appInfo?.version || '1.0.0'}
+              onOpenGuide={openGuide}
             />
           )}
           {activeTab === 'logs' && (
@@ -1207,6 +1302,21 @@ export function App() {
 
       {/* Crisp Micro-Pixel Click Sparks */}
       <PixelClickSparks isDark={isDark} />
+
+      {/* First-Use & Hardware Setup Guide Modal */}
+      <SetupGuideModal
+        open={guideOpen}
+        triggerEl={guideTriggerEl}
+        installerStatus={installerStatus}
+        refreshInstallerStatus={refreshInstallerStatus}
+        dongles={dongles}
+        refreshDongles={refreshDongles}
+        pushLocalLog={pushLocalLog}
+        toast={toast}
+        onClose={handleCloseGuide}
+        onNavigateTab={handleGuideNavigateTab}
+        initialStep={guideInitialStep}
+      />
 
       {/* Toast Stack */}
       <div

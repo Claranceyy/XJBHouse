@@ -4,6 +4,7 @@ import {
   ArrowPathIcon,
   ArrowTopRightOnSquareIcon,
   BoltIcon,
+  BookOpenIcon,
   ExclamationTriangleIcon,
   FolderOpenIcon,
   ShieldCheckIcon,
@@ -262,6 +263,7 @@ export function FirmwareView({
   otaInfo,
   onOtaInfoChange,
   appVersion,
+  onOpenGuide,
 }: {
   installerStatus: InstallerStatus | null;
   refreshInstallerStatus: (customPath?: string) => Promise<void>;
@@ -272,6 +274,7 @@ export function FirmwareView({
   otaInfo?: OtaCheckResult | null;
   onOtaInfoChange?: (info: OtaCheckResult | null) => void;
   appVersion?: string;
+  onOpenGuide?: (triggerEl?: HTMLElement | null) => void;
 }) {
   const [steamvrDraft, setSteamvrDraft] = useState('');
   const [installerBusy, setInstallerBusy] = useState(false);
@@ -302,6 +305,11 @@ export function FirmwareView({
   }, []);
 
   const [subTab, setSubTab] = useState<FwSubTab>(initialSubTab ?? 'existing');
+  useEffect(() => {
+    if (initialSubTab) {
+      setSubTab(initialSubTab);
+    }
+  }, [initialSubTab]);
   const [fwScan, setFwScan] = useState<FirmwareScanAll | null>(null);
   const [devTypeScan, setDevTypeScan] = useState<DeviceTypeScan | null>(null);
   const [scanningHw, setScanningHw] = useState(false);
@@ -662,10 +670,22 @@ export function FirmwareView({
             </div>
             <span className="text-sm font-semibold text-zinc-900 dark:text-white">SteamVR 驱动管理</span>
           </div>
-          <HButton variant="secondary" size="xs" onClick={() => void refreshInstallerStatus()}>
-            <ArrowPathIcon className="size-3.5 text-slate-500 dark:text-slate-300" />
-            刷新
-          </HButton>
+          <div className="flex items-center gap-1.5">
+            {onOpenGuide && (
+              <HButton
+                variant="secondary"
+                size="xs"
+                onClick={(e) => onOpenGuide(e.currentTarget)}
+              >
+                <BookOpenIcon className="size-3.5 text-zinc-500 dark:text-zinc-300" />
+                新手向导
+              </HButton>
+            )}
+            <HButton variant="secondary" size="xs" onClick={() => void refreshInstallerStatus()}>
+              <ArrowPathIcon className="size-3.5 text-zinc-500 dark:text-zinc-300" />
+              刷新
+            </HButton>
+          </div>
         </div>
 
         <div className="grid grid-cols-2 gap-3">
