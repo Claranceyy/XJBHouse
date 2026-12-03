@@ -25,7 +25,7 @@ export async function getAppInfo(): Promise<AppInfo> {
       telemetry_connected: false,
       vr_overlay_running: false,
       vr_overlay_visible: false,
-      launch: { overlay_mode: false, driver_dir: null, initial_page: null },
+      launch: { overlay_mode: false, driver_dir: null, initial_page: null, open_tab: null },
     };
   }
   return invoke<AppInfo>('xjb_app_info');
@@ -128,6 +128,29 @@ export async function openExternalUrl(url: string): Promise<void> {
     return;
   }
   await invoke('xjb_open_external', { url });
+}
+
+export async function notifyUser(params: {
+  title: string;
+  body: string;
+  vrText?: string;
+  persistent?: boolean;
+  dedupeKey?: string;
+  targetTab?: string;
+}): Promise<boolean> {
+  if (!hasTauri()) return false;
+  try {
+    return await invoke<boolean>('xjb_notify_user', {
+      title: params.title,
+      body: params.body,
+      vrText: params.vrText ?? null,
+      persistent: params.persistent ?? false,
+      dedupeKey: params.dedupeKey ?? null,
+      targetTab: params.targetTab ?? null,
+    });
+  } catch {
+    return false;
+  }
 }
 
 export type { OtaChannelMode, OtaCheckResult, OtaProgressEvent, VrInputEvent };

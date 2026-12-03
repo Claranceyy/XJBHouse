@@ -15,6 +15,7 @@ type FnVrSubmitD3d11 = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnVrSubmitRgba = unsafe extern "C" fn(*const c_uchar, c_uint, c_uint) -> c_int;
 type FnVrShowKeyboard =
     unsafe extern "C" fn(*const c_char, *const c_char, c_ulonglong) -> c_int;
+type FnVrNotify = unsafe extern "C" fn(*const c_char, c_int) -> c_int;
 type FnVrStop = unsafe extern "C" fn();
 
 #[derive(Debug, Clone)]
@@ -57,6 +58,7 @@ struct LoadedBridge {
     fn_vr_submit_d3d11: Option<FnVrSubmitD3d11>,
     fn_vr_submit_rgba: Option<FnVrSubmitRgba>,
     fn_vr_show_keyboard: Option<FnVrShowKeyboard>,
+    fn_vr_notify: Option<FnVrNotify>,
     fn_vr_stop: Option<FnVrStop>,
     usb_rwlock: RwLock<()>,
 }
@@ -135,6 +137,7 @@ impl NativeBridge {
         let fn_vr_submit_d3d11 = lib.get::<FnVrSubmitD3d11>(b"xjb_vr_overlay_submit_d3d11\0").ok().map(|s| *s);
         let fn_vr_submit_rgba = lib.get::<FnVrSubmitRgba>(b"xjb_vr_overlay_submit_rgba\0").ok().map(|s| *s);
         let fn_vr_show_keyboard = lib.get::<FnVrShowKeyboard>(b"xjb_vr_overlay_show_keyboard\0").ok().map(|s| *s);
+        let fn_vr_notify = lib.get::<FnVrNotify>(b"xjb_vr_notify\0").ok().map(|s| *s);
         let fn_vr_stop = lib.get::<FnVrStop>(b"xjb_vr_overlay_stop\0").ok().map(|s| *s);
 
         Ok(LoadedBridge {
@@ -148,6 +151,7 @@ impl NativeBridge {
             fn_vr_submit_d3d11,
             fn_vr_submit_rgba,
             fn_vr_show_keyboard,
+            fn_vr_notify,
             fn_vr_stop,
             usb_rwlock: RwLock::new(()),
         })
@@ -299,6 +303,13 @@ impl NativeBridge {
         let Ok(cd) = CString::new(desc) else { return false };
         let Ok(ce) = CString::new(existing) else { return false };
         unsafe { f(cd.as_ptr(), ce.as_ptr(), user_value) != 0 }
+    }
+
+    pub fn vr_notify(&self, text: &str, persistent: bool) -> bool {
+        let Some(b) = &self.inner else { return false };
+        let Some(f) = b.fn_vr_notify else { return false };
+        let Ok(ct) = CString::new(text) else { return false };
+        unsafe { f(ct.as_ptr(), if persistent { 1 } else { 0 }) != 0 }
     }
 
     pub fn vr_stop(&self) {

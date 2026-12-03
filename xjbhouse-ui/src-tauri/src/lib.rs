@@ -1,4 +1,5 @@
 pub mod bridge;
+pub mod notify;
 pub mod telemetry;
 pub mod updater;
 pub mod vr_overlay;
@@ -6,7 +7,7 @@ pub mod vr_overlay;
 use bridge::NativeBridge;
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use telemetry::{resolve_telemetry_port, TelemetryCache, TelemetryHub};
 use vr_overlay::VrOverlayController;
 
@@ -16,6 +17,7 @@ pub struct LaunchConfig {
     pub driver_dir: Option<String>,
     pub initial_page: Option<String>,
     pub initial_theme: Option<String>,
+    pub open_tab: Option<String>,
 }
 
 #[cfg(target_os = "windows")]
@@ -230,6 +232,33 @@ fn xjb_toggle_vr_overlay(
     }
 }
 
+pub(crate) fn tab_to_wparam(tab: Option<&str>) -> usize {
+    match tab.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("firmware") => 1,
+        Some("room") => 2,
+        Some("rf") => 3,
+        Some("devices") => 4,
+        Some("bases") => 5,
+        Some("logs") => 6,
+        _ => 0,
+    }
+}
+
+pub(crate) fn wparam_to_tab(code: usize) -> Option<&'static str> {
+    match code {
+        1 => Some("firmware"),
+        2 => Some("room"),
+        3 => Some("rf"),
+        4 => Some("devices"),
+        5 => Some("bases"),
+        6 => Some("logs"),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "windows")]
+static MAIN_APP_HANDLE: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+
 #[cfg(target_os = "windows")]
 const WIN_SUBCLASS_ID: usize = 0x584A_4201;
 
@@ -307,6 +336,11 @@ unsafe extern "system" fn xjb_main_subclass_proc(
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
             let _ = SetForegroundWindow(hwnd);
+            if let Some(tab) = wparam_to_tab(wparam.0) {
+                if let Some(app) = MAIN_APP_HANDLE.get() {
+                    let _ = app.emit("xjb://open-tab", json!({ "tab": tab }));
+                }
+            }
             return LRESULT(0);
         }
         WM_NCDESTROY => {
@@ -324,6 +358,7 @@ fn install_main_window_subclass(app: &AppHandle) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Shell::SetWindowSubclass;
 
+    let _ = MAIN_APP_HANDLE.set(app.clone());
     let Some(win) = app.get_webview_window("main") else {
         return;
     };
@@ -339,8 +374,39 @@ fn install_main_window_subclass(app: &AppHandle) {
     }
 }
 
+pub(crate) fn restore_main_window(app: &AppHandle, target_tab: Option<&str>) {
+    #[cfg(target_os = "windows")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+        if let Some(win) = app.get_webview_window("main") {
+            if let Ok(handle) = win.window_handle() {
+                if let RawWindowHandle::Win32(h) = handle.as_raw() {
+                    let hwnd = HWND(h.hwnd.get() as *mut core::ffi::c_void);
+                    let tab_code = tab_to_wparam(target_tab);
+                    unsafe {
+                        let _ = PostMessageW(hwnd, WM_APP_RESTORE, WPARAM(tab_code), LPARAM(0));
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    if let Some(tab) = target_tab.filter(|t| !t.trim().is_empty()) {
+        let _ = app.emit("xjb://open-tab", json!({ "tab": tab.trim() }));
+    }
+}
+
 #[cfg(target_os = "windows")]
-fn acquire_desktop_single_instance() -> Option<SingleInstanceGuard> {
+fn acquire_desktop_single_instance(open_tab: Option<&str>) -> Option<SingleInstanceGuard> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -379,7 +445,8 @@ fn acquire_desktop_single_instance() -> Option<SingleInstanceGuard> {
                         .filter(|h| !h.is_invalid())
                 });
             if let Some(hwnd) = existing {
-                let _ = PostMessageW(hwnd, WM_APP_RESTORE, WPARAM(0), LPARAM(0));
+                let tab_code = tab_to_wparam(open_tab);
+                let _ = PostMessageW(hwnd, WM_APP_RESTORE, WPARAM(tab_code), LPARAM(0));
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
             }
@@ -440,6 +507,115 @@ fn xjb_open_external(url: String) -> Result<(), String> {
     updater::open_external_url(&url)
 }
 
+#[tauri::command]
+fn xjb_notify_user(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    title: String,
+    body: String,
+    vr_text: Option<String>,
+    persistent: Option<bool>,
+    dedupe_key: Option<String>,
+    target_tab: Option<String>,
+) -> bool {
+    let suppress_desktop = state.launch.initial_page.is_some();
+    notify::notify_user(
+        Some(&app),
+        &state.bridge,
+        state.vr.is_running(),
+        suppress_desktop,
+        &title,
+        &body,
+        vr_text.as_deref(),
+        persistent.unwrap_or(false),
+        dedupe_key.as_deref(),
+        target_tab.as_deref(),
+    )
+}
+
+fn spawn_startup_monitor(app: AppHandle, bridge: NativeBridge, vr: VrOverlayController) {
+    let _ = std::thread::Builder::new()
+        .name("xjbhouse-startup-monitor".to_string())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1800));
+
+            if let Ok(status) = bridge.call_checked("installer.status", &json!({})) {
+                if status.get("replaced").and_then(Value::as_bool) == Some(true) {
+                    let _ = app.emit("xjb://driver-replaced", &status);
+                    notify::notify_user(
+                        Some(&app),
+                        &bridge,
+                        vr.is_running(),
+                        false,
+                        "XJBHouse · 驱动已被覆盖",
+                        "检测到 SteamVR 更新覆盖了 XJBHouse 驱动，点击前往一键修复。",
+                        Some("SteamVR 更新已覆盖 XJBHouse 驱动，请打开 XJBHouse 一键重新注入"),
+                        true,
+                        Some("driver-replaced"),
+                        Some("room"),
+                    );
+                }
+            }
+
+            let current = bridge.version();
+            let res = updater::check_update(&current, "auto", "");
+            if res.has_update && res.error.is_empty() {
+                let _ = app.emit("xjb://ota-update", &res);
+                let ver = &res.latest_version;
+                let title = format!("发现新版本 {}", ver);
+                let body = "点击打开 XJBHouse「驱动固件」页一键在线更新。";
+                let vr_text = format!(
+                    "XJBHouse 发现新版本 {}，可在桌面端或 VR 面板「驱动固件」页一键更新",
+                    ver
+                );
+                let dedupe_key = format!("ota:{}", ver);
+                notify::notify_user(
+                    Some(&app),
+                    &bridge,
+                    vr.is_running(),
+                    false,
+                    &title,
+                    body,
+                    Some(&vr_text),
+                    false,
+                    Some(&dedupe_key),
+                    Some("firmware"),
+                );
+            }
+        });
+}
+
+fn run_cli_check() {
+    let bridge = NativeBridge::load_default();
+
+    if let Ok(status) = bridge.call_checked("installer.status", &json!({})) {
+        if status.get("replaced").and_then(Value::as_bool) == Some(true) {
+            notify::notify_desktop_blocking(
+                "XJBHouse · 驱动已被覆盖",
+                "检测到 SteamVR 更新覆盖了 XJBHouse 驱动，点击前往一键修复。",
+                Some("driver-replaced"),
+                Some("room"),
+            );
+        }
+    }
+
+    let current = bridge.version();
+    let res = updater::check_update(&current, "auto", "");
+    if res.has_update && res.error.is_empty() {
+        let ver = &res.latest_version;
+        let title = format!("发现新版本 {}", ver);
+        let dedupe_key = format!("ota:{}", ver);
+        notify::notify_desktop_blocking(
+            &title,
+            "点击打开 XJBHouse「驱动固件」页一键在线更新。",
+            Some(&dedupe_key),
+            Some("firmware"),
+        );
+    }
+
+    bridge.shutdown();
+}
+
 fn parse_cli_args() -> (LaunchConfig, bool) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cfg = LaunchConfig::default();
@@ -465,6 +641,10 @@ fn parse_cli_args() -> (LaunchConfig, bool) {
             }
             "--page" if i + 1 < args.len() => {
                 cfg.initial_page = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--open-tab" if i + 1 < args.len() => {
+                cfg.open_tab = Some(args[i + 1].clone());
                 i += 1;
             }
             "--theme" if i + 1 < args.len() => {
@@ -516,12 +696,13 @@ pub fn run() {
 
     let (launch, check_only) = parse_cli_args();
     if check_only {
+        run_cli_check();
         return;
     }
 
     #[cfg(target_os = "windows")]
     let single_instance = if !launch.overlay_mode && launch.initial_page.is_none() {
-        acquire_desktop_single_instance()
+        acquire_desktop_single_instance(launch.open_tab.as_deref())
     } else {
         None
     };
@@ -531,6 +712,7 @@ pub fn run() {
     let vr = VrOverlayController::new(launch.overlay_mode);
 
     let overlay_on_boot = launch.overlay_mode;
+    let skip_startup_monitor = launch.initial_page.is_some();
     let app_state = AppState {
         launch,
         bridge: bridge.clone(),
@@ -552,6 +734,9 @@ pub fn run() {
                 #[cfg(target_os = "windows")]
                 install_main_window_subclass(app.handle());
             }
+            if !skip_startup_monitor {
+                spawn_startup_monitor(app.handle().clone(), bridge.clone(), vr.clone());
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -565,6 +750,7 @@ pub fn run() {
             xjb_check_update,
             xjb_apply_update,
             xjb_open_external,
+            xjb_notify_user,
         ])
         .build(tauri::generate_context!())
         .expect("error while building XJBHouse")
@@ -575,4 +761,28 @@ pub fn run() {
                 st.bridge.shutdown();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_wparam_roundtrip() {
+        assert_eq!(tab_to_wparam(Some("firmware")), 1);
+        assert_eq!(wparam_to_tab(1), Some("firmware"));
+        assert_eq!(tab_to_wparam(Some("room")), 2);
+        assert_eq!(wparam_to_tab(2), Some("room"));
+        assert_eq!(tab_to_wparam(Some("rf")), 3);
+        assert_eq!(wparam_to_tab(3), Some("rf"));
+        assert_eq!(tab_to_wparam(Some("devices")), 4);
+        assert_eq!(wparam_to_tab(4), Some("devices"));
+        assert_eq!(tab_to_wparam(Some("bases")), 5);
+        assert_eq!(wparam_to_tab(5), Some("bases"));
+        assert_eq!(tab_to_wparam(Some("logs")), 6);
+        assert_eq!(wparam_to_tab(6), Some("logs"));
+        assert_eq!(tab_to_wparam(None), 0);
+        assert_eq!(tab_to_wparam(Some("unknown")), 0);
+        assert_eq!(wparam_to_tab(0), None);
+    }
 }

@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="64" y1="4" x2="64" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#191C24" />
+      <stop offset="100%" stop-color="#08090D" />
+    </linearGradient>
+    <linearGradient id="rim" x1="64" y1="4" x2="64" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.03" />
+    </linearGradient>
+    <linearGradient id="facet-mint" x1="64" y1="69" x2="64" y2="107" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6EE7B7" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+    <linearGradient id="facet-cyan" x1="64" y1="69" x2="64" y2="107" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC" />
+      <stop offset="100%" stop-color="#0284C7" />
+    </linearGradient>
+    <linearGradient id="facet-amber" x1="64" y1="69" x2="64" y2="107" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE68A" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+  </defs>
+
+  <!-- Outer obsidian squircle -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)" />
+  <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="27.25" stroke="url(#rim)" stroke-width="1.5" />
+
+  <!-- Subtle optical calibration ring -->
+  <circle cx="64" cy="64" r="46" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="1.25" />
+
+  <!-- Three 120°-symmetric optical prism facets (Emerald Mint / Sky Cyan / Warm Amber) -->
+  <g transform="rotate(0 64 64)">
+    <path
+      transform="translate(0 -2.2)"
+      d="M64 71.5 L94.2 88.9 C95.6 89.7 95.6 91.7 94.2 92.5 L66 108.8 C64.8 109.5 63.2 109.5 62 108.8 L33.8 92.5 C32.4 91.7 32.4 89.7 33.8 88.9 L64 71.5 Z"
+      fill="url(#facet-mint)"
+    />
+  </g>
+  <g transform="rotate(120 64 64)">
+    <path
+      transform="translate(0 -2.2)"
+      d="M64 71.5 L94.2 88.9 C95.6 89.7 95.6 91.7 94.2 92.5 L66 108.8 C64.8 109.5 63.2 109.5 62 108.8 L33.8 92.5 C32.4 91.7 32.4 89.7 33.8 88.9 L64 71.5 Z"
+      fill="url(#facet-cyan)"
+    />
+  </g>
+  <g transform="rotate(240 64 64)">
+    <path
+      transform="translate(0 -2.2)"
+      d="M64 71.5 L94.2 88.9 C95.6 89.7 95.6 91.7 94.2 92.5 L66 108.8 C64.8 109.5 63.2 109.5 62 108.8 L33.8 92.5 C32.4 91.7 32.4 89.7 33.8 88.9 L64 71.5 Z"
+      fill="url(#facet-amber)"
+    />
+  </g>
+
+  <!-- Center tracking core -->
+  <circle cx="64" cy="64" r="6.2" fill="#FFFFFF" />
+  <circle cx="64" cy="64" r="2.6" fill="#0EA5E9" />
+</svg>

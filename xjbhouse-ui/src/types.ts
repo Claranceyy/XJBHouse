@@ -331,6 +331,7 @@ export interface AppInfo {
     driver_dir: string | null;
     initial_page: string | null;
     initial_theme?: string | null;
+    open_tab?: string | null;
   };
 }
 

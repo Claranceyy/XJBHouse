@@ -1153,9 +1153,7 @@ export function SetupGuideModal({
             <div className="shrink-0 border-b border-zinc-900/[0.08] px-6 py-4 dark:border-white/10">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5">
-                  <div className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-zinc-900 text-white shadow-xs dark:bg-zinc-100 dark:text-zinc-950">
-                    <PixelBrandMark className="size-4" />
-                  </div>
+                  <PixelBrandMark className="size-8 shrink-0 drop-shadow-xs" />
                   <DialogTitle className="text-[15px] font-bold tracking-tight text-zinc-900 dark:text-white">
                     首次配置向导
                   </DialogTitle>

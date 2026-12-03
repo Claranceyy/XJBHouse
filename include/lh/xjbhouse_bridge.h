@@ -50,6 +50,10 @@ XJB_BRIDGE_API int xjb_vr_overlay_submit_rgba(const unsigned char* rgba, unsigne
 // Opens SteamVR virtual keyboard for text entry inside VR headset.
 XJB_BRIDGE_API int xjb_vr_overlay_show_keyboard(const char* description, const char* existing_text, unsigned long long user_value);
 
+// Sends a SteamVR in-headset notification (transient or persistent) with the bundled XJBHouse logo.
+// Returns 1 on VRNotificationError_OK, 0 otherwise.
+XJB_BRIDGE_API int xjb_vr_notify(const char* text, int persistent);
+
 // Shuts down OpenVR overlay connection cleanly.
 XJB_BRIDGE_API void xjb_vr_overlay_stop(void);
 

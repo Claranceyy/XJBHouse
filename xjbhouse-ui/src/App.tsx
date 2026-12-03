@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDownTrayIcon,
   BookOpenIcon,
   CommandLineIcon,
   ComputerDesktopIcon,
@@ -19,6 +20,7 @@ import {
   checkAppUpdate,
   getAppInfo,
   getTelemetrySnapshot,
+  notifyUser,
   onEvent,
   setWindowTheme,
   showVrKeyboard,
@@ -204,7 +206,13 @@ export function App() {
 
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [otaInfo, setOtaInfo] = useState<OtaCheckResult | null>(null);
+  const otaInfoRef = useRef<OtaCheckResult | null>(null);
+  otaInfoRef.current = otaInfo;
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const notifiedOtaVerRef = useRef('');
+  const lastOtaCheckAtRef = useRef(0);
   const [telemetryConnected, setTelemetryConnected] = useState(false);
+  const prevTelemetryConnectedRef = useRef(false);
   const [steamvrRunning, setSteamvrRunning] = useState(false);
   const [liveState, setLiveState] = useState<TelemetryState | null>(null);
   const [liveLogs, setLiveLogs] = useState<TelemetryLog[]>([]);
@@ -540,18 +548,62 @@ export function App() {
       }
 
       const snap = await getTelemetrySnapshot();
+      prevTelemetryConnectedRef.current = snap.connected;
       setTelemetryConnected(snap.connected);
       setLiveState(snap.state);
       setLiveLogs(snap.logs ?? []);
 
       unsubs.push(
         await onEvent<{ connected: boolean }>('xjb://telemetry-status', (p) => {
+          const wasConnected = prevTelemetryConnectedRef.current;
+          prevTelemetryConnectedRef.current = p.connected;
           setTelemetryConnected(p.connected);
           if (!p.connected) {
             setLiveState(null);
             void refreshInstallerStatus();
+          } else if (!wasConnected) {
+            const now = Date.now();
+            if (
+              !otaInfoRef.current?.hasUpdate &&
+              (lastOtaCheckAtRef.current === 0 || now - lastOtaCheckAtRef.current > 600_000)
+            ) {
+              lastOtaCheckAtRef.current = now;
+              void checkAppUpdate('auto')
+                .then((res) => {
+                  if (res && !res.error) {
+                    otaInfoRef.current = res;
+                    setOtaInfo(res);
+                  }
+                })
+                .catch(() => {});
+            }
           }
           void refreshSteamvrStatus();
+        }),
+      );
+
+      unsubs.push(
+        await onEvent<OtaCheckResult>('xjb://ota-update', (res) => {
+          if (res && !res.error) {
+            lastOtaCheckAtRef.current = Date.now();
+            otaInfoRef.current = res;
+            setOtaInfo(res);
+          }
+        }),
+      );
+
+      unsubs.push(
+        await onEvent<{ tab?: string }>('xjb://open-tab', (p) => {
+          const nextTab = p?.tab as TabId | undefined;
+          if (nextTab && NAV_ITEMS.some((item) => item.id === nextTab)) {
+            void switchTab(nextTab);
+          }
+        }),
+      );
+
+      unsubs.push(
+        await onEvent<unknown>('xjb://driver-replaced', () => {
+          void refreshInstallerStatus();
         }),
       );
 
@@ -646,7 +698,7 @@ export function App() {
 
       const st = await refreshInstallerStatus();
 
-      const page = info.launch.initial_page?.toLowerCase() ?? '';
+      const page = (info.launch.initial_page || info.launch.open_tab || '').toLowerCase();
       if (page === 'guide' || page.startsWith('guide:')) {
         const rawStep = page.split(':')[1] as GuideStepId | undefined;
         if (rawStep && GUIDE_STEP_SET.has(rawStep)) {
@@ -687,6 +739,8 @@ export function App() {
         }
       } else if (page === 'devices') {
         await switchTab('devices');
+      } else if (page === 'bases' || page === 'logs') {
+        await switchTab(page);
       } else if (!info.launch.overlay_mode && !page) {
         let onboardingSaved: string | null = null;
         try {
@@ -755,7 +809,7 @@ export function App() {
   const isDriverReplaced = Boolean(installerStatus?.replaced);
   const runningRuntimesCount = installerStatus?.runningRuntimes?.length ?? 0;
 
-  // Immediate alert toast & log on false -> true driver-overwrite transition
+  // Immediate alert toast, log & native desktop/VR notification on false -> true driver-overwrite transition
   useEffect(() => {
     const prev = prevReplacedRef.current;
     prevReplacedRef.current = isDriverReplaced;
@@ -766,10 +820,40 @@ export function App() {
         'warn',
         '检测到 SteamVR 更新覆盖了 XJBHouse 驱动（driver_lighthouse.dll 已回退为原厂版本）',
       );
+      void notifyUser({
+        title: 'XJBHouse · 驱动已被覆盖',
+        body: '检测到 SteamVR 更新覆盖了 XJBHouse 驱动，点击前往一键修复。',
+        vrText: 'SteamVR 更新已覆盖 XJBHouse 驱动，请打开 XJBHouse 一键重新注入',
+        persistent: true,
+        dedupeKey: 'driver-replaced',
+        targetTab: 'room',
+      }).catch(() => {});
     } else if (prev && !isDriverReplaced) {
       setReplacedBannerDismissed(false);
     }
   }, [isDriverReplaced, pushLocalLog, toast]);
+
+  // Unified alert toast, log & native desktop/VR notification whenever a new OTA version is discovered
+  useEffect(() => {
+    if (otaInfo && !otaInfo.error) {
+      lastOtaCheckAtRef.current = Date.now();
+    }
+    const latest = otaInfo?.hasUpdate ? otaInfo.latestVersion?.trim() : '';
+    if (!latest) return;
+    if (notifiedOtaVerRef.current === latest) return;
+    notifiedOtaVerRef.current = latest;
+    setUpdateBannerDismissed(false);
+    toast(`发现 XJBHouse 新版本 ${latest}，可前往「驱动固件」一键更新`);
+    pushLocalLog('info', `发现 XJBHouse 新版本 ${latest}（可前往「驱动固件」一键更新）`);
+    void notifyUser({
+      title: `发现新版本 ${latest}`,
+      body: '点击打开 XJBHouse「驱动固件」页一键在线更新。',
+      vrText: `XJBHouse 发现新版本 ${latest}，可在桌面端或 VR 面板「驱动固件」页一键更新`,
+      persistent: false,
+      dedupeKey: `ota:${latest}`,
+      targetTab: 'firmware',
+    }).catch(() => {});
+  }, [otaInfo, pushLocalLog, toast]);
 
   const handleRepairReplacedDriver = useCallback(async () => {
     if (repairingDriver || !installerStatus) return;
@@ -797,20 +881,26 @@ export function App() {
     }
   }, [installerStatus, pushLocalLog, refreshInstallerStatus, repairingDriver, toast]);
 
-  // Silent non-blocking background OTA check ~3s after mount (ignores offline/network errors)
+  // Fallback silent background OTA check 5s after mount ONLY if Rust startup monitor hasn't reported yet
   useEffect(() => {
     let cancelled = false;
     const timerId = window.setTimeout(() => {
+      if (cancelled || otaInfoRef.current !== null) return;
+      lastOtaCheckAtRef.current = Date.now();
       void checkAppUpdate('auto')
         .then((res) => {
           if (!cancelled && res && !res.error) {
-            setOtaInfo((prev) => prev ?? res);
+            setOtaInfo((prev) => {
+              const next = prev ?? res;
+              otaInfoRef.current = next;
+              return next;
+            });
           }
         })
         .catch(() => {
           // Silently ignore background check errors for offline/domestic networks
         });
-    }, 3000);
+    }, 5000);
     return () => {
       cancelled = true;
       window.clearTimeout(timerId);
@@ -1196,9 +1286,7 @@ export function App() {
       <header className="relative z-20 mx-4 mt-3.5 flex shrink-0 items-center justify-between gap-3">
         {/* Left: Brand Mark + Clean Version + Optional Update Badge */}
         <div className="glass-dock flex items-center gap-2.5 rounded-xl py-1.5 pr-3 pl-2">
-          <div className="flex size-7 items-center justify-center rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950">
-            <PixelBrandMark className="size-4" />
-          </div>
+          <PixelBrandMark className="size-7 shrink-0 drop-shadow-xs" />
           <div className="flex items-baseline gap-1.5 pr-0.5">
             <span className="text-sm font-semibold tracking-tight text-zinc-900 dark:text-white">
               XJBHouse
@@ -1411,6 +1499,48 @@ export function App() {
               title="暂时收起提示"
               onClick={() => setReplacedBannerDismissed(true)}
               className="flex size-6 cursor-pointer items-center justify-center rounded-md text-amber-800/75 transition-colors duration-150 hover:bg-amber-500/15 hover:text-amber-950 dark:text-amber-200/75 dark:hover:bg-amber-300/15 dark:hover:text-amber-50"
+            >
+              <XMarkIcon className="size-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Global Software OTA Update Banner */}
+      {otaInfo?.hasUpdate && !updateBannerDismissed && (
+        <div
+          role="status"
+          className="relative z-20 mx-4 mt-2.5 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-sky-500/[0.10] px-3.5 py-2 text-xs ring-1 ring-inset ring-sky-600/25 backdrop-blur-xl dark:bg-sky-400/[0.10] dark:ring-sky-300/25"
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <ArrowDownTrayIcon className="size-4 shrink-0 text-sky-700 dark:text-sky-300" />
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <span className="font-semibold text-sky-950 dark:text-sky-100">
+                发现 XJBHouse 新版本 {otaInfo.latestVersion}
+              </span>
+              <span className="text-[11px] text-sky-900/80 dark:text-sky-200/80">
+                当前 v{(appInfo?.version || '1.0.0').split('-')[0]} → {otaInfo.latestVersion}
+                {otaInfo.releaseName && otaInfo.releaseName !== otaInfo.latestVersion
+                  ? ` · ${otaInfo.releaseName}`
+                  : ''}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            <HButton
+              variant="primary"
+              size="xs"
+              onClick={() => void switchTab('firmware')}
+            >
+              立即前往更新
+            </HButton>
+            <button
+              type="button"
+              aria-label="暂时收起更新提示"
+              title="暂时收起更新提示"
+              onClick={() => setUpdateBannerDismissed(true)}
+              className="flex size-6 cursor-pointer items-center justify-center rounded-md text-sky-800/75 transition-colors duration-150 hover:bg-sky-500/15 hover:text-sky-950 dark:text-sky-200/75 dark:hover:bg-sky-300/15 dark:hover:text-sky-50"
             >
               <XMarkIcon className="size-3.5" />
             </button>

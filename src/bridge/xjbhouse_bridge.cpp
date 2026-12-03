@@ -36,6 +36,7 @@
 #include "base_channels.hpp"
 #ifdef XJB_HAVE_OPENVR
 #include "openvr_runtime.hpp"
+#include "xjb_logo_rgba.h"
 #endif
 
 namespace {
@@ -569,28 +570,6 @@ vr::VROverlayHandle_t g_vrMain = vr::k_ulOverlayHandleInvalid;
 vr::VROverlayHandle_t g_vrThumb = vr::k_ulOverlayHandleInvalid;
 int g_vrWidth = 1440;
 int g_vrHeight = 900;
-
-std::vector<uint8_t> MakeNeonThumbRgba(int size) {
-  std::vector<uint8_t> px(size_t(size) * size_t(size) * 4, 0);
-  const float cx = (size - 1) * 0.5f;
-  const float cy = (size - 1) * 0.5f;
-  const float rMax = size * 0.44f;
-  for (int y = 0; y < size; ++y) {
-    for (int x = 0; x < size; ++x) {
-      const float dx = x - cx, dy = y - cy;
-      const float d = std::sqrt(dx * dx + dy * dy);
-      const size_t idx = (size_t(y) * size_t(size) + size_t(x)) * 4;
-      if (d <= rMax) {
-        const float edge = 1.0f - (d / rMax);
-        px[idx + 0] = static_cast<uint8_t>(14 + 28 * edge);
-        px[idx + 1] = static_cast<uint8_t>(165 + 60 * edge);
-        px[idx + 2] = static_cast<uint8_t>(233);
-        px[idx + 3] = 255;
-      }
-    }
-  }
-  return px;
-}
 }  // namespace
 #endif
 
@@ -613,8 +592,11 @@ XJB_BRIDGE_API int xjb_vr_overlay_start(const char* key, const char* name, int w
   ov->SetOverlayFlag(g_vrMain, vr::VROverlayFlags_SendVRSmoothScrollEvents, true);
   const vr::HmdVector2_t mouseScale{float(g_vrWidth), float(g_vrHeight)};
   ov->SetOverlayMouseScale(g_vrMain, &mouseScale);
-  auto thumb = MakeNeonThumbRgba(64);
-  ov->SetOverlayRaw(g_vrThumb, thumb.data(), 64, 64, 4);
+  ov->SetOverlayRaw(g_vrThumb,
+                    const_cast<uint8_t*>(xjb::logo::kXjbLogoRgba),
+                    static_cast<uint32_t>(xjb::logo::kXjbLogoSize),
+                    static_cast<uint32_t>(xjb::logo::kXjbLogoSize),
+                    4);
   g_vrActive = true;
   return 1;
 #else
@@ -719,6 +701,30 @@ XJB_BRIDGE_API int xjb_vr_overlay_show_keyboard(const char* description, const c
                                     existing_text ? existing_text : "", user_value) == vr::VROverlayError_None ? 1 : 0;
 #else
   (void)description; (void)existing_text; (void)user_value;
+  return 0;
+#endif
+}
+
+XJB_BRIDGE_API int xjb_vr_notify(const char* text, int persistent) {
+#ifdef XJB_HAVE_OPENVR
+  std::lock_guard lock(g_vrMutex);
+  if (!g_vrActive || g_vrMain == vr::k_ulOverlayHandleInvalid || !text || !*text) return 0;
+  vr::IVRNotifications* n = vr::VRNotifications();
+  if (!n) return 0;
+  vr::NotificationBitmap_t logo{};
+  logo.m_pImageData = const_cast<uint8_t*>(xjb::logo::kXjbLogoRgba);
+  logo.m_nWidth = xjb::logo::kXjbLogoSize;
+  logo.m_nHeight = xjb::logo::kXjbLogoSize;
+  logo.m_nBytesPerPixel = 4;
+  vr::VRNotificationId id = 0;
+  return n->CreateNotification(
+             g_vrMain, 0,
+             persistent ? vr::EVRNotificationType_Persistent : vr::EVRNotificationType_Transient,
+             text, vr::EVRNotificationStyle_Application, &logo, &id) == vr::VRNotificationError_OK
+             ? 1
+             : 0;
+#else
+  (void)text; (void)persistent;
   return 0;
 #endif
 }

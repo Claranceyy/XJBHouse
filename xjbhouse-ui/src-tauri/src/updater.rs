@@ -729,7 +729,54 @@ fn curl_head_content_length(url: &str) -> u64 {
     parse_content_length_from_headers(&headers)
 }
 
+fn synthetic_test_update(current_version: &str, raw_ver: &str) -> Option<OtaCheckResult> {
+    let trimmed = raw_ver.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.starts_with('v') || trimmed.starts_with('V') {
+        trimmed.to_string()
+    } else {
+        format!("v{}", trimmed)
+    };
+    let tag = if is_safe_tag(&candidate) {
+        candidate
+    } else {
+        "v9.9.9".to_string()
+    };
+    Some(OtaCheckResult {
+        current_version: current_version.to_string(),
+        latest_version: tag.clone(),
+        has_update: true,
+        release_name: format!("XJBHouse {}", tag),
+        notes: format!("发现 XJBHouse 新版本 {}，可点击前往一键在线更新。", tag),
+        published_at: "2026-12-03T00:00:00Z".to_string(),
+        asset_name: DEFAULT_WIN_ASSET.to_string(),
+        asset_size: 26_214_400,
+        download_url: format!("{}{}/{}", DOWNLOAD_PREFIX, tag, DEFAULT_WIN_ASSET),
+        release_page_url: format!("{}{}", RELEASE_TAG_PREFIX, tag),
+        source: "test-env".to_string(),
+        error: String::new(),
+    })
+}
+
 pub fn check_update(current_version: &str, channel: &str, custom_mirror: &str) -> OtaCheckResult {
+    let env_override = std::env::var("XJBHOUSE_TEST_UPDATE_VERSION").ok();
+    check_update_with_override(current_version, channel, custom_mirror, env_override.as_deref())
+}
+
+pub fn check_update_with_override(
+    current_version: &str,
+    channel: &str,
+    custom_mirror: &str,
+    test_override: Option<&str>,
+) -> OtaCheckResult {
+    if let Some(raw_ver) = test_override {
+        if let Some(synth) = synthetic_test_update(current_version, raw_ver) {
+            return synth;
+        }
+    }
+
     let candidates = build_check_candidates(channel, custom_mirror);
     let mut saw_no_release = false;
     let mut last_err = String::new();
@@ -1635,5 +1682,28 @@ mod tests {
         assert_eq!(find_verified_payload_root(&base).unwrap(), nested);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_env_hook_produces_synthetic_update() {
+        assert!(synthetic_test_update("1.0.0", "").is_none());
+        assert!(synthetic_test_update("1.0.0", "   ").is_none());
+
+        let r1 = check_update_with_override("1.0.0", "auto", "", Some("v1.2.3"));
+        assert!(r1.has_update);
+        assert_eq!(r1.current_version, "1.0.0");
+        assert_eq!(r1.latest_version, "v1.2.3");
+        assert_eq!(r1.source, "test-env");
+        assert!(r1.error.is_empty());
+        assert!(validate_download_url(&r1.download_url).is_ok());
+        assert!(validate_external_url(&r1.release_page_url).is_ok());
+
+        let r2 = check_update_with_override("1.0.0", "direct", "", Some("1.3.0"));
+        assert!(r2.has_update);
+        assert_eq!(r2.latest_version, "v1.3.0");
+        assert_eq!(
+            r2.download_url,
+            "https://github.com/Claranceyy/openhouse-CN/releases/download/v1.3.0/xjbhouse-windows-x64.zip"
+        );
     }
 }

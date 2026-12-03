@@ -27,22 +27,64 @@ import {
   snapSlidingPill,
 } from '../lib/motion';
 
-/* ---- Monochrome Geometric Pixel Brand Mark (5x5 Architectural Silhouette) ---- */
+/* ---- Full-Color Tri-Beacon Optical Prism Brand Mark (Proposal B) ---- */
+const TRI_BEACON_FACET_PATH =
+  'M64 71.5 L94.2 88.9 C95.6 89.7 95.6 91.7 94.2 92.5 L66 108.8 C64.8 109.5 63.2 109.5 62 108.8 L33.8 92.5 C32.4 91.7 32.4 89.7 33.8 88.9 L64 71.5 Z';
+
 export function PixelBrandMark({ className = 'size-5' }: { className?: string }) {
+  const uid = React.useId().replace(/:/g, '');
+  const bgId = `xjb-bg-${uid}`;
+  const rimId = `xjb-rim-${uid}`;
+  const mintId = `xjb-mint-${uid}`;
+  const cyanId = `xjb-cyan-${uid}`;
+  const amberId = `xjb-amber-${uid}`;
+
   return (
-    <svg viewBox="0 0 20 20" fill="none" className={className} aria-hidden="true">
-      <rect x="2" y="2" width="3" height="3" rx="0.5" className="fill-current" />
-      <rect x="15" y="2" width="3" height="3" rx="0.5" className="fill-current" />
-      <rect x="2" y="6" width="3" height="3" rx="0.5" className="fill-current" />
-      <rect x="6" y="6" width="3" height="3" rx="0.5" className="fill-current" />
-      <rect x="11" y="6" width="3" height="3" rx="0.5" className="fill-current" />
-      <rect x="15" y="6" width="3" height="3" rx="0.5" className="fill-current" />
-      <rect x="2" y="10" width="3" height="3" rx="0.5" className="fill-current" />
-      <rect x="6" y="10" width="3" height="3" rx="0.5" className="fill-current opacity-40" />
-      <rect x="11" y="10" width="3" height="3" rx="0.5" className="fill-current opacity-40" />
-      <rect x="15" y="10" width="3" height="3" rx="0.5" className="fill-current" />
-      <rect x="6" y="14" width="3" height="3" rx="0.5" className="fill-current" />
-      <rect x="11" y="14" width="3" height="3" rx="0.5" className="fill-current" />
+    <svg viewBox="0 0 128 128" fill="none" className={className} aria-hidden="true">
+      <defs>
+        <linearGradient id={bgId} x1="64" y1="4" x2="64" y2="124" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#191C24" />
+          <stop offset="100%" stopColor="#08090D" />
+        </linearGradient>
+        <linearGradient id={rimId} x1="64" y1="4" x2="64" y2="124" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.22" />
+          <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0.03" />
+        </linearGradient>
+        <linearGradient id={mintId} x1="64" y1="69" x2="64" y2="107" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#6EE7B7" />
+          <stop offset="100%" stopColor="#059669" />
+        </linearGradient>
+        <linearGradient id={cyanId} x1="64" y1="69" x2="64" y2="107" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#7DD3FC" />
+          <stop offset="100%" stopColor="#0284C7" />
+        </linearGradient>
+        <linearGradient id={amberId} x1="64" y1="69" x2="64" y2="107" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#FDE68A" />
+          <stop offset="100%" stopColor="#D97706" />
+        </linearGradient>
+      </defs>
+      <rect x="4" y="4" width="120" height="120" rx="28" fill={`url(#${bgId})`} />
+      <rect
+        x="4.75"
+        y="4.75"
+        width="118.5"
+        height="118.5"
+        rx="27.25"
+        stroke={`url(#${rimId})`}
+        strokeWidth="1.5"
+      />
+      <circle cx="64" cy="64" r="46" stroke="#FFFFFF" strokeOpacity="0.07" strokeWidth="1.25" />
+      <g transform="rotate(0 64 64)">
+        <path transform="translate(0 -2.2)" d={TRI_BEACON_FACET_PATH} fill={`url(#${mintId})`} />
+      </g>
+      <g transform="rotate(120 64 64)">
+        <path transform="translate(0 -2.2)" d={TRI_BEACON_FACET_PATH} fill={`url(#${cyanId})`} />
+      </g>
+      <g transform="rotate(240 64 64)">
+        <path transform="translate(0 -2.2)" d={TRI_BEACON_FACET_PATH} fill={`url(#${amberId})`} />
+      </g>
+      <circle cx="64" cy="64" r="6.2" fill="#FFFFFF" />
+      <circle cx="64" cy="64" r="2.6" fill="#0EA5E9" />
     </svg>
   );
 }
