@@ -3,8 +3,8 @@
 <img src="images/xjbhouse.png" alt="XJBHouse Logo" width="96">
 
 # XJBHouse
-**全中文五合一 SteamVR Lighthouse 光学定位与 Doorman 2.4GHz 无线控制工作台**  
-面向中文用户与国内网络环境深度优化：发行包内置全部离线固件，安装、刷机、配对与射频排障全程无需联网或科学上网。
+**适用于vive lighthouse光学基站系统的现代化改进方案**  
+基于Openhouse的本地化优化版本——
 
 [![Releases](https://img.shields.io/github/v/release/Claranceyy/openhouse-CN?include_prereleases&label=Releases&color=22c55e)](https://github.com/Claranceyy/openhouse-CN/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
