@@ -21,15 +21,28 @@ function hashCell(x: number, y: number): number {
  *   occupying only the upper ~28% with gentle glacial drift.
  * - Pointer reveal: refined monochrome platinum/graphite tile illumination behind frosted glass.
  */
-export function PixelAuroraBackdrop({ isDark }: { isDark: boolean }) {
+export function PixelAuroraBackdrop({
+  isDark,
+  paused = false,
+}: {
+  isDark: boolean;
+  paused?: boolean;
+}) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const darkRef = useRef(isDark);
+  const pausedRef = useRef(paused);
   const redrawStaticRef = useRef<(() => void) | null>(null);
+  const syncPauseRef = useRef<(() => void) | null>(null);
   darkRef.current = isDark;
+  pausedRef.current = paused;
 
   useEffect(() => {
     redrawStaticRef.current?.();
   }, [isDark]);
+
+  useEffect(() => {
+    syncPauseRef.current?.();
+  }, [paused]);
 
   useEffect(() => {
     const cvs = canvasRef.current;
@@ -54,8 +67,12 @@ export function PixelAuroraBackdrop({ isDark }: { isDark: boolean }) {
     let pointerActive = false;
     let reduced = prefersReducedMotion();
     let raf = 0;
+    let hasDrawn = false;
+    let lastDrawMs = 4000;
 
     const drawFrame = (nowMs: number) => {
+      hasDrawn = true;
+      lastDrawMs = nowMs;
       const w = window.innerWidth;
       const h = window.innerHeight;
       const dark = darkRef.current;
@@ -209,23 +226,34 @@ export function PixelAuroraBackdrop({ isDark }: { isDark: boolean }) {
     };
 
     const renderLoop = (nowMs: number) => {
+      raf = 0;
+      if (pausedRef.current) return;
       drawFrame(nowMs);
-      if (!reduced) {
+      if (!reduced && !pausedRef.current) {
         raf = window.requestAnimationFrame(renderLoop);
       }
     };
 
-    const syncMotionMode = (nextReduced: boolean) => {
-      reduced = nextReduced;
+    const syncLoop = () => {
       window.cancelAnimationFrame(raf);
       raf = 0;
       if (reduced) {
         energy.fill(0);
         pulses.length = 0;
         drawFrame(4000);
+      } else if (pausedRef.current) {
+        // Freeze on last rendered frame behind dimmed modals (zero GPU burn under backdrop-blur)
+        if (!hasDrawn) {
+          drawFrame(lastDrawMs);
+        }
       } else {
         raf = window.requestAnimationFrame(renderLoop);
       }
+    };
+
+    const syncMotionMode = (nextReduced: boolean) => {
+      reduced = nextReduced;
+      syncLoop();
     };
 
     const resize = () => {
@@ -245,18 +273,25 @@ export function PixelAuroraBackdrop({ isDark }: { isDark: boolean }) {
           cellSeed[r * cols + c] = hashCell(c, r);
         }
       }
-      if (reduced) drawFrame(4000);
+      if (reduced || pausedRef.current) {
+        drawFrame(reduced ? 4000 : lastDrawMs);
+      }
     };
 
     redrawStaticRef.current = () => {
-      if (reduced) drawFrame(4000);
+      if (reduced) {
+        drawFrame(4000);
+      } else if (pausedRef.current) {
+        drawFrame(lastDrawMs);
+      }
     };
+    syncPauseRef.current = syncLoop;
 
     resize();
     window.addEventListener('resize', resize);
 
     const onMove = (e: PointerEvent) => {
-      if (reduced) return;
+      if (reduced || pausedRef.current) return;
       pointerX = e.clientX;
       pointerY = e.clientY;
       if (!pointerActive) {
@@ -271,7 +306,7 @@ export function PixelAuroraBackdrop({ isDark }: { isDark: boolean }) {
     };
 
     const onDown = (e: PointerEvent) => {
-      if (reduced) return;
+      if (reduced || pausedRef.current) return;
       const gx = e.clientX / CELL;
       const gy = e.clientY / CELL;
       pulses.push({ gx, gy, r: 0.5, maxR: 4.2, life: 1.0 });
@@ -287,6 +322,7 @@ export function PixelAuroraBackdrop({ isDark }: { isDark: boolean }) {
 
     return () => {
       redrawStaticRef.current = null;
+      syncPauseRef.current = null;
       unsubReduced();
       window.cancelAnimationFrame(raf);
       window.removeEventListener('resize', resize);

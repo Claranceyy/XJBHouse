@@ -396,12 +396,7 @@ export function SetupGuideModal({
   const [wirelessMode, setWirelessMode] = useState<WirelessMode>(() =>
     resolveInitialMode(initialStep, dongles.length),
   );
-  const [userPickedMode, setUserPickedMode] = useState(false);
   const [step, setStep] = useState<GuideStepId>(() => initialStep ?? 'welcome');
-  const [prevOpenProp, setPrevOpenProp] = useState(open);
-  const [prevInitialStepProp, setPrevInitialStepProp] = useState<GuideStepId | undefined>(
-    initialStep,
-  );
 
   // Driver step state
   const [steamvrDraft, setSteamvrDraft] = useState(installerStatus?.steamvrRoot ?? '');
@@ -425,14 +420,17 @@ export function SetupGuideModal({
   const [pairingBusy, setPairingBusy] = useState(false);
   const [rfBusy, setRfBusy] = useState(false);
 
-  // FLIP dialog refs (matched to HConfirmDialog)
+  // State-backed Portal callback refs (triggers FLIP lifecycle the exact frame Portal mounts)
+  const [panelEl, setPanelEl] = useState<HTMLElement | null>(null);
+  const [contentEl, setContentEl] = useState<HTMLDivElement | null>(null);
+
+  // FLIP dialog & concurrency refs
   const originElRef = useRef<HTMLElement | null>(null);
   const originRectRef = useRef<DOMRect | null>(null);
   const restoreOnCloseRef = useRef<boolean>(false);
   const phaseRef = useRef<'closed' | 'open' | 'closing'>('closed');
+  const closeTimerRef = useRef<number | null>(null);
 
-  const panelRef = useRef<HTMLElement | null>(null);
-  const contentRef = useRef<HTMLDivElement | null>(null);
   const backdropRef = useRef<HTMLElement | null>(null);
   const scrollBodyRef = useRef<HTMLDivElement | null>(null);
   const stepContentRef = useRef<HTMLDivElement | null>(null);
@@ -446,53 +444,70 @@ export function SetupGuideModal({
   const stepDirRef = useRef<number>(1);
   const prevAnimatedStepRef = useRef<GuideStepId>(step);
   const wasOpenForStepRef = useRef<boolean>(false);
+  const prevInitialStepRef = useRef<GuideStepId | undefined>(initialStep);
 
-  // StrictMode-safe prop sync on open / initialStep transitions
-  if (open !== prevOpenProp) {
-    setPrevOpenProp(open);
-    if (open) {
+  const mountedRef = useRef(true);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const stepRef = useRef(step);
+  stepRef.current = step;
+  const donglesCountRef = useRef(dongles.length);
+  donglesCountRef.current = dongles.length;
+  const rfBusyRef = useRef(rfBusy);
+  rfBusyRef.current = rfBusy;
+  const pairingBusyRef = useRef(pairingBusy);
+  pairingBusyRef.current = pairingBusy;
+  const scanInFlightRef = useRef(false);
+  const pendingScanRadiosRef = useRef<boolean | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Capture trigger element & reset state BEFORE Dialog mounts FocusTrap
+  useLayoutEffect(() => {
+    if (open && !rendered) {
+      const fallback = saveActiveFocus();
+      const resolved =
+        triggerEl ??
+        (fallback && fallback !== document.body && fallback !== document.documentElement
+          ? fallback
+          : null);
+      originElRef.current = resolved;
+      originRectRef.current = getDialogTriggerRect(resolved);
+
       const targetStep = initialStep ?? 'welcome';
+      prevInitialStepRef.current = initialStep;
       setStep(targetStep);
-      setWirelessMode(resolveInitialMode(initialStep, dongles.length));
-      setPrevInitialStepProp(initialStep);
-      setUserPickedMode(false);
+      setWirelessMode(resolveInitialMode(initialStep, donglesCountRef.current));
       setRadioSubTab('tk');
       setIdxConfirm(false);
       setInstallerLogs([]);
       setJobStatus(null);
+      setRendered(true);
+    } else if (open && triggerEl && originElRef.current !== triggerEl) {
+      originElRef.current = triggerEl;
+      originRectRef.current = getDialogTriggerRect(triggerEl);
     }
-  } else if (open && initialStep !== prevInitialStepProp) {
-    setPrevInitialStepProp(initialStep);
-    if (initialStep) {
+  }, [open, rendered, triggerEl, initialStep]);
+
+  // Sync initialStep changes while already open
+  useEffect(() => {
+    if (!open) {
+      prevInitialStepRef.current = initialStep;
+      return;
+    }
+    if (initialStep && initialStep !== prevInitialStepRef.current) {
+      prevInitialStepRef.current = initialStep;
       setStep(initialStep);
       if (isDoormanOnlyStep(initialStep)) {
         setWirelessMode('doorman');
       }
     }
-  }
-
-  // Capture trigger element & rect BEFORE Dialog mounts FocusTrap
-  if (open && !rendered) {
-    const fallback = saveActiveFocus();
-    const resolved =
-      triggerEl ??
-      (fallback && fallback !== document.body && fallback !== document.documentElement
-        ? fallback
-        : null);
-    originElRef.current = resolved;
-    originRectRef.current = getDialogTriggerRect(resolved);
-    setRendered(true);
-  } else if (open && triggerEl && originElRef.current !== triggerEl) {
-    originElRef.current = triggerEl;
-    originRectRef.current = getDialogTriggerRect(triggerEl);
-  }
-
-  // Auto-default to 'doorman' if dongles are detected before explicit user choice
-  useEffect(() => {
-    if (open && !userPickedMode && dongles.length > 0 && wirelessMode === 'stock') {
-      setWirelessMode('doorman');
-    }
-  }, [open, userPickedMode, dongles.length, wirelessMode]);
+  }, [open, initialStep]);
 
   useEffect(() => {
     if (installerStatus?.steamvrRoot) {
@@ -505,14 +520,34 @@ export function SetupGuideModal({
   const progressRatio = (currentStepIdx + 1) / activeSteps.length;
 
   const cancelAllDialogAnims = useCallback(() => {
-    panelAnimRef.current?.cancel();
-    panelAnimRef.current = null;
-    panelOpacityAnimRef.current?.cancel();
-    panelOpacityAnimRef.current = null;
-    contentAnimRef.current?.cancel();
-    contentAnimRef.current = null;
-    backdropAnimRef.current?.cancel();
-    backdropAnimRef.current = null;
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    if (panelAnimRef.current) {
+      panelAnimRef.current.onfinish = null;
+      panelAnimRef.current.oncancel = null;
+      panelAnimRef.current.cancel();
+      panelAnimRef.current = null;
+    }
+    if (panelOpacityAnimRef.current) {
+      panelOpacityAnimRef.current.onfinish = null;
+      panelOpacityAnimRef.current.oncancel = null;
+      panelOpacityAnimRef.current.cancel();
+      panelOpacityAnimRef.current = null;
+    }
+    if (contentAnimRef.current) {
+      contentAnimRef.current.onfinish = null;
+      contentAnimRef.current.oncancel = null;
+      contentAnimRef.current.cancel();
+      contentAnimRef.current = null;
+    }
+    if (backdropAnimRef.current) {
+      backdropAnimRef.current.onfinish = null;
+      backdropAnimRef.current.oncancel = null;
+      backdropAnimRef.current.cancel();
+      backdropAnimRef.current = null;
+    }
   }, []);
 
   useEffect(() => {
@@ -532,19 +567,18 @@ export function SetupGuideModal({
     }
   }, [rendered]);
 
-  // Dialog FLIP open / shrink-back close WAAPI lifecycle
+  // Dialog FLIP open / shrink-back close WAAPI lifecycle (Portal-safe & deadlock-proof)
   useLayoutEffect(() => {
     if (!rendered) {
       phaseRef.current = 'closed';
       return;
     }
 
-    const panelEl = panelRef.current;
-    const contentEl = contentRef.current;
     const backdropEl = backdropRef.current;
-    if (!panelEl || !contentEl) return;
 
     if (open) {
+      if (!panelEl || !contentEl) return;
+
       const wasClosing = phaseRef.current === 'closing' && panelAnimRef.current !== null;
       if (phaseRef.current === 'open' && !wasClosing) return;
 
@@ -601,7 +635,7 @@ export function SetupGuideModal({
         pAnim.onfinish = () => {
           if (panelAnimRef.current === pAnim) {
             panelAnimRef.current = null;
-            setOpenSettleTick((t) => t + 1);
+            if (mountedRef.current) setOpenSettleTick((t) => t + 1);
           }
         };
         panelAnimRef.current = pAnim;
@@ -631,7 +665,7 @@ export function SetupGuideModal({
       pAnim.onfinish = () => {
         if (panelAnimRef.current === pAnim) {
           panelAnimRef.current = null;
-          setOpenSettleTick((t) => t + 1);
+          if (mountedRef.current) setOpenSettleTick((t) => t + 1);
         }
       };
       panelAnimRef.current = pAnim;
@@ -657,8 +691,25 @@ export function SetupGuideModal({
       return;
     }
 
-    // Closing transition
-    if (phaseRef.current !== 'open') return;
+    // Closing transition (!open && rendered): NEVER deadlock behind inert
+    if (!panelEl || !contentEl) {
+      cancelAllDialogAnims();
+      phaseRef.current = 'closed';
+      restoreOnCloseRef.current = true;
+      setRendered(false);
+      return;
+    }
+
+    if (phaseRef.current === 'closing') return;
+
+    if (phaseRef.current !== 'open') {
+      cancelAllDialogAnims();
+      phaseRef.current = 'closed';
+      restoreOnCloseRef.current = true;
+      setRendered(false);
+      return;
+    }
+
     phaseRef.current = 'closing';
 
     const liveRect = panelEl.getBoundingClientRect();
@@ -683,6 +734,21 @@ export function SetupGuideModal({
     );
     const reduced = prefersReducedMotion();
 
+    let closeDone = false;
+    const finishClose = () => {
+      if (closeDone || phaseRef.current !== 'closing') return;
+      closeDone = true;
+      if (panelEl.isConnected) panelEl.style.opacity = '0';
+      if (contentEl.isConnected) contentEl.style.opacity = '0';
+      if (backdropEl && backdropEl.isConnected) backdropEl.style.opacity = '0';
+      cancelAllDialogAnims();
+      phaseRef.current = 'closed';
+      restoreOnCloseRef.current = true;
+      if (mountedRef.current) {
+        setRendered(false);
+      }
+    };
+
     if (backdropEl) {
       const bAnim = backdropEl.animate([{ opacity: liveBackdropOpacity }, { opacity: 0 }], {
         duration: closeMs,
@@ -699,16 +765,9 @@ export function SetupGuideModal({
         fill: 'forwards',
       });
       panelAnimRef.current = pAnim;
-      pAnim.onfinish = () => {
-        if (panelAnimRef.current !== pAnim) return;
-        panelEl.style.opacity = '0';
-        contentEl.style.opacity = '0';
-        if (backdropEl) backdropEl.style.opacity = '0';
-        cancelAllDialogAnims();
-        phaseRef.current = 'closed';
-        restoreOnCloseRef.current = true;
-        setRendered(false);
-      };
+      pAnim.onfinish = finishClose;
+      pAnim.oncancel = finishClose;
+      closeTimerRef.current = window.setTimeout(finishClose, closeMs + 120);
       return;
     }
 
@@ -754,21 +813,14 @@ export function SetupGuideModal({
     panelAnimRef.current = pTransformAnim;
     panelOpacityAnimRef.current = pOpacityAnim;
 
-    pTransformAnim.onfinish = () => {
-      if (panelAnimRef.current !== pTransformAnim) return;
-      panelEl.style.opacity = '0';
-      contentEl.style.opacity = '0';
-      if (backdropEl) backdropEl.style.opacity = '0';
-      cancelAllDialogAnims();
-      phaseRef.current = 'closed';
-      restoreOnCloseRef.current = true;
-      setRendered(false);
-    };
-  }, [open, rendered, triggerEl, cancelAllDialogAnims]);
+    pTransformAnim.onfinish = finishClose;
+    pTransformAnim.oncancel = finishClose;
+    closeTimerRef.current = window.setTimeout(finishClose, closeMs + 120);
+  }, [open, rendered, panelEl, contentEl, triggerEl, cancelAllDialogAnims]);
 
   // Directional horizontal step content glide (260/190ms EASE_MORPH; reduced-motion 150ms fade)
   useLayoutEffect(() => {
-    if (!rendered || !open) {
+    if (!rendered || !open || !panelEl) {
       wasOpenForStepRef.current = false;
       prevAnimatedStepRef.current = step;
       return;
@@ -813,32 +865,57 @@ export function SetupGuideModal({
     };
     anim.onfinish = clear;
     anim.oncancel = clear;
-  }, [step, open, rendered]);
+  }, [step, open, rendered, panelEl]);
 
   const steamvr = installerStatus?.steamvrRoot || '';
+  const steamvrRef = useRef(steamvr);
+  steamvrRef.current = steamvr;
 
-  const scanHardware = useCallback(async () => {
-    setScanningHw(true);
-    try {
-      const res = await callBridge<FirmwareScanAll>(
-        'firmware.scan_all',
-        steamvr ? { steamvr } : {},
-      );
-      setFwScan(res);
-    } catch (e) {
-      toast(`扫描硬件失败: ${String(e)}`, true);
-    } finally {
-      setScanningHw(false);
-    }
-  }, [steamvr, toast]);
+  const scanHardware = useCallback(
+    async (includeRadios = true) => {
+      if (scanInFlightRef.current) {
+        pendingScanRadiosRef.current = (pendingScanRadiosRef.current ?? false) || includeRadios;
+        return;
+      }
+      scanInFlightRef.current = true;
+      if (mountedRef.current) setScanningHw(true);
+      try {
+        await callBridge('dongles.set_active', { active: false }).catch(() => {});
+        if (!mountedRef.current || !openRef.current) return;
+        const curSteamvr = steamvrRef.current;
+        const res = await callBridge<FirmwareScanAll>('firmware.scan_all', {
+          ...(curSteamvr ? { steamvr: curSteamvr } : {}),
+          includeRadios,
+        });
+        if (mountedRef.current) {
+          setFwScan(res);
+        }
+      } catch (e) {
+        if (mountedRef.current && openRef.current) {
+          toast(`扫描硬件失败: ${String(e)}`, true);
+        }
+      } finally {
+        scanInFlightRef.current = false;
+        if (mountedRef.current) setScanningHw(false);
+        const queued = pendingScanRadiosRef.current;
+        pendingScanRadiosRef.current = null;
+        if (queued !== null && mountedRef.current && openRef.current) {
+          void scanHardware(queued);
+        }
+      }
+    },
+    [toast],
+  );
 
   // Step-triggered refresh
   useEffect(() => {
     if (!open) return;
     if (step === 'welcome' || step === 'driver') {
       void refreshInstallerStatus();
-    } else if (step === 'dongle' || step === 'radio') {
-      void scanHardware();
+    } else if (step === 'dongle') {
+      void scanHardware(false);
+    } else if (step === 'radio') {
+      void scanHardware(true);
     } else if (step === 'pair') {
       void refreshDongles();
     } else if (step === 'done') {
@@ -850,39 +927,73 @@ export function SetupGuideModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, step]);
 
-  // Live dongle polling while on the pair step
+  // Sequential chained polling while on the pair step (no overlapping HID calls)
   useEffect(() => {
     if (!open || step !== 'pair') return;
-    const id = window.setInterval(() => {
-      void refreshDongles();
-    }, 1200);
-    return () => window.clearInterval(id);
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      timerId = window.setTimeout(async () => {
+        timerId = null;
+        if (cancelled) return;
+        if (!rfBusyRef.current && !pairingBusyRef.current) {
+          try {
+            await refreshDongles();
+          } catch {
+            // ignore transient poll errors
+          }
+        }
+        scheduleNext();
+      }, 1500);
+    };
+
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
   }, [open, step, refreshDongles]);
 
-  // Shared 240ms job.status polling
+  // Sequential chained job.status polling (280ms after previous response resolves)
   useEffect(() => {
     if (!open || !jobStatus?.running) return;
-    const id = window.setInterval(async () => {
-      try {
-        const next = await callBridge<JobStatus>('job.status');
-        setJobStatus(next);
-        if (!next.running && next.finished) {
-          window.clearInterval(id);
-          if (next.ok) {
-            toast(next.statusText || '刷写任务已完成');
-            pushLocalLog('info', next.statusText || '向导刷写任务已完成');
-          } else if (next.error) {
-            toast(next.error, true);
-            pushLocalLog('error', next.error);
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const pollOnce = () => {
+      if (cancelled) return;
+      timerId = window.setTimeout(async () => {
+        timerId = null;
+        if (cancelled) return;
+        try {
+          const next = await callBridge<JobStatus>('job.status');
+          if (cancelled || !mountedRef.current) return;
+          setJobStatus(next);
+          if (!next.running && next.finished) {
+            if (next.ok) {
+              toast(next.statusText || '刷写任务已完成');
+              pushLocalLog('info', next.statusText || '向导刷写任务已完成');
+            } else if (next.error) {
+              toast(next.error, true);
+              pushLocalLog('error', next.error);
+            }
+            void scanHardware(stepRef.current === 'radio');
+            return;
           }
-          void scanHardware();
-          void refreshDongles();
+        } catch {
+          // ignore transient poll errors
         }
-      } catch {
-        // ignore transient poll errors
-      }
-    }, 240);
-    return () => window.clearInterval(id);
+        pollOnce();
+      }, 280);
+    };
+
+    pollOnce();
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, jobStatus?.running]);
 
@@ -1028,7 +1139,7 @@ export function SetupGuideModal({
   };
 
   return (
-    <Dialog open={rendered} onClose={handleRequestDismiss} className="relative z-50">
+    <Dialog open={rendered} onClose={handleRequestDismiss} className="fixed inset-0 z-50">
       <DialogBackdrop
         ref={backdropRef}
         className="fixed inset-0 bg-zinc-950/50 backdrop-blur-sm dark:bg-black/70"
@@ -1040,10 +1151,10 @@ export function SetupGuideModal({
         }`}
       >
         <DialogPanel
-          ref={panelRef}
+          ref={setPanelEl}
           className="flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl bg-white ring-1 ring-zinc-900/12 shadow-2xl will-change-transform dark:bg-zinc-950 dark:ring-white/14 dark:shadow-[0_24px_64px_rgba(0,0,0,0.85)]"
         >
-          <div ref={contentRef} className="flex min-h-0 flex-1 flex-col">
+          <div ref={setContentEl} className="flex min-h-0 flex-1 flex-col">
             {/* Pure GPU scaleX Top Progress Bar */}
             <div className="h-[3px] w-full shrink-0 bg-zinc-900/[0.06] dark:bg-white/[0.07]">
               <div
@@ -1347,7 +1458,6 @@ export function SetupGuideModal({
                         role="radio"
                         aria-checked={wirelessMode === 'stock'}
                         onClick={() => {
-                          setUserPickedMode(true);
                           setWirelessMode('stock');
                         }}
                         className={`flex cursor-pointer flex-col rounded-2xl p-5 text-left transition-colors duration-150 ${
@@ -1394,7 +1504,6 @@ export function SetupGuideModal({
                         role="radio"
                         aria-checked={wirelessMode === 'doorman'}
                         onClick={() => {
-                          setUserPickedMode(true);
                           setWirelessMode('doorman');
                         }}
                         className={`flex cursor-pointer flex-col rounded-2xl p-5 text-left transition-colors duration-150 ${
@@ -1449,7 +1558,7 @@ export function SetupGuideModal({
                         variant="secondary"
                         size="xs"
                         disabled={scanningHw || jobBusy}
-                        onClick={() => void scanHardware()}
+                        onClick={() => void scanHardware(false)}
                       >
                         <ArrowPathIcon
                           className={`size-3.5 text-zinc-500 dark:text-zinc-300 ${
@@ -1577,7 +1686,7 @@ export function SetupGuideModal({
                         variant="secondary"
                         size="xs"
                         disabled={scanningHw || jobBusy}
-                        onClick={() => void scanHardware()}
+                        onClick={() => void scanHardware(true)}
                       >
                         <ArrowPathIcon
                           className={`size-3.5 text-zinc-500 dark:text-zinc-300 ${

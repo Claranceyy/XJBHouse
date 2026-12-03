@@ -67,6 +67,7 @@ bool ContainsAccessDenied(const std::string& msg) {
 
 // ---- Dongle Manager Singleton ----
 std::mutex g_dongleMutex;
+std::mutex g_scanMutex;  // Always acquired outside g_dongleMutex; never acquired inside BackgroundJob thread.
 std::unique_ptr<openhouse::dongle::DongleManager> g_dongleManager;
 
 openhouse::dongle::DongleManager& EnsureDongleManager() {
@@ -77,9 +78,17 @@ openhouse::dongle::DongleManager& EnsureDongleManager() {
 }
 
 void PauseAllUsbForJob() {
+  bool hadDongles = false;
   {
     std::lock_guard lock(g_dongleMutex);
-    if (g_dongleManager) g_dongleManager->SetPaused(true);
+    if (g_dongleManager) {
+      hadDongles = !g_dongleManager->Dongles().empty();
+      g_dongleManager->SetPaused(true);
+      g_dongleManager->Poll(openhouse::dongle::Now());
+    }
+  }
+  if (hadDongles) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(160));
   }
   openhouse::installer::ReleaseAllDeviceHandles();
 }
@@ -832,7 +841,11 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
     if (method == "dongles.set_active") {
       const bool active = params.value("active", true);
       std::lock_guard lock(g_dongleMutex);
-      EnsureDongleManager().SetPaused(!active);
+      auto& mgr = EnsureDongleManager();
+      mgr.SetPaused(!active);
+      if (!active) {
+        mgr.Poll(openhouse::dongle::Now());
+      }
       return Ok({{"active", active}});
     }
 
@@ -1026,11 +1039,14 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
 
     // ---- Complete Firmware Targets Discovery & Real Flashing Pipelines ----
     if (method == "firmware.scan_all") {
+      if (g_job.Running()) {
+        return Err("固件刷写任务进行中，请稍候再扫描");
+      }
+      std::lock_guard scanLock(g_scanMutex);
       PauseAllUsbForJob();
+      const bool includeRadios = params.value("includeRadios", true);
       const fs::path steamvr = ResolveSteamVR(params);
       const uint16_t pkgDongleFw = lh::dongle_firmware::PackageVersion(DongleFwFolder());
-      const uint32_t pkgRadioNewer = openhouse::installer::OurRadioVersion(openhouse::installer::RadioFamily::Newer);
-      const uint32_t pkgRadio10 = openhouse::installer::OurRadioVersion(openhouse::installer::RadioFamily::Tracker10);
 
       json boards = json::array();
       std::set<int> seenBoardIds;
@@ -1094,42 +1110,47 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
       }
 
       json wired = json::array();
-      for (const auto& d : openhouse::installer::FindWiredDevices()) {
-        const fs::path ourImg = openhouse::installer::OurRadioImage(d.model.family);
-        const fs::path stkImg = steamvr.empty() ? fs::path{} : openhouse::installer::StockRadioImage(steamvr, d.model.hwid);
-        wired.push_back({
-          {"serial", d.serial},
-          {"pid", d.pid},
-          {"hwid", d.model.hwid},
-          {"modelName", d.model.name},
-          {"known", d.model.known},
-          {"family", d.model.family == openhouse::installer::RadioFamily::Newer ? "newer" : (d.model.family == openhouse::installer::RadioFamily::Tracker10 ? "tracker10" : "unsupported")},
-          {"hasOurImage", !ourImg.empty() && fs::exists(ourImg)},
-          {"hasStockImage", !stkImg.empty() && fs::exists(stkImg)}
-        });
-      }
-
       json wireless = json::array();
-      for (const auto& d : openhouse::installer::FindWirelessDevices()) {
-        const fs::path ourImg = openhouse::installer::OurRadioImage(d.model.family);
-        const fs::path stkImg = steamvr.empty() ? fs::path{} : openhouse::installer::StockRadioImage(steamvr, d.model.hwid);
-        const bool isDm = openhouse::installer::IsDoormanRadio(d.radioVersion);
-        const uint32_t targetVer = d.model.family == openhouse::installer::RadioFamily::Newer ? pkgRadioNewer : pkgRadio10;
-        wireless.push_back({
-          {"key", d.Key()},
-          {"route", d.route == openhouse::installer::Route::Doorman ? "doorman" : "watchman"},
-          {"dongle", d.dongle},
-          {"slot", d.slot},
-          {"serial", d.serial},
-          {"hwid", d.model.hwid},
-          {"modelName", d.model.name},
-          {"known", d.model.known},
-          {"radioVersion", d.radioVersion},
-          {"isDoormanRadio", isDm},
-          {"needsUpdate", isDm && targetVer != 0 && d.radioVersion < targetVer},
-          {"hasOurImage", !ourImg.empty() && fs::exists(ourImg)},
-          {"hasStockImage", !stkImg.empty() && fs::exists(stkImg)}
-        });
+      if (includeRadios) {
+        const uint32_t pkgRadioNewer = openhouse::installer::OurRadioVersion(openhouse::installer::RadioFamily::Newer);
+        const uint32_t pkgRadio10 = openhouse::installer::OurRadioVersion(openhouse::installer::RadioFamily::Tracker10);
+
+        for (const auto& d : openhouse::installer::FindWiredDevices()) {
+          const fs::path ourImg = openhouse::installer::OurRadioImage(d.model.family);
+          const fs::path stkImg = steamvr.empty() ? fs::path{} : openhouse::installer::StockRadioImage(steamvr, d.model.hwid);
+          wired.push_back({
+            {"serial", d.serial},
+            {"pid", d.pid},
+            {"hwid", d.model.hwid},
+            {"modelName", d.model.name},
+            {"known", d.model.known},
+            {"family", d.model.family == openhouse::installer::RadioFamily::Newer ? "newer" : (d.model.family == openhouse::installer::RadioFamily::Tracker10 ? "tracker10" : "unsupported")},
+            {"hasOurImage", !ourImg.empty() && fs::exists(ourImg)},
+            {"hasStockImage", !stkImg.empty() && fs::exists(stkImg)}
+          });
+        }
+
+        for (const auto& d : openhouse::installer::FindWirelessDevices()) {
+          const fs::path ourImg = openhouse::installer::OurRadioImage(d.model.family);
+          const fs::path stkImg = steamvr.empty() ? fs::path{} : openhouse::installer::StockRadioImage(steamvr, d.model.hwid);
+          const bool isDm = openhouse::installer::IsDoormanRadio(d.radioVersion);
+          const uint32_t targetVer = d.model.family == openhouse::installer::RadioFamily::Newer ? pkgRadioNewer : pkgRadio10;
+          wireless.push_back({
+            {"key", d.Key()},
+            {"route", d.route == openhouse::installer::Route::Doorman ? "doorman" : "watchman"},
+            {"dongle", d.dongle},
+            {"slot", d.slot},
+            {"serial", d.serial},
+            {"hwid", d.model.hwid},
+            {"modelName", d.model.name},
+            {"known", d.model.known},
+            {"radioVersion", d.radioVersion},
+            {"isDoormanRadio", isDm},
+            {"needsUpdate", isDm && targetVer != 0 && d.radioVersion < targetVer},
+            {"hasOurImage", !ourImg.empty() && fs::exists(ourImg)},
+            {"hasStockImage", !stkImg.empty() && fs::exists(stkImg)}
+          });
+        }
       }
 
       json stockModels = json::array();

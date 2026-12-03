@@ -252,14 +252,13 @@ function HSelectInner<T extends string | number>({
   placeholder: string;
   className: string;
 }) {
-  const [rendered, setRendered] = useState(open);
-  if (open && !rendered) {
-    setRendered(true);
-  }
+  const [rendered, setRendered] = useState(false);
+  const [optionsEl, setOptionsEl] = useState<HTMLElement | null>(null);
+  const [innerEl, setInnerEl] = useState<HTMLDivElement | null>(null);
 
   const buttonRef = useRef<HTMLButtonElement | null>(null);
-  const optionsRef = useRef<HTMLElement | null>(null);
-  const innerRef = useRef<HTMLDivElement | null>(null);
+  const innerElRef = useRef<HTMLDivElement | null>(null);
+  innerElRef.current = innerEl;
   const highlightRef = useRef<HTMLDivElement | null>(null);
 
   const openRef = useRef(open);
@@ -267,6 +266,7 @@ function HSelectInner<T extends string | number>({
 
   const phaseRef = useRef<'closed' | 'pending-raf' | 'open' | 'closing'>('closed');
   const openRafRef = useRef<number | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
   const openedAboveRef = useRef<boolean>(false);
   const menuAnimRef = useRef<Animation | null>(null);
   const itemAnimsRef = useRef<Animation[]>([]);
@@ -275,6 +275,13 @@ function HSelectInner<T extends string | number>({
   const highlightVisibleRef = useRef<boolean>(false);
   const highlightYRef = useRef<number>(0);
   const lastFocusedElRef = useRef<HTMLElement | null>(null);
+
+  // Mount portal synchronously before paint when opening (no setState during render)
+  useLayoutEffect(() => {
+    if (open && !rendered) {
+      setRendered(true);
+    }
+  }, [open, rendered]);
 
   const cancelItemAnims = useCallback(() => {
     for (const anim of itemAnimsRef.current) {
@@ -289,10 +296,18 @@ function HSelectInner<T extends string | number>({
       cancelAnimationFrame(openRafRef.current);
       openRafRef.current = null;
     }
-    menuAnimRef.current?.cancel();
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    const menuAnim = menuAnimRef.current;
     menuAnimRef.current = null;
-    highlightAnimRef.current?.cancel();
+    menuAnim?.cancel();
+
+    const highlightAnim = highlightAnimRef.current;
     highlightAnimRef.current = null;
+    highlightAnim?.cancel();
+
     cancelItemAnims();
   }, [cancelItemAnims]);
 
@@ -304,15 +319,17 @@ function HSelectInner<T extends string | number>({
   }, [cancelAllAnims]);
 
   const syncHighlight = useCallback((isInitial: boolean) => {
-    const innerEl = innerRef.current;
+    const currentInnerEl = innerElRef.current;
     const pillEl = highlightRef.current;
-    if (!innerEl || !pillEl) return;
+    if (!currentInnerEl || !pillEl) return;
 
-    const focusedEl = innerEl.querySelector<HTMLElement>('[role="option"][data-focus]');
+    const focusedEl = currentInnerEl.querySelector<HTMLElement>('[role="option"][data-focus]');
 
     if (!focusedEl) {
       if (highlightVisibleRef.current) {
-        highlightAnimRef.current?.cancel();
+        const prev = highlightAnimRef.current;
+        highlightAnimRef.current = null;
+        prev?.cancel();
         const anim = pillEl.animate([{ opacity: 1 }, { opacity: 0 }], {
           duration: getMotionDuration(110, 80),
           easing: 'ease-out',
@@ -340,8 +357,9 @@ function HSelectInner<T extends string | number>({
     if (targetH <= 0) return;
 
     if (!highlightVisibleRef.current || isInitial) {
-      highlightAnimRef.current?.cancel();
+      const prev = highlightAnimRef.current;
       highlightAnimRef.current = null;
+      prev?.cancel();
       pillEl.style.height = `${targetH}px`;
       pillEl.style.transform = `translate3d(0, ${targetY}px, 0)`;
       pillEl.style.opacity = '1';
@@ -375,8 +393,9 @@ function HSelectInner<T extends string | number>({
       }
     }
 
-    highlightAnimRef.current?.cancel();
+    const prev = highlightAnimRef.current;
     highlightAnimRef.current = null;
+    prev?.cancel();
 
     pillEl.style.height = `${targetH}px`;
     pillEl.style.transform = `translate3d(0, ${targetY}px, 0)`;
@@ -424,7 +443,6 @@ function HSelectInner<T extends string | number>({
       itemAnimMapRef.current.clear();
       return;
     }
-    const innerEl = innerRef.current;
     if (!innerEl) return;
 
     const mo = new MutationObserver(() => {
@@ -451,8 +469,9 @@ function HSelectInner<T extends string | number>({
           ? lastFocusedElRef.current
           : innerEl.querySelector<HTMLElement>('[role="option"][data-focus]');
       if (!pillEl || !focusedEl || !highlightVisibleRef.current) return;
-      highlightAnimRef.current?.cancel();
+      const prev = highlightAnimRef.current;
       highlightAnimRef.current = null;
+      prev?.cancel();
       const y = focusedEl.offsetTop;
       const fh = focusedEl.offsetHeight;
       if (fh > 0) {
@@ -467,49 +486,190 @@ function HSelectInner<T extends string | number>({
       mo.disconnect();
       ro.disconnect();
     };
-  }, [rendered, syncHighlight]);
+  }, [rendered, innerEl, syncHighlight]);
 
-  // Open / close WAAPI lifecycle with mid-flight interruption & dynamic anchor-corner origin
+  // Open / close WAAPI lifecycle with mid-flight interruption, Portal-safe state refs, and close failsafe
   useLayoutEffect(() => {
-    if (!rendered) return;
-    const optionsEl = optionsRef.current;
-    const innerEl = innerRef.current;
+    if (!rendered) {
+      phaseRef.current = 'closed';
+      return;
+    }
+
+    if (!open) {
+      // Already closing: let running animation/timer finish unless DOM disappeared
+      if (phaseRef.current === 'closing') {
+        if (!optionsEl || !innerEl) {
+          cancelAllAnims();
+          phaseRef.current = 'closed';
+          setRendered(false);
+        }
+        return;
+      }
+
+      // Closed before open rAF ran, before Portal mounted, or from any non-open state: unmount immediately
+      if (
+        phaseRef.current === 'pending-raf' ||
+        phaseRef.current !== 'open' ||
+        !optionsEl ||
+        !innerEl
+      ) {
+        cancelAllAnims();
+        phaseRef.current = 'closed';
+        setRendered(false);
+        return;
+      }
+
+      phaseRef.current = 'closing';
+
+      // Capture live visual state before canceling in-flight open animation
+      const cs = getComputedStyle(optionsEl);
+      const liveTransform =
+        cs.transform && cs.transform !== 'none'
+          ? cs.transform
+          : 'translate3d(0, 0, 0) scale(1, 1)';
+      const parsedOpacity = parseFloat(cs.opacity);
+      const liveOpacity = Number.isFinite(parsedOpacity) ? parsedOpacity : 1;
+
+      cancelAllAnims();
+
+      // Ensure focus returns to ListboxButton if left inside closing menu or dropped to body
+      const active = document.activeElement;
+      if (active === document.body || (active && optionsEl.contains(active))) {
+        restoreFocusSafely(buttonRef.current);
+      }
+
+      const closeMs = getMotionDuration(
+        MOTION_DURATIONS.menuClose.desktop,
+        MOTION_DURATIONS.menuClose.keyboard,
+      );
+      const reduced = prefersReducedMotion();
+      const dy = openedAboveRef.current ? 6 : -6;
+
+      const closeAnim = optionsEl.animate(
+        reduced
+          ? [{ opacity: liveOpacity }, { opacity: 0 }]
+          : [
+              { opacity: liveOpacity, transform: liveTransform },
+              { opacity: 0, transform: `translate3d(0, ${dy}px, 0) scale(0.95, 0.88)` },
+            ],
+        {
+          duration: closeMs,
+          easing: reduced ? 'ease-out' : EASE_MORPH,
+          fill: 'forwards',
+        },
+      );
+      menuAnimRef.current = closeAnim;
+
+      let settled = false;
+      const finishClose = () => {
+        if (settled || phaseRef.current !== 'closing' || menuAnimRef.current !== closeAnim) {
+          return;
+        }
+        settled = true;
+        optionsEl.style.opacity = '0';
+        cancelAllAnims();
+        phaseRef.current = 'closed';
+        setRendered(false);
+      };
+      closeAnim.onfinish = finishClose;
+      closeAnim.oncancel = finishClose;
+      closeTimerRef.current = window.setTimeout(finishClose, closeMs + 120);
+      return;
+    }
+
     if (!optionsEl || !innerEl) return;
 
-    if (open) {
-      // Mid-close reopen interruption: pick up smoothly from live frame
-      if (phaseRef.current === 'closing' && menuAnimRef.current) {
-        const cs = getComputedStyle(optionsEl);
-        const liveTransform =
-          cs.transform && cs.transform !== 'none'
-            ? cs.transform
-            : 'translate3d(0, 0, 0) scale(1, 1)';
-        const parsedOpacity = parseFloat(cs.opacity);
-        const liveOpacity = Number.isFinite(parsedOpacity) ? parsedOpacity : 0;
+    // Mid-close reopen interruption: pick up smoothly from live frame
+    if (phaseRef.current === 'closing') {
+      const cs = getComputedStyle(optionsEl);
+      const liveTransform =
+        cs.transform && cs.transform !== 'none'
+          ? cs.transform
+          : 'translate3d(0, 0, 0) scale(1, 1)';
+      const parsedOpacity = parseFloat(cs.opacity);
+      const liveOpacity = Number.isFinite(parsedOpacity) ? parsedOpacity : 0;
 
-        menuAnimRef.current.cancel();
-        menuAnimRef.current = null;
-        cancelItemAnims();
+      cancelAllAnims();
 
-        phaseRef.current = 'open';
-        optionsEl.style.opacity = '1';
-        optionsEl.style.transform = '';
-        syncHighlight(true);
+      phaseRef.current = 'open';
+      optionsEl.style.opacity = '1';
+      optionsEl.style.transform = '';
+      syncHighlight(true);
 
-        const openMs = getMotionDuration(
-          MOTION_DURATIONS.menuOpen.desktop,
-          MOTION_DURATIONS.menuOpen.keyboard,
-        );
-        const reduced = prefersReducedMotion();
-        const anim = optionsEl.animate(
-          reduced
-            ? [{ opacity: liveOpacity }, { opacity: 1 }]
-            : [
-                { opacity: liveOpacity, transform: liveTransform },
-                { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1, 1)' },
-              ],
-          { duration: openMs, easing: reduced ? 'ease-out' : EASE_MORPH },
-        );
+      const openMs = getMotionDuration(
+        MOTION_DURATIONS.menuOpen.desktop,
+        MOTION_DURATIONS.menuOpen.keyboard,
+      );
+      const reduced = prefersReducedMotion();
+      const anim = optionsEl.animate(
+        reduced
+          ? [{ opacity: liveOpacity }, { opacity: 1 }]
+          : [
+              { opacity: liveOpacity, transform: liveTransform },
+              { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1, 1)' },
+            ],
+        { duration: openMs, easing: reduced ? 'ease-out' : EASE_MORPH },
+      );
+      anim.onfinish = () => {
+        if (menuAnimRef.current === anim) menuAnimRef.current = null;
+      };
+      menuAnimRef.current = anim;
+      return;
+    }
+
+    if (phaseRef.current === 'open' || phaseRef.current === 'pending-raf') {
+      return;
+    }
+
+    // Fresh open: hide before paint until Floating UI commits anchored coordinates
+    phaseRef.current = 'pending-raf';
+    optionsEl.style.opacity = '0';
+    optionsEl.style.transform = '';
+
+    let attempt = 0;
+    const runOpenAnimation = () => {
+      openRafRef.current = null;
+      if (!openRef.current || !optionsEl.isConnected) return;
+
+      const buttonRect = buttonRef.current?.getBoundingClientRect() ?? null;
+      const optionsRect = optionsEl.getBoundingClientRect();
+
+      // Wait one extra frame if Floating UI hasn't flushed position past (0, 0) yet
+      if (
+        attempt === 0 &&
+        optionsEl.style.top === '0px' &&
+        optionsEl.style.left === '0px' &&
+        buttonRect &&
+        (buttonRect.top > 20 || buttonRect.left > 20)
+      ) {
+        attempt += 1;
+        openRafRef.current = requestAnimationFrame(runOpenAnimation);
+        return;
+      }
+
+      const openedAbove = buttonRect
+        ? optionsRect.top < buttonRect.top
+        : (optionsEl.getAttribute('data-anchor')?.startsWith('top') ?? false);
+      openedAboveRef.current = openedAbove;
+      optionsEl.style.transformOrigin = openedAbove ? 'bottom left' : 'top left';
+
+      phaseRef.current = 'open';
+      syncHighlight(true);
+
+      const openMs = getMotionDuration(
+        MOTION_DURATIONS.menuOpen.desktop,
+        MOTION_DURATIONS.menuOpen.keyboard,
+      );
+      const reduced = prefersReducedMotion();
+
+      optionsEl.style.opacity = '1';
+      optionsEl.style.transform = '';
+
+      if (reduced) {
+        const anim = optionsEl.animate([{ opacity: 0 }, { opacity: 1 }], {
+          duration: openMs,
+          easing: 'ease-out',
+        });
         anim.onfinish = () => {
           if (menuAnimRef.current === anim) menuAnimRef.current = null;
         };
@@ -517,206 +677,81 @@ function HSelectInner<T extends string | number>({
         return;
       }
 
-      if (phaseRef.current === 'open' || phaseRef.current === 'pending-raf') {
-        return;
-      }
-
-      // Fresh open: hide before paint until Floating UI commits anchored coordinates
-      phaseRef.current = 'pending-raf';
-      optionsEl.style.opacity = '0';
-      optionsEl.style.transform = '';
-
-      let attempt = 0;
-      const runOpenAnimation = () => {
-        openRafRef.current = null;
-        if (!openRef.current || !optionsEl.isConnected) return;
-
-        const buttonRect = buttonRef.current?.getBoundingClientRect() ?? null;
-        const optionsRect = optionsEl.getBoundingClientRect();
-
-        // Wait one extra frame if Floating UI hasn't flushed position past (0, 0) yet
-        if (
-          attempt === 0 &&
-          optionsEl.style.top === '0px' &&
-          optionsEl.style.left === '0px' &&
-          buttonRect &&
-          (buttonRect.top > 20 || buttonRect.left > 20)
-        ) {
-          attempt += 1;
-          openRafRef.current = requestAnimationFrame(runOpenAnimation);
-          return;
-        }
-
-        const openedAbove = buttonRect
-          ? optionsRect.top < buttonRect.top
-          : (optionsEl.getAttribute('data-anchor')?.startsWith('top') ?? false);
-        openedAboveRef.current = openedAbove;
-        optionsEl.style.transformOrigin = openedAbove ? 'bottom left' : 'top left';
-
-        phaseRef.current = 'open';
-        syncHighlight(true);
-
-        const openMs = getMotionDuration(
-          MOTION_DURATIONS.menuOpen.desktop,
-          MOTION_DURATIONS.menuOpen.keyboard,
-        );
-        const reduced = prefersReducedMotion();
-
-        optionsEl.style.opacity = '1';
-        optionsEl.style.transform = '';
-
-        if (reduced) {
-          const anim = optionsEl.animate([{ opacity: 0 }, { opacity: 1 }], {
-            duration: openMs,
-            easing: 'ease-out',
-          });
-          anim.onfinish = () => {
-            if (menuAnimRef.current === anim) menuAnimRef.current = null;
-          };
-          menuAnimRef.current = anim;
-          return;
-        }
-
-        const dy = openedAbove ? 6 : -6;
-        const menuAnim = optionsEl.animate(
-          [
-            { opacity: 0, transform: `translate3d(0, ${dy}px, 0) scale(0.95, 0.88)` },
-            { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1, 1)' },
-          ],
-          { duration: openMs, easing: EASE_MORPH },
-        );
-        menuAnim.onfinish = () => {
-          if (menuAnimRef.current === menuAnim) menuAnimRef.current = null;
-        };
-        menuAnimRef.current = menuAnim;
-
-        // Stagger visible ListboxOption items by STAGGER_MS (25ms, capped at index 7) after ~45% open progress
-        cancelItemAnims();
-        const baseDelay = Math.round(openMs * 0.45);
-        const itemDuration = getMotionDuration(150, 110);
-        const optionNodes = Array.from(innerEl.querySelectorAll<HTMLElement>('[role="option"]'));
-        const scrollTop = optionsEl.scrollTop;
-        const viewHeight = optionsEl.clientHeight;
-        const viewBottom = scrollTop + viewHeight;
-        const focusedEl = lastFocusedElRef.current;
-
-        let visIdx = 0;
-        let focusedDelay: number | null = null;
-        for (const optEl of optionNodes) {
-          const top = optEl.offsetTop;
-          const bottom = top + optEl.offsetHeight;
-          const isVisible = viewHeight === 0 || (bottom > scrollTop && top < viewBottom);
-          if (!isVisible) continue;
-
-          const delay = baseDelay + Math.min(visIdx, 7) * STAGGER_MS;
-          if (optEl === focusedEl) {
-            focusedDelay = delay;
-          }
-          const itemAnim = optEl.animate(
-            [
-              { opacity: 0, transform: `translate3d(0, ${openedAbove ? 4 : -4}px, 0)` },
-              { opacity: 1, transform: 'translate3d(0, 0, 0)' },
-            ],
-            {
-              duration: itemDuration,
-              delay,
-              easing: EASE_MORPH,
-              fill: 'backwards',
-            },
-          );
-          itemAnimsRef.current.push(itemAnim);
-          itemAnimMapRef.current.set(optEl, itemAnim);
-          visIdx += 1;
-        }
-
-        // Fade initial highlight pill in sync with the focused option so inverted text stays legible
-        const pillEl = highlightRef.current;
-        if (focusedEl && pillEl && focusedDelay !== null) {
-          highlightAnimRef.current?.cancel();
-          const pillFade = pillEl.animate([{ opacity: 0 }, { opacity: 1 }], {
-            duration: itemDuration,
-            delay: focusedDelay,
-            easing: 'ease-out',
-            fill: 'backwards',
-          });
-          pillFade.onfinish = () => {
-            if (highlightAnimRef.current === pillFade) {
-              highlightAnimRef.current = null;
-            }
-          };
-          highlightAnimRef.current = pillFade;
-        }
+      const dy = openedAbove ? 6 : -6;
+      const menuAnim = optionsEl.animate(
+        [
+          { opacity: 0, transform: `translate3d(0, ${dy}px, 0) scale(0.95, 0.88)` },
+          { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1, 1)' },
+        ],
+        { duration: openMs, easing: EASE_MORPH },
+      );
+      menuAnim.onfinish = () => {
+        if (menuAnimRef.current === menuAnim) menuAnimRef.current = null;
       };
+      menuAnimRef.current = menuAnim;
 
-      openRafRef.current = requestAnimationFrame(runOpenAnimation);
-      return;
-    }
+      // Stagger visible ListboxOption items by STAGGER_MS (25ms, capped at index 7) after ~45% open progress
+      cancelItemAnims();
+      const baseDelay = Math.round(openMs * 0.45);
+      const itemDuration = getMotionDuration(150, 110);
+      const optionNodes = Array.from(innerEl.querySelectorAll<HTMLElement>('[role="option"]'));
+      const scrollTop = optionsEl.scrollTop;
+      const viewHeight = optionsEl.clientHeight;
+      const viewBottom = scrollTop + viewHeight;
+      const focusedEl = lastFocusedElRef.current;
 
-    // Closing transition
-    if (phaseRef.current === 'pending-raf') {
-      if (openRafRef.current !== null) {
-        cancelAnimationFrame(openRafRef.current);
-        openRafRef.current = null;
-      }
-      phaseRef.current = 'closed';
-      setRendered(false);
-      return;
-    }
+      let visIdx = 0;
+      let focusedDelay: number | null = null;
+      for (const optEl of optionNodes) {
+        const top = optEl.offsetTop;
+        const bottom = top + optEl.offsetHeight;
+        const isVisible = viewHeight === 0 || (bottom > scrollTop && top < viewBottom);
+        if (!isVisible) continue;
 
-    if (phaseRef.current !== 'open') {
-      return;
-    }
-
-    phaseRef.current = 'closing';
-
-    // Capture live visual state before canceling in-flight open animation
-    const cs = getComputedStyle(optionsEl);
-    const liveTransform =
-      cs.transform && cs.transform !== 'none'
-        ? cs.transform
-        : 'translate3d(0, 0, 0) scale(1, 1)';
-    const parsedOpacity = parseFloat(cs.opacity);
-    const liveOpacity = Number.isFinite(parsedOpacity) ? parsedOpacity : 1;
-
-    menuAnimRef.current?.cancel();
-    menuAnimRef.current = null;
-    cancelItemAnims();
-
-    // Ensure focus returns to ListboxButton if left inside closing menu or dropped to body
-    const active = document.activeElement;
-    if (active === document.body || (active && optionsEl.contains(active))) {
-      restoreFocusSafely(buttonRef.current);
-    }
-
-    const closeMs = getMotionDuration(
-      MOTION_DURATIONS.menuClose.desktop,
-      MOTION_DURATIONS.menuClose.keyboard,
-    );
-    const reduced = prefersReducedMotion();
-    const dy = openedAboveRef.current ? 6 : -6;
-
-    const closeAnim = optionsEl.animate(
-      reduced
-        ? [{ opacity: liveOpacity }, { opacity: 0 }]
-        : [
-            { opacity: liveOpacity, transform: liveTransform },
-            { opacity: 0, transform: `translate3d(0, ${dy}px, 0) scale(0.95, 0.88)` },
+        const delay = baseDelay + Math.min(visIdx, 7) * STAGGER_MS;
+        if (optEl === focusedEl) {
+          focusedDelay = delay;
+        }
+        const itemAnim = optEl.animate(
+          [
+            { opacity: 0, transform: `translate3d(0, ${openedAbove ? 4 : -4}px, 0)` },
+            { opacity: 1, transform: 'translate3d(0, 0, 0)' },
           ],
-      {
-        duration: closeMs,
-        easing: reduced ? 'ease-out' : EASE_MORPH,
-        fill: 'forwards',
-      },
-    );
-    menuAnimRef.current = closeAnim;
-    closeAnim.onfinish = () => {
-      if (menuAnimRef.current !== closeAnim) return;
-      optionsEl.style.opacity = '0';
-      menuAnimRef.current = null;
-      phaseRef.current = 'closed';
-      setRendered(false);
+          {
+            duration: itemDuration,
+            delay,
+            easing: EASE_MORPH,
+            fill: 'backwards',
+          },
+        );
+        itemAnimsRef.current.push(itemAnim);
+        itemAnimMapRef.current.set(optEl, itemAnim);
+        visIdx += 1;
+      }
+
+      // Fade initial highlight pill in sync with the focused option so inverted text stays legible
+      const pillEl = highlightRef.current;
+      if (focusedEl && pillEl && focusedDelay !== null) {
+        const prev = highlightAnimRef.current;
+        highlightAnimRef.current = null;
+        prev?.cancel();
+        const pillFade = pillEl.animate([{ opacity: 0 }, { opacity: 1 }], {
+          duration: itemDuration,
+          delay: focusedDelay,
+          easing: 'ease-out',
+          fill: 'backwards',
+        });
+        pillFade.onfinish = () => {
+          if (highlightAnimRef.current === pillFade) {
+            highlightAnimRef.current = null;
+          }
+        };
+        highlightAnimRef.current = pillFade;
+      }
     };
-  }, [open, rendered, cancelItemAnims, syncHighlight]);
+
+    openRafRef.current = requestAnimationFrame(runOpenAnimation);
+  }, [open, rendered, optionsEl, innerEl, cancelAllAnims, cancelItemAnims, syncHighlight]);
 
   return (
     <div className={`relative ${className}`}>
@@ -734,14 +769,14 @@ function HSelectInner<T extends string | number>({
 
       {rendered && (
         <ListboxOptions
-          ref={optionsRef}
+          ref={setOptionsEl}
           static
           anchor="bottom start"
           className={`z-50 [--anchor-gap:6px] max-h-64 w-(--button-width) min-w-[230px] overflow-auto rounded-xl bg-white p-1 text-xs ring-1 ring-zinc-900/12 shadow-xl focus:outline-none will-change-transform dark:bg-zinc-900 dark:ring-white/14 dark:shadow-[0_20px_48px_rgba(0,0,0,0.85)] ${
             open ? '' : 'pointer-events-none'
           }`}
         >
-          <div ref={innerRef} className="relative">
+          <div ref={setInnerEl} className="relative">
             <div
               ref={highlightRef}
               aria-hidden="true"
@@ -1078,47 +1113,61 @@ export function HConfirmDialog({
   onConfirm: () => void;
   onClose: () => void;
 }) {
-  const [rendered, setRendered] = useState(open);
+  const [rendered, setRendered] = useState(false);
+  const [panelEl, setPanelEl] = useState<HTMLElement | null>(null);
+  const [contentEl, setContentEl] = useState<HTMLDivElement | null>(null);
 
   const originElRef = useRef<HTMLElement | null>(null);
   const originRectRef = useRef<DOMRect | null>(null);
   const restoreOnCloseRef = useRef<boolean>(false);
   const phaseRef = useRef<'closed' | 'open' | 'closing'>('closed');
 
-  const panelRef = useRef<HTMLElement | null>(null);
-  const contentRef = useRef<HTMLDivElement | null>(null);
   const backdropRef = useRef<HTMLElement | null>(null);
 
   const panelAnimRef = useRef<Animation | null>(null);
   const panelOpacityAnimRef = useRef<Animation | null>(null);
   const contentAnimRef = useRef<Animation | null>(null);
   const backdropAnimRef = useRef<Animation | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
 
-  // Capture trigger element & rect BEFORE Dialog mounts FocusTrap
-  if (open && !rendered) {
-    const fallback = saveActiveFocus();
-    const resolved =
-      triggerEl ??
-      (fallback && fallback !== document.body && fallback !== document.documentElement
-        ? fallback
-        : null);
-    originElRef.current = resolved;
-    originRectRef.current = getDialogTriggerRect(resolved);
-    setRendered(true);
-  } else if (open && triggerEl && originElRef.current !== triggerEl) {
-    originElRef.current = triggerEl;
-    originRectRef.current = getDialogTriggerRect(triggerEl);
-  }
+  // Capture trigger element & rect in useLayoutEffect BEFORE Dialog mounts FocusTrap
+  useLayoutEffect(() => {
+    if (open && !rendered) {
+      const fallback = saveActiveFocus();
+      const resolved =
+        triggerEl ??
+        (fallback && fallback !== document.body && fallback !== document.documentElement
+          ? fallback
+          : null);
+      originElRef.current = resolved;
+      originRectRef.current = getDialogTriggerRect(resolved);
+      setRendered(true);
+    } else if (open && triggerEl && originElRef.current !== triggerEl) {
+      originElRef.current = triggerEl;
+      originRectRef.current = getDialogTriggerRect(triggerEl);
+    }
+  }, [open, rendered, triggerEl]);
 
   const cancelAllAnims = useCallback(() => {
-    panelAnimRef.current?.cancel();
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    const pAnim = panelAnimRef.current;
     panelAnimRef.current = null;
-    panelOpacityAnimRef.current?.cancel();
+    pAnim?.cancel();
+
+    const pOpAnim = panelOpacityAnimRef.current;
     panelOpacityAnimRef.current = null;
-    contentAnimRef.current?.cancel();
+    pOpAnim?.cancel();
+
+    const cAnim = contentAnimRef.current;
     contentAnimRef.current = null;
-    backdropAnimRef.current?.cancel();
+    cAnim?.cancel();
+
+    const bAnim = backdropAnimRef.current;
     backdropAnimRef.current = null;
+    bAnim?.cancel();
   }, []);
 
   useEffect(() => {
@@ -1142,165 +1191,129 @@ export function HConfirmDialog({
       return;
     }
 
-    const panelEl = panelRef.current;
-    const contentEl = contentRef.current;
     const backdropEl = backdropRef.current;
-    if (!panelEl || !contentEl) return;
 
-    if (open) {
-      const wasClosing = phaseRef.current === 'closing' && panelAnimRef.current !== null;
-      if (phaseRef.current === 'open' && !wasClosing) return;
+    if (!open) {
+      // Already closing: let active close animation / failsafe timer finish unless DOM unmounted
+      if (phaseRef.current === 'closing') {
+        if (!panelEl || !contentEl) {
+          cancelAllAnims();
+          phaseRef.current = 'closed';
+          restoreOnCloseRef.current = true;
+          setRendered(false);
+        }
+        return;
+      }
 
-      // Capture live state BEFORE canceling if reopening mid-close
-      const liveRect = wasClosing ? panelEl.getBoundingClientRect() : null;
-      const livePanelOpacity = wasClosing
-        ? Number.isFinite(parseFloat(getComputedStyle(panelEl).opacity))
-          ? parseFloat(getComputedStyle(panelEl).opacity)
-          : 0
-        : null;
-      const liveContentOpacity = wasClosing
-        ? Number.isFinite(parseFloat(getComputedStyle(contentEl).opacity))
-          ? parseFloat(getComputedStyle(contentEl).opacity)
-          : 0
-        : 0;
-      const liveBackdropOpacity =
-        wasClosing && backdropEl
-          ? Number.isFinite(parseFloat(getComputedStyle(backdropEl).opacity))
-            ? parseFloat(getComputedStyle(backdropEl).opacity)
-            : 0
-          : 0;
+      // Closed before Portal mounted or from any non-open phase: immediately unmount to release inert
+      if (!panelEl || !contentEl || phaseRef.current !== 'open') {
+        cancelAllAnims();
+        phaseRef.current = 'closed';
+        restoreOnCloseRef.current = true;
+        setRendered(false);
+        return;
+      }
+
+      phaseRef.current = 'closing';
+
+      // Capture live visual rects & opacities BEFORE canceling any in-flight open animation
+      const liveRect = panelEl.getBoundingClientRect();
+      const parsedPanelOpacity = parseFloat(getComputedStyle(panelEl).opacity);
+      const livePanelOpacity = Number.isFinite(parsedPanelOpacity) ? parsedPanelOpacity : 1;
+      const parsedContentOpacity = parseFloat(getComputedStyle(contentEl).opacity);
+      const liveContentOpacity = Number.isFinite(parsedContentOpacity) ? parsedContentOpacity : 1;
+      const parsedBackdropOpacity = backdropEl
+        ? parseFloat(getComputedStyle(backdropEl).opacity)
+        : 1;
+      const liveBackdropOpacity = Number.isFinite(parsedBackdropOpacity)
+        ? parsedBackdropOpacity
+        : 1;
 
       cancelAllAnims();
-      restoreOnCloseRef.current = false;
-      phaseRef.current = 'open';
 
-      // Ensure resting layout before measuring natural centered rect
       panelEl.style.transform = '';
       panelEl.style.opacity = '';
       contentEl.style.opacity = '';
       if (backdropEl) backdropEl.style.opacity = '';
 
       const restRect = panelEl.getBoundingClientRect();
-      const openMs = getMotionDuration(
-        MOTION_DURATIONS.dialogOpen.desktop,
-        MOTION_DURATIONS.dialogOpen.keyboard,
+      const closeMs = getMotionDuration(
+        MOTION_DURATIONS.dialogClose.desktop,
+        MOTION_DURATIONS.dialogClose.keyboard,
       );
       const reduced = prefersReducedMotion();
 
       if (backdropEl) {
-        const bAnim = backdropEl.animate([{ opacity: liveBackdropOpacity }, { opacity: 1 }], {
-          duration: openMs,
+        const bAnim = backdropEl.animate([{ opacity: liveBackdropOpacity }, { opacity: 0 }], {
+          duration: closeMs,
           easing: 'ease-out',
+          fill: 'forwards',
         });
-        bAnim.onfinish = () => {
-          if (backdropAnimRef.current === bAnim) backdropAnimRef.current = null;
-        };
         backdropAnimRef.current = bAnim;
       }
 
+      let closeMainAnim: Animation;
+
       if (reduced) {
-        const pAnim = panelEl.animate([{ opacity: livePanelOpacity ?? 0 }, { opacity: 1 }], {
-          duration: openMs,
+        closeMainAnim = panelEl.animate([{ opacity: livePanelOpacity }, { opacity: 0 }], {
+          duration: closeMs,
           easing: 'ease-out',
+          fill: 'forwards',
         });
-        pAnim.onfinish = () => {
-          if (panelAnimRef.current === pAnim) panelAnimRef.current = null;
-        };
-        panelAnimRef.current = pAnim;
-        return;
+        panelAnimRef.current = closeMainAnim;
+      } else {
+        const fromTransform = buildFlipTransform(liveRect, restRect);
+        const liveOriginRect =
+          getDialogTriggerRect(triggerEl ?? originElRef.current) ?? originRectRef.current;
+        const toTransform = buildFlipTransform(liveOriginRect, restRect);
+
+        // Fade inner content out in first 30% before panel shrinks down
+        const cAnim = contentEl.animate(
+          [
+            { opacity: liveContentOpacity, offset: 0 },
+            { opacity: 0, offset: 0.3 },
+            { opacity: 0, offset: 1 },
+          ],
+          {
+            duration: closeMs,
+            easing: 'ease-out',
+            fill: 'forwards',
+          },
+        );
+        contentAnimRef.current = cAnim;
+
+        // Continuous EASE_MORPH shrink back to trigger rect
+        closeMainAnim = panelEl.animate(
+          [{ transform: fromTransform }, { transform: toTransform }],
+          {
+            duration: closeMs,
+            easing: EASE_MORPH,
+            fill: 'forwards',
+          },
+        );
+        // Stay opaque through shrink body, dissolve cleanly into trigger silhouette at tail
+        const pOpacityAnim = panelEl.animate(
+          [
+            { opacity: livePanelOpacity, offset: 0 },
+            { opacity: livePanelOpacity, offset: 0.72 },
+            { opacity: 0, offset: 1 },
+          ],
+          {
+            duration: closeMs,
+            easing: 'ease-out',
+            fill: 'forwards',
+          },
+        );
+        panelAnimRef.current = closeMainAnim;
+        panelOpacityAnimRef.current = pOpacityAnim;
       }
 
-      const resolvedOriginRect = wasClosing
-        ? liveRect
-        : (getDialogTriggerRect(triggerEl ?? originElRef.current) ?? originRectRef.current);
-      if (!wasClosing && resolvedOriginRect) {
-        originRectRef.current = resolvedOriginRect;
-      }
-
-      const fromTransform = buildFlipTransform(resolvedOriginRect, restRect);
-      const startOpacity = livePanelOpacity ?? (resolvedOriginRect ? 0.9 : 0);
-
-      const pAnim = panelEl.animate(
-        [
-          { transform: fromTransform, opacity: startOpacity },
-          { transform: 'translate3d(0, 0, 0) scale(1, 1)', opacity: 1 },
-        ],
-        {
-          duration: openMs,
-          easing: EASE_MORPH,
-        },
-      );
-      pAnim.onfinish = () => {
-        if (panelAnimRef.current === pAnim) panelAnimRef.current = null;
-      };
-      panelAnimRef.current = pAnim;
-
-      // Inner content fades in after 48% progress so text never distorts during growth
-      const cAnim = contentEl.animate(
-        wasClosing
-          ? [{ opacity: liveContentOpacity }, { opacity: 1 }]
-          : [
-              { opacity: 0, offset: 0 },
-              { opacity: 0, offset: 0.48 },
-              { opacity: 1, offset: 1 },
-            ],
-        {
-          duration: openMs,
-          easing: 'ease-out',
-        },
-      );
-      cAnim.onfinish = () => {
-        if (contentAnimRef.current === cAnim) contentAnimRef.current = null;
-      };
-      contentAnimRef.current = cAnim;
-      return;
-    }
-
-    // Closing transition (Cancel / Esc / backdrop / Confirm)
-    if (phaseRef.current !== 'open') return;
-    phaseRef.current = 'closing';
-
-    // Capture live visual rects & opacities BEFORE canceling any in-flight open animation
-    const liveRect = panelEl.getBoundingClientRect();
-    const parsedPanelOpacity = parseFloat(getComputedStyle(panelEl).opacity);
-    const livePanelOpacity = Number.isFinite(parsedPanelOpacity) ? parsedPanelOpacity : 1;
-    const parsedContentOpacity = parseFloat(getComputedStyle(contentEl).opacity);
-    const liveContentOpacity = Number.isFinite(parsedContentOpacity) ? parsedContentOpacity : 1;
-    const parsedBackdropOpacity = backdropEl ? parseFloat(getComputedStyle(backdropEl).opacity) : 1;
-    const liveBackdropOpacity = Number.isFinite(parsedBackdropOpacity) ? parsedBackdropOpacity : 1;
-
-    cancelAllAnims();
-
-    panelEl.style.transform = '';
-    panelEl.style.opacity = '';
-    contentEl.style.opacity = '';
-    if (backdropEl) backdropEl.style.opacity = '';
-
-    const restRect = panelEl.getBoundingClientRect();
-    const closeMs = getMotionDuration(
-      MOTION_DURATIONS.dialogClose.desktop,
-      MOTION_DURATIONS.dialogClose.keyboard,
-    );
-    const reduced = prefersReducedMotion();
-
-    if (backdropEl) {
-      const bAnim = backdropEl.animate([{ opacity: liveBackdropOpacity }, { opacity: 0 }], {
-        duration: closeMs,
-        easing: 'ease-out',
-        fill: 'forwards',
-      });
-      backdropAnimRef.current = bAnim;
-    }
-
-    if (reduced) {
-      const pAnim = panelEl.animate([{ opacity: livePanelOpacity }, { opacity: 0 }], {
-        duration: closeMs,
-        easing: 'ease-out',
-        fill: 'forwards',
-      });
-      panelAnimRef.current = pAnim;
-      pAnim.onfinish = () => {
-        if (panelAnimRef.current !== pAnim) return;
+      let settled = false;
+      const finishClose = () => {
+        if (settled || phaseRef.current !== 'closing' || panelAnimRef.current !== closeMainAnim) {
+          return;
+        }
+        settled = true;
         panelEl.style.opacity = '0';
         contentEl.style.opacity = '0';
         if (backdropEl) backdropEl.style.opacity = '0';
@@ -1309,65 +1322,121 @@ export function HConfirmDialog({
         restoreOnCloseRef.current = true;
         setRendered(false);
       };
+
+      closeMainAnim.onfinish = finishClose;
+      closeMainAnim.oncancel = finishClose;
+      closeTimerRef.current = window.setTimeout(finishClose, closeMs + 120);
       return;
     }
 
-    const fromTransform = buildFlipTransform(liveRect, restRect);
-    const liveOriginRect =
-      getDialogTriggerRect(triggerEl ?? originElRef.current) ?? originRectRef.current;
-    const toTransform = buildFlipTransform(liveOriginRect, restRect);
+    if (!panelEl || !contentEl) return;
 
-    // Fade inner content out in first 30% before panel shrinks down
-    const cAnim = contentEl.animate(
+    const wasClosing = phaseRef.current === 'closing';
+    if (phaseRef.current === 'open' && !wasClosing) return;
+
+    // Capture live state BEFORE canceling if reopening mid-close
+    const liveRect = wasClosing ? panelEl.getBoundingClientRect() : null;
+    const livePanelOpacity = wasClosing
+      ? Number.isFinite(parseFloat(getComputedStyle(panelEl).opacity))
+        ? parseFloat(getComputedStyle(panelEl).opacity)
+        : 0
+      : null;
+    const liveContentOpacity = wasClosing
+      ? Number.isFinite(parseFloat(getComputedStyle(contentEl).opacity))
+        ? parseFloat(getComputedStyle(contentEl).opacity)
+        : 0
+      : 0;
+    const liveBackdropOpacity =
+      wasClosing && backdropEl
+        ? Number.isFinite(parseFloat(getComputedStyle(backdropEl).opacity))
+          ? parseFloat(getComputedStyle(backdropEl).opacity)
+          : 0
+        : 0;
+
+    cancelAllAnims();
+    restoreOnCloseRef.current = false;
+    phaseRef.current = 'open';
+
+    // Ensure resting layout before measuring natural centered rect
+    panelEl.style.transform = '';
+    panelEl.style.opacity = '';
+    contentEl.style.opacity = '';
+    if (backdropEl) backdropEl.style.opacity = '';
+
+    const restRect = panelEl.getBoundingClientRect();
+    const openMs = getMotionDuration(
+      MOTION_DURATIONS.dialogOpen.desktop,
+      MOTION_DURATIONS.dialogOpen.keyboard,
+    );
+    const reduced = prefersReducedMotion();
+
+    if (backdropEl) {
+      const bAnim = backdropEl.animate([{ opacity: liveBackdropOpacity }, { opacity: 1 }], {
+        duration: openMs,
+        easing: 'ease-out',
+      });
+      bAnim.onfinish = () => {
+        if (backdropAnimRef.current === bAnim) backdropAnimRef.current = null;
+      };
+      backdropAnimRef.current = bAnim;
+    }
+
+    if (reduced) {
+      const pAnim = panelEl.animate([{ opacity: livePanelOpacity ?? 0 }, { opacity: 1 }], {
+        duration: openMs,
+        easing: 'ease-out',
+      });
+      pAnim.onfinish = () => {
+        if (panelAnimRef.current === pAnim) panelAnimRef.current = null;
+      };
+      panelAnimRef.current = pAnim;
+      return;
+    }
+
+    const resolvedOriginRect = wasClosing
+      ? liveRect
+      : (getDialogTriggerRect(triggerEl ?? originElRef.current) ?? originRectRef.current);
+    if (!wasClosing && resolvedOriginRect) {
+      originRectRef.current = resolvedOriginRect;
+    }
+
+    const fromTransform = buildFlipTransform(resolvedOriginRect, restRect);
+    const startOpacity = livePanelOpacity ?? (resolvedOriginRect ? 0.9 : 0);
+
+    const pAnim = panelEl.animate(
       [
-        { opacity: liveContentOpacity, offset: 0 },
-        { opacity: 0, offset: 0.3 },
-        { opacity: 0, offset: 1 },
+        { transform: fromTransform, opacity: startOpacity },
+        { transform: 'translate3d(0, 0, 0) scale(1, 1)', opacity: 1 },
       ],
       {
-        duration: closeMs,
-        easing: 'ease-out',
-        fill: 'forwards',
-      },
-    );
-    contentAnimRef.current = cAnim;
-
-    // Continuous EASE_MORPH shrink back to trigger rect
-    const pTransformAnim = panelEl.animate(
-      [{ transform: fromTransform }, { transform: toTransform }],
-      {
-        duration: closeMs,
+        duration: openMs,
         easing: EASE_MORPH,
-        fill: 'forwards',
       },
     );
-    // Stay opaque through shrink body, dissolve cleanly into trigger silhouette at tail
-    const pOpacityAnim = panelEl.animate(
-      [
-        { opacity: livePanelOpacity, offset: 0 },
-        { opacity: livePanelOpacity, offset: 0.72 },
-        { opacity: 0, offset: 1 },
-      ],
-      {
-        duration: closeMs,
-        easing: 'ease-out',
-        fill: 'forwards',
-      },
-    );
-    panelAnimRef.current = pTransformAnim;
-    panelOpacityAnimRef.current = pOpacityAnim;
-
-    pTransformAnim.onfinish = () => {
-      if (panelAnimRef.current !== pTransformAnim) return;
-      panelEl.style.opacity = '0';
-      contentEl.style.opacity = '0';
-      if (backdropEl) backdropEl.style.opacity = '0';
-      cancelAllAnims();
-      phaseRef.current = 'closed';
-      restoreOnCloseRef.current = true;
-      setRendered(false);
+    pAnim.onfinish = () => {
+      if (panelAnimRef.current === pAnim) panelAnimRef.current = null;
     };
-  }, [open, rendered, triggerEl, cancelAllAnims]);
+    panelAnimRef.current = pAnim;
+
+    // Inner content fades in after 48% progress so text never distorts during growth
+    const cAnim = contentEl.animate(
+      wasClosing
+        ? [{ opacity: liveContentOpacity }, { opacity: 1 }]
+        : [
+            { opacity: 0, offset: 0 },
+            { opacity: 0, offset: 0.48 },
+            { opacity: 1, offset: 1 },
+          ],
+      {
+        duration: openMs,
+        easing: 'ease-out',
+      },
+    );
+    cAnim.onfinish = () => {
+      if (contentAnimRef.current === cAnim) contentAnimRef.current = null;
+    };
+    contentAnimRef.current = cAnim;
+  }, [open, rendered, panelEl, contentEl, triggerEl, cancelAllAnims]);
 
   const handleRequestClose = useCallback(() => {
     if (!open) return;
@@ -1375,7 +1444,7 @@ export function HConfirmDialog({
   }, [open, onClose]);
 
   return (
-    <Dialog open={rendered} onClose={handleRequestClose} className="relative z-50">
+    <Dialog open={rendered} onClose={handleRequestClose} className="fixed inset-0 z-50">
       <DialogBackdrop
         ref={backdropRef}
         className="fixed inset-0 bg-zinc-950/45 backdrop-blur-sm dark:bg-black/65"
@@ -1386,10 +1455,10 @@ export function HConfirmDialog({
         }`}
       >
         <DialogPanel
-          ref={panelRef}
+          ref={setPanelEl}
           className="w-full max-w-md overflow-hidden rounded-2xl bg-white p-6 ring-1 ring-zinc-900/12 shadow-2xl will-change-transform dark:bg-zinc-950 dark:ring-white/14 dark:shadow-[0_24px_64px_rgba(0,0,0,0.85)]"
         >
-          <div ref={contentRef}>
+          <div ref={setContentEl}>
             <DialogTitle className="text-base font-semibold text-zinc-900 dark:text-white">
               {title}
             </DialogTitle>

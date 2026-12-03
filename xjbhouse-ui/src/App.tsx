@@ -219,8 +219,15 @@ export function App() {
   const [vrOverlayVisible, setVrOverlayVisible] = useState(false);
 
   const [guideOpen, setGuideOpen] = useState(false);
+  const guideOpenRef = useRef(false);
+  guideOpenRef.current = guideOpen;
   const [guideTriggerEl, setGuideTriggerEl] = useState<HTMLElement | null>(null);
   const [guideInitialStep, setGuideInitialStep] = useState<GuideStepId | undefined>(undefined);
+
+  // Per-call in-flight guards to prevent overlapping blocking bridge polls on the Tokio pool
+  const donglePollInFlightRef = useRef<Promise<void> | null>(null);
+  const installerPollInFlightRef = useRef<Promise<InstallerStatus | null> | null>(null);
+  const steamvrPollInFlightRef = useRef<Promise<void> | null>(null);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeq = useRef(1);
@@ -341,35 +348,63 @@ export function App() {
     ]);
   }, []);
 
-  const refreshDongles = useCallback(async () => {
-    try {
-      const res = await callBridge<{ dongles: BridgeDongle[] }>('dongles.snapshot', {
-        ensureActive: true,
-      });
-      const list = res.dongles ?? [];
-      setDongles(list);
-      setSelectedDongleSerial((prev) =>
-        list.length > 0 && !list.some((d) => d.serial === prev) ? list[0].serial : prev,
-      );
-    } catch {
-      // ignore
+  const refreshDongles = useCallback(async (): Promise<void> => {
+    if (donglePollInFlightRef.current) {
+      return donglePollInFlightRef.current;
     }
+    let task: Promise<void> | null = null;
+    task = (async () => {
+      try {
+        const res = await callBridge<{ dongles: BridgeDongle[] }>('dongles.snapshot', {
+          ensureActive: true,
+        });
+        const list = res.dongles ?? [];
+        setDongles(list);
+        setSelectedDongleSerial((prev) =>
+          list.length > 0 && !list.some((d) => d.serial === prev) ? list[0].serial : prev,
+        );
+      } catch {
+        // ignore
+      } finally {
+        if (donglePollInFlightRef.current === task) {
+          donglePollInFlightRef.current = null;
+        }
+      }
+    })();
+    donglePollInFlightRef.current = task;
+    return task;
   }, []);
 
   const refreshInstallerStatus = useCallback(
     async (customPath?: string): Promise<InstallerStatus | null> => {
-      try {
-        const st = await callBridge<InstallerStatus>(
-          'installer.status',
-          customPath ? { steamvr: customPath } : {},
-        );
-        setInstallerStatus(st);
-        const vrActive = (st.runningRuntimes ?? []).some((p) => STEAMVR_PROCS.has(p.toLowerCase()));
-        setSteamvrRunning(vrActive);
-        return st;
-      } catch {
-        return null;
+      if (!customPath && installerPollInFlightRef.current) {
+        return installerPollInFlightRef.current;
       }
+      let task: Promise<InstallerStatus | null> | null = null;
+      task = (async (): Promise<InstallerStatus | null> => {
+        try {
+          const st = await callBridge<InstallerStatus>(
+            'installer.status',
+            customPath ? { steamvr: customPath } : {},
+          );
+          setInstallerStatus(st);
+          const vrActive = (st.runningRuntimes ?? []).some((p) =>
+            STEAMVR_PROCS.has(p.toLowerCase()),
+          );
+          setSteamvrRunning(vrActive);
+          return st;
+        } catch {
+          return null;
+        } finally {
+          if (installerPollInFlightRef.current === task) {
+            installerPollInFlightRef.current = null;
+          }
+        }
+      })();
+      if (!customPath) {
+        installerPollInFlightRef.current = task;
+      }
+      return task;
     },
     [],
   );
@@ -384,6 +419,7 @@ export function App() {
   const openGuide = useCallback((triggerEl?: HTMLElement | null, step?: GuideStepId) => {
     setGuideTriggerEl(triggerEl ?? null);
     setGuideInitialStep(step);
+    guideOpenRef.current = true;
     setGuideOpen(true);
   }, []);
 
@@ -394,21 +430,38 @@ export function App() {
       } catch {
         // ignore
       }
+      guideOpenRef.current = false;
       setGuideOpen(false);
       void refreshInstallerStatus();
-      void refreshDongles();
+      if (activeTabRef.current === 'rf' || activeTabRef.current === 'devices') {
+        void refreshDongles();
+      } else {
+        callBridge('dongles.set_active', { active: false }).catch(() => {});
+      }
     },
     [refreshInstallerStatus, refreshDongles],
   );
 
-  const refreshSteamvrStatus = useCallback(async () => {
-    try {
-      const res = await callBridge<{ running: string[] }>('runtimes.list');
-      const vrActive = (res.running ?? []).some((p) => STEAMVR_PROCS.has(p.toLowerCase()));
-      setSteamvrRunning(vrActive);
-    } catch {
-      // ignore
+  const refreshSteamvrStatus = useCallback(async (): Promise<void> => {
+    if (steamvrPollInFlightRef.current) {
+      return steamvrPollInFlightRef.current;
     }
+    let task: Promise<void> | null = null;
+    task = (async () => {
+      try {
+        const res = await callBridge<{ running: string[] }>('runtimes.list');
+        const vrActive = (res.running ?? []).some((p) => STEAMVR_PROCS.has(p.toLowerCase()));
+        setSteamvrRunning(vrActive);
+      } catch {
+        // ignore
+      } finally {
+        if (steamvrPollInFlightRef.current === task) {
+          steamvrPollInFlightRef.current = null;
+        }
+      }
+    })();
+    steamvrPollInFlightRef.current = task;
+    return task;
   }, []);
 
   const switchTab = useCallback(
@@ -432,12 +485,18 @@ export function App() {
       if (needsUsb) {
         await refreshDongles();
         window.setTimeout(() => {
-          if (activeTabRef.current === 'rf' || activeTabRef.current === 'devices') {
+          if (
+            !guideOpenRef.current &&
+            (activeTabRef.current === 'rf' || activeTabRef.current === 'devices')
+          ) {
             void refreshDongles();
           }
         }, 280);
         window.setTimeout(() => {
-          if (activeTabRef.current === 'rf' || activeTabRef.current === 'devices') {
+          if (
+            !guideOpenRef.current &&
+            (activeTabRef.current === 'rf' || activeTabRef.current === 'devices')
+          ) {
             void refreshDongles();
           }
         }, 650);
@@ -587,6 +646,7 @@ export function App() {
           setGuideInitialStep('welcome');
         }
         setGuideTriggerEl(null);
+        guideOpenRef.current = true;
         setGuideOpen(true);
       } else if (page === 'installer' || page === 'firmware' || page.startsWith('firmware:')) {
         const parts = page.split(':');
@@ -635,6 +695,7 @@ export function App() {
           } else if (st !== null) {
             setGuideTriggerEl(null);
             setGuideInitialStep('welcome');
+            guideOpenRef.current = true;
             setGuideOpen(true);
           }
         }
@@ -644,6 +705,8 @@ export function App() {
     let tickCount = 0;
     const pollId = window.setInterval(() => {
       tickCount += 1;
+      // Pause background polling while onboarding wizard manages its own step-scoped refreshes
+      if (guideOpenRef.current) return;
       const cur = activeTabRef.current;
       if (cur === 'rf' && fastRfPollRef.current) {
         // High-frequency ~5 Hz live RF spectrum + continuous waterfall polling
@@ -1055,7 +1118,7 @@ export function App() {
   return (
     <div className="glass-scene relative flex h-screen w-screen flex-col overflow-hidden text-zinc-900 dark:text-zinc-100">
       {/* Top Flowing Pixel-Block Aurora + Interactive Mouse Pixel Illumination Grid */}
-      <PixelAuroraBackdrop isDark={isDark} />
+      <PixelAuroraBackdrop isDark={isDark} paused={guideOpen} />
 
       {/* Screen-reader polite announcement for tab changes */}
       <div className="sr-only" aria-live="polite" aria-atomic="true">

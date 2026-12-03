@@ -2,7 +2,7 @@ use libloading::Library;
 use serde_json::{json, Value};
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_ulonglong, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 type FnVersion = unsafe extern "C" fn() -> *const c_char;
 type FnCall = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char;
@@ -29,6 +29,23 @@ impl std::fmt::Display for BridgeError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsbLockMode {
+    None,
+    Shared,
+    Exclusive,
+}
+
+fn usb_lock_mode(method: &str) -> UsbLockMode {
+    if method.starts_with("firmware.") || method.starts_with("devicetype.") {
+        UsbLockMode::Exclusive
+    } else if method.starts_with("dongles.") {
+        UsbLockMode::Shared
+    } else {
+        UsbLockMode::None
+    }
+}
+
 struct LoadedBridge {
     _lib: Library,
     fn_version: FnVersion,
@@ -41,6 +58,7 @@ struct LoadedBridge {
     fn_vr_submit_rgba: Option<FnVrSubmitRgba>,
     fn_vr_show_keyboard: Option<FnVrShowKeyboard>,
     fn_vr_stop: Option<FnVrStop>,
+    usb_rwlock: RwLock<()>,
 }
 
 unsafe impl Send for LoadedBridge {}
@@ -131,6 +149,7 @@ impl NativeBridge {
             fn_vr_submit_rgba,
             fn_vr_show_keyboard,
             fn_vr_stop,
+            usb_rwlock: RwLock::new(()),
         })
     }
 
@@ -175,15 +194,35 @@ impl NativeBridge {
             access_denied: false,
         })?;
 
-        let raw_reply = unsafe { (b.fn_call)(c_method.as_ptr(), c_params.as_ptr()) };
-        if raw_reply.is_null() {
-            return Err(BridgeError {
-                message: "底层桥接调用返回空指针".to_string(),
-                access_denied: false,
-            });
-        }
-        let text = unsafe { CStr::from_ptr(raw_reply).to_string_lossy().into_owned() };
-        unsafe { (b.fn_free)(raw_reply) };
+        let text = {
+            let _usb_read;
+            let _usb_write;
+            match usb_lock_mode(method) {
+                UsbLockMode::Shared => {
+                    _usb_read = Some(b.usb_rwlock.read().unwrap_or_else(|e| e.into_inner()));
+                    _usb_write = None;
+                }
+                UsbLockMode::Exclusive => {
+                    _usb_read = None;
+                    _usb_write = Some(b.usb_rwlock.write().unwrap_or_else(|e| e.into_inner()));
+                }
+                UsbLockMode::None => {
+                    _usb_read = None;
+                    _usb_write = None;
+                }
+            }
+
+            let raw_reply = unsafe { (b.fn_call)(c_method.as_ptr(), c_params.as_ptr()) };
+            if raw_reply.is_null() {
+                return Err(BridgeError {
+                    message: "底层桥接调用返回空指针".to_string(),
+                    access_denied: false,
+                });
+            }
+            let text = unsafe { CStr::from_ptr(raw_reply).to_string_lossy().into_owned() };
+            unsafe { (b.fn_free)(raw_reply) };
+            text
+        };
 
         let parsed: Value = serde_json::from_str(&text).map_err(|e| BridgeError {
             message: e.to_string(),
@@ -290,5 +329,17 @@ mod tests {
         assert!(!bridge.is_loaded());
         let err = bridge.call_checked("installer.status", &json!({})).unwrap_err();
         assert!(!err.access_denied);
+    }
+
+    #[test]
+    fn usb_lock_mode_classifies_methods() {
+        assert_eq!(usb_lock_mode("firmware.scan_all"), UsbLockMode::Exclusive);
+        assert_eq!(usb_lock_mode("firmware.flash_dongle"), UsbLockMode::Exclusive);
+        assert_eq!(usb_lock_mode("devicetype.scan"), UsbLockMode::Exclusive);
+        assert_eq!(usb_lock_mode("dongles.snapshot"), UsbLockMode::Shared);
+        assert_eq!(usb_lock_mode("dongles.scan_rf"), UsbLockMode::Shared);
+        assert_eq!(usb_lock_mode("job.status"), UsbLockMode::None);
+        assert_eq!(usb_lock_mode("installer.status"), UsbLockMode::None);
+        assert_eq!(usb_lock_mode("runtimes.list"), UsbLockMode::None);
     }
 }
