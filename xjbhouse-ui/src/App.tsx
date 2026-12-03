@@ -1292,7 +1292,7 @@ export function App() {
               XJBHouse
             </span>
             <span className="font-mono text-[11px] font-medium text-zinc-400 dark:text-zinc-500">
-              v{(appInfo?.version || '1.0.0').split('-')[0]}
+              v{(appInfo?.version || '1.1.0').split('-')[0]}
             </span>
           </div>
 
@@ -1519,7 +1519,7 @@ export function App() {
                 发现 XJBHouse 新版本 {otaInfo.latestVersion}
               </span>
               <span className="text-[11px] text-sky-900/80 dark:text-sky-200/80">
-                当前 v{(appInfo?.version || '1.0.0').split('-')[0]} → {otaInfo.latestVersion}
+                当前 v{(appInfo?.version || '1.1.0').split('-')[0]} → {otaInfo.latestVersion}
                 {otaInfo.releaseName && otaInfo.releaseName !== otaInfo.latestVersion
                   ? ` · ${otaInfo.releaseName}`
                   : ''}
@@ -1602,7 +1602,7 @@ export function App() {
               initialBoardId={fwInitialBoardId}
               otaInfo={otaInfo}
               onOtaInfoChange={setOtaInfo}
-              appVersion={appInfo?.version || '1.0.0'}
+              appVersion={appInfo?.version || '1.1.0'}
               onOpenGuide={openGuide}
             />
           )}

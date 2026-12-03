@@ -84,7 +84,7 @@ function fmtFwHex(v: number): string {
 }
 
 function formatVersionTag(ver: string | undefined): string {
-  const clean = (ver || '1.0.0').split('-')[0].replace(/^v/i, '');
+  const clean = (ver || '1.1.0').split('-')[0].replace(/^v/i, '');
   return `v${clean}`;
 }
 
@@ -184,7 +184,7 @@ export function FirmwareView({
   const st = installerStatus;
   const hasRunning = Boolean(st && st.runningRuntimes.length > 0);
   const runningRuntimesKey = st?.runningRuntimes.join('|') ?? '';
-  const cleanVersion = (appVersion || st?.version || '1.0.0').split('-')[0].replace(/^v/i, '');
+  const cleanVersion = (appVersion || st?.version || '1.1.0').split('-')[0].replace(/^v/i, '');
   const otaPct = normalizeOtaPercent(otaProgress);
 
   const handleChannelChange = (next: OtaChannelMode) => {
