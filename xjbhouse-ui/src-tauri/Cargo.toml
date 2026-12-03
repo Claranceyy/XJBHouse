@@ -1,7 +1,7 @@
 [package]
 name = "xjbhouse"
 version = "1.0.0"
-description = "XJBHouse Studio — SteamVR Lighthouse Tracking & Doorman 2.4GHz Control Center"
+description = "XJBHouse — SteamVR Lighthouse Tracking & Doorman 2.4GHz Control Center"
 authors = ["Clarance"]
 license = "MIT"
 edition = "2021"

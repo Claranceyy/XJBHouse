@@ -7,11 +7,8 @@ import {
   CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
-  CubeTransparentIcon,
   ExclamationTriangleIcon,
   FolderOpenIcon,
-  SignalIcon,
-  SparklesIcon,
   WifiIcon,
   XMarkIcon,
 } from '@heroicons/react/20/solid';
@@ -40,7 +37,15 @@ import {
   PixelBrandMark,
 } from './ui';
 
-export type GuideStepId = 'welcome' | 'driver' | 'mode' | 'dongle' | 'radio' | 'pair' | 'done';
+export type GuideStepId =
+  | 'hello'
+  | 'welcome'
+  | 'driver'
+  | 'mode'
+  | 'dongle'
+  | 'radio'
+  | 'pair'
+  | 'done';
 
 export interface SetupGuideModalProps {
   open: boolean;
@@ -61,8 +66,9 @@ export interface SetupGuideModalProps {
 
 type WirelessMode = 'stock' | 'doorman';
 
-const STOCK_STEPS: readonly GuideStepId[] = ['welcome', 'driver', 'mode', 'done'];
+const STOCK_STEPS: readonly GuideStepId[] = ['hello', 'welcome', 'driver', 'mode', 'done'];
 const DOORMAN_STEPS: readonly GuideStepId[] = [
+  'hello',
   'welcome',
   'driver',
   'mode',
@@ -73,6 +79,7 @@ const DOORMAN_STEPS: readonly GuideStepId[] = [
 ];
 
 const STEP_LABELS: Record<GuideStepId, string> = {
+  hello: '欢迎',
   welcome: '体检',
   driver: '装驱动',
   mode: '选方案',
@@ -132,16 +139,6 @@ function resolveInitialMode(initialStep: GuideStepId | undefined, dongleCount: n
 
 function fmtFwHex(v: number): string {
   return v ? `0x${v.toString(16).toUpperCase().padStart(4, '0')}` : '--';
-}
-
-function popcount16(mask: number): number {
-  let m = mask & 0xffff;
-  let c = 0;
-  while (m) {
-    c += m & 1;
-    m >>>= 1;
-  }
-  return c;
 }
 
 function getBoardOrderIndex(boardId: number): number {
@@ -396,7 +393,7 @@ export function SetupGuideModal({
   const [wirelessMode, setWirelessMode] = useState<WirelessMode>(() =>
     resolveInitialMode(initialStep, dongles.length),
   );
-  const [step, setStep] = useState<GuideStepId>(() => initialStep ?? 'welcome');
+  const [step, setStep] = useState<GuideStepId>(() => initialStep ?? 'hello');
 
   // Driver step state
   const [steamvrDraft, setSteamvrDraft] = useState(installerStatus?.steamvrRoot ?? '');
@@ -415,10 +412,9 @@ export function SetupGuideModal({
   const [wirelessSel, setWirelessSel] = useState<Record<string, boolean>>({});
   const [idxConfirm, setIdxConfirm] = useState(false);
 
-  // Pair & RF state
+  // Pair state
   const [pairDongleSerial, setPairDongleSerial] = useState('');
   const [pairingBusy, setPairingBusy] = useState(false);
-  const [rfBusy, setRfBusy] = useState(false);
 
   // State-backed Portal callback refs (triggers FLIP lifecycle the exact frame Portal mounts)
   const [panelEl, setPanelEl] = useState<HTMLElement | null>(null);
@@ -453,8 +449,6 @@ export function SetupGuideModal({
   stepRef.current = step;
   const donglesCountRef = useRef(dongles.length);
   donglesCountRef.current = dongles.length;
-  const rfBusyRef = useRef(rfBusy);
-  rfBusyRef.current = rfBusy;
   const pairingBusyRef = useRef(pairingBusy);
   pairingBusyRef.current = pairingBusy;
   const scanInFlightRef = useRef(false);
@@ -479,7 +473,7 @@ export function SetupGuideModal({
       originElRef.current = resolved;
       originRectRef.current = getDialogTriggerRect(resolved);
 
-      const targetStep = initialStep ?? 'welcome';
+      const targetStep = initialStep ?? 'hello';
       prevInitialStepRef.current = initialStep;
       setStep(targetStep);
       setWirelessMode(resolveInitialMode(initialStep, donglesCountRef.current));
@@ -938,7 +932,7 @@ export function SetupGuideModal({
       timerId = window.setTimeout(async () => {
         timerId = null;
         if (cancelled) return;
-        if (!rfBusyRef.current && !pairingBusyRef.current) {
+        if (!pairingBusyRef.current) {
           try {
             await refreshDongles();
           } catch {
@@ -1120,7 +1114,6 @@ export function SetupGuideModal({
   const st = installerStatus;
   const hasRunning = Boolean(st && st.runningRuntimes.length > 0);
   const jobBusy = Boolean(jobStatus?.running);
-  const activeChanCount = targetDongle ? popcount16(targetDongle.channelMask) : 0;
   const totalPaired = dongles.reduce((acc, d) => acc + d.paired, 0);
   const totalJoined = dongles.reduce((acc, d) => acc + d.joined, 0);
   const pathEdited = Boolean(steamvrDraft.trim() && steamvrDraft.trim() !== (st?.steamvrRoot ?? ''));
@@ -1129,14 +1122,6 @@ export function SetupGuideModal({
     if (!open) return;
     onClose('dismissed');
   }, [open, onClose]);
-
-  const handleCompleteJump = (
-    tab: 'room' | 'rf' | 'devices' | 'bases' | 'firmware' | 'logs',
-    fwSubTab?: FwSubTab,
-  ) => {
-    onClose('completed');
-    onNavigateTab(tab, fwSubTab);
-  };
 
   return (
     <Dialog open={rendered} onClose={handleRequestDismiss} className="fixed inset-0 z-50">
@@ -1190,7 +1175,7 @@ export function SetupGuideModal({
                 </div>
               </div>
 
-              <nav aria-label="引导步骤" className="mt-3 flex items-center gap-1.5 overflow-x-auto">
+              <nav aria-label="引导步骤" className="mt-3 flex items-center gap-1 overflow-x-auto">
                 {activeSteps.map((sid, idx) => {
                   const isCurrent = sid === step;
                   const isPassed = idx < currentStepIdx;
@@ -1200,7 +1185,7 @@ export function SetupGuideModal({
                       type="button"
                       aria-current={isCurrent ? 'step' : undefined}
                       onClick={() => goToStep(sid)}
-                      className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors duration-150 ${
+                      className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium transition-colors duration-150 ${
                         isCurrent
                           ? 'bg-zinc-900 font-semibold text-white shadow-xs dark:bg-zinc-100 dark:text-zinc-950'
                           : isPassed
@@ -1232,7 +1217,47 @@ export function SetupGuideModal({
               className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-6 py-6"
             >
               <div ref={stepContentRef} className="space-y-5">
-                {/* ==================== STEP 1: WELCOME (体检) ==================== */}
+                {/* ==================== STEP 1: HELLO (欢迎) ==================== */}
+                {step === 'hello' && (
+                  <div className="space-y-5 py-1">
+                    <div className="space-y-2.5">
+                      <h2 className="text-4xl font-bold tracking-tight text-zinc-900 dark:text-white">
+                        你好
+                      </h2>
+                      <p className="text-sm leading-relaxed text-zinc-600 dark:text-zinc-300">
+                        欢迎使用 XJBHouse。本向导将带你依次完成 SteamVR 驱动部署、无线方案选择与硬件配置，全程离线运行。
+                      </p>
+                    </div>
+
+                    <div className="space-y-2.5 rounded-xl bg-zinc-50 p-4 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
+                      <div className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                        免责声明
+                      </div>
+                      <ul className="space-y-1.5 text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
+                        <li className="flex items-start gap-2">
+                          <span className="mt-1.5 size-1 shrink-0 rounded-full bg-zinc-400 dark:bg-zinc-500" />
+                          <span>
+                            XJBHouse 为社区开源免费工具（MIT 协议），与 Valve Corporation 及 HTC Corporation 无任何关联。
+                          </span>
+                        </li>
+                        <li className="flex items-start gap-2">
+                          <span className="mt-1.5 size-1 shrink-0 rounded-full bg-zinc-400 dark:bg-zinc-500" />
+                          <span>
+                            驱动注入会自动备份原厂文件（.stock），随时可一键还原；固件刷写涉及硬件底层写入，请仔细核对型号，刷写期间切勿断电或拔线。
+                          </span>
+                        </li>
+                        <li className="flex items-start gap-2">
+                          <span className="mt-1.5 size-1 shrink-0 rounded-full bg-zinc-400 dark:bg-zinc-500" />
+                          <span>
+                            请在充分了解相关操作的前提下使用本软件，因误操作、硬件差异或意外中断引发的设备异常需由使用者自行承担风险。
+                          </span>
+                        </li>
+                      </ul>
+                    </div>
+                  </div>
+                )}
+
+                {/* ==================== STEP 2: WELCOME (体检) ==================== */}
                 {step === 'welcome' && (
                   <>
                     <div className="flex items-center justify-between gap-3">
@@ -1466,24 +1491,19 @@ export function SetupGuideModal({
                             : 'bg-zinc-50 ring-1 ring-inset ring-zinc-900/10 hover:bg-zinc-100/80 hover:ring-zinc-900/22 dark:bg-zinc-900/70 dark:ring-white/10 dark:hover:bg-zinc-900 dark:hover:ring-white/22'
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex min-w-0 items-center gap-2">
-                            <span
-                              className={`flex size-5 shrink-0 items-center justify-center rounded-full ring-1 ring-inset transition-colors ${
-                                wirelessMode === 'stock'
-                                  ? 'bg-zinc-900 text-white ring-zinc-900 dark:bg-zinc-100 dark:text-zinc-950 dark:ring-zinc-100'
-                                  : 'bg-white text-transparent ring-zinc-900/20 dark:bg-zinc-950 dark:ring-white/20'
-                              }`}
-                            >
-                              <CheckIcon className="size-3" />
-                            </span>
-                            <span className="whitespace-nowrap text-sm font-bold text-zinc-900 dark:text-white">
-                              原装接收器
-                            </span>
-                          </div>
-                          <HBadge tone="emerald" className="shrink-0 whitespace-nowrap">
-                            免刷机
-                          </HBadge>
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`flex size-5 shrink-0 items-center justify-center rounded-full ring-1 ring-inset transition-colors ${
+                              wirelessMode === 'stock'
+                                ? 'bg-zinc-900 text-white ring-zinc-900 dark:bg-zinc-100 dark:text-zinc-950 dark:ring-zinc-100'
+                                : 'bg-white text-transparent ring-zinc-900/20 dark:bg-zinc-950 dark:ring-white/20'
+                            }`}
+                          >
+                            <CheckIcon className="size-3" />
+                          </span>
+                          <span className="whitespace-nowrap text-sm font-bold text-zinc-900 dark:text-white">
+                            原装接收器
+                          </span>
                         </div>
 
                         <ul className="mt-4 space-y-2 text-xs text-zinc-600 dark:text-zinc-300">
@@ -1512,24 +1532,19 @@ export function SetupGuideModal({
                             : 'bg-zinc-50 ring-1 ring-inset ring-zinc-900/10 hover:bg-zinc-100/80 hover:ring-zinc-900/22 dark:bg-zinc-900/70 dark:ring-white/10 dark:hover:bg-zinc-900 dark:hover:ring-white/22'
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex min-w-0 items-center gap-2">
-                            <span
-                              className={`flex size-5 shrink-0 items-center justify-center rounded-full ring-1 ring-inset transition-colors ${
-                                wirelessMode === 'doorman'
-                                  ? 'bg-zinc-900 text-white ring-zinc-900 dark:bg-zinc-100 dark:text-zinc-950 dark:ring-zinc-100'
-                                  : 'bg-white text-transparent ring-zinc-900/20 dark:bg-zinc-950 dark:ring-white/20'
-                              }`}
-                            >
-                              <CheckIcon className="size-3" />
-                            </span>
-                            <span className="whitespace-nowrap text-sm font-bold text-zinc-900 dark:text-white">
-                              Doorman 方案
-                            </span>
-                          </div>
-                          <HBadge tone="amber" className="shrink-0 whitespace-nowrap">
-                            抗干扰 · 1拖3
-                          </HBadge>
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`flex size-5 shrink-0 items-center justify-center rounded-full ring-1 ring-inset transition-colors ${
+                              wirelessMode === 'doorman'
+                                ? 'bg-zinc-900 text-white ring-zinc-900 dark:bg-zinc-100 dark:text-zinc-950 dark:ring-zinc-100'
+                                : 'bg-white text-transparent ring-zinc-900/20 dark:bg-zinc-950 dark:ring-white/20'
+                            }`}
+                          >
+                            <CheckIcon className="size-3" />
+                          </span>
+                          <span className="whitespace-nowrap text-sm font-bold text-zinc-900 dark:text-white">
+                            Doorman 方案
+                          </span>
                         </div>
 
                         <ul className="mt-4 space-y-2 text-xs text-zinc-600 dark:text-zinc-300">
@@ -1913,12 +1928,12 @@ export function SetupGuideModal({
                   </>
                 )}
 
-                {/* ==================== STEP 6: PAIR (配对) ==================== */}
+                {/* ==================== STEP 7: PAIR (配对) ==================== */}
                 {step === 'pair' && (
                   <>
                     <div className="flex items-center justify-between gap-3">
                       <h3 className="text-base font-bold text-zinc-900 dark:text-white">
-                        配对与自动避让
+                        无线配对
                       </h3>
                       <div className="flex items-center gap-2">
                         {dongles.length > 1 && targetDongle && (
@@ -1971,99 +1986,56 @@ export function SetupGuideModal({
                       )}
                     </div>
 
-                    {/* Two Clean Side-by-Side Action Cards */}
-                    <div className="grid grid-cols-2 gap-4">
-                      <div className="space-y-3.5 rounded-2xl bg-zinc-50 p-4 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
-                        <div className="text-sm font-bold text-zinc-900 dark:text-white">
-                          1. 无线配对
-                        </div>
-
-                        <HButton
-                          variant={targetDongle?.pairing ? 'amber' : 'primary'}
-                          className="w-full"
-                          disabled={!targetDongle || pairingBusy}
-                          onClick={async () => {
-                            if (!targetDongle) return;
-                            setPairingBusy(true);
-                            try {
-                              if (targetDongle.pairing) {
-                                await callBridge('dongles.stop_pair', {
-                                  serial: targetDongle.serial,
-                                  seconds: 30,
-                                  slot: -1,
-                                });
-                                toast('已停止配对');
-                              } else {
-                                await callBridge('dongles.pair', {
-                                  serial: targetDongle.serial,
-                                  seconds: 30,
-                                  slot: -1,
-                                });
-                                toast('已开启 30s 配对窗口');
-                              }
-                              await refreshDongles();
-                            } catch (e) {
-                              toast(String(e), true);
-                            } finally {
-                              setPairingBusy(false);
-                            }
-                          }}
-                        >
-                          <WifiIcon className="size-4" />
-                          {targetDongle?.pairing ? '停止配对' : '开启 30s 配对'}
-                        </HButton>
-
-                        <div className="space-y-1.5 text-xs text-zinc-600 dark:text-zinc-300">
-                          <div>Tracker：长按电源至蓝灯闪</div>
-                          <div>Index 手柄：系统键 + B 至蓝灯闪</div>
-                        </div>
+                    {/* Clean Full-Width Single Pairing Card */}
+                    <div className="space-y-4 rounded-2xl bg-zinc-50 p-5 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
+                      <div className="text-sm font-bold text-zinc-900 dark:text-white">
+                        无线配对
                       </div>
 
-                      <div className="space-y-3.5 rounded-2xl bg-zinc-50 p-4 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
-                        <div className="text-sm font-bold text-zinc-900 dark:text-white">
-                          2. 自动避让干扰
-                        </div>
-
-                        <HButton
-                          variant="soft"
-                          className="w-full"
-                          disabled={!targetDongle || rfBusy || Boolean(targetDongle?.diag.active)}
-                          onClick={async () => {
-                            if (!targetDongle) return;
-                            setRfBusy(true);
-                            try {
-                              await callBridge('dongles.scan_rf', {
+                      <HButton
+                        variant={targetDongle?.pairing ? 'amber' : 'primary'}
+                        className="w-full"
+                        disabled={!targetDongle || pairingBusy}
+                        onClick={async () => {
+                          if (!targetDongle) return;
+                          setPairingBusy(true);
+                          try {
+                            if (targetDongle.pairing) {
+                              await callBridge('dongles.stop_pair', {
                                 serial: targetDongle.serial,
-                                passes: 4,
+                                seconds: 30,
+                                slot: -1,
                               });
-                              await callBridge('dongles.auto_clean_mask', {
+                              toast('已停止配对');
+                            } else {
+                              await callBridge('dongles.pair', {
                                 serial: targetDongle.serial,
+                                seconds: 30,
+                                slot: -1,
                               });
-                              await refreshDongles();
-                              toast('已完成扫频并优选干净信道');
-                              pushLocalLog('info', `接收器 ${targetDongle.serial} 已完成向导扫频优选`);
-                            } catch (e) {
-                              toast(String(e), true);
-                            } finally {
-                              setRfBusy(false);
+                              toast('已开启 30s 配对窗口');
                             }
-                          }}
-                        >
-                          <SparklesIcon className={`size-4 ${rfBusy ? 'animate-pulse' : ''}`} />
-                          {rfBusy ? '正在扫频优选...' : '扫频并优选信道'}
-                        </HButton>
+                            await refreshDongles();
+                          } catch (e) {
+                            toast(String(e), true);
+                          } finally {
+                            setPairingBusy(false);
+                          }
+                        }}
+                      >
+                        <WifiIcon className="size-4" />
+                        {targetDongle?.pairing ? '停止配对' : '开启 30s 配对'}
+                      </HButton>
 
-                        <div className="font-mono text-xs tabular-nums text-zinc-600 dark:text-zinc-300">
-                          {targetDongle
-                            ? `当前启用 ${activeChanCount} / 16 信道`
-                            : '连接接收器后可自动优选信道'}
-                        </div>
+                      <div className="space-y-1.5 text-xs text-zinc-600 dark:text-zinc-300">
+                        <div>Tracker：长按电源至蓝灯闪</div>
+                        <div>Index 手柄：系统键 + B 至蓝灯闪</div>
                       </div>
                     </div>
                   </>
                 )}
 
-                {/* ==================== STEP 7: DONE (完成) ==================== */}
+                {/* ==================== STEP 8: DONE (完成) ==================== */}
                 {step === 'done' && (
                   <>
                     <div className="flex items-center gap-3">
@@ -2089,21 +2061,6 @@ export function SetupGuideModal({
                             ? '暂未检测到 Doorman 棒'
                             : '原装链路直连'}
                       </HBadge>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2.5 pt-2">
-                      <HButton variant="secondary" onClick={() => handleCompleteJump('room')}>
-                        <CubeTransparentIcon className="size-4 text-zinc-500 dark:text-zinc-300" />
-                        进入房间定位
-                      </HButton>
-                      <HButton variant="secondary" onClick={() => handleCompleteJump('rf')}>
-                        <SignalIcon className="size-4 text-zinc-500 dark:text-zinc-300" />
-                        进入射频频谱
-                      </HButton>
-                      <HButton variant="primary" onClick={() => onClose('completed')}>
-                        <CheckIcon className="size-4" />
-                        开始使用
-                      </HButton>
                     </div>
                   </>
                 )}

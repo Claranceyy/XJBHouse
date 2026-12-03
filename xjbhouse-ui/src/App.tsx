@@ -68,6 +68,7 @@ const MAX_ACTIVE_TOASTS = 4;
 const MAX_RENDERED_TOASTS = 5;
 const ONBOARDING_KEY = 'xjb-onboarding-v1';
 const GUIDE_STEP_SET = new Set<GuideStepId>([
+  'hello',
   'welcome',
   'driver',
   'mode',
@@ -643,7 +644,7 @@ export function App() {
         if (rawStep && GUIDE_STEP_SET.has(rawStep)) {
           setGuideInitialStep(rawStep);
         } else {
-          setGuideInitialStep('welcome');
+          setGuideInitialStep('hello');
         }
         setGuideTriggerEl(null);
         guideOpenRef.current = true;
@@ -694,7 +695,7 @@ export function App() {
             }
           } else if (st !== null) {
             setGuideTriggerEl(null);
-            setGuideInitialStep('welcome');
+            setGuideInitialStep('hello');
             guideOpenRef.current = true;
             setGuideOpen(true);
           }

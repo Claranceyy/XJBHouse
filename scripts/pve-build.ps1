@@ -110,7 +110,7 @@ if ($Target -eq "all" -or $Target -eq "windows") {
   if (Test-Path $WinDir) { Remove-Item $WinDir -Recurse -Force }
   & $TarExe -xf $WinZip -C $DistDir
 
-  # Bundle locally compiled Rust/Tauri XJBHouse Studio executable if present
+  # Bundle locally compiled Rust/Tauri XJBHouse executable if present
   $RustExe = Join-Path $RepoRoot "xjbhouse-ui\src-tauri\target\release\xjbhouse.exe"
   if (Test-Path $RustExe) {
     Copy-Item $RustExe (Join-Path $WinDir "xjbhouse.exe") -Force

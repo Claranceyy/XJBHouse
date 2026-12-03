@@ -1,4 +1,4 @@
-// Clean JSON-over-C-ABI bridge for XJBHouse Rust / Tauri Studio.
+// Clean JSON-over-C-ABI bridge for XJBHouse Rust / Tauri app.
 // Only UTF-8 C strings cross the shared library boundary so MSVC <-> MinGW / GCC
 // callers remain 100% ABI- and allocator-safe.
 #pragma once

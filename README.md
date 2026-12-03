@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="images/xjbhouse.png" alt="XJBHouse Studio Logo" width="96">
+<img src="images/xjbhouse.png" alt="XJBHouse Logo" width="96">
 
-# XJBHouse Studio (OpenHouse 中文优化版)
+# XJBHouse (OpenHouse 中文优化版)
 
 **全中文五合一 SteamVR Lighthouse 光学定位与 Doorman 2.4GHz 无线控制工作台**  
 面向中文用户与国内网络环境深度优化：发行包内置全部离线固件，安装、刷机、配对与射频排障全程无需联网或科学上网。
@@ -19,18 +19,18 @@
 ## 界面预览
 
 <p align="center">
-  <img src="images/preview-room-dark.png" alt="XJBHouse Studio 房间定位与实时调参（暗夜石墨）" width="100%">
+  <img src="images/preview-room-dark.png" alt="XJBHouse 房间定位与实时调参（暗夜石墨）" width="100%">
 </p>
 
 <p align="center">
-  <img src="images/preview-firmware-dark.png" alt="XJBHouse Studio 驱动管理与硬件刷机图文引导" width="100%">
+  <img src="images/preview-firmware-dark.png" alt="XJBHouse 驱动管理与硬件刷机图文引导" width="100%">
 </p>
 
 <details>
 <summary>点击展开浅色陶瓷主题预览（Ceramic Alabaster）</summary>
 <br>
 <p align="center">
-  <img src="images/preview-room-light.png" alt="XJBHouse Studio 浅色陶瓷主题" width="100%">
+  <img src="images/preview-room-light.png" alt="XJBHouse 浅色陶瓷主题" width="100%">
 </p>
 </details>
 
@@ -68,7 +68,7 @@
 
 ## 本地开发构建
 
-如仅需日常使用，请直接下载 Releases 成品包；如需从源码自行编译 `XJBHouse Studio` 前端与 Tauri 桌面外壳（需 Node.js 22+ 与 Rust stable）：
+如仅需日常使用，请直接下载 Releases 成品包；如需从源码自行编译 `XJBHouse` 前端与 Tauri 桌面外壳（需 Node.js 22+ 与 Rust stable）：
 
 ```powershell
 # 国内网络建议配置 npm 与 crates.io 镜像加速（可选）

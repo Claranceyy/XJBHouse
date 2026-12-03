@@ -599,7 +599,7 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
     else if (const fs::path b3 = tools / kBleLibrary; fs::exists(b3, ec)) CopyOverIfDifferent(b3, p.data / kBleLibrary);
     const fs::path manifest = p.data / "xjbhouse.vrmanifest";
     WriteManifest(manifest, kOverlayKey, installed, "--overlay --driver \"" + Utf8(p.directory) + "\"", "XJBHouse",
-                  "XJBHouse: SteamVR Lighthouse tracking, 3D room, Doorman RF & firmware studio");
+                  "XJBHouse: SteamVR Lighthouse tracking, 3D room, Doorman RF & firmware tools");
     SetRegistration(p, manifest, kOverlayKey, true, log);
     log("Added XJBHouse to SteamVR's dashboard");
   }
@@ -614,7 +614,7 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
     return to;
   };
   if (fs::exists(p.data / overlay.filename(), ec)) {
-    Shortcut s{"xjbhouse", "XJBHouse Studio", "XJBHouse: SteamVR Lighthouse tracking, 3D room, Doorman RF & firmware studio", p.data / overlay.filename(), icon("openhouse.png"), {}};
+    Shortcut s{"xjbhouse", "XJBHouse", "XJBHouse: SteamVR Lighthouse tracking, 3D room, Doorman RF & firmware tools", p.data / overlay.filename(), icon("openhouse.png"), {}};
 #ifndef _WIN32
     if (options.monadoCheck == MonadoCheck::Envision) {
       s.xrPlugin = true;
@@ -626,7 +626,7 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
 #endif
     shortcuts.push_back(s);
   }
-  // Clean up legacy standalone binaries from %LOCALAPPDATA%\xjbhouse so only XJBHouse Studio remains.
+  // Clean up legacy standalone binaries from %LOCALAPPDATA%\xjbhouse so only XJBHouse remains.
   for (const char* legacyApp : {"doorman-dongle-manager", "doorman-dongle-manager.exe", "openhouse-overlay", "openhouse-overlay.exe", "openhouse-installer", "openhouse-installer.exe"}) {
     RemoveFile(p.data / legacyApp);
   }

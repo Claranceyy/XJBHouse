@@ -183,7 +183,7 @@ jobs:
           path: dist/xjbhouse-windows-x64-symbols.zip
           retention-days: 90
 
-  windows-studio:
+  windows-app:
     needs: windows
     runs-on: windows-latest
     steps:
@@ -194,12 +194,12 @@ jobs:
           cache: npm
           cache-dependency-path: xjbhouse-ui/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build XJBHouse Studio UI
+      - name: Build XJBHouse UI
         working-directory: xjbhouse-ui
         run: |
           npm ci
           npm run build
-      - name: Build XJBHouse Studio Tauri shell
+      - name: Build XJBHouse Tauri shell
         working-directory: xjbhouse-ui/src-tauri
         run: cargo build --release
       - name: Download Windows driver bundle
@@ -216,21 +216,21 @@ jobs:
           Compress-Archive -Path dist/xjbhouse-windows-x64 -DestinationPath dist/xjbhouse-windows-x64.zip -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: xjbhouse-windows-x64-studio
+          name: xjbhouse-windows-x64-app
           path: dist/xjbhouse-windows-x64.zip
           if-no-files-found: error
 
   release:
-    needs: [windows-studio, linux]
-    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.windows-studio.result == 'success'
+    needs: [windows-app, linux]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.windows-app.result == 'success'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - name: Download Windows Studio package
+      - name: Download Windows app package
         uses: actions/download-artifact@v4
         with:
-          name: xjbhouse-windows-x64-studio
+          name: xjbhouse-windows-x64-app
           path: release-assets
       - name: Download Linux package (optional)
         if: needs.linux.result == 'success'
@@ -258,7 +258,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          printf '## XJBHouse Studio %s (OpenHouse 中文优化版)\n\n' "$TAG" > release-notes.md
+          printf '## XJBHouse %s (OpenHouse 中文优化版)\n\n' "$TAG" > release-notes.md
           cat <<'EOF' >> release-notes.md
           面向中文用户与国内网络环境深度优化的 SteamVR Lighthouse 光学定位与 Doorman 2.4GHz 无线控制工作台。
 
@@ -279,10 +279,10 @@ jobs:
           shopt -s nullglob
           assets=(release-assets/*.zip release-assets/*.tar.gz release-assets/SHA256SUMS.txt)
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release edit "$TAG" --repo "$REPO" --title "XJBHouse Studio $TAG" --notes-file release-notes.md --latest
+            gh release edit "$TAG" --repo "$REPO" --title "XJBHouse $TAG" --notes-file release-notes.md --latest
             gh release upload "$TAG" "${assets[@]}" --repo "$REPO" --clobber
           else
-            gh release create "$TAG" "${assets[@]}" --repo "$REPO" --title "XJBHouse Studio $TAG" --notes-file release-notes.md --latest
+            gh release create "$TAG" "${assets[@]}" --repo "$REPO" --title "XJBHouse $TAG" --notes-file release-notes.md --latest
           fi
 
   # Code signing through SignPath (signpath.io), for release builds only: a manual run ("Run

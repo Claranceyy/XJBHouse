@@ -1,4 +1,4 @@
-// xjbhouse's release version (the driver log, the telemetry hello, XJBHouse Studio, the installer).
+// xjbhouse's release version (the driver log, the telemetry hello, XJBHouse, the installer).
 // Keep in sync with project(... VERSION) in CMakeLists.txt (numbers only there) and vcpkg.json.
 #pragma once
 

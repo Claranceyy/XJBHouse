@@ -1409,7 +1409,7 @@ mod tests {
     fn parses_github_release_json_and_enforces_allowlist() {
         let json = r#"{
             "tag_name": "v1.0.1",
-            "name": "XJBHouse Studio v1.0.1",
+            "name": "XJBHouse v1.0.1",
             "body": "修复若干问题",
             "published_at": "2026-12-03T12:00:00Z",
             "html_url": "https://github.com/Claranceyy/openhouse-CN/releases/tag/v1.0.1",
@@ -1429,7 +1429,7 @@ mod tests {
         }"#;
         let parsed = parse_github_release_json(json).expect("should parse valid release json");
         assert_eq!(parsed.tag, "v1.0.1");
-        assert_eq!(parsed.release_name, "XJBHouse Studio v1.0.1");
+        assert_eq!(parsed.release_name, "XJBHouse v1.0.1");
         assert_eq!(parsed.asset_name, "xjbhouse-windows-x64.zip");
         assert_eq!(parsed.asset_size, 24_500_000);
         assert_eq!(
@@ -1463,14 +1463,14 @@ mod tests {
     <id>tag:github.com,2008:Repository/999999/v1.0.2</id>
     <updated>2026-12-03T12:30:00Z</updated>
     <link rel="alternate" type="text/html" href="https://github.com/Claranceyy/openhouse-CN/releases/tag/v1.0.2"/>
-    <title>XJBHouse &amp; Studio v1.0.2</title>
+    <title>XJBHouse &amp; Doorman v1.0.2</title>
     <content type="html">&lt;p&gt;新增国内镜像更新&lt;/p&gt;</content>
   </entry>
 </feed>"#;
         match parse_releases_atom(atom) {
             AtomParseResult::Found(rel) => {
                 assert_eq!(rel.tag, "v1.0.2");
-                assert_eq!(rel.release_name, "XJBHouse & Studio v1.0.2");
+                assert_eq!(rel.release_name, "XJBHouse & Doorman v1.0.2");
                 assert_eq!(rel.published_at, "2026-12-03T12:30:00Z");
                 assert_eq!(rel.notes, "新增国内镜像更新");
                 assert_eq!(
