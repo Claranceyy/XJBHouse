@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
-pub const REPO: &str = "Claranceyy/openhouse-CN";
-pub const API_LATEST: &str = "https://api.github.com/repos/Claranceyy/openhouse-CN/releases/latest";
-pub const ATOM_RELEASES: &str = "https://github.com/Claranceyy/openhouse-CN/releases.atom";
-pub const DOWNLOAD_PREFIX: &str = "https://github.com/Claranceyy/openhouse-CN/releases/download/";
-pub const RELEASE_PAGE: &str = "https://github.com/Claranceyy/openhouse-CN/releases/latest";
-pub const RELEASE_TAG_PREFIX: &str = "https://github.com/Claranceyy/openhouse-CN/releases/tag/";
-pub const REPO_WEB_PREFIX: &str = "https://github.com/Claranceyy/openhouse-CN";
+pub const REPO: &str = "Claranceyy/XJBHouse";
+pub const API_LATEST: &str = "https://api.github.com/repos/Claranceyy/XJBHouse/releases/latest";
+pub const ATOM_RELEASES: &str = "https://github.com/Claranceyy/XJBHouse/releases.atom";
+pub const DOWNLOAD_PREFIX: &str = "https://github.com/Claranceyy/XJBHouse/releases/download/";
+pub const RELEASE_PAGE: &str = "https://github.com/Claranceyy/XJBHouse/releases/latest";
+pub const RELEASE_TAG_PREFIX: &str = "https://github.com/Claranceyy/XJBHouse/releases/tag/";
+pub const REPO_WEB_PREFIX: &str = "https://github.com/Claranceyy/XJBHouse";
 pub const DEFAULT_MIRRORS: &[&str] = &["https://gh-proxy.com/", "https://ghfast.top/"];
 pub const DEFAULT_WIN_ASSET: &str = "xjbhouse-windows-x64.zip";
 
@@ -1459,18 +1459,18 @@ mod tests {
             "name": "XJBHouse v1.0.1",
             "body": "修复若干问题",
             "published_at": "2026-12-03T12:00:00Z",
-            "html_url": "https://github.com/Claranceyy/openhouse-CN/releases/tag/v1.0.1",
+            "html_url": "https://github.com/Claranceyy/XJBHouse/releases/tag/v1.0.1",
             "draft": false,
             "assets": [
                 {
                     "name": "xjbhouse-linux-x64.tar.gz",
                     "size": 1000,
-                    "browser_download_url": "https://github.com/Claranceyy/openhouse-CN/releases/download/v1.0.1/xjbhouse-linux-x64.tar.gz"
+                    "browser_download_url": "https://github.com/Claranceyy/XJBHouse/releases/download/v1.0.1/xjbhouse-linux-x64.tar.gz"
                 },
                 {
                     "name": "xjbhouse-windows-x64.zip",
                     "size": 24500000,
-                    "browser_download_url": "https://github.com/Claranceyy/openhouse-CN/releases/download/v1.0.1/xjbhouse-windows-x64.zip"
+                    "browser_download_url": "https://github.com/Claranceyy/XJBHouse/releases/download/v1.0.1/xjbhouse-windows-x64.zip"
                 }
             ]
         }"#;
@@ -1481,7 +1481,7 @@ mod tests {
         assert_eq!(parsed.asset_size, 24_500_000);
         assert_eq!(
             parsed.download_url,
-            "https://github.com/Claranceyy/openhouse-CN/releases/download/v1.0.1/xjbhouse-windows-x64.zip"
+            "https://github.com/Claranceyy/XJBHouse/releases/download/v1.0.1/xjbhouse-windows-x64.zip"
         );
 
         // Asset hosted on an untrusted domain must be rejected
@@ -1504,12 +1504,12 @@ mod tests {
     fn parses_releases_atom_xml_and_empty_feed() {
         let atom = r#"<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
-  <id>tag:github.com,2008:https://github.com/Claranceyy/openhouse-CN/releases</id>
-  <title>Release notes from openhouse-CN</title>
+  <id>tag:github.com,2008:https://github.com/Claranceyy/XJBHouse/releases</id>
+  <title>Release notes from XJBHouse</title>
   <entry>
     <id>tag:github.com,2008:Repository/999999/v1.0.2</id>
     <updated>2026-12-03T12:30:00Z</updated>
-    <link rel="alternate" type="text/html" href="https://github.com/Claranceyy/openhouse-CN/releases/tag/v1.0.2"/>
+    <link rel="alternate" type="text/html" href="https://github.com/Claranceyy/XJBHouse/releases/tag/v1.0.2"/>
     <title>XJBHouse &amp; Doorman v1.0.2</title>
     <content type="html">&lt;p&gt;新增国内镜像更新&lt;/p&gt;</content>
   </entry>
@@ -1522,11 +1522,11 @@ mod tests {
                 assert_eq!(rel.notes, "新增国内镜像更新");
                 assert_eq!(
                     rel.download_url,
-                    "https://github.com/Claranceyy/openhouse-CN/releases/download/v1.0.2/xjbhouse-windows-x64.zip"
+                    "https://github.com/Claranceyy/XJBHouse/releases/download/v1.0.2/xjbhouse-windows-x64.zip"
                 );
                 assert_eq!(
                     rel.release_page_url,
-                    "https://github.com/Claranceyy/openhouse-CN/releases/tag/v1.0.2"
+                    "https://github.com/Claranceyy/XJBHouse/releases/tag/v1.0.2"
                 );
             }
             other => panic!("expected Found, got {:?}", other),
@@ -1544,7 +1544,7 @@ mod tests {
                 assert_eq!(rel.tag, "v1.0.3-cn1");
                 assert_eq!(
                     rel.download_url,
-                    "https://github.com/Claranceyy/openhouse-CN/releases/download/v1.0.3-cn1/xjbhouse-windows-x64.zip"
+                    "https://github.com/Claranceyy/XJBHouse/releases/download/v1.0.3-cn1/xjbhouse-windows-x64.zip"
                 );
             }
             other => panic!("expected Found from id, got {:?}", other),
@@ -1552,8 +1552,8 @@ mod tests {
 
         // Empty releases feed
         let empty = r#"<feed xmlns="http://www.w3.org/2005/Atom">
-  <id>tag:github.com,2008:https://github.com/Claranceyy/openhouse-CN/releases</id>
-  <title>Release notes from openhouse-CN</title>
+  <id>tag:github.com,2008:https://github.com/Claranceyy/XJBHouse/releases</id>
+  <title>Release notes from XJBHouse</title>
 </feed>"#;
         assert_eq!(parse_releases_atom(empty), AtomParseResult::EmptyFeed);
 
@@ -1567,35 +1567,35 @@ mod tests {
     #[test]
     fn enforces_url_allowlists() {
         assert!(validate_download_url(
-            "https://github.com/Claranceyy/openhouse-CN/releases/download/v1.0.1/xjbhouse-windows-x64.zip"
+            "https://github.com/Claranceyy/XJBHouse/releases/download/v1.0.1/xjbhouse-windows-x64.zip"
         )
         .is_ok());
 
         // Reject arbitrary domains, wrong repo, non-zip, traversal, query injection
         assert!(validate_download_url("https://evil.com/xjbhouse-windows-x64.zip").is_err());
         assert!(validate_download_url(
-            "https://github.com/OtherUser/openhouse-CN/releases/download/v1.0.1/xjbhouse-windows-x64.zip"
+            "https://github.com/OtherUser/XJBHouse/releases/download/v1.0.1/xjbhouse-windows-x64.zip"
         )
         .is_err());
         assert!(validate_download_url(
-            "https://github.com/Claranceyy/openhouse-CN/releases/download/v1.0.1/xjbhouse.exe"
+            "https://github.com/Claranceyy/XJBHouse/releases/download/v1.0.1/xjbhouse.exe"
         )
         .is_err());
         assert!(validate_download_url(
-            "https://github.com/Claranceyy/openhouse-CN/releases/download/v1.0.1/../evil.zip"
+            "https://github.com/Claranceyy/XJBHouse/releases/download/v1.0.1/../evil.zip"
         )
         .is_err());
         assert!(validate_download_url(
-            "https://github.com/Claranceyy/openhouse-CN/releases/download/v1.0.1/a.zip?x=1"
+            "https://github.com/Claranceyy/XJBHouse/releases/download/v1.0.1/a.zip?x=1"
         )
         .is_err());
 
-        assert!(validate_external_url("https://github.com/Claranceyy/openhouse-CN").is_ok());
+        assert!(validate_external_url("https://github.com/Claranceyy/XJBHouse").is_ok());
         assert!(validate_external_url(
-            "https://github.com/Claranceyy/openhouse-CN/releases/latest"
+            "https://github.com/Claranceyy/XJBHouse/releases/latest"
         )
         .is_ok());
-        assert!(validate_external_url("https://github.com/Claranceyy/openhouse-CN-evil").is_err());
+        assert!(validate_external_url("https://github.com/Claranceyy/XJBHouse-evil").is_err());
         assert!(validate_external_url("https://example.com").is_err());
     }
 
@@ -1615,11 +1615,11 @@ mod tests {
 
         let wrapped = wrap_with_mirror(
             "https://gh-proxy.com",
-            "https://github.com/Claranceyy/openhouse-CN/releases/download/v1.0.0/xjbhouse-windows-x64.zip",
+            "https://github.com/Claranceyy/XJBHouse/releases/download/v1.0.0/xjbhouse-windows-x64.zip",
         );
         assert_eq!(
             wrapped,
-            Some("https://gh-proxy.com/https://github.com/Claranceyy/openhouse-CN/releases/download/v1.0.0/xjbhouse-windows-x64.zip".to_string())
+            Some("https://gh-proxy.com/https://github.com/Claranceyy/XJBHouse/releases/download/v1.0.0/xjbhouse-windows-x64.zip".to_string())
         );
 
         let auto_cands = build_check_candidates("auto", "");
@@ -1643,7 +1643,7 @@ mod tests {
         assert_eq!(direct_cands[0].url, API_LATEST);
 
         let dl_auto = build_download_candidates(
-            "https://github.com/Claranceyy/openhouse-CN/releases/download/v1.0.1/xjbhouse-windows-x64.zip",
+            "https://github.com/Claranceyy/XJBHouse/releases/download/v1.0.1/xjbhouse-windows-x64.zip",
             "auto",
             "",
         );
@@ -1652,7 +1652,7 @@ mod tests {
         assert!(dl_auto[1].1.starts_with("https://gh-proxy.com/"));
 
         let dl_direct = build_download_candidates(
-            "https://github.com/Claranceyy/openhouse-CN/releases/download/v1.0.1/xjbhouse-windows-x64.zip",
+            "https://github.com/Claranceyy/XJBHouse/releases/download/v1.0.1/xjbhouse-windows-x64.zip",
             "direct",
             "",
         );
@@ -1703,7 +1703,7 @@ mod tests {
         assert_eq!(r2.latest_version, "v1.3.0");
         assert_eq!(
             r2.download_url,
-            "https://github.com/Claranceyy/openhouse-CN/releases/download/v1.3.0/xjbhouse-windows-x64.zip"
+            "https://github.com/Claranceyy/XJBHouse/releases/download/v1.3.0/xjbhouse-windows-x64.zip"
         );
     }
 }

@@ -103,7 +103,7 @@ export async function checkAppUpdate(
       assetName: '',
       assetSize: 0,
       downloadUrl: '',
-      releasePageUrl: 'https://github.com/Claranceyy/openhouse-CN/releases/latest',
+      releasePageUrl: 'https://github.com/Claranceyy/XJBHouse/releases/latest',
       source: 'preview',
       error: '',
     };

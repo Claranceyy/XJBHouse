@@ -6,10 +6,10 @@
 **适用于vive lighthouse光学基站系统的现代化改进方案**  
 基于Openhouse的本地化优化版本——
 
-[![Releases](https://img.shields.io/github/v/release/Claranceyy/openhouse-CN?include_prereleases&label=Releases&color=22c55e)](https://github.com/Claranceyy/openhouse-CN/releases)
+[![Releases](https://img.shields.io/github/v/release/Claranceyy/XJBHouse?include_prereleases&label=Releases&color=22c55e)](https://github.com/Claranceyy/XJBHouse/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[立即下载 Windows 发行包 (Releases)](https://github.com/Claranceyy/openhouse-CN/releases) · [核心特色](#核心特色与功能模块) · [新手快速上手](#新手快速上手4-步) · [本地构建](#本地开发构建)
+[立即下载 Windows 发行包 (Releases)](https://github.com/Claranceyy/XJBHouse/releases) · [核心特色](#核心特色与功能模块) · [新手快速上手](#新手快速上手4-步) · [本地构建](#本地开发构建)
 
 </div>
 
@@ -53,7 +53,7 @@
 > 首次打开 `xjbhouse.exe` 会自动弹出交互式新手引导向导（覆盖驱动注入、原装/Doorman 方案选择、接收器与手柄/追踪器刷机及配对避让），日常使用中也可随时点击顶栏 **「向导」** 重新打开。
 
 1. **下载并解压**  
-   前往 [Releases](https://github.com/Claranceyy/openhouse-CN/releases) 下载 `xjbhouse-windows-x64.zip`，解压到**不含中文及特殊符号**的任意路径（如 `D:\XJBHouse`），双击运行 `xjbhouse.exe`。  
+   前往 [Releases](https://github.com/Claranceyy/XJBHouse/releases) 下载 `xjbhouse-windows-x64.zip`，解压到**不含中文及特殊符号**的任意路径（如 `D:\XJBHouse`），双击运行 `xjbhouse.exe`。  
    > 国内网络若直接下载 GitHub 附件较慢，可使用任意 GitHub 下载加速镜像获取压缩包；解压后所有功能均可全程离线运行。
 2. **安装 SteamVR 驱动**  
    切换到顶栏 **「驱动固件」** 页：若界面提示进程运行中，先点击 **「一键关闭 Steam / SteamVR」**，再点击 **「注入驱动」**（首次注入会自动保存原厂 `.stock` 备份，日后可随时点击「卸载还原原厂」一键无损恢复）。
