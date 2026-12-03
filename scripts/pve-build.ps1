@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Syncs the local openhouse workspace to PVE Ubuntu 24.04 (pve-openhouse / 192.168.10.106),
+  Syncs the local openhouse workspace to PVE Ubuntu 24.04 (pve-openhouse / <your-build-host>),
   builds firmware + Windows/Linux packages, runs ctest, and pulls artifacts back to ./dist/.
 
 .EXAMPLE
@@ -32,7 +32,7 @@ try {
   $TopEntries = Get-ChildItem -Path $RepoRoot -Force |
     Where-Object { $_.Name -ne "dist" -and $_.Name -ne "build" -and $_.Name -notlike "build-*" } |
     Select-Object -ExpandProperty Name
-  & $TarExe -cf $TempTar @TopEntries
+  & $TarExe --exclude="xjbhouse-ui/node_modules" --exclude="xjbhouse-ui/dist" --exclude="xjbhouse-ui/src-tauri/target" --exclude="xjbhouse-ui/src-tauri/gen" -cf $TempTar @TopEntries
   if ($LASTEXITCODE -ne 0) { throw "tar archive failed" }
   Pop-Location
 
@@ -103,20 +103,29 @@ Write-Host "==> [3/3] Pulling build artifacts into $DistDir ..." -ForegroundColo
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 if ($Target -eq "all" -or $Target -eq "windows") {
-  $WinZip = Join-Path $DistDir "openhouse-windows-x64.zip"
-  $WinDir = Join-Path $DistDir "openhouse-windows-x64"
-  & scp "${HostAlias}:/root/workspace/openhouse/dist/openhouse-windows-x64.zip" $WinZip
-  if ($LASTEXITCODE -ne 0) { throw "Failed to download openhouse-windows-x64.zip" }
+  $WinZip = Join-Path $DistDir "xjbhouse-windows-x64.zip"
+  $WinDir = Join-Path $DistDir "xjbhouse-windows-x64"
+  & scp "${HostAlias}:/root/workspace/openhouse/dist/xjbhouse-windows-x64.zip" $WinZip
+  if ($LASTEXITCODE -ne 0) { throw "Failed to download xjbhouse-windows-x64.zip" }
   if (Test-Path $WinDir) { Remove-Item $WinDir -Recurse -Force }
   & $TarExe -xf $WinZip -C $DistDir
+
+  # Bundle locally compiled Rust/Tauri XJBHouse Studio executable if present
+  $RustExe = Join-Path $RepoRoot "xjbhouse-ui\src-tauri\target\release\xjbhouse.exe"
+  if (Test-Path $RustExe) {
+    Copy-Item $RustExe (Join-Path $WinDir "xjbhouse.exe") -Force
+    Remove-Item $WinZip -Force -ErrorAction SilentlyContinue
+    Compress-Archive -Path $WinDir -DestinationPath $WinZip -Force
+    Write-Host "  [OK] Bundled Rust/Tauri xjbhouse.exe into $WinDir" -ForegroundColor Cyan
+  }
   Write-Host "  [OK] Windows package: $WinZip" -ForegroundColor Green
   Write-Host "  [OK] Unpacked ready-to-run folder: $WinDir" -ForegroundColor Green
 }
 
 if ($Target -eq "all" -or $Target -eq "linux") {
-  $LinTar = Join-Path $DistDir "openhouse-linux-x64.tar.gz"
-  & scp "${HostAlias}:/root/workspace/openhouse/dist/openhouse-linux-x64.tar.gz" $LinTar
-  if ($LASTEXITCODE -ne 0) { throw "Failed to download openhouse-linux-x64.tar.gz" }
+  $LinTar = Join-Path $DistDir "xjbhouse-linux-x64.tar.gz"
+  & scp "${HostAlias}:/root/workspace/openhouse/dist/xjbhouse-linux-x64.tar.gz" $LinTar
+  if ($LASTEXITCODE -ne 0) { throw "Failed to download xjbhouse-linux-x64.tar.gz" }
   Write-Host "  [OK] Linux package:   $LinTar" -ForegroundColor Green
 }
 

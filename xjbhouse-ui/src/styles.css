@@ -1,0 +1,266 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  html,
+  body {
+    font-family: "SF Pro Display", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    transition: background-color 0.25s ease, color 0.2s ease;
+  }
+}
+
+/* ---- Architectural Obsidian (Dark) & Ceramic Alabaster (Light) ---- */
+.glass-scene {
+  background-color: #eceef2;
+}
+.dark .glass-scene {
+  background-color: #0a0b0d;
+}
+
+/* ---- Refined Matte-Frosted Glass (Zero Neon Bleed, Crisp Hairline Borders) ---- */
+.glass-dock {
+  background: rgba(255, 255, 255, 0.78);
+  backdrop-filter: blur(24px) saturate(115%);
+  -webkit-backdrop-filter: blur(24px) saturate(115%);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 6px 20px -8px rgba(15, 23, 42, 0.08);
+}
+.dark .glass-dock {
+  background: rgba(17, 18, 22, 0.74);
+  backdrop-filter: blur(24px) saturate(115%);
+  -webkit-backdrop-filter: blur(24px) saturate(115%);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 10px 26px -12px rgba(0, 0, 0, 0.65);
+}
+
+.glass-card {
+  position: relative;
+  background: rgba(255, 255, 255, 0.74);
+  backdrop-filter: blur(24px) saturate(112%);
+  -webkit-backdrop-filter: blur(24px) saturate(112%);
+  border: 1px solid rgba(15, 23, 42, 0.075);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 8px 24px -12px rgba(15, 23, 42, 0.07);
+  transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+.dark .glass-card {
+  background: rgba(18, 20, 24, 0.74);
+  backdrop-filter: blur(24px) saturate(112%);
+  -webkit-backdrop-filter: blur(24px) saturate(112%);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.055),
+    0 14px 32px -16px rgba(0, 0, 0, 0.65);
+}
+
+/* Whisper-subtle monochrome surface sheen following cursor */
+.glass-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.25s ease;
+  background: radial-gradient(
+    260px circle at var(--mx, 50%) var(--my, 50%),
+    rgba(255, 255, 255, 0.36),
+    transparent 70%
+  );
+  z-index: 0;
+}
+.dark .glass-card::before {
+  background: radial-gradient(
+    280px circle at var(--mx, 50%) var(--my, 50%),
+    rgba(255, 255, 255, 0.042),
+    transparent 70%
+  );
+}
+.glass-card:hover::before {
+  opacity: 1;
+}
+.glass-card > * {
+  position: relative;
+  z-index: 1;
+}
+
+.glass-well {
+  background: rgba(241, 243, 247, 0.64);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(15, 23, 42, 0.065);
+  box-shadow: inset 0 1px 3px rgba(15, 23, 42, 0.035);
+}
+.dark .glass-well {
+  background: rgba(10, 11, 14, 0.68);
+  border: 1px solid rgba(255, 255, 255, 0.055);
+  box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+
+/* Precision Micro-Segmented Ruler Mask for Sliders & Progress Bars */
+.pixel-segment-overlay {
+  background-image: repeating-linear-gradient(
+    90deg,
+    transparent 0px,
+    transparent 7px,
+    rgba(236, 238, 242, 0.78) 7px,
+    rgba(236, 238, 242, 0.78) 9px
+  );
+}
+.dark .pixel-segment-overlay {
+  background-image: repeating-linear-gradient(
+    90deg,
+    transparent 0px,
+    transparent 7px,
+    rgba(10, 11, 13, 0.82) 7px,
+    rgba(10, 11, 13, 0.82) 9px
+  );
+}
+
+/* ---- Machined Monochrome Precision Range Slider ---- */
+input[type="range"].h-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+input[type="range"].h-range:focus {
+  outline: none;
+}
+input[type="range"].h-range::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 3px;
+  background: transparent;
+}
+input[type="range"].h-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 16px;
+  margin-top: -5px;
+  border-radius: 4px;
+  background: #18181b;
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.24);
+  transition: transform 0.12s ease;
+}
+.dark input[type="range"].h-range::-webkit-slider-thumb {
+  background: #f4f4f5;
+  border: 1.5px solid rgba(24, 24, 27, 0.65);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
+}
+input[type="range"].h-range:hover::-webkit-slider-thumb {
+  transform: scale(1.08);
+}
+
+/* ---- Restrained Hairline Scrollbar ---- */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(24, 24, 27, 0.16);
+  border-radius: 4px;
+}
+.dark ::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(24, 24, 27, 0.30);
+}
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+canvas {
+  display: block;
+  touch-action: none;
+}
+
+#vrLaserCursor {
+  position: fixed;
+  width: 20px;
+  height: 20px;
+  margin-left: -10px;
+  margin-top: -10px;
+  border-radius: 4px;
+  border: 1.5px solid #e4e4e7;
+  box-shadow: 0 0 10px rgba(255, 255, 255, 0.45);
+  pointer-events: none;
+  z-index: 9999;
+  transition: transform 0.06s ease-out;
+}
+#vrLaserCursor::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  margin-top: -2px;
+  border-radius: 1px;
+  background: #ffffff;
+}
+
+/* ---- Shared Sliding Pill Layer (Transform-Only GPU Compositing) ---- */
+.xjb-sliding-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  transform-origin: center center;
+  will-change: transform;
+  z-index: 0;
+}
+
+/* ---- Keyboard Focus Visibility (Restrained Monochrome Ring) ---- */
+button:focus-visible,
+[role="tab"]:focus-visible,
+[role="switch"]:focus-visible,
+[role="option"]:focus-visible,
+input:focus-visible {
+  outline: 2px solid rgba(24, 24, 27, 0.75);
+  outline-offset: 2px;
+}
+.dark button:focus-visible,
+.dark [role="tab"]:focus-visible,
+.dark [role="switch"]:focus-visible,
+.dark [role="option"]:focus-visible,
+.dark input:focus-visible {
+  outline-color: rgba(244, 244, 245, 0.8);
+}
+
+/* ---- Reduced Motion Accessibility Fallback (No Displacement / Scale, ~150ms Fade) ---- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+  }
+
+  .glass-card::before {
+    transition: opacity 0.15s ease !important;
+  }
+
+  input[type="range"].h-range::-webkit-slider-thumb {
+    transition: none !important;
+  }
+  input[type="range"].h-range:hover::-webkit-slider-thumb {
+    transform: none !important;
+  }
+
+  #vrLaserCursor {
+    transition: none !important;
+  }
+}

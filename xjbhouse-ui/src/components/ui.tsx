@@ -1,0 +1,1420 @@
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogPanel,
+  DialogTitle,
+  Listbox,
+  ListboxButton,
+  ListboxOption,
+  ListboxOptions,
+  Switch,
+  Tab,
+  TabGroup,
+  TabList,
+} from '@headlessui/react';
+import { CheckIcon, ChevronUpDownIcon } from '@heroicons/react/20/solid';
+import {
+  EASE_MORPH,
+  EASE_SHIFT,
+  MOTION_DURATIONS,
+  STAGGER_MS,
+  animateSlidingPill,
+  getMotionDuration,
+  prefersReducedMotion,
+  restoreFocusSafely,
+  saveActiveFocus,
+  snapSlidingPill,
+} from '../lib/motion';
+
+/* ---- Monochrome Geometric Pixel Brand Mark (5x5 Architectural Silhouette) ---- */
+export function PixelBrandMark({ className = 'size-5' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 20 20" fill="none" className={className} aria-hidden="true">
+      <rect x="2" y="2" width="3" height="3" rx="0.5" className="fill-current" />
+      <rect x="15" y="2" width="3" height="3" rx="0.5" className="fill-current" />
+      <rect x="2" y="6" width="3" height="3" rx="0.5" className="fill-current" />
+      <rect x="6" y="6" width="3" height="3" rx="0.5" className="fill-current" />
+      <rect x="11" y="6" width="3" height="3" rx="0.5" className="fill-current" />
+      <rect x="15" y="6" width="3" height="3" rx="0.5" className="fill-current" />
+      <rect x="2" y="10" width="3" height="3" rx="0.5" className="fill-current" />
+      <rect x="6" y="10" width="3" height="3" rx="0.5" className="fill-current opacity-40" />
+      <rect x="11" y="10" width="3" height="3" rx="0.5" className="fill-current opacity-40" />
+      <rect x="15" y="10" width="3" height="3" rx="0.5" className="fill-current" />
+      <rect x="6" y="14" width="3" height="3" rx="0.5" className="fill-current" />
+      <rect x="11" y="14" width="3" height="3" rx="0.5" className="fill-current" />
+    </svg>
+  );
+}
+
+/* ---- Architectural Matte-Frosted Card ---- */
+export function HCard({
+  children,
+  className = '',
+}: {
+  children: React.ReactNode;
+  className?: string;
+}) {
+  const onPointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    e.currentTarget.style.setProperty('--mx', `${e.clientX - rect.left}px`);
+    e.currentTarget.style.setProperty('--my', `${e.clientY - rect.top}px`);
+  }, []);
+
+  return (
+    <div
+      onPointerMove={onPointerMove}
+      className={`glass-card rounded-2xl ${className}`}
+    >
+      {children}
+    </div>
+  );
+}
+
+/* ---- Whisper-Restrained Studio Status Badges (Neutral Surface + Muted Semantic Hint) ---- */
+export type BadgeTone = 'zinc' | 'sky' | 'emerald' | 'amber' | 'rose' | 'indigo';
+
+const BADGE_STYLES: Record<BadgeTone, string> = {
+  zinc: 'bg-zinc-900/[0.04] text-zinc-600 ring-zinc-900/10 dark:bg-white/[0.045] dark:text-zinc-300 dark:ring-white/10',
+  sky: 'bg-zinc-900/[0.045] text-zinc-700 ring-zinc-900/10 dark:bg-white/[0.055] dark:text-zinc-200 dark:ring-white/12',
+  emerald:
+    'bg-zinc-900/[0.045] text-zinc-800 ring-zinc-900/10 dark:bg-white/[0.055] dark:text-zinc-100 dark:ring-white/12',
+  amber:
+    'bg-amber-500/[0.09] text-amber-800 ring-amber-600/20 dark:bg-amber-400/[0.09] dark:text-amber-200/90 dark:ring-amber-300/20',
+  rose: 'bg-rose-500/[0.08] text-rose-800 ring-rose-600/20 dark:bg-rose-400/[0.09] dark:text-rose-300/90 dark:ring-rose-300/20',
+  indigo:
+    'bg-zinc-900/[0.045] text-zinc-700 ring-zinc-900/10 dark:bg-white/[0.055] dark:text-zinc-200 dark:ring-white/12',
+};
+
+const DOT_STYLES: Record<BadgeTone, string> = {
+  zinc: 'bg-zinc-400 dark:bg-zinc-500',
+  sky: 'bg-slate-500 dark:bg-slate-300',
+  emerald: 'bg-emerald-600/90 dark:bg-emerald-400/90',
+  amber: 'bg-amber-600/90 dark:bg-amber-300/90',
+  rose: 'bg-rose-600/90 dark:bg-rose-400/90',
+  indigo: 'bg-slate-500 dark:bg-slate-300',
+};
+
+export function HBadge({
+  children,
+  tone = 'zinc',
+  dot = false,
+  onClick,
+  className = '',
+}: {
+  children: React.ReactNode;
+  tone?: BadgeTone;
+  dot?: boolean;
+  onClick?: () => void;
+  className?: string;
+}) {
+  const Comp = onClick ? 'button' : 'span';
+  return (
+    <Comp
+      type={onClick ? 'button' : undefined}
+      onClick={onClick}
+      className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium ring-1 ring-inset transition-colors ${
+        BADGE_STYLES[tone]
+      } ${onClick ? 'cursor-pointer hover:bg-zinc-900/[0.08] dark:hover:bg-white/[0.09]' : ''} ${className}`}
+    >
+      {dot && <span className={`size-1.5 rounded-full ${DOT_STYLES[tone]}`} />}
+      {children}
+    </Comp>
+  );
+}
+
+/* ---- Precision Monochrome Hardware Buttons ---- */
+export type ButtonVariant = 'primary' | 'secondary' | 'soft' | 'amber' | 'danger' | 'ghost';
+
+const BUTTON_VARIANTS: Record<ButtonVariant, string> = {
+  primary:
+    'bg-zinc-900 hover:bg-zinc-800 text-white font-semibold shadow-xs dark:bg-zinc-100 dark:hover:bg-white dark:text-zinc-950',
+  secondary:
+    'bg-white/75 hover:bg-white text-zinc-800 font-medium ring-1 ring-inset ring-zinc-900/10 dark:bg-white/[0.055] dark:hover:bg-white/[0.10] dark:text-zinc-100 dark:ring-white/10',
+  soft:
+    'bg-zinc-900/[0.08] hover:bg-zinc-900/[0.13] text-zinc-900 font-semibold ring-1 ring-inset ring-zinc-900/12 dark:bg-white/[0.10] dark:hover:bg-white/[0.15] dark:text-zinc-100 dark:ring-white/14',
+  amber:
+    'bg-amber-500/14 hover:bg-amber-500/20 text-amber-900 font-semibold ring-1 ring-inset ring-amber-600/25 dark:bg-amber-400/14 dark:hover:bg-amber-400/20 dark:text-amber-200 dark:ring-amber-300/25',
+  danger:
+    'bg-rose-500/[0.07] hover:bg-rose-500/[0.14] text-rose-700 font-medium ring-1 ring-inset ring-rose-500/20 dark:bg-rose-500/[0.10] dark:hover:bg-rose-500/[0.18] dark:text-rose-300/90 dark:ring-rose-400/22',
+  ghost:
+    'bg-transparent hover:bg-zinc-900/[0.05] text-zinc-600 hover:text-zinc-950 font-medium dark:hover:bg-white/[0.07] dark:text-zinc-400 dark:hover:text-white',
+};
+
+export function HButton({
+  children,
+  variant = 'secondary',
+  size = 'md',
+  disabled = false,
+  onClick,
+  className = '',
+  title,
+}: {
+  children: React.ReactNode;
+  variant?: ButtonVariant;
+  size?: 'xs' | 'sm' | 'md';
+  disabled?: boolean;
+  onClick?: (e: React.MouseEvent<HTMLButtonElement>) => void;
+  className?: string;
+  title?: string;
+}) {
+  const sizeCls =
+    size === 'xs'
+      ? 'px-2.5 py-1 text-xs rounded-lg gap-1'
+      : size === 'sm'
+        ? 'px-3 py-1.5 text-xs rounded-lg gap-1.5'
+        : 'px-4 py-2 text-xs rounded-xl gap-2';
+
+  return (
+    <button
+      type="button"
+      title={title}
+      disabled={disabled}
+      onClick={onClick}
+      className={`inline-flex items-center justify-center transition-colors duration-150 cursor-pointer active:opacity-85 disabled:opacity-35 disabled:pointer-events-none ${sizeCls} ${BUTTON_VARIANTS[variant]} ${className}`}
+    >
+      {children}
+    </button>
+  );
+}
+
+/* ---- Machined Monochrome Precision Switch ---- */
+export function HSwitch({
+  checked,
+  onChange,
+  disabled = false,
+}: {
+  checked: boolean;
+  onChange: (val: boolean) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <Switch
+      checked={checked}
+      onChange={onChange}
+      disabled={disabled}
+      className="group relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-md bg-zinc-900/14 p-0.5 ring-1 ring-inset ring-zinc-900/10 transition-colors duration-150 focus:outline-none dark:bg-white/10 dark:ring-white/12 data-checked:bg-zinc-900 data-checked:ring-zinc-900 dark:data-checked:bg-zinc-100 dark:data-checked:ring-zinc-100 data-disabled:opacity-35 data-disabled:cursor-not-allowed"
+    >
+      <span
+        aria-hidden="true"
+        className="pointer-events-none inline-block size-4 translate-x-0 rounded-[4px] bg-white shadow-xs transition-transform duration-150 ease-out group-data-checked:translate-x-4 dark:bg-zinc-300 dark:group-data-checked:bg-zinc-950"
+      />
+    </Switch>
+  );
+}
+
+export function HSwitchRow({
+  label,
+  checked,
+  onChange,
+  accent = false,
+  disabled = false,
+}: {
+  label: string;
+  checked: boolean;
+  onChange: (val: boolean) => void;
+  accent?: boolean;
+  disabled?: boolean;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-3 py-1">
+      <span
+        className={`text-xs ${
+          accent
+            ? 'font-semibold text-zinc-900 dark:text-white'
+            : 'font-medium text-zinc-600 dark:text-zinc-300'
+        }`}
+      >
+        {label}
+      </span>
+      <HSwitch checked={checked} onChange={onChange} disabled={disabled} />
+    </div>
+  );
+}
+
+/* ---- Opaque Monochrome Headless UI Listbox with Anchor-Corner Morph & Floating Highlight ---- */
+export interface SelectOption<T extends string | number> {
+  value: T;
+  label: string;
+  sublabel?: string;
+}
+
+function HSelectInner<T extends string | number>({
+  open,
+  options,
+  current,
+  placeholder,
+  className,
+}: {
+  open: boolean;
+  options: SelectOption<T>[];
+  current: SelectOption<T> | undefined;
+  placeholder: string;
+  className: string;
+}) {
+  const [rendered, setRendered] = useState(open);
+  if (open && !rendered) {
+    setRendered(true);
+  }
+
+  const buttonRef = useRef<HTMLButtonElement | null>(null);
+  const optionsRef = useRef<HTMLElement | null>(null);
+  const innerRef = useRef<HTMLDivElement | null>(null);
+  const highlightRef = useRef<HTMLDivElement | null>(null);
+
+  const openRef = useRef(open);
+  openRef.current = open;
+
+  const phaseRef = useRef<'closed' | 'pending-raf' | 'open' | 'closing'>('closed');
+  const openRafRef = useRef<number | null>(null);
+  const openedAboveRef = useRef<boolean>(false);
+  const menuAnimRef = useRef<Animation | null>(null);
+  const itemAnimsRef = useRef<Animation[]>([]);
+  const itemAnimMapRef = useRef<Map<HTMLElement, Animation>>(new Map());
+  const highlightAnimRef = useRef<Animation | null>(null);
+  const highlightVisibleRef = useRef<boolean>(false);
+  const highlightYRef = useRef<number>(0);
+  const lastFocusedElRef = useRef<HTMLElement | null>(null);
+
+  const cancelItemAnims = useCallback(() => {
+    for (const anim of itemAnimsRef.current) {
+      anim.cancel();
+    }
+    itemAnimsRef.current = [];
+    itemAnimMapRef.current.clear();
+  }, []);
+
+  const cancelAllAnims = useCallback(() => {
+    if (openRafRef.current !== null) {
+      cancelAnimationFrame(openRafRef.current);
+      openRafRef.current = null;
+    }
+    menuAnimRef.current?.cancel();
+    menuAnimRef.current = null;
+    highlightAnimRef.current?.cancel();
+    highlightAnimRef.current = null;
+    cancelItemAnims();
+  }, [cancelItemAnims]);
+
+  useEffect(() => {
+    return () => {
+      cancelAllAnims();
+      phaseRef.current = 'closed';
+    };
+  }, [cancelAllAnims]);
+
+  const syncHighlight = useCallback((isInitial: boolean) => {
+    const innerEl = innerRef.current;
+    const pillEl = highlightRef.current;
+    if (!innerEl || !pillEl) return;
+
+    const focusedEl = innerEl.querySelector<HTMLElement>('[role="option"][data-focus]');
+
+    if (!focusedEl) {
+      if (highlightVisibleRef.current) {
+        highlightAnimRef.current?.cancel();
+        const anim = pillEl.animate([{ opacity: 1 }, { opacity: 0 }], {
+          duration: getMotionDuration(110, 80),
+          easing: 'ease-out',
+          fill: 'forwards',
+        });
+        anim.onfinish = () => {
+          if (highlightAnimRef.current === anim) {
+            pillEl.style.opacity = '0';
+            highlightAnimRef.current = null;
+          }
+        };
+        highlightAnimRef.current = anim;
+        highlightVisibleRef.current = false;
+        lastFocusedElRef.current = null;
+      }
+      return;
+    }
+
+    if (!isInitial && focusedEl === lastFocusedElRef.current && highlightVisibleRef.current) {
+      return;
+    }
+
+    const targetY = focusedEl.offsetTop;
+    const targetH = focusedEl.offsetHeight;
+    if (targetH <= 0) return;
+
+    if (!highlightVisibleRef.current || isInitial) {
+      highlightAnimRef.current?.cancel();
+      highlightAnimRef.current = null;
+      pillEl.style.height = `${targetH}px`;
+      pillEl.style.transform = `translate3d(0, ${targetY}px, 0)`;
+      pillEl.style.opacity = '1';
+      highlightYRef.current = targetY;
+      highlightVisibleRef.current = true;
+      lastFocusedElRef.current = focusedEl;
+
+      if (!isInitial) {
+        highlightAnimRef.current = pillEl.animate([{ opacity: 0 }, { opacity: 1 }], {
+          duration: getMotionDuration(110, 80),
+          easing: 'ease-out',
+        });
+      }
+      return;
+    }
+
+    // If user rapidly focuses an option still in stagger delay, reveal it immediately
+    const pendingItemAnim = itemAnimMapRef.current.get(focusedEl);
+    if (pendingItemAnim && pendingItemAnim.playState === 'running') {
+      pendingItemAnim.finish();
+    }
+
+    // Capture live unscaled local translateY before canceling running highlight glide
+    let fromY = highlightYRef.current;
+    const computedTransform = getComputedStyle(pillEl).transform;
+    if (computedTransform && computedTransform !== 'none') {
+      try {
+        fromY = new DOMMatrixReadOnly(computedTransform).m42;
+      } catch {
+        // Fallback to stored Y
+      }
+    }
+
+    highlightAnimRef.current?.cancel();
+    highlightAnimRef.current = null;
+
+    pillEl.style.height = `${targetH}px`;
+    pillEl.style.transform = `translate3d(0, ${targetY}px, 0)`;
+    pillEl.style.opacity = '1';
+    highlightYRef.current = targetY;
+    lastFocusedElRef.current = focusedEl;
+
+    if (prefersReducedMotion()) {
+      highlightAnimRef.current = pillEl.animate([{ opacity: 0.55 }, { opacity: 1 }], {
+        duration: getMotionDuration(MOTION_DURATIONS.highlight.desktop, MOTION_DURATIONS.highlight.keyboard),
+        easing: 'ease-out',
+      });
+      return;
+    }
+
+    if (Math.abs(targetY - fromY) >= 0.5) {
+      const anim = pillEl.animate(
+        [
+          { transform: `translate3d(0, ${fromY}px, 0)` },
+          { transform: `translate3d(0, ${targetY}px, 0)` },
+        ],
+        {
+          duration: getMotionDuration(
+            MOTION_DURATIONS.highlight.desktop,
+            MOTION_DURATIONS.highlight.keyboard,
+          ),
+          easing: EASE_SHIFT,
+        },
+      );
+      anim.onfinish = () => {
+        if (highlightAnimRef.current === anim) {
+          highlightAnimRef.current = null;
+        }
+      };
+      highlightAnimRef.current = anim;
+    }
+  }, []);
+
+  // Observe data-focus mutations & static resize snapping inside mounted options list
+  useEffect(() => {
+    if (!rendered) {
+      phaseRef.current = 'closed';
+      highlightVisibleRef.current = false;
+      lastFocusedElRef.current = null;
+      itemAnimMapRef.current.clear();
+      return;
+    }
+    const innerEl = innerRef.current;
+    if (!innerEl) return;
+
+    const mo = new MutationObserver(() => {
+      if (!openRef.current) return;
+      syncHighlight(false);
+    });
+    mo.observe(innerEl, {
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-focus'],
+    });
+
+    let lastW = innerEl.offsetWidth;
+    let lastH = innerEl.offsetHeight;
+    const ro = new ResizeObserver(() => {
+      const w = innerEl.offsetWidth;
+      const h = innerEl.offsetHeight;
+      if (w === lastW && h === lastH) return;
+      lastW = w;
+      lastH = h;
+      const pillEl = highlightRef.current;
+      const focusedEl =
+        lastFocusedElRef.current && lastFocusedElRef.current.isConnected
+          ? lastFocusedElRef.current
+          : innerEl.querySelector<HTMLElement>('[role="option"][data-focus]');
+      if (!pillEl || !focusedEl || !highlightVisibleRef.current) return;
+      highlightAnimRef.current?.cancel();
+      highlightAnimRef.current = null;
+      const y = focusedEl.offsetTop;
+      const fh = focusedEl.offsetHeight;
+      if (fh > 0) {
+        pillEl.style.height = `${fh}px`;
+        pillEl.style.transform = `translate3d(0, ${y}px, 0)`;
+        highlightYRef.current = y;
+      }
+    });
+    ro.observe(innerEl);
+
+    return () => {
+      mo.disconnect();
+      ro.disconnect();
+    };
+  }, [rendered, syncHighlight]);
+
+  // Open / close WAAPI lifecycle with mid-flight interruption & dynamic anchor-corner origin
+  useLayoutEffect(() => {
+    if (!rendered) return;
+    const optionsEl = optionsRef.current;
+    const innerEl = innerRef.current;
+    if (!optionsEl || !innerEl) return;
+
+    if (open) {
+      // Mid-close reopen interruption: pick up smoothly from live frame
+      if (phaseRef.current === 'closing' && menuAnimRef.current) {
+        const cs = getComputedStyle(optionsEl);
+        const liveTransform =
+          cs.transform && cs.transform !== 'none'
+            ? cs.transform
+            : 'translate3d(0, 0, 0) scale(1, 1)';
+        const parsedOpacity = parseFloat(cs.opacity);
+        const liveOpacity = Number.isFinite(parsedOpacity) ? parsedOpacity : 0;
+
+        menuAnimRef.current.cancel();
+        menuAnimRef.current = null;
+        cancelItemAnims();
+
+        phaseRef.current = 'open';
+        optionsEl.style.opacity = '1';
+        optionsEl.style.transform = '';
+        syncHighlight(true);
+
+        const openMs = getMotionDuration(
+          MOTION_DURATIONS.menuOpen.desktop,
+          MOTION_DURATIONS.menuOpen.keyboard,
+        );
+        const reduced = prefersReducedMotion();
+        const anim = optionsEl.animate(
+          reduced
+            ? [{ opacity: liveOpacity }, { opacity: 1 }]
+            : [
+                { opacity: liveOpacity, transform: liveTransform },
+                { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1, 1)' },
+              ],
+          { duration: openMs, easing: reduced ? 'ease-out' : EASE_MORPH },
+        );
+        anim.onfinish = () => {
+          if (menuAnimRef.current === anim) menuAnimRef.current = null;
+        };
+        menuAnimRef.current = anim;
+        return;
+      }
+
+      if (phaseRef.current === 'open' || phaseRef.current === 'pending-raf') {
+        return;
+      }
+
+      // Fresh open: hide before paint until Floating UI commits anchored coordinates
+      phaseRef.current = 'pending-raf';
+      optionsEl.style.opacity = '0';
+      optionsEl.style.transform = '';
+
+      let attempt = 0;
+      const runOpenAnimation = () => {
+        openRafRef.current = null;
+        if (!openRef.current || !optionsEl.isConnected) return;
+
+        const buttonRect = buttonRef.current?.getBoundingClientRect() ?? null;
+        const optionsRect = optionsEl.getBoundingClientRect();
+
+        // Wait one extra frame if Floating UI hasn't flushed position past (0, 0) yet
+        if (
+          attempt === 0 &&
+          optionsEl.style.top === '0px' &&
+          optionsEl.style.left === '0px' &&
+          buttonRect &&
+          (buttonRect.top > 20 || buttonRect.left > 20)
+        ) {
+          attempt += 1;
+          openRafRef.current = requestAnimationFrame(runOpenAnimation);
+          return;
+        }
+
+        const openedAbove = buttonRect
+          ? optionsRect.top < buttonRect.top
+          : (optionsEl.getAttribute('data-anchor')?.startsWith('top') ?? false);
+        openedAboveRef.current = openedAbove;
+        optionsEl.style.transformOrigin = openedAbove ? 'bottom left' : 'top left';
+
+        phaseRef.current = 'open';
+        syncHighlight(true);
+
+        const openMs = getMotionDuration(
+          MOTION_DURATIONS.menuOpen.desktop,
+          MOTION_DURATIONS.menuOpen.keyboard,
+        );
+        const reduced = prefersReducedMotion();
+
+        optionsEl.style.opacity = '1';
+        optionsEl.style.transform = '';
+
+        if (reduced) {
+          const anim = optionsEl.animate([{ opacity: 0 }, { opacity: 1 }], {
+            duration: openMs,
+            easing: 'ease-out',
+          });
+          anim.onfinish = () => {
+            if (menuAnimRef.current === anim) menuAnimRef.current = null;
+          };
+          menuAnimRef.current = anim;
+          return;
+        }
+
+        const dy = openedAbove ? 6 : -6;
+        const menuAnim = optionsEl.animate(
+          [
+            { opacity: 0, transform: `translate3d(0, ${dy}px, 0) scale(0.95, 0.88)` },
+            { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1, 1)' },
+          ],
+          { duration: openMs, easing: EASE_MORPH },
+        );
+        menuAnim.onfinish = () => {
+          if (menuAnimRef.current === menuAnim) menuAnimRef.current = null;
+        };
+        menuAnimRef.current = menuAnim;
+
+        // Stagger visible ListboxOption items by STAGGER_MS (25ms, capped at index 7) after ~45% open progress
+        cancelItemAnims();
+        const baseDelay = Math.round(openMs * 0.45);
+        const itemDuration = getMotionDuration(150, 110);
+        const optionNodes = Array.from(innerEl.querySelectorAll<HTMLElement>('[role="option"]'));
+        const scrollTop = optionsEl.scrollTop;
+        const viewHeight = optionsEl.clientHeight;
+        const viewBottom = scrollTop + viewHeight;
+        const focusedEl = lastFocusedElRef.current;
+
+        let visIdx = 0;
+        let focusedDelay: number | null = null;
+        for (const optEl of optionNodes) {
+          const top = optEl.offsetTop;
+          const bottom = top + optEl.offsetHeight;
+          const isVisible = viewHeight === 0 || (bottom > scrollTop && top < viewBottom);
+          if (!isVisible) continue;
+
+          const delay = baseDelay + Math.min(visIdx, 7) * STAGGER_MS;
+          if (optEl === focusedEl) {
+            focusedDelay = delay;
+          }
+          const itemAnim = optEl.animate(
+            [
+              { opacity: 0, transform: `translate3d(0, ${openedAbove ? 4 : -4}px, 0)` },
+              { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+            ],
+            {
+              duration: itemDuration,
+              delay,
+              easing: EASE_MORPH,
+              fill: 'backwards',
+            },
+          );
+          itemAnimsRef.current.push(itemAnim);
+          itemAnimMapRef.current.set(optEl, itemAnim);
+          visIdx += 1;
+        }
+
+        // Fade initial highlight pill in sync with the focused option so inverted text stays legible
+        const pillEl = highlightRef.current;
+        if (focusedEl && pillEl && focusedDelay !== null) {
+          highlightAnimRef.current?.cancel();
+          const pillFade = pillEl.animate([{ opacity: 0 }, { opacity: 1 }], {
+            duration: itemDuration,
+            delay: focusedDelay,
+            easing: 'ease-out',
+            fill: 'backwards',
+          });
+          pillFade.onfinish = () => {
+            if (highlightAnimRef.current === pillFade) {
+              highlightAnimRef.current = null;
+            }
+          };
+          highlightAnimRef.current = pillFade;
+        }
+      };
+
+      openRafRef.current = requestAnimationFrame(runOpenAnimation);
+      return;
+    }
+
+    // Closing transition
+    if (phaseRef.current === 'pending-raf') {
+      if (openRafRef.current !== null) {
+        cancelAnimationFrame(openRafRef.current);
+        openRafRef.current = null;
+      }
+      phaseRef.current = 'closed';
+      setRendered(false);
+      return;
+    }
+
+    if (phaseRef.current !== 'open') {
+      return;
+    }
+
+    phaseRef.current = 'closing';
+
+    // Capture live visual state before canceling in-flight open animation
+    const cs = getComputedStyle(optionsEl);
+    const liveTransform =
+      cs.transform && cs.transform !== 'none'
+        ? cs.transform
+        : 'translate3d(0, 0, 0) scale(1, 1)';
+    const parsedOpacity = parseFloat(cs.opacity);
+    const liveOpacity = Number.isFinite(parsedOpacity) ? parsedOpacity : 1;
+
+    menuAnimRef.current?.cancel();
+    menuAnimRef.current = null;
+    cancelItemAnims();
+
+    // Ensure focus returns to ListboxButton if left inside closing menu or dropped to body
+    const active = document.activeElement;
+    if (active === document.body || (active && optionsEl.contains(active))) {
+      restoreFocusSafely(buttonRef.current);
+    }
+
+    const closeMs = getMotionDuration(
+      MOTION_DURATIONS.menuClose.desktop,
+      MOTION_DURATIONS.menuClose.keyboard,
+    );
+    const reduced = prefersReducedMotion();
+    const dy = openedAboveRef.current ? 6 : -6;
+
+    const closeAnim = optionsEl.animate(
+      reduced
+        ? [{ opacity: liveOpacity }, { opacity: 0 }]
+        : [
+            { opacity: liveOpacity, transform: liveTransform },
+            { opacity: 0, transform: `translate3d(0, ${dy}px, 0) scale(0.95, 0.88)` },
+          ],
+      {
+        duration: closeMs,
+        easing: reduced ? 'ease-out' : EASE_MORPH,
+        fill: 'forwards',
+      },
+    );
+    menuAnimRef.current = closeAnim;
+    closeAnim.onfinish = () => {
+      if (menuAnimRef.current !== closeAnim) return;
+      optionsEl.style.opacity = '0';
+      menuAnimRef.current = null;
+      phaseRef.current = 'closed';
+      setRendered(false);
+    };
+  }, [open, rendered, cancelItemAnims, syncHighlight]);
+
+  return (
+    <div className={`relative ${className}`}>
+      <ListboxButton
+        ref={buttonRef}
+        className="relative w-full cursor-pointer rounded-lg bg-white/75 py-1.5 pr-8 pl-3 text-left text-xs font-medium text-zinc-800 ring-1 ring-inset ring-zinc-900/10 transition hover:bg-white focus:outline-none dark:bg-white/[0.055] dark:text-zinc-100 dark:ring-white/10 dark:hover:bg-white/[0.09] data-open:ring-zinc-900/30 dark:data-open:ring-white/30 data-disabled:opacity-40 data-disabled:cursor-not-allowed"
+      >
+        <span className="block truncate font-mono">
+          {current ? current.label : placeholder}
+        </span>
+        <span className="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-2">
+          <ChevronUpDownIcon className="size-4 text-zinc-400 dark:text-zinc-500" aria-hidden="true" />
+        </span>
+      </ListboxButton>
+
+      {rendered && (
+        <ListboxOptions
+          ref={optionsRef}
+          static
+          anchor="bottom start"
+          className={`z-50 [--anchor-gap:6px] max-h-64 w-(--button-width) min-w-[230px] overflow-auto rounded-xl bg-white p-1 text-xs ring-1 ring-zinc-900/12 shadow-xl focus:outline-none will-change-transform dark:bg-zinc-900 dark:ring-white/14 dark:shadow-[0_20px_48px_rgba(0,0,0,0.85)] ${
+            open ? '' : 'pointer-events-none'
+          }`}
+        >
+          <div ref={innerRef} className="relative">
+            <div
+              ref={highlightRef}
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 top-0 z-0 rounded-lg bg-zinc-900 will-change-transform dark:bg-zinc-100"
+              style={{ opacity: 0, height: 0, transform: 'translate3d(0, 0, 0)' }}
+            />
+            {options.map((opt) => (
+              <ListboxOption
+                key={String(opt.value)}
+                value={opt.value}
+                className="group relative z-1 flex cursor-pointer items-center justify-between gap-2 rounded-lg py-1.5 pr-2.5 pl-7 text-zinc-800 transition-colors duration-100 select-none dark:text-zinc-200 data-focus:text-white dark:data-focus:text-zinc-950"
+              >
+                <span className="truncate font-mono font-medium group-data-selected:font-semibold">
+                  {opt.label}
+                </span>
+                {opt.sublabel && (
+                  <span className="shrink-0 font-mono text-[11px] text-zinc-500 transition-colors duration-100 dark:text-zinc-400 group-data-focus:text-zinc-300 dark:group-data-focus:text-zinc-600">
+                    {opt.sublabel}
+                  </span>
+                )}
+                <span className="absolute inset-y-0 left-0 hidden items-center pl-2 text-zinc-900 transition-colors duration-100 dark:text-zinc-100 group-data-selected:flex group-data-focus:text-white dark:group-data-focus:text-zinc-950">
+                  <CheckIcon className="size-3.5" aria-hidden="true" />
+                </span>
+              </ListboxOption>
+            ))}
+          </div>
+        </ListboxOptions>
+      )}
+    </div>
+  );
+}
+
+export function HSelect<T extends string | number>({
+  value,
+  options,
+  onChange,
+  placeholder = '暂无选项',
+  className = '',
+  disabled = false,
+}: {
+  value: T;
+  options: SelectOption<T>[];
+  onChange: (val: T) => void;
+  placeholder?: string;
+  className?: string;
+  disabled?: boolean;
+}) {
+  const current = options.find((o) => o.value === value) ?? options[0];
+  const isEmpty = options.length === 0;
+
+  return (
+    <Listbox value={value} onChange={onChange} disabled={disabled || isEmpty}>
+      {({ open }) => (
+        <HSelectInner
+          open={open}
+          options={options}
+          current={current}
+          placeholder={placeholder}
+          className={className}
+        />
+      )}
+    </Listbox>
+  );
+}
+
+/* ---- Segmented Control Tabs with Shared Sliding Pill ---- */
+export function HSegmented<T extends string>({
+  value,
+  items,
+  onChange,
+}: {
+  value: T;
+  items: Array<{ id: T; label: string }>;
+  onChange: (val: T) => void;
+}) {
+  const selectedIndex = Math.max(
+    0,
+    items.findIndex((i) => i.id === value),
+  );
+  const itemsSig = items.map((it) => `${it.id}:${it.label}`).join('|');
+
+  const listRef = useRef<HTMLElement | null>(null);
+  const pillRef = useRef<HTMLDivElement | null>(null);
+  const tabRefs = useRef<Array<HTMLElement | null>>([]);
+  const pillAnimRef = useRef<Animation | null>(null);
+  const pillVisibleRef = useRef<boolean>(false);
+  const prevIndexRef = useRef<number | null>(null);
+  const selectedIndexRef = useRef<number>(selectedIndex);
+  selectedIndexRef.current = selectedIndex;
+
+  // Trim stale tab refs if option count decreases
+  tabRefs.current.length = items.length;
+
+  // Snap pill on initial mount & animate on selectedIndex changes
+  useLayoutEffect(() => {
+    const listEl = listRef.current;
+    const pillEl = pillRef.current;
+    const target = tabRefs.current[selectedIndex] ?? null;
+
+    if (prevIndexRef.current === null || prevIndexRef.current === selectedIndex) {
+      const vis = snapSlidingPill(listEl, pillEl, target, pillAnimRef.current);
+      pillAnimRef.current = null;
+      pillVisibleRef.current = vis;
+      prevIndexRef.current = selectedIndex;
+      return;
+    }
+
+    prevIndexRef.current = selectedIndex;
+    const { animation, visible } = animateSlidingPill(listEl, pillEl, target, {
+      desktopMs: MOTION_DURATIONS.pillSegmented.desktop,
+      keyboardMs: MOTION_DURATIONS.pillSegmented.keyboard,
+      wasVisible: pillVisibleRef.current,
+      runningAnim: pillAnimRef.current,
+    });
+    pillAnimRef.current = animation;
+    pillVisibleRef.current = visible;
+    if (animation) {
+      animation.addEventListener(
+        'finish',
+        () => {
+          if (pillAnimRef.current === animation) {
+            pillAnimRef.current = null;
+          }
+        },
+        { once: true },
+      );
+    }
+  }, [selectedIndex, itemsSig]);
+
+  // Static resize exemption: snap immediately on container or window resize
+  useEffect(() => {
+    const listEl = listRef.current;
+    if (!listEl) return;
+
+    const snapCurrent = () => {
+      const target = tabRefs.current[selectedIndexRef.current] ?? null;
+      const vis = snapSlidingPill(listRef.current, pillRef.current, target, pillAnimRef.current);
+      pillAnimRef.current = null;
+      pillVisibleRef.current = vis;
+    };
+
+    let lastW = listEl.offsetWidth;
+    let lastH = listEl.offsetHeight;
+    const ro = new ResizeObserver(() => {
+      const w = listEl.offsetWidth;
+      const h = listEl.offsetHeight;
+      if (w === lastW && h === lastH && pillVisibleRef.current) return;
+      lastW = w;
+      lastH = h;
+      snapCurrent();
+    });
+    ro.observe(listEl);
+
+    window.addEventListener('resize', snapCurrent, { passive: true });
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', snapCurrent);
+      pillAnimRef.current?.cancel();
+      pillAnimRef.current = null;
+    };
+  }, []);
+
+  return (
+    <TabGroup
+      selectedIndex={selectedIndex}
+      onChange={(idx) => {
+        const item = items[idx];
+        if (item) onChange(item.id);
+      }}
+    >
+      <TabList
+        ref={listRef}
+        className="relative inline-flex flex-wrap gap-0.5 rounded-lg bg-zinc-900/[0.05] p-0.5 ring-1 ring-inset ring-zinc-900/[0.07] dark:bg-white/[0.045] dark:ring-white/8"
+      >
+        <div
+          ref={pillRef}
+          aria-hidden="true"
+          className="xjb-sliding-pill rounded-md bg-white shadow-xs dark:bg-zinc-100"
+          style={{ opacity: 0 }}
+        />
+        {items.map((it, idx) => (
+          <Tab
+            key={it.id}
+            ref={(el: HTMLElement | null) => {
+              tabRefs.current[idx] = el;
+            }}
+            className="relative z-1 cursor-pointer rounded-md px-3 py-1.5 text-xs font-medium text-zinc-600 transition-colors focus:outline-none dark:text-zinc-400 data-hover:text-zinc-950 dark:data-hover:text-white data-selected:font-semibold data-selected:text-zinc-950 dark:data-selected:text-zinc-950"
+          >
+            {it.label}
+          </Tab>
+        ))}
+      </TabList>
+    </TabGroup>
+  );
+}
+
+/* ---- Machined Monochrome Precision Slider (Pure GPU scaleX Fill) ---- */
+export function HSlider({
+  label,
+  value,
+  min,
+  max,
+  step = 1,
+  unit = '',
+  disabled = false,
+  onChange,
+  onCommit,
+}: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  unit?: string;
+  disabled?: boolean;
+  onChange: (val: number) => void;
+  onCommit?: (val: number) => void;
+}) {
+  const pct = Math.max(0, Math.min(100, ((value - min) / Math.max(1, max - min)) * 100));
+  const dirtyRef = React.useRef(false);
+  const commitValue = (v: number) => {
+    if (disabled || !dirtyRef.current) return;
+    dirtyRef.current = false;
+    onCommit?.(v);
+  };
+
+  return (
+    <div className={`space-y-1.5 ${disabled ? 'opacity-40' : ''}`}>
+      <div className="flex items-center justify-between text-xs">
+        <span className="font-medium text-zinc-700 dark:text-zinc-300">{label}</span>
+        <span className="rounded-md bg-zinc-900/[0.05] px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums text-zinc-800 ring-1 ring-inset ring-zinc-900/8 dark:bg-white/[0.06] dark:text-zinc-200 dark:ring-white/10">
+          {value}
+          {unit}
+        </span>
+      </div>
+      <div className="relative flex h-5 items-center">
+        <div className="pointer-events-none absolute inset-x-0 h-1.5 overflow-hidden rounded-[3px] bg-zinc-900/12 dark:bg-white/10">
+          <div
+            className="h-full w-full origin-left bg-zinc-800 will-change-transform dark:bg-zinc-200"
+            style={{ transform: `scaleX(${pct / 100})` }}
+          />
+          <div className="pixel-segment-overlay absolute inset-0" />
+        </div>
+        <input
+          type="range"
+          min={min}
+          max={max}
+          step={step}
+          value={value}
+          disabled={disabled}
+          onChange={(e) => {
+            dirtyRef.current = true;
+            onChange(Number(e.target.value));
+          }}
+          onPointerUp={(e) => commitValue(Number((e.target as HTMLInputElement).value))}
+          onMouseUp={(e) => commitValue(Number((e.target as HTMLInputElement).value))}
+          onKeyUp={(e) => commitValue(Number((e.target as HTMLInputElement).value))}
+          onBlur={(e) => commitValue(Number((e.target as HTMLInputElement).value))}
+          className="h-range relative z-10 w-full disabled:cursor-not-allowed"
+        />
+      </div>
+    </div>
+  );
+}
+
+/* ---- Crisp Frosted Input ---- */
+export function HInput({
+  value,
+  onChange,
+  placeholder,
+  type = 'text',
+  className = '',
+  mono = false,
+}: {
+  value: string | number;
+  onChange: (val: string) => void;
+  placeholder?: string;
+  type?: 'text' | 'number';
+  className?: string;
+  mono?: boolean;
+}) {
+  return (
+    <input
+      type={type}
+      value={value}
+      placeholder={placeholder}
+      onChange={(e) => onChange(e.target.value)}
+      className={`rounded-lg bg-white/75 px-3 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400 ring-1 ring-inset ring-zinc-900/10 transition focus:bg-white focus:ring-zinc-900/35 focus:outline-none dark:bg-white/[0.05] dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:ring-white/10 dark:focus:bg-white/[0.09] dark:focus:ring-white/30 ${
+        mono ? 'font-mono tabular-nums' : ''
+      } ${className}`}
+    />
+  );
+}
+
+/* ---- Opaque FLIP Confirm Dialog (Grows From Trigger & Shrinks Back) ---- */
+function getDialogTriggerRect(el: HTMLElement | null | undefined): DOMRect | null {
+  if (!el || !el.isConnected) return null;
+  if (el === document.body || el === document.documentElement) return null;
+  const r = el.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return null;
+  if (r.width > window.innerWidth * 0.85 && r.height > window.innerHeight * 0.85) {
+    return null;
+  }
+  return r;
+}
+
+function buildFlipTransform(fromRect: DOMRect | null, restRect: DOMRect): string {
+  if (!fromRect || restRect.width <= 0 || restRect.height <= 0) {
+    return 'translate3d(0, 12px, 0) scale(0.92, 0.92)';
+  }
+  const dx = fromRect.left + fromRect.width / 2 - (restRect.left + restRect.width / 2);
+  const dy = fromRect.top + fromRect.height / 2 - (restRect.top + restRect.height / 2);
+  const sx = Math.max(0.06, Math.min(1, fromRect.width / restRect.width));
+  const sy = Math.max(0.06, Math.min(1, fromRect.height / restRect.height));
+  return `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`;
+}
+
+export function HConfirmDialog({
+  open,
+  triggerEl,
+  title,
+  description,
+  confirmLabel,
+  danger = false,
+  onConfirm,
+  onClose,
+}: {
+  open: boolean;
+  triggerEl?: HTMLElement | null;
+  title: string;
+  description: string;
+  confirmLabel: string;
+  danger?: boolean;
+  onConfirm: () => void;
+  onClose: () => void;
+}) {
+  const [rendered, setRendered] = useState(open);
+
+  const originElRef = useRef<HTMLElement | null>(null);
+  const originRectRef = useRef<DOMRect | null>(null);
+  const restoreOnCloseRef = useRef<boolean>(false);
+  const phaseRef = useRef<'closed' | 'open' | 'closing'>('closed');
+
+  const panelRef = useRef<HTMLElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const backdropRef = useRef<HTMLElement | null>(null);
+
+  const panelAnimRef = useRef<Animation | null>(null);
+  const panelOpacityAnimRef = useRef<Animation | null>(null);
+  const contentAnimRef = useRef<Animation | null>(null);
+  const backdropAnimRef = useRef<Animation | null>(null);
+
+  // Capture trigger element & rect BEFORE Dialog mounts FocusTrap
+  if (open && !rendered) {
+    const fallback = saveActiveFocus();
+    const resolved =
+      triggerEl ??
+      (fallback && fallback !== document.body && fallback !== document.documentElement
+        ? fallback
+        : null);
+    originElRef.current = resolved;
+    originRectRef.current = getDialogTriggerRect(resolved);
+    setRendered(true);
+  } else if (open && triggerEl && originElRef.current !== triggerEl) {
+    originElRef.current = triggerEl;
+    originRectRef.current = getDialogTriggerRect(triggerEl);
+  }
+
+  const cancelAllAnims = useCallback(() => {
+    panelAnimRef.current?.cancel();
+    panelAnimRef.current = null;
+    panelOpacityAnimRef.current?.cancel();
+    panelOpacityAnimRef.current = null;
+    contentAnimRef.current?.cancel();
+    contentAnimRef.current = null;
+    backdropAnimRef.current?.cancel();
+    backdropAnimRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cancelAllAnims();
+      phaseRef.current = 'closed';
+    };
+  }, [cancelAllAnims]);
+
+  // Restore focus AFTER Dialog unmounts and releases inert / FocusTrap
+  useEffect(() => {
+    if (!rendered && restoreOnCloseRef.current) {
+      restoreOnCloseRef.current = false;
+      restoreFocusSafely(originElRef.current);
+    }
+  }, [rendered]);
+
+  useLayoutEffect(() => {
+    if (!rendered) {
+      phaseRef.current = 'closed';
+      return;
+    }
+
+    const panelEl = panelRef.current;
+    const contentEl = contentRef.current;
+    const backdropEl = backdropRef.current;
+    if (!panelEl || !contentEl) return;
+
+    if (open) {
+      const wasClosing = phaseRef.current === 'closing' && panelAnimRef.current !== null;
+      if (phaseRef.current === 'open' && !wasClosing) return;
+
+      // Capture live state BEFORE canceling if reopening mid-close
+      const liveRect = wasClosing ? panelEl.getBoundingClientRect() : null;
+      const livePanelOpacity = wasClosing
+        ? Number.isFinite(parseFloat(getComputedStyle(panelEl).opacity))
+          ? parseFloat(getComputedStyle(panelEl).opacity)
+          : 0
+        : null;
+      const liveContentOpacity = wasClosing
+        ? Number.isFinite(parseFloat(getComputedStyle(contentEl).opacity))
+          ? parseFloat(getComputedStyle(contentEl).opacity)
+          : 0
+        : 0;
+      const liveBackdropOpacity =
+        wasClosing && backdropEl
+          ? Number.isFinite(parseFloat(getComputedStyle(backdropEl).opacity))
+            ? parseFloat(getComputedStyle(backdropEl).opacity)
+            : 0
+          : 0;
+
+      cancelAllAnims();
+      restoreOnCloseRef.current = false;
+      phaseRef.current = 'open';
+
+      // Ensure resting layout before measuring natural centered rect
+      panelEl.style.transform = '';
+      panelEl.style.opacity = '';
+      contentEl.style.opacity = '';
+      if (backdropEl) backdropEl.style.opacity = '';
+
+      const restRect = panelEl.getBoundingClientRect();
+      const openMs = getMotionDuration(
+        MOTION_DURATIONS.dialogOpen.desktop,
+        MOTION_DURATIONS.dialogOpen.keyboard,
+      );
+      const reduced = prefersReducedMotion();
+
+      if (backdropEl) {
+        const bAnim = backdropEl.animate([{ opacity: liveBackdropOpacity }, { opacity: 1 }], {
+          duration: openMs,
+          easing: 'ease-out',
+        });
+        bAnim.onfinish = () => {
+          if (backdropAnimRef.current === bAnim) backdropAnimRef.current = null;
+        };
+        backdropAnimRef.current = bAnim;
+      }
+
+      if (reduced) {
+        const pAnim = panelEl.animate([{ opacity: livePanelOpacity ?? 0 }, { opacity: 1 }], {
+          duration: openMs,
+          easing: 'ease-out',
+        });
+        pAnim.onfinish = () => {
+          if (panelAnimRef.current === pAnim) panelAnimRef.current = null;
+        };
+        panelAnimRef.current = pAnim;
+        return;
+      }
+
+      const resolvedOriginRect = wasClosing
+        ? liveRect
+        : (getDialogTriggerRect(triggerEl ?? originElRef.current) ?? originRectRef.current);
+      if (!wasClosing && resolvedOriginRect) {
+        originRectRef.current = resolvedOriginRect;
+      }
+
+      const fromTransform = buildFlipTransform(resolvedOriginRect, restRect);
+      const startOpacity = livePanelOpacity ?? (resolvedOriginRect ? 0.9 : 0);
+
+      const pAnim = panelEl.animate(
+        [
+          { transform: fromTransform, opacity: startOpacity },
+          { transform: 'translate3d(0, 0, 0) scale(1, 1)', opacity: 1 },
+        ],
+        {
+          duration: openMs,
+          easing: EASE_MORPH,
+        },
+      );
+      pAnim.onfinish = () => {
+        if (panelAnimRef.current === pAnim) panelAnimRef.current = null;
+      };
+      panelAnimRef.current = pAnim;
+
+      // Inner content fades in after 48% progress so text never distorts during growth
+      const cAnim = contentEl.animate(
+        wasClosing
+          ? [{ opacity: liveContentOpacity }, { opacity: 1 }]
+          : [
+              { opacity: 0, offset: 0 },
+              { opacity: 0, offset: 0.48 },
+              { opacity: 1, offset: 1 },
+            ],
+        {
+          duration: openMs,
+          easing: 'ease-out',
+        },
+      );
+      cAnim.onfinish = () => {
+        if (contentAnimRef.current === cAnim) contentAnimRef.current = null;
+      };
+      contentAnimRef.current = cAnim;
+      return;
+    }
+
+    // Closing transition (Cancel / Esc / backdrop / Confirm)
+    if (phaseRef.current !== 'open') return;
+    phaseRef.current = 'closing';
+
+    // Capture live visual rects & opacities BEFORE canceling any in-flight open animation
+    const liveRect = panelEl.getBoundingClientRect();
+    const parsedPanelOpacity = parseFloat(getComputedStyle(panelEl).opacity);
+    const livePanelOpacity = Number.isFinite(parsedPanelOpacity) ? parsedPanelOpacity : 1;
+    const parsedContentOpacity = parseFloat(getComputedStyle(contentEl).opacity);
+    const liveContentOpacity = Number.isFinite(parsedContentOpacity) ? parsedContentOpacity : 1;
+    const parsedBackdropOpacity = backdropEl ? parseFloat(getComputedStyle(backdropEl).opacity) : 1;
+    const liveBackdropOpacity = Number.isFinite(parsedBackdropOpacity) ? parsedBackdropOpacity : 1;
+
+    cancelAllAnims();
+
+    panelEl.style.transform = '';
+    panelEl.style.opacity = '';
+    contentEl.style.opacity = '';
+    if (backdropEl) backdropEl.style.opacity = '';
+
+    const restRect = panelEl.getBoundingClientRect();
+    const closeMs = getMotionDuration(
+      MOTION_DURATIONS.dialogClose.desktop,
+      MOTION_DURATIONS.dialogClose.keyboard,
+    );
+    const reduced = prefersReducedMotion();
+
+    if (backdropEl) {
+      const bAnim = backdropEl.animate([{ opacity: liveBackdropOpacity }, { opacity: 0 }], {
+        duration: closeMs,
+        easing: 'ease-out',
+        fill: 'forwards',
+      });
+      backdropAnimRef.current = bAnim;
+    }
+
+    if (reduced) {
+      const pAnim = panelEl.animate([{ opacity: livePanelOpacity }, { opacity: 0 }], {
+        duration: closeMs,
+        easing: 'ease-out',
+        fill: 'forwards',
+      });
+      panelAnimRef.current = pAnim;
+      pAnim.onfinish = () => {
+        if (panelAnimRef.current !== pAnim) return;
+        panelEl.style.opacity = '0';
+        contentEl.style.opacity = '0';
+        if (backdropEl) backdropEl.style.opacity = '0';
+        cancelAllAnims();
+        phaseRef.current = 'closed';
+        restoreOnCloseRef.current = true;
+        setRendered(false);
+      };
+      return;
+    }
+
+    const fromTransform = buildFlipTransform(liveRect, restRect);
+    const liveOriginRect =
+      getDialogTriggerRect(triggerEl ?? originElRef.current) ?? originRectRef.current;
+    const toTransform = buildFlipTransform(liveOriginRect, restRect);
+
+    // Fade inner content out in first 30% before panel shrinks down
+    const cAnim = contentEl.animate(
+      [
+        { opacity: liveContentOpacity, offset: 0 },
+        { opacity: 0, offset: 0.3 },
+        { opacity: 0, offset: 1 },
+      ],
+      {
+        duration: closeMs,
+        easing: 'ease-out',
+        fill: 'forwards',
+      },
+    );
+    contentAnimRef.current = cAnim;
+
+    // Continuous EASE_MORPH shrink back to trigger rect
+    const pTransformAnim = panelEl.animate(
+      [{ transform: fromTransform }, { transform: toTransform }],
+      {
+        duration: closeMs,
+        easing: EASE_MORPH,
+        fill: 'forwards',
+      },
+    );
+    // Stay opaque through shrink body, dissolve cleanly into trigger silhouette at tail
+    const pOpacityAnim = panelEl.animate(
+      [
+        { opacity: livePanelOpacity, offset: 0 },
+        { opacity: livePanelOpacity, offset: 0.72 },
+        { opacity: 0, offset: 1 },
+      ],
+      {
+        duration: closeMs,
+        easing: 'ease-out',
+        fill: 'forwards',
+      },
+    );
+    panelAnimRef.current = pTransformAnim;
+    panelOpacityAnimRef.current = pOpacityAnim;
+
+    pTransformAnim.onfinish = () => {
+      if (panelAnimRef.current !== pTransformAnim) return;
+      panelEl.style.opacity = '0';
+      contentEl.style.opacity = '0';
+      if (backdropEl) backdropEl.style.opacity = '0';
+      cancelAllAnims();
+      phaseRef.current = 'closed';
+      restoreOnCloseRef.current = true;
+      setRendered(false);
+    };
+  }, [open, rendered, triggerEl, cancelAllAnims]);
+
+  const handleRequestClose = useCallback(() => {
+    if (!open) return;
+    onClose();
+  }, [open, onClose]);
+
+  return (
+    <Dialog open={rendered} onClose={handleRequestClose} className="relative z-50">
+      <DialogBackdrop
+        ref={backdropRef}
+        className="fixed inset-0 bg-zinc-950/45 backdrop-blur-sm dark:bg-black/65"
+      />
+      <div
+        className={`fixed inset-0 z-50 flex items-center justify-center p-4 ${
+          open ? '' : 'pointer-events-none'
+        }`}
+      >
+        <DialogPanel
+          ref={panelRef}
+          className="w-full max-w-md overflow-hidden rounded-2xl bg-white p-6 ring-1 ring-zinc-900/12 shadow-2xl will-change-transform dark:bg-zinc-950 dark:ring-white/14 dark:shadow-[0_24px_64px_rgba(0,0,0,0.85)]"
+        >
+          <div ref={contentRef}>
+            <DialogTitle className="text-base font-semibold text-zinc-900 dark:text-white">
+              {title}
+            </DialogTitle>
+            <p className="mt-2 text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
+              {description}
+            </p>
+            <div className="mt-5 flex justify-end gap-2">
+              <HButton variant="secondary" size="sm" onClick={handleRequestClose}>
+                取消
+              </HButton>
+              <HButton
+                variant={danger ? 'danger' : 'primary'}
+                size="sm"
+                onClick={() => {
+                  if (!open) return;
+                  onConfirm();
+                  onClose();
+                }}
+              >
+                {confirmLabel}
+              </HButton>
+            </div>
+          </div>
+        </DialogPanel>
+      </div>
+    </Dialog>
+  );
+}

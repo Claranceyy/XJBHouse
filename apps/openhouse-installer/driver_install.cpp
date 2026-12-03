@@ -28,11 +28,14 @@ constexpr const char* kBleLibrary = "liblighthouse.so";
 #endif
 using ordered_json = nlohmann::ordered_json;
 
-constexpr const char* kMarker = "liblh session started";       // in every openhouse driver
+constexpr const char* kMarker = "liblh session started";       // in every xjbhouse / openhouse driver
+constexpr const char* kXjbBuildTimeMarker = "xjbhouse-build-time:";
 constexpr const char* kBuildTimeMarker = "openhouse-build-time:";   // when it was built, Unix seconds
+constexpr const char* kXjbVersionMarker = "xjbhouse-version:";
 constexpr const char* kVersionMarker = "openhouse-version:";     // since 1.0.4: "openhouse-version:X.Y.Z;"
 constexpr const char* kCheckKey = "openhouse.updatechecker";
-constexpr const char* kOverlayKey = "openhouse.overlay";
+constexpr const char* kLegacyOverlayKey = "openhouse.overlay";
+constexpr const char* kOverlayKey = "xjbhouse.overlay";
 
 #ifdef _WIN32
 constexpr const char* kBin = "win64";
@@ -363,12 +366,20 @@ DriverStatus ReadStatus(const fs::path& steamvr) {
   st.driverFound = ReadFile(p.target, &text);
   if (!st.driverFound) return st;
   st.openhouse = text.find(kMarker) != std::string::npos;
-  if (const size_t at = text.find(kVersionMarker); at != std::string::npos) {
+  if (const size_t at = text.find(kXjbVersionMarker); at != std::string::npos) {
+    const size_t start = at + std::char_traits<char>::length(kXjbVersionMarker);
+    const size_t end = text.find(';', start);
+    if (end != std::string::npos && end - start < 32) st.version = text.substr(start, end - start);
+  } else if (const size_t at = text.find(kVersionMarker); at != std::string::npos) {
     const size_t start = at + std::char_traits<char>::length(kVersionMarker);
     const size_t end = text.find(';', start);
     if (end != std::string::npos && end - start < 32) st.version = text.substr(start, end - start);
   }
-  if (const size_t at = text.find(kBuildTimeMarker); at != std::string::npos) {
+  if (const size_t at = text.find(kXjbBuildTimeMarker); at != std::string::npos) {
+    const size_t start = at + std::char_traits<char>::length(kXjbBuildTimeMarker);
+    const size_t end = text.find(';', start);
+    if (end != std::string::npos && end - start < 20) st.buildTime = std::atoll(text.substr(start, end - start).c_str());
+  } else if (const size_t at = text.find(kBuildTimeMarker); at != std::string::npos) {
     const size_t start = at + std::char_traits<char>::length(kBuildTimeMarker);
     const size_t end = text.find(';', start);
     if (end != std::string::npos && end - start < 20) st.buildTime = std::atoll(text.substr(start, end - start).c_str());
@@ -383,9 +394,29 @@ DriverStatus ReadStatus(const fs::path& steamvr) {
   return st;
 }
 
+// Resolves package root whether launched from extracted archive or installed %LOCALAPPDATA%\xjbhouse.
+fs::path PackageRoot() {
+  const fs::path here = ExeDirectory();
+  std::error_code ec;
+  if (fs::exists(here / kDriverFile, ec)) return here;
+  if (fs::exists(here / "package" / kDriverFile, ec)) return here / "package";
+  const fs::path saved = DataDirectory() / "package";
+  if (fs::exists(saved / kDriverFile, ec)) return saved;
+  return here;
+}
+
+void CopyOverIfDifferent(const fs::path& from, const fs::path& to) {
+  std::error_code ec;
+  if (fs::exists(from, ec) && fs::exists(to, ec) &&
+      fs::weakly_canonical(from, ec) == fs::weakly_canonical(to, ec)) {
+    return;
+  }
+  CopyOver(from, to);
+}
+
 bool PackageHasDriver() {
   std::error_code ec;
-  return fs::exists(ExeDirectory() / kDriverFile, ec);
+  return fs::exists(PackageRoot() / kDriverFile, ec);
 }
 
 #ifndef _WIN32
@@ -470,7 +501,8 @@ MonadoCheck InstalledMonadoCheck() {
 
 void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const std::function<void(const std::string&)>& log) {
   const Paths p = MakePaths(steamvr);
-  const fs::path here = ExeDirectory();
+  const fs::path exeDir = ExeDirectory();
+  const fs::path here = PackageRoot();
   const fs::path ours = here / kDriverFile;
   std::error_code ec;
   if (!fs::exists(ours, ec)) throw std::runtime_error("The package's driver is missing (" + Utf8(ours) + "). Extract the whole package and run the installer from there.");
@@ -496,7 +528,7 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
 #endif
   CopyOver(ours, p.target);
   if (Contents(p.target) != Contents(ours)) throw std::runtime_error("The installed driver doesn't match the package's. Close Steam and SteamVR, then try again.");
-  log("Installed the openhouse driver");
+  log("Installed the XJBHouse driver");
 #ifndef _WIN32
   if (!DeviceAccessInstalled()) {
     std::string error;
@@ -506,63 +538,70 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
 #endif
   RemoveOldSettingsPage(p);
   RemoveOldUpdateCheck(p, log);
-  // The overlay; with --driver it also warns when a SteamVR update replaced openhouse, and offers
-  // new releases (driver_check.hpp).
   const fs::path tools = here / "apps";
   fs::create_directories(p.data, ec);
-  // What this install came from, kept for the overlay: Fix reinstalls from it (--repair) and
-  // Update starts its installer (--update). A package of its own: installer, driver, its libraries.
   const fs::path saved = p.data / "package";
+  const std::string xjbExeName = std::string("xjbhouse") + kExe;
+#ifdef _WIN32
+  const std::string xjbBridgeName = "xjbhouse_bridge.dll";
+#else
+  const std::string xjbBridgeName = "libxjbhouse_bridge.so";
+#endif
   if (fs::weakly_canonical(here, ec) != fs::weakly_canonical(saved, ec)) {
     fs::remove_all(saved, ec);
     fs::create_directories(saved / "apps", ec);
-    for (const std::string name : {std::string("openhouse-installer") + kExe, std::string(kDriverFile), std::string("VERSION.txt")})
-      if (fs::exists(here / name, ec)) CopyOver(here / name, saved / name);
+    for (const std::string& name : {xjbExeName, xjbBridgeName, std::string(kBleLibrary), std::string(kDriverFile), std::string("VERSION.txt")}) {
+      if (fs::exists(here / name, ec)) CopyOverIfDifferent(here / name, saved / name);
+      else if (fs::exists(exeDir / name, ec)) CopyOverIfDifferent(exeDir / name, saved / name);
+    }
     if (fs::exists(here / "lh-libs", ec)) {
       fs::create_directories(saved / "lh-libs", ec);
       for (const auto& e : fs::directory_iterator(here / "lh-libs", ec))
-        if (e.is_regular_file(ec)) CopyOver(e.path(), saved / "lh-libs" / e.path().filename());
+        if (e.is_regular_file(ec)) CopyOverIfDifferent(e.path(), saved / "lh-libs" / e.path().filename());
     }
-    if (const fs::path o = tools / (std::string("openhouse-overlay") + kExe); fs::exists(o, ec)) CopyOver(o, saved / "apps" / o.filename());
-    if (const fs::path b = tools / kBleLibrary; fs::exists(b, ec)) CopyOver(b, saved / "apps" / b.filename());
-    // The dongle and radio firmware, for the overlay's firmware warning (it starts this copy with
-    // --dongles): the dongles' zips (each also has its bootloader image) and the radio images.
-    for (const char* sub : {"dongle", "radio"}) {
+    if (const fs::path b = tools / kBleLibrary; fs::exists(b, ec)) CopyOverIfDifferent(b, saved / "apps" / b.filename());
+    for (const char* sub : {"dongle", "radio", "basestation"}) {
       const fs::path from = here / "firmwares" / sub;
       if (!fs::is_directory(from, ec)) continue;
       fs::create_directories(saved / "firmwares" / sub, ec);
-      // Files only: a package unpacked over an older one keeps its folders (the old dongle/bank one), and
-      // copying a folder as a file failed the whole install with "access denied".
       for (const auto& e : fs::directory_iterator(from, ec))
-        if (e.is_regular_file(ec)) CopyOver(e.path(), saved / "firmwares" / sub / e.path().filename());
-    }
-    // The menu entries' apps and logos: a repair from this package puts them back too.
-    if (const fs::path m = tools / (std::string("doorman-dongle-manager") + kExe); fs::exists(m, ec)) {
-      try { CopyOver(m, saved / "apps" / m.filename()); } catch (const std::exception&) {}   // a copy is only for repairs
+        if (e.is_regular_file(ec)) CopyOverIfDifferent(e.path(), saved / "firmwares" / sub / e.path().filename());
     }
     if (fs::is_directory(tools / "icons", ec)) {
       fs::create_directories(saved / "apps" / "icons", ec);
       for (const auto& e : fs::directory_iterator(tools / "icons", ec))
-        if (e.is_regular_file(ec)) CopyOver(e.path(), saved / "apps" / "icons" / e.path().filename());
+        if (e.is_regular_file(ec)) CopyOverIfDifferent(e.path(), saved / "apps" / "icons" / e.path().filename());
     }
 #ifndef _WIN32
-    fs::permissions(saved / "openhouse-installer", fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
-                    fs::perms::others_read | fs::perms::others_exec, ec);
+    if (fs::exists(saved / "xjbhouse", ec))
+      fs::permissions(saved / "xjbhouse", fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
+                      fs::perms::others_read | fs::perms::others_exec, ec);
 #endif
     log("Kept the package for repairs");
   }
-  RemoveFile(p.data / (std::string("openhouse-installer") + kExe));  // where 1.0.4 test builds kept it
-  const fs::path overlay = tools / (std::string("openhouse-overlay") + kExe);
+  RemoveFile(p.data / (std::string("openhouse-installer") + kExe));
+  SetRegistration(p, p.data.parent_path() / "openhouse" / "openhouse-overlay.vrmanifest", kLegacyOverlayKey, false, log);
+  SetRegistration(p, p.data / "openhouse-overlay.vrmanifest", kLegacyOverlayKey, false, log);
+
+  fs::path xjbApp = here / xjbExeName;
+  if (!fs::exists(xjbApp, ec)) xjbApp = exeDir / xjbExeName;
+  if (!fs::exists(xjbApp, ec)) xjbApp = tools / xjbExeName;
+  const fs::path legacyOverlay = tools / (std::string("openhouse-overlay") + kExe);
+  const fs::path overlay = fs::exists(xjbApp, ec) ? xjbApp : legacyOverlay;
   if (fs::exists(overlay, ec)) {
     const fs::path installed = p.data / overlay.filename();
-    CopyOver(overlay, installed);
-    // ShayBox's Lighthouse library, where the overlay looks for it: its channel changes over Bluetooth.
-    if (const fs::path b = tools / kBleLibrary; fs::exists(b, ec)) CopyOver(b, p.data / kBleLibrary);
-    const fs::path manifest = p.data / "openhouse-overlay.vrmanifest";
-    WriteManifest(manifest, kOverlayKey, installed, "--overlay --driver \"" + Utf8(p.directory) + "\"", "openhouse",
-                  "openhouse's devices, base stations, room and settings in the SteamVR dashboard");
+    CopyOverIfDifferent(overlay, installed);
+    if (fs::exists(here / xjbBridgeName, ec)) CopyOverIfDifferent(here / xjbBridgeName, p.data / xjbBridgeName);
+    else if (fs::exists(exeDir / xjbBridgeName, ec)) CopyOverIfDifferent(exeDir / xjbBridgeName, p.data / xjbBridgeName);
+    else if (fs::exists(tools / xjbBridgeName, ec)) CopyOverIfDifferent(tools / xjbBridgeName, p.data / xjbBridgeName);
+    if (const fs::path b = here / kBleLibrary; fs::exists(b, ec)) CopyOverIfDifferent(b, p.data / kBleLibrary);
+    else if (const fs::path b2 = exeDir / kBleLibrary; fs::exists(b2, ec)) CopyOverIfDifferent(b2, p.data / kBleLibrary);
+    else if (const fs::path b3 = tools / kBleLibrary; fs::exists(b3, ec)) CopyOverIfDifferent(b3, p.data / kBleLibrary);
+    const fs::path manifest = p.data / "xjbhouse.vrmanifest";
+    WriteManifest(manifest, kOverlayKey, installed, "--overlay --driver \"" + Utf8(p.directory) + "\"", "XJBHouse",
+                  "XJBHouse: SteamVR Lighthouse tracking, 3D room, Doorman RF & firmware studio");
     SetRegistration(p, manifest, kOverlayKey, true, log);
-    log("Added openhouse to SteamVR's dashboard");
+    log("Added XJBHouse to SteamVR's dashboard");
   }
   // The apps people start themselves, from the menu.
   std::vector<Shortcut> shortcuts;
@@ -575,13 +614,11 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
     return to;
   };
   if (fs::exists(p.data / overlay.filename(), ec)) {
-    Shortcut s{"openhouse", "openhouse", "Devices, base stations, room and settings", p.data / overlay.filename(), icon("openhouse.png"), {}};
+    Shortcut s{"xjbhouse", "XJBHouse Studio", "XJBHouse: SteamVR Lighthouse tracking, 3D room, Doorman RF & firmware studio", p.data / overlay.filename(), icon("openhouse.png"), {}};
 #ifndef _WIN32
-    // Envision: the openhouse window as a plugin to opt into (it opens with each session), and the
-    // update check as its own, hidden from the menu.
     if (options.monadoCheck == MonadoCheck::Envision) {
       s.xrPlugin = true;
-      Shortcut check{"update-check", "openhouse update check", "Warns when a SteamVR update replaced the openhouse driver",
+      Shortcut check{"update-check", "XJBHouse update check", "Warns when a SteamVR update replaced the XJBHouse driver",
                      p.data / overlay.filename(), s.icon, {"--check", Utf8(p.directory)}};
       check.hidden = true;
       shortcuts.push_back(check);
@@ -589,19 +626,10 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
 #endif
     shortcuts.push_back(s);
   }
-  if (const fs::path m = tools / (std::string("doorman-dongle-manager") + kExe); fs::exists(m, ec)) {
-    try {
-      CopyOver(m, p.data / m.filename());
-    } catch (const std::exception& e) {
-      log(std::string("Dongle manager not updated (is it open?): ") + e.what());
-    }
-    if (fs::exists(p.data / m.filename(), ec)) shortcuts.push_back({"doorman-dongle-manager", "Doorman Dongle Manager", "Doorman Dongle pairing, channels and firmware", p.data / m.filename(), icon("dongle-manager.png"), {}});
+  // Clean up legacy standalone binaries from %LOCALAPPDATA%\xjbhouse so only XJBHouse Studio remains.
+  for (const char* legacyApp : {"doorman-dongle-manager", "doorman-dongle-manager.exe", "openhouse-overlay", "openhouse-overlay.exe", "openhouse-installer", "openhouse-installer.exe"}) {
+    RemoveFile(p.data / legacyApp);
   }
-  // The installer this install came from (the saved package's): to reinstall, repair, uninstall or
-  // flash firmware later without finding the extracted package again.
-  if (const fs::path installer = saved / (std::string("openhouse-installer") + kExe); fs::exists(installer, ec))
-    shortcuts.push_back({"installer", std::string("openhouse installer (v") + lh::kVersion + ")",
-                         "Installs, repairs or removes openhouse, and flashes its firmware", installer, icon("openhouse.png"), {}});
   // Run from the Nix store (the flake's package): its own menu entries are already there (openhouse,
   // the dongle manager, the installer), so only the hidden Envision update check is written here.
   if (Utf8(here).rfind("/nix/store/", 0) == 0)
@@ -678,7 +706,10 @@ void UninstallDriver(const fs::path& steamvr, const std::function<void(const std
 #endif
   Try(log, "Old settings page not removed", [&] { RemoveOldSettingsPage(p); });
   Try(log, "Old update check not removed", [&] { RemoveOldUpdateCheck(p, log); });
-  Try(log, "Overlay not unregistered", [&] { SetRegistration(p, p.data / "openhouse-overlay.vrmanifest", kOverlayKey, false, log); });
+  Try(log, "Overlay not unregistered", [&] {
+    SetRegistration(p, p.data / "xjbhouse.vrmanifest", kOverlayKey, false, log);
+    SetRegistration(p, p.data / "openhouse-overlay.vrmanifest", kLegacyOverlayKey, false, log);
+  });
 #ifndef _WIN32
   RemoveMonadoCheck();
 #endif
@@ -689,7 +720,8 @@ void UninstallDriver(const fs::path& steamvr, const std::function<void(const std
   Try(log, "Link handler not removed", [&] { RemoveUrlHandler(); });
   // Only the files the installer put there: the folder also holds the user's recordings.
   for (const char* name : {"update-checker", "update-checker.exe", "update-checker.vrmanifest", "openhouse-installer", "openhouse-installer.exe", "openhouse-overlay",
-                           "openhouse-overlay.exe", "openhouse-overlay.vrmanifest", "openhouse-monado-watch", "doorman-dongle-manager",
+                           "openhouse-overlay.exe", "openhouse-overlay.vrmanifest", "xjbhouse", "xjbhouse.exe", "xjbhouse.vrmanifest",
+                           "xjbhouse_bridge.dll", "libxjbhouse_bridge.so", "openhouse-monado-watch", "doorman-dongle-manager",
                            "doorman-dongle-manager.exe", kBleLibrary})
     RemoveFile(p.data / name);
   fs::remove_all(p.data / "icons", ec);

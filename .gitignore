@@ -1,7 +1,11 @@
-# Build output (CMake, MSVC, MinGW, packaging)
+# Build output (CMake, MSVC, MinGW, Rust/Tauri, packaging)
 build/
 build-*/
 dist/
+xjbhouse-ui/node_modules/
+xjbhouse-ui/dist/
+xjbhouse-ui/src-tauri/target/
+xjbhouse-ui/src-tauri/gen/
 *.log
 compile_commands.json
 __pycache__/

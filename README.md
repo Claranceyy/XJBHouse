@@ -1,77 +1,93 @@
 <div align="center">
 
-<img src="tools/horrible-logo-to-be-replaced.svg" alt="openhouse logo" width="128">
+<img src="images/xjbhouse.png" alt="XJBHouse Studio Logo" width="96">
 
-# openhouse 简体中文汉化版
+# XJBHouse Studio (OpenHouse 中文优化版)
 
-开源 SteamVR Lighthouse 驱动替代项目 **[YusufOzmen01/openhouse](https://github.com/YusufOzmen01/openhouse)** 的简体中文外挂汉化分支。
+**全中文五合一 SteamVR Lighthouse 光学定位与 Doorman 2.4GHz 无线控制工作台**  
+面向中文用户与国内网络环境深度优化：发行包内置全部离线固件，安装、刷机、配对与射频排障全程无需联网或科学上网。
 
-<a href="https://github.com/Claranceyy/openhouse-CN/releases/latest"><img src="https://img.shields.io/badge/Releases-下载汉化版-0078D6?style=for-the-badge&logo=github" alt="Download Releases"></a>
-&nbsp;
-<a href="https://github.com/Claranceyy/openhouse-CN/actions"><img src="https://img.shields.io/badge/Actions-云端构建产物-2EA44F?style=for-the-badge&logo=githubactions&logoColor=white" alt="GitHub Actions"></a>
-&nbsp;
-<a href="https://github.com/YusufOzmen01/openhouse"><img src="https://img.shields.io/badge/Upstream-原版英文仓库-555555?style=for-the-badge&logo=github" alt="Upstream Repository"></a>
+[![Releases](https://img.shields.io/github/v/release/Claranceyy/openhouse-CN?include_prereleases&label=Releases&color=22c55e)](https://github.com/Claranceyy/openhouse-CN/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[所有版本发布](https://github.com/Claranceyy/openhouse-CN/releases) · [原版项目文档](https://github.com/YusufOzmen01/openhouse#readme) · [原项目 Discord](https://discord.gg/7dBHBj2bjG) · [汉化维护说明](i18n/README.md)
+[立即下载 Windows 发行包 (Releases)](https://github.com/Claranceyy/openhouse-CN/releases) · [核心特色](#核心特色与功能模块) · [新手快速上手](#新手快速上手4-步) · [本地构建](#本地开发构建)
 
 </div>
 
 ---
 
-## 项目简介
+## 界面预览
 
-**[openhouse](https://github.com/YusufOzmen01/openhouse)** 是 SteamVR 原厂 Lighthouse 定位驱动的开源替代方案，支持 Windows 与 Linux（兼容 SteamVR、Monado / WiVRn 及独立运行），带来统一房间建图、更稳健的防漂移/遮挡恢复等诸多改进，同时内置：
+<p align="center">
+  <img src="images/preview-room-dark.png" alt="XJBHouse Studio 房间定位与实时调参（暗夜石墨）" width="100%">
+</p>
 
-- **lhbs**：开源 Lighthouse 1.0 基站固件，突破原厂 2 基站上限，支持同时使用**最多 4 个 1.0 基站**。
-- **Doorman**：自研开源 2.4 GHz 跳频无线协议，单枚通用 nRF52840 接收器即可同时连接**多达 8～10 台**追踪器与手柄。
-- **注**：**HTC原厂watchman接收器**不支持此协议，想要使用此协议必须购买基于**nRF52840的无线收发产品**（兼容名单请看原文），HTC原厂接收器也可以使用且**无需刷机**，**只可**享受此软件的定位优化算法，减少丢追/房间学习等功能
+<p align="center">
+  <img src="images/preview-firmware-dark.png" alt="XJBHouse Studio 驱动管理与硬件刷机图文引导" width="100%">
+</p>
 
-<div align="center">
-<img src="images/overlay-overview.png" width="800">
-</div>
-
----
-
-## 本汉化版特点
-
-- **全界面中文化**：完整覆盖安装器（`openhouse-installer`）、VR / 桌面主控面板（`openhouse-overlay`）、Doorman 接收器管理器（`doorman-dongle-manager`）、状态查看器（`openhouse-viewer`）、开发者视图（`lhviz`），以及 Windows / Linux 启动弹窗与 VR 头显内通知。
-- **低侵入外挂架构**：通过底层 ImGui 透明拦截与自动合并系统中文字体实现，几乎不改动上游业务源码，便于持续跟进原作者更新。
-- **外置词典热修改**：压缩包根目录附带 [zh_CN.json](i18n/zh_CN.json)，无需重新编译，直接修改文件并重启程序即可实时调整译文（详见 [i18n/README.md](i18n/README.md)）。
-- **云端透明编译**：所有 Windows / Linux 安装包均直接由 GitHub Actions 公开流水线从本仓库源码编译产出。
+<details>
+<summary>点击展开浅色陶瓷主题预览（Ceramic Alabaster）</summary>
+<br>
+<p align="center">
+  <img src="images/preview-room-light.png" alt="XJBHouse Studio 浅色陶瓷主题" width="100%">
+</p>
+</details>
 
 ---
 
-## 下载与安装
+## 核心特色与功能模块
 
-> [!IMPORTANT]
-> 安装或卸载驱动前，请先**完全关闭 SteamVR**（Linux 下请关闭 Monado / WiVRn）。
+将原版分散的 5 套独立工具整合为统一的 **`xjbhouse.exe`** 桌面工作台（保留零损耗 C++20 光学定位核心与完整实时日志诊断）：
 
-1. 前往本仓库 [Releases 页面](https://github.com/Claranceyy/openhouse-CN/releases)（或最新 [Actions](https://github.com/Claranceyy/openhouse-CN/actions) 底部 Artifacts）下载 `openhouse-windows-x64.zip`（Linux 下载 `.tar.gz`）并**完整解压**。
-2. 运行根目录下的 `openhouse-installer.exe`，点击 **安装驱动** 即可。
-3. 如需刷写 1.0 基站 `lhbs` 固件或 `Doorman` 接收器/设备固件，在安装器主页进入 **安装或更新固件** 按中文引导操作即可。
-
-> [!NOTE]
-> **关于 Windows 安全拦截提示**：本汉化版由个人 Fork 通过 GitHub Actions 免费编译，**不包含商业或 SignPath 代码签名证书**。首次运行若弹出 Windows SmartScreen（“Windows 已保护你的电脑”），点击 **更多信息 → 仍要运行** 即可（也可在解压前右键压缩包 → 属性 → 勾选「解除锁定」）。如需带 SignPath 官方签名的原版英文包，请前往 [YusufOzmen01/openhouse](https://github.com/YusufOzmen01/openhouse/releases) 下载。
-
----
-
-## 问题反馈
-
-- **翻译错漏、术语优化或中文排版问题**：欢迎在本仓库提交 [Issue](https://github.com/Claranceyy/openhouse-CN/issues) 或直接 PR 修改 [i18n/zh_CN.json](i18n/zh_CN.json)。
-- **驱动追踪、固件刷写、硬件兼容等本体问题**：请先在原版环境复现，并前往上游仓库 [YusufOzmen01/openhouse](https://github.com/YusufOzmen01/openhouse/issues) 或原项目 [Discord 社区](https://discord.gg/7dBHBj2bjG) 反馈。
+- **国内网络友好 · 离线开箱即用**：发行包已完整内置所有接收器、头显无线电与 1.0 四基站固件镜像，驱动注入、硬件刷机、无线配对与频谱扫频全程离线完成，无需科学上网。
+- **房间定位（3D 视口与实时调参）**：右手 Y-up 实时三维房间视口（支持基站激光扇面、光学视线、运动轨迹切换与录制回放），位置/旋转平滑、加速度预测及 1.0+2.0 混光追踪参数实时写入生效。
+- **射频频谱（2.4GHz 抗干扰排障）**：81 频点 LED 频谱柱 + 实时瀑布图，1:1 对应的 16 信道开关矩阵与 Wi-Fi 1/6/11 干扰提示，支持硬件一键扫频汇总与 `Cmd 0x30` 自适应跳频策略下发。
+- **设备中继与基站管理**：直观展示主接收器 ↔ 中继器 ↔ 8 槽追踪器无线拓扑，支持单槽配对/改名/闪灯识别/纯光学模式切换；内置 2.0 基站蓝牙（BLE）管理，一键自动排布避免信道冲突。
+- **驱动固件与新手刷机图文引导**：一键安全注入 SteamVR 驱动并自动保存原厂 `.stock` 备份，随时无损还原；内置 **Holyiot 21017**（磁铁触发 DFU）、**Nordic PCA10059**、**ProMicro nRF52840**（含 31.2mm 外置天线焊点标注）、**Kuroshin** 及 **HTC 1.0 基站** `CRP DISABLD` 矢量 PCB 图文教程。
+- **头显内 VR 面板 & 现代桌面体验**：SteamVR 内直接呼出完整功能面板并用激光操控，进入 VR 游戏关闭面板后自动休眠（零占用）；支持暗夜石墨 / 浅色陶瓷 / 跟随系统三态切换、全站连续性微动效、系统减弱动态效果与键盘导航，并附带 **实时日志** 模块方便排障。
 
 ---
 
-## 致谢
+## 新手快速上手（4 步）
 
-- 衷心感谢原项目作者 **[Yusuf Çınar Özmen (`YusufOzmen01`)](https://github.com/YusufOzmen01)** 及所有为 **[openhouse](https://github.com/YusufOzmen01/openhouse)** 做出贡献的开发者与社区测试者！如果 `openhouse` 帮到了你，欢迎前往[原项目主页](https://github.com/YusufOzmen01/openhouse)给原作者点亮 Star 或支持他的开发工作。
-- 感谢开源项目 **[collabora/libsurvive](https://github.com/collabora/libsurvive)**，为上游 `openhouse` 的 Watchman 协议、光学解码与 Lighthouse 2.0 实现提供了大量宝贵参考。
-- 感谢 **[Dear ImGui](https://github.com/ocornut/imgui)** 等上游所依赖的众多优秀开源项目。
+1. **下载并解压**  
+   前往 [Releases](https://github.com/Claranceyy/openhouse-CN/releases) 下载 `xjbhouse-windows-x64.zip`，解压到**不含中文及特殊符号**的任意路径（如 `D:\XJBHouse`），双击运行 `xjbhouse.exe`。  
+   > 国内网络若直接下载 GitHub 附件较慢，可使用任意 GitHub 下载加速镜像获取压缩包；解压后所有功能均可全程离线运行。
+2. **安装 SteamVR 驱动**  
+   切换到顶栏 **「驱动固件」** 页：若界面提示进程运行中，先点击 **「一键关闭 Steam / SteamVR」**，再点击 **「注入驱动」**（首次注入会自动保存原厂 `.stock` 备份，日后可随时点击「卸载还原原厂」一键无损恢复）。
+3. **（可选）接收器首刷与 2.4GHz 抗干扰优化**  
+   - 使用 Doorman 接收器的新手，可在 **「驱动固件 → 首刷 / Index」** 中选择对应硬件型号，对照内置矢量 PCB 图文步骤完成刷机。  
+   - 刷机或连接接收器后，建议前往 **「射频频谱」** 执行一次环境扫频，点击 **「自动优选信道」** 避开家中路由器 Wi-Fi 频段干扰。
+4. **启动 SteamVR 使用**  
+   正常启动 SteamVR 后，软件顶栏状态会自动变为 **「SteamVR 运行中 / 定位在线」**，此时既可在桌面实时调参，也可在头显内呼出 **「VR 面板」** 随时调整与查看状态。
 
 ---
 
-## 说明与协议
+## 本地开发构建
 
-- **AI 辅助声明**：与原项目一致，本汉化层框架与中文词典亦在 AI 辅助下完成并经过实机测试校验。
-- **开源协议**：本项目严格遵循上游的 **MIT License**，详见 [LICENSE](LICENSE)。
-- **免责声明**：本项目与 Valve Corporation 或 HTC Corporation 无任何关联、认可或赞助关系。Valve、SteamVR 与 Lighthouse 为 Valve Corporation 的商标，HTC 与 VIVE 为 HTC Corporation 的商标。
+如仅需日常使用，请直接下载 Releases 成品包；如需从源码自行编译 `XJBHouse Studio` 前端与 Tauri 桌面外壳（需 Node.js 22+ 与 Rust stable）：
+
+```powershell
+# 国内网络建议配置 npm 与 crates.io 镜像加速（可选）
+$env:NPM_CONFIG_REGISTRY = "https://registry.npmmirror.com"
+$env:RUSTUP_DIST_SERVER = "https://rsproxy.cn"
+$env:RUSTUP_UPDATE_ROOT = "https://rsproxy.cn/rustup"
+
+# 1. 构建前端与桌面端外壳 (输出 xjbhouse-ui\src-tauri\target\release\xjbhouse.exe)
+cd xjbhouse-ui
+npm ci
+npm run build
+cd src-tauri
+cargo build --release
+```
+
+> 底层 C++20 SteamVR 驱动（`driver_lighthouse.dll`）、原生桥接库（`xjbhouse_bridge.dll`）与离线固件由 Linux/MinGW 交叉编译生成，可参考 `.github/workflows/build.yml` 或本地 `scripts/pve-build.ps1`。
+
+---
+
+## 上游致谢与开源协议
+
+- 核心光学定位解算引擎、1.0 四基站固件与 Doorman 无线协议源自开源项目 **[YusufOzmen01/openhouse](https://github.com/YusufOzmen01/openhouse)** 及 **[collabora/libsurvive](https://github.com/collabora/libsurvive)**，特此致谢。
+- 本项目严格遵循 **MIT License** 开源协议，详见 [LICENSE](LICENSE)。
+- 本项目为社区开源工具，与 Valve Corporation 或 HTC Corporation 无任何关联。

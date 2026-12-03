@@ -105,9 +105,9 @@ inline std::string SteamConfigDirectory() {
   if (auto dir = Env("LH_STEAM_CONFIG_DIR"); !dir.empty()) return dir;
   return SteamRoot() + "/config/lighthouse";
 }
-// openhouse's own data (recordings, the installer's files): %LOCALAPPDATA%\openhouse,
-// ~/.local/share/openhouse.
-inline std::string DataDirectory() {
+// xjbhouse's own data (recordings, settings, installed overlay): %LOCALAPPDATA%\xjbhouse,
+// ~/.local/share/xjbhouse. Automatically migrates JSON settings from legacy openhouse once.
+inline std::string LegacyDataDirectory() {
 #ifdef _WIN32
   auto dir = Env("LOCALAPPDATA");
   return (dir.empty() ? Home() + "/AppData/Local" : dir) + "/openhouse";
@@ -115,6 +115,29 @@ inline std::string DataDirectory() {
   auto dir = Env("XDG_DATA_HOME");
   return (dir.empty() ? Home() + "/.local/share" : dir) + "/openhouse";
 #endif
+}
+inline std::string DataDirectory() {
+#ifdef _WIN32
+  auto base = Env("LOCALAPPDATA");
+  const std::string target = (base.empty() ? Home() + "/AppData/Local" : base) + "/xjbhouse";
+#else
+  auto base = Env("XDG_DATA_HOME");
+  const std::string target = (base.empty() ? Home() + "/.local/share" : base) + "/xjbhouse";
+#endif
+  std::error_code ec;
+  const auto dst = FsPath(target);
+  const auto src = FsPath(LegacyDataDirectory());
+  if (!std::filesystem::exists(dst, ec) && std::filesystem::is_directory(src, ec)) {
+    std::filesystem::create_directories(dst, ec);
+    for (const auto& entry : std::filesystem::directory_iterator(src, ec)) {
+      if (!entry.is_regular_file(ec)) continue;
+      if (entry.path().extension() == ".json") {
+        std::filesystem::copy_file(entry.path(), dst / entry.path().filename(),
+                                   std::filesystem::copy_options::skip_existing, ec);
+      }
+    }
+  }
+  return target;
 }
 // SteamVR's own record of where it is installed: openvrpaths.vrpath, "runtime" (a list,
 // SteamVR first; other OpenVR runtimes such as xrizer may follow). Works for any Steam

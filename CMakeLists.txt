@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(liblighthouse VERSION 1.0.6 LANGUAGES CXX)
+project(liblighthouse VERSION 2.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -185,6 +185,53 @@ if(LH_BUILD_USB)
     target_link_libraries(lhcapture PRIVATE lh_usb nlohmann_json::nlohmann_json)
     install(TARGETS lhtool lhcapture RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   endif()
+
+  # ---- xjbhouse_bridge: headless JSON-over-C-ABI bridge for XJBHouse Rust/Tauri GUI ----
+  file(READ "${CMAKE_SOURCE_DIR}/cmake/linux/60-openhouse.rules" LH_UDEV_RULES)
+  file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/generated/lh/udev_rules.h"
+       CONTENT "// Generated from cmake/linux/60-openhouse.rules.\n#pragma once\nconstexpr const char* kUdevRules = R\"udev(@LH_UDEV_RULES@)udev\";\n" @ONLY)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/cmake/linux/60-openhouse.rules")
+
+  add_library(xjbhouse_bridge SHARED
+    src/bridge/xjbhouse_bridge.cpp
+    apps/doorman-dongle-manager/dongle.cpp
+    apps/openhouse-installer/system.cpp
+    apps/openhouse-installer/driver_install.cpp
+    apps/openhouse-installer/drives.cpp
+    apps/openhouse-installer/radio.cpp
+    apps/openhouse-installer/device_type.cpp
+    apps/openhouse-installer/shortcuts.cpp
+    src/common/nordic_dfu.cpp
+    apps/openhouse-overlay/base_channels.cpp)
+  set_target_properties(xjbhouse_bridge PROPERTIES CXX_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON)
+  if(WIN32)
+    set_target_properties(xjbhouse_bridge PROPERTIES PREFIX "")
+  endif()
+  if(MINGW)
+    target_link_options(xjbhouse_bridge PRIVATE -Wl,--exclude-libs,ALL)
+  endif()
+  target_include_directories(xjbhouse_bridge PRIVATE
+    include src src/transport/usb
+    apps/doorman-dongle-manager
+    apps/openhouse-installer
+    apps/openhouse-overlay
+    "${CMAKE_BINARY_DIR}/generated")
+  if(LIGHTHOUSE_INCLUDE_DIR)
+    target_compile_definitions(xjbhouse_bridge PRIVATE LH_CHECK_LIGHTHOUSE_ABI)
+  endif()
+  find_path(OPENVR_INCLUDE_DIR openvr_driver.h PATH_SUFFIXES openvr)
+  if(OPENVR_INCLUDE_DIR)
+    target_sources(xjbhouse_bridge PRIVATE apps/openhouse-overlay/openvr_runtime.cpp)
+    target_include_directories(xjbhouse_bridge PRIVATE ${OPENVR_INCLUDE_DIR})
+    target_compile_definitions(xjbhouse_bridge PRIVATE XJB_HAVE_OPENVR=1)
+  endif()
+  target_link_libraries(xjbhouse_bridge PRIVATE
+    lh_usb lh_common ${LH_HIDAPI_TARGET}
+    nlohmann_json::nlohmann_json ZLIB::ZLIB ${CMAKE_DL_LIBS} Threads::Threads)
+  if(WIN32)
+    target_link_libraries(xjbhouse_bridge PRIVATE shell32 ole32 uuid setupapi cfgmgr32 winhttp advapi32 hid ws2_32)
+  endif()
+  install(TARGETS xjbhouse_bridge LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
 # ---- liblh: the session runtime (shared room map, devices, input) -------------
@@ -587,16 +634,17 @@ endif()
 # ---- standalone CMake package --------------------------------------------------
 # Version information in the Windows binaries.
 foreach(entry
-    "lh|openhouse tracking library"
-    "driver_lighthouse|openhouse SteamVR lighthouse driver"
-    "lhtool|openhouse replay and diagnostics tool"
-    "lhcapture|openhouse device recorder"
-    "openhouse-overlay|openhouse overlay|openhouse.ico"
-    "doorman-dongle-manager|Doorman Dongle Manager|dongle-manager.ico"
-    "openhouse-compare|openhouse and SteamVR driver comparison"
-    "lhviz|openhouse developer viewer"
-    "openhouse-viewer|openhouse driver status viewer"
-    "openhouse-installer|openhouse driver installer|openhouse.ico")
+    "lh|XJBHouse tracking library"
+    "xjbhouse_bridge|XJBHouse hardware and installer bridge"
+    "driver_lighthouse|XJBHouse SteamVR lighthouse driver"
+    "lhtool|XJBHouse replay and diagnostics tool"
+    "lhcapture|XJBHouse device recorder"
+    "openhouse-overlay|XJBHouse legacy overlay|openhouse.ico"
+    "doorman-dongle-manager|XJBHouse Doorman Dongle Manager|dongle-manager.ico"
+    "openhouse-compare|XJBHouse and SteamVR driver comparison"
+    "lhviz|XJBHouse developer viewer"
+    "openhouse-viewer|XJBHouse driver status viewer"
+    "openhouse-installer|XJBHouse driver installer|openhouse.ico")
   string(REPLACE "|" ";" parts "${entry}")
   list(GET parts 0 name)
   list(GET parts 1 text)

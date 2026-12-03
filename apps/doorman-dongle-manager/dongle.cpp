@@ -493,9 +493,13 @@ void Dongle::Poll(double now) {
   if (now >= nextStats_) {  // every paired slot's counters once a second, all together
     nextStats_ = now + 1.0;
     for (int slot = 0; slot < kSlots; ++slot) {
-      bool used;
-      { std::lock_guard lock(mutex_); used = state_.slots[slot].used; }
-      if (used) PollStats(slot, now);
+      bool want = false;
+      {
+        std::lock_guard lock(mutex_);
+        const auto& s = state_.slots[slot];
+        want = diagActive_ && diagMode_ == DiagMode::RfOnly ? s.active : s.used;
+      }
+      if (want) PollStats(slot, now);
     }
   }
 }
@@ -873,7 +877,13 @@ bool Dongle::RunOneScanSweep(std::vector<uint8_t>* sweep) {
   sweep->clear();
   for (uint8_t first : {uint8_t(0), uint8_t(60)}) {  // 60 channels a request: 2400..2480 MHz in two
     Reply r;
-    if (!Command(kScan, &first, 1, &r, 1500)) return false;
+    // A 60-channel hardware sweep takes ~25-50 ms; short timeout + single retry recovers cleanly
+    // if SteamVR's driver_lighthouse concurrently polls the same dongle's shared reply buffer.
+    const int timeoutMs = diagActive_ ? 320 : 1200;
+    if (!Command(kScan, &first, 1, &r, timeoutMs)) {
+      if (diagStopReq_ || stop_) return false;
+      if (!Command(kScan, &first, 1, &r, timeoutMs)) return false;
+    }
     sweep->insert(sweep->end(), r.data.begin(), r.data.begin() + 60);
   }
   sweep->resize(kScanBins);
@@ -903,7 +913,7 @@ void Dongle::PollDiag(double now) {
   if (now < nextDiagRf_) return;
   std::vector<uint8_t> sweep;
   if (!RunOneScanSweep(&sweep)) {
-    nextDiagRf_ = Now() + 1.0;
+    nextDiagRf_ = Now() + 0.15;
     return;
   }
   for (size_t i = 0; i < kScanBins; ++i) {
@@ -931,6 +941,10 @@ void Dongle::PollDiag(double now) {
     state_.diag.elapsedSec = std::max(0.0, after - diagStart_);
     // Also mirror live into the 2.4 GHz spectrum graph on the Channels page.
     state_.scan = diagRfPeak_;
+    state_.scanLive = sweep;
+    ++state_.scanSeq;
+    state_.scanFrames.emplace_back(state_.scanSeq, std::move(sweep));
+    while (state_.scanFrames.size() > 24) state_.scanFrames.pop_front();
     state_.scanAvg = std::move(avg);
     state_.scanBusyPct = std::move(busyPct);
     state_.scanFirst = 0;
@@ -940,7 +954,7 @@ void Dongle::PollDiag(double now) {
     for (const auto& s : state_.slots) anyActive |= s.active;
   }
   if (diagMode_ == DiagMode::Hybrid) nextDiagRf_ = after + (anyActive ? 4.0 : 0.35);
-  else nextDiagRf_ = after + (anyActive ? 0.85 : 0.05);
+  else nextDiagRf_ = after + (anyActive ? 0.85 : 0.12);
 }
 
 void Dongle::StartChannelDiag(DiagMode mode) {
@@ -981,8 +995,21 @@ void Dongle::ClearChannelDiag() {
   diagStopReq_ = true;
   Queue([this] {
     diagActive_ = false;
+    diagRfPeak_.clear();
+    diagRfSum_ = {};
+    diagRfCnt_ = {};
+    diagRfBusy_ = {};
+    diagRfPasses_ = 0;
     std::lock_guard lock(mutex_);
     state_.diag = {};
+    state_.scan.clear();
+    state_.scanLive.clear();
+    state_.scanAvg.clear();
+    state_.scanBusyPct.clear();
+    state_.scanFrames.clear();
+    state_.scanPasses = 0;
+    state_.scanSeq = 0;
+    state_.scanPeakHold = false;
   });
 }
 
@@ -1021,6 +1048,10 @@ void Dongle::Scan(Done done, int passes) {
       {
         std::lock_guard lock(mutex_);
         state_.scan = peak;
+        state_.scanLive = sweep;
+        ++state_.scanSeq;
+        state_.scanFrames.emplace_back(state_.scanSeq, std::move(sweep));
+        while (state_.scanFrames.size() > 24) state_.scanFrames.pop_front();
         state_.scanAvg = std::move(avg);
         state_.scanBusyPct = std::move(busyPct);
         state_.scanFirst = 0;

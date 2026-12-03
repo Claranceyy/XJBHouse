@@ -2539,11 +2539,12 @@ Provider g_provider;
 #else
 #define LH_DRIVER_EXPORT __attribute__((visibility("default")))
 #endif
-// The installed version, found by openhouse-installer in the file ("openhouse-version:X.Y.Z;").
+// The installed version, found by xjbhouse and legacy openhouse-installer in the file.
 // Exported, so the linker keeps it.
+extern "C" LH_DRIVER_EXPORT const char xjbhouse_version[] = "xjbhouse-version:" LH_VERSION_STRING ";";
 extern "C" LH_DRIVER_EXPORT const char openhouse_version[] = "openhouse-version:" LH_VERSION_STRING ";";
-// When it was built (Unix seconds, "openhouse-build-time:N;"): the installer orders two builds of
-// one version by it.
+// When it was built (Unix seconds): the installer orders two builds of one version by it.
+extern "C" LH_DRIVER_EXPORT const char xjbhouse_build_time[] = "xjbhouse-build-time:" LH_BUILD_TIME_STRING ";";
 extern "C" LH_DRIVER_EXPORT const char openhouse_build_time[] = "openhouse-build-time:" LH_BUILD_TIME_STRING ";";
 
 extern "C" LH_DRIVER_EXPORT void* HmdDriverFactory(const char* interfaceName, int* returnCode) {

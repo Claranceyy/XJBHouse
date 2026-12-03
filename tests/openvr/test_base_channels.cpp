@@ -43,11 +43,11 @@ struct BleTestData {
   ~BleTestData() {
     SetDataHome(previous);
     std::error_code error;
-    std::filesystem::remove(directory / "alternate/openhouse/base-channels.lock", error);
-    std::filesystem::remove(directory / "alternate/openhouse", error);
+    std::filesystem::remove(directory / "alternate/xjbhouse/base-channels.lock", error);
+    std::filesystem::remove(directory / "alternate/xjbhouse", error);
     std::filesystem::remove(directory / "alternate", error);
-    std::filesystem::remove(directory / "openhouse/base-channels.lock", error);
-    std::filesystem::remove(directory / "openhouse", error);
+    std::filesystem::remove(directory / "xjbhouse/base-channels.lock", error);
+    std::filesystem::remove(directory / "xjbhouse", error);
     std::filesystem::remove(directory, error);
   }
 };

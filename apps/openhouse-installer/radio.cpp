@@ -482,7 +482,15 @@ RadioModel ModelFor(uint32_t hwid) {
   return {hwid, "Unknown device", older ? RadioFamily::Tracker10 : RadioFamily::Newer, false};
 }
 
-fs::path FirmwareFolder() { return ExeDirectory() / "firmwares"; }
+fs::path FirmwareFolder() {
+  const fs::path here = ExeDirectory();
+  std::error_code ec;
+  if (fs::is_directory(here / "firmwares", ec)) return here / "firmwares";
+  if (fs::is_directory(here / "package" / "firmwares", ec)) return here / "package" / "firmwares";
+  const fs::path dataPkg = DataDirectory() / "package" / "firmwares";
+  if (fs::is_directory(dataPkg, ec)) return dataPkg;
+  return here / "firmwares";
+}
 
 fs::path OurRadioImage(RadioFamily family) {
   if (family == RadioFamily::Newer) return FirmwareFolder() / "radio" / "doorman-radio-wm3.fw";

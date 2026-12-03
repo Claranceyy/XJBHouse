@@ -83,11 +83,23 @@ fs::path ExeDirectory() {
 
 fs::path DataDirectory() {
 #ifdef _WIN32
-  return EnvPath(L"LOCALAPPDATA") / "openhouse";
+  const fs::path base = EnvPath(L"LOCALAPPDATA");
 #else
   const fs::path xdg = EnvPath("XDG_DATA_HOME");
-  return (xdg.empty() ? HomeDirectory() / ".local" / "share" : xdg) / "openhouse";
+  const fs::path base = xdg.empty() ? HomeDirectory() / ".local" / "share" : xdg;
 #endif
+  const fs::path dst = base / "xjbhouse";
+  const fs::path src = base / "openhouse";
+  std::error_code ec;
+  if (!fs::exists(dst, ec) && fs::is_directory(src, ec)) {
+    fs::create_directories(dst, ec);
+    for (const auto& entry : fs::directory_iterator(src, ec)) {
+      if (entry.is_regular_file(ec) && entry.path().extension() == ".json") {
+        fs::copy_file(entry.path(), dst / entry.path().filename(), fs::copy_options::skip_existing, ec);
+      }
+    }
+  }
+  return dst;
 }
 
 fs::path ConfigDirectory() {

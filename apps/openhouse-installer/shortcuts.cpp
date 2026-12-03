@@ -17,10 +17,18 @@ namespace openhouse::installer {
 namespace {
 
 #ifdef _WIN32
-fs::path Folder() {
+fs::path LegacyFolder() {
   PWSTR p = nullptr;
   fs::path out;
   if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Programs, 0, nullptr, &p))) out = fs::path(p) / L"openhouse";
+  CoTaskMemFree(p);
+  return out;
+}
+
+fs::path Folder() {
+  PWSTR p = nullptr;
+  fs::path out;
+  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Programs, 0, nullptr, &p))) out = fs::path(p) / L"XJBHouse";
   CoTaskMemFree(p);
   return out;
 }
@@ -103,6 +111,9 @@ void RemoveAll(const fs::path& folder) {
 std::string InstallShortcuts(const std::vector<Shortcut>& shortcuts) {
   const fs::path folder = Folder();
   if (folder.empty()) return "no menu folder";
+#ifdef _WIN32
+  if (const fs::path legacy = LegacyFolder(); !legacy.empty()) RemoveAll(legacy);
+#endif
   RemoveAll(folder);
   std::error_code ec;
   fs::create_directories(folder, ec);
@@ -137,6 +148,9 @@ fs::path OldShortcutFile(const std::string& id) {
 }
 
 void RemoveShortcuts() {
+#ifdef _WIN32
+  if (const fs::path legacy = LegacyFolder(); !legacy.empty()) RemoveAll(legacy);
+#endif
   const fs::path folder = Folder();
   if (!folder.empty()) RemoveAll(folder);
 }

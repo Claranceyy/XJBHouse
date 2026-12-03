@@ -31,7 +31,7 @@ inline std::string GithubGet(const std::string& path) {
   for (const char c : path)
     if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '/' || c == '.' || c == '-' || c == '_')) return body;
 #ifdef _WIN32
-  HINTERNET session = WinHttpOpen(L"openhouse", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+  HINTERNET session = WinHttpOpen(L"xjbhouse", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                                   WINHTTP_NO_PROXY_BYPASS, 0);
   if (!session) return body;
   WinHttpSetTimeouts(session, 5000, 5000, 5000, 5000);

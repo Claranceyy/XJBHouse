@@ -1,0 +1,335 @@
+export interface TelemetryBase {
+  serial: string;
+  channel: string | number;
+  mode?: string;
+  channelObservedAt?: number;
+  lh2: boolean;
+  seen: boolean;
+  placed: boolean;
+  learned: boolean;
+  observations: number;
+  sigma: number;
+  status: string;
+  p: [number, number, number];
+  q: [number, number, number, number];
+  faults?: number;
+}
+
+export interface TelemetryDevice {
+  serial: string;
+  role: 'hmd' | 'controller' | 'tracker' | 'base';
+  model: string;
+  hand?: string;
+  connected: boolean;
+  enabled: boolean;
+  imuDisabled: boolean;
+  battery: number | null;
+  charging: boolean;
+  state: string;
+  valid: boolean;
+  p: [number, number, number];
+  q: [number, number, number, number];
+  v?: [number, number, number];
+  basesSeen: number;
+  result: string;
+}
+
+export interface TelemetryReceiver {
+  serial: string;
+  connected: boolean;
+  kind?: string;
+  linked?: boolean;
+  slot?: number;
+  paired?: boolean;
+  loss?: number;
+  drops?: number;
+  rssi?: [number, number];
+  kBytesPerSec?: number;
+  framesPerSec?: number;
+  viaRepeater?: number;
+  viaRepeaterShare?: number;
+}
+
+export interface TelemetryState {
+  type: 'state';
+  t: number;
+  room: {
+    id: string;
+    settled: boolean;
+    epoch: number;
+    settleSigma: number;
+    resets: number;
+    learned: number;
+    seen: number;
+  };
+  bases: TelemetryBase[];
+  devices: TelemetryDevice[];
+  receivers: TelemetryReceiver[];
+  settings?: Record<string, unknown>;
+}
+
+export interface TelemetryLog {
+  type: 'log';
+  t: number;
+  level: string;
+  serial: string;
+  text: string;
+}
+
+export interface InstallerStatus {
+  product: string;
+  version: string;
+  steamvrRoot: string;
+  steamvrSaved: boolean;
+  steamvrValid: boolean;
+  driverFound: boolean;
+  installed: boolean;
+  installedVersion: string;
+  buildTime: number;
+  hasStockBackup: boolean;
+  replaced: boolean;
+  packageHasDriver: boolean;
+  deviceAccessInstalled: boolean;
+  runningRuntimes: string[];
+  dataDir: string;
+}
+
+export interface JobStatus {
+  running: boolean;
+  finished: boolean;
+  ok: boolean;
+  progress: number;
+  statusText: string;
+  error: string;
+  logs: string[];
+}
+
+export interface BridgeDongleSlot {
+  slot: number;
+  used: boolean;
+  active: boolean;
+  pairId: string;
+  serial: string;
+  model: string;
+  source: string;
+  nickname: string;
+  rssiDongle: number;
+  rssiDevice: number;
+  pollsPerSec: number;
+  lossPercent: number;
+  framesPerSec: number;
+  kBytesPerSec: number;
+  dropsPerSec: number;
+  resendsPerSec: number;
+  imuHz: number;
+  lightPerSec: number;
+  relayPerSec: number;
+  relayRssi: number;
+}
+
+export interface BridgeHopChannel {
+  index: number;
+  freqMHz: number;
+  rfChannel: number;
+  wifiHint?: string;
+  loss: number;
+  lossAvg: number;
+  lossPeak: number;
+  lossSamples?: number;
+  autoDropCount: number;
+  autoDropSec: number;
+  rfValid: boolean;
+  rfPeakDbm: number;
+  rfAvgDbm: number;
+  rfBusyPct: number;
+  rfGrade: number;
+  rfGradeWord: string;
+}
+
+export interface BridgeDongle {
+  serial: string;
+  open: boolean;
+  error: string;
+  firmware: number;
+  boardId: number;
+  boardName: string;
+  bootloader: string;
+  bank: number;
+  slotCount: number;
+  uptimeMs: number;
+  joined: number;
+  paired: number;
+  pairing: boolean;
+  pairTarget: number;
+  pairUntil: number;
+  kBytesPerSec: number;
+  currentChannel?: number;
+  joinsHeard?: number;
+  hopLossSamples?: number;
+  channelMask: number;
+  homeMask: number;
+  haveHome: boolean;
+  haveHopTuning: boolean;
+  hopAutoDropNow: number;
+  hopAutoDropTotal: number;
+  hopTuning: {
+    badPct: number;
+    minOn: number;
+    everywherePct: number;
+    lowerQuartile: boolean;
+    lockManual: boolean;
+  };
+  hopChannels: BridgeHopChannel[];
+  diag: {
+    active: boolean;
+    hasReport: boolean;
+    mode: number;
+    elapsedSec: number;
+    lossTicks: number;
+    rfPasses: number;
+  };
+  scanFirst: number;
+  scanPasses: number;
+  scanPeakHold?: boolean;
+  scanAgeSec?: number;
+  scanProgress: number;
+  scanTotal: number;
+  scanSeq: number;
+  scan: number[];
+  scanLive: number[];
+  scanFrames: Array<{ seq: number; bins: number[] }>;
+  scanAvg: number[];
+  scanBusyPct: number[];
+  haveTiming: boolean;
+  timingMode: number;
+  cycleUs: number;
+  slotUs: number;
+  extras: boolean;
+  haveRole: boolean;
+  role: 'main' | 'repeater';
+  storedRole: number;
+  satId: number;
+  netBase: string;
+  mainBase: string;
+  relaying: boolean;
+  satMask: number;
+  satSynced: boolean;
+  satMainRssi: number;
+  relaySats: Array<{
+    id: number;
+    enabled: boolean;
+    asksPerSec: number;
+    srepsPerSec: number;
+    acceptedPerSec: number;
+    msSinceSrep: number;
+    autoSerial: string;
+    autoFirmware: number;
+    hearsMainRssi: number;
+    heardRssi: number;
+  }>;
+  slots: BridgeDongleSlot[];
+}
+
+export interface DeviceTypeEntry {
+  serial: string;
+  pid: number;
+  modelName: string;
+  kind: string;
+  error: string;
+}
+
+export interface DeviceTypeScan {
+  devices: DeviceTypeEntry[];
+  backupDir: string;
+}
+
+export interface FirmwareScanAll {
+  firmwareFolder: string;
+  packagedDongleVersion: number;
+  hasLhbsImage: boolean;
+  hasStockBaseImage: boolean;
+  boards: Array<{
+    id: number;
+    name: string;
+    display: string;
+    soc: string;
+    bootloader: string;
+    note: string;
+    indexRadio: boolean;
+    dfuByPads: boolean;
+  }>;
+  baseStations: Array<{ name: string; mount: string; device: string }>;
+  uf2Drives: Array<{ name: string; mount: string; board: string; model: string; softDevice: boolean }>;
+  dfuPorts: string[];
+  doormanDongles: Array<{
+    serial: string;
+    label: string;
+    firmware: number;
+    boardId: number;
+    boardName: string;
+    bootloader: string;
+    bank: number;
+    banked: boolean;
+    nordicDfu: boolean;
+    indexRadio: boolean;
+    slots: number;
+    needsUpdate: boolean;
+  }>;
+  indexRadios: string[];
+  pickedIndexRadio: string;
+  indexBootloaders: Array<{ port: string; serial: string }>;
+  wiredDevices: Array<{
+    serial: string;
+    pid: number;
+    hwid: number;
+    modelName: string;
+    known: boolean;
+    family: string;
+    hasOurImage: boolean;
+    hasStockImage: boolean;
+  }>;
+  wirelessDevices: Array<{
+    key: string;
+    route: string;
+    dongle: string;
+    slot: number;
+    serial: string;
+    hwid: number;
+    modelName: string;
+    known: boolean;
+    radioVersion: number;
+    isDoormanRadio: boolean;
+    needsUpdate: boolean;
+    hasOurImage: boolean;
+    hasStockImage: boolean;
+  }>;
+  stockModels: Array<{ index: number; hwid: number; name: string }>;
+}
+
+export interface VrInputEvent {
+  kind: 'move' | 'down' | 'up' | 'scroll' | 'leave' | 'key_done';
+  x?: number;
+  y?: number;
+  dx?: number;
+  dy?: number;
+  button?: number;
+  text?: string;
+  user?: number;
+}
+
+export interface AppInfo {
+  product: string;
+  version: string;
+  bridge_loaded: boolean;
+  bridge_path: string | null;
+  telemetry_port: number;
+  telemetry_connected: boolean;
+  vr_overlay_running: boolean;
+  vr_overlay_visible: boolean;
+  launch: {
+    overlay_mode: boolean;
+    driver_dir: string | null;
+    initial_page: string | null;
+    initial_theme?: string | null;
+  };
+}

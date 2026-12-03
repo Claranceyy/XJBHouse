@@ -1,0 +1,294 @@
+use libloading::Library;
+use serde_json::{json, Value};
+use std::ffi::{c_char, c_int, c_uchar, c_uint, c_ulonglong, c_void, CStr, CString};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+type FnVersion = unsafe extern "C" fn() -> *const c_char;
+type FnCall = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char;
+type FnFree = unsafe extern "C" fn(*mut c_char);
+type FnShutdown = unsafe extern "C" fn();
+
+type FnVrStart = unsafe extern "C" fn(*const c_char, *const c_char, c_int, c_int, f32) -> c_int;
+type FnVrPoll = unsafe extern "C" fn() -> *mut c_char;
+type FnVrSubmitD3d11 = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnVrSubmitRgba = unsafe extern "C" fn(*const c_uchar, c_uint, c_uint) -> c_int;
+type FnVrShowKeyboard =
+    unsafe extern "C" fn(*const c_char, *const c_char, c_ulonglong) -> c_int;
+type FnVrStop = unsafe extern "C" fn();
+
+#[derive(Debug, Clone)]
+pub struct BridgeError {
+    pub message: String,
+    pub access_denied: bool,
+}
+
+impl std::fmt::Display for BridgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+struct LoadedBridge {
+    _lib: Library,
+    fn_version: FnVersion,
+    fn_call: FnCall,
+    fn_free: FnFree,
+    fn_shutdown: FnShutdown,
+    fn_vr_start: Option<FnVrStart>,
+    fn_vr_poll: Option<FnVrPoll>,
+    fn_vr_submit_d3d11: Option<FnVrSubmitD3d11>,
+    fn_vr_submit_rgba: Option<FnVrSubmitRgba>,
+    fn_vr_show_keyboard: Option<FnVrShowKeyboard>,
+    fn_vr_stop: Option<FnVrStop>,
+}
+
+unsafe impl Send for LoadedBridge {}
+unsafe impl Sync for LoadedBridge {}
+
+#[derive(Clone)]
+pub struct NativeBridge {
+    inner: Option<Arc<LoadedBridge>>,
+    loaded_path: Option<PathBuf>,
+}
+
+impl NativeBridge {
+    pub fn load_default() -> Self {
+        for path in Self::candidate_paths() {
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(loaded) = unsafe { Self::try_load(&path) } {
+                return Self {
+                    inner: Some(Arc::new(loaded)),
+                    loaded_path: Some(path),
+                };
+            }
+        }
+        Self {
+            inner: None,
+            loaded_path: None,
+        }
+    }
+
+    fn lib_filename() -> &'static str {
+        #[cfg(target_os = "windows")]
+        {
+            "xjbhouse_bridge.dll"
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            "libxjbhouse_bridge.so"
+        }
+    }
+
+    fn candidate_paths() -> Vec<PathBuf> {
+        let name = Self::lib_filename();
+        let mut out = Vec::new();
+        if let Ok(env_path) = std::env::var("XJBHOUSE_BRIDGE_PATH") {
+            if !env_path.is_empty() {
+                out.push(PathBuf::from(env_path));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                out.push(dir.join(name));
+                out.push(dir.join("package").join(name));
+                out.push(dir.join("apps").join(name));
+                if let Some(parent) = dir.parent() {
+                    out.push(parent.join(name));
+                    out.push(parent.join("dist").join("xjbhouse-windows-x64").join(name));
+                }
+            }
+        }
+        out.push(PathBuf::from(name));
+        out
+    }
+
+    unsafe fn try_load(path: &Path) -> Result<LoadedBridge, libloading::Error> {
+        let lib = Library::new(path)?;
+        let fn_version = *lib.get::<FnVersion>(b"xjb_bridge_version\0")?;
+        let fn_call = *lib.get::<FnCall>(b"xjb_bridge_call\0")?;
+        let fn_free = *lib.get::<FnFree>(b"xjb_bridge_free\0")?;
+        let fn_shutdown = *lib.get::<FnShutdown>(b"xjb_bridge_shutdown\0")?;
+
+        let fn_vr_start = lib.get::<FnVrStart>(b"xjb_vr_overlay_start\0").ok().map(|s| *s);
+        let fn_vr_poll = lib.get::<FnVrPoll>(b"xjb_vr_overlay_poll\0").ok().map(|s| *s);
+        let fn_vr_submit_d3d11 = lib.get::<FnVrSubmitD3d11>(b"xjb_vr_overlay_submit_d3d11\0").ok().map(|s| *s);
+        let fn_vr_submit_rgba = lib.get::<FnVrSubmitRgba>(b"xjb_vr_overlay_submit_rgba\0").ok().map(|s| *s);
+        let fn_vr_show_keyboard = lib.get::<FnVrShowKeyboard>(b"xjb_vr_overlay_show_keyboard\0").ok().map(|s| *s);
+        let fn_vr_stop = lib.get::<FnVrStop>(b"xjb_vr_overlay_stop\0").ok().map(|s| *s);
+
+        Ok(LoadedBridge {
+            _lib: lib,
+            fn_version,
+            fn_call,
+            fn_free,
+            fn_shutdown,
+            fn_vr_start,
+            fn_vr_poll,
+            fn_vr_submit_d3d11,
+            fn_vr_submit_rgba,
+            fn_vr_show_keyboard,
+            fn_vr_stop,
+        })
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    pub fn loaded_path(&self) -> Option<String> {
+        self.loaded_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+
+    pub fn version(&self) -> String {
+        let Some(b) = &self.inner else {
+            return "2.0.0".to_string();
+        };
+        unsafe {
+            let ptr = (b.fn_version)();
+            if ptr.is_null() {
+                "2.0.0".to_string()
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        }
+    }
+
+    pub fn call_checked(&self, method: &str, params: &Value) -> Result<Value, BridgeError> {
+        let Some(b) = &self.inner else {
+            return Err(BridgeError {
+                message: format!("未找到 {}，请完整解压发行包后运行", Self::lib_filename()),
+                access_denied: false,
+            });
+        };
+        let c_method = CString::new(method).map_err(|e| BridgeError {
+            message: e.to_string(),
+            access_denied: false,
+        })?;
+        let params_text = serde_json::to_string(params).unwrap_or_else(|_| "{}".to_string());
+        let c_params = CString::new(params_text).map_err(|e| BridgeError {
+            message: e.to_string(),
+            access_denied: false,
+        })?;
+
+        let raw_reply = unsafe { (b.fn_call)(c_method.as_ptr(), c_params.as_ptr()) };
+        if raw_reply.is_null() {
+            return Err(BridgeError {
+                message: "底层桥接调用返回空指针".to_string(),
+                access_denied: false,
+            });
+        }
+        let text = unsafe { CStr::from_ptr(raw_reply).to_string_lossy().into_owned() };
+        unsafe { (b.fn_free)(raw_reply) };
+
+        let parsed: Value = serde_json::from_str(&text).map_err(|e| BridgeError {
+            message: e.to_string(),
+            access_denied: false,
+        })?;
+        if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
+            Ok(parsed.get("data").cloned().unwrap_or_else(|| json!({})))
+        } else {
+            let msg = parsed
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("底层操作失败")
+                .to_string();
+            let denied = parsed
+                .get("accessDenied")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || msg.to_ascii_lowercase().contains("access denied");
+            Err(BridgeError {
+                message: msg,
+                access_denied: denied,
+            })
+        }
+    }
+
+    pub fn call(&self, method: &str, params: &Value) -> Result<Value, String> {
+        self.call_checked(method, params).map_err(|e| e.message)
+    }
+
+    pub fn vr_start(&self, key: &str, name: &str, width: i32, height: i32, width_meters: f32) -> bool {
+        let Some(b) = &self.inner else { return false };
+        let Some(f) = b.fn_vr_start else { return false };
+        let Ok(ck) = CString::new(key) else { return false };
+        let Ok(cn) = CString::new(name) else { return false };
+        unsafe { f(ck.as_ptr(), cn.as_ptr(), width, height, width_meters) != 0 }
+    }
+
+    pub fn vr_poll(&self) -> Value {
+        let Some(b) = &self.inner else {
+            return json!({"active": false, "visible": false, "quit": false, "events": []});
+        };
+        let Some(f) = b.fn_vr_poll else {
+            return json!({"active": false, "visible": false, "quit": false, "events": []});
+        };
+        let raw = unsafe { f() };
+        if raw.is_null() {
+            return json!({"active": false, "visible": false, "quit": false, "events": []});
+        }
+        let s = unsafe { CStr::from_ptr(raw).to_string_lossy().into_owned() };
+        unsafe { (b.fn_free)(raw) };
+        serde_json::from_str(&s)
+            .unwrap_or_else(|_| json!({"active": false, "visible": false, "quit": false, "events": []}))
+    }
+
+    pub fn vr_submit_d3d11(&self, d3d11_tex: *mut c_void) -> bool {
+        let Some(b) = &self.inner else { return false };
+        let Some(f) = b.fn_vr_submit_d3d11 else { return false };
+        unsafe { f(d3d11_tex) != 0 }
+    }
+
+    #[allow(dead_code)]
+    pub fn vr_submit_rgba(&self, rgba: &[u8], width: u32, height: u32) -> bool {
+        let Some(b) = &self.inner else { return false };
+        let Some(f) = b.fn_vr_submit_rgba else { return false };
+        if rgba.len() < (width as usize) * (height as usize) * 4 {
+            return false;
+        }
+        unsafe { f(rgba.as_ptr(), width, height) != 0 }
+    }
+
+    pub fn vr_show_keyboard(&self, desc: &str, existing: &str, user_value: u64) -> bool {
+        let Some(b) = &self.inner else { return false };
+        let Some(f) = b.fn_vr_show_keyboard else { return false };
+        let Ok(cd) = CString::new(desc) else { return false };
+        let Ok(ce) = CString::new(existing) else { return false };
+        unsafe { f(cd.as_ptr(), ce.as_ptr(), user_value) != 0 }
+    }
+
+    pub fn vr_stop(&self) {
+        if let Some(b) = &self.inner {
+            if let Some(f) = b.fn_vr_stop {
+                unsafe { f() };
+            }
+        }
+    }
+
+    pub fn shutdown(&self) {
+        if let Some(b) = &self.inner {
+            unsafe { (b.fn_shutdown)() };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unloaded_bridge_returns_clean_error() {
+        let bridge = NativeBridge {
+            inner: None,
+            loaded_path: None,
+        };
+        assert!(!bridge.is_loaded());
+        let err = bridge.call_checked("installer.status", &json!({})).unwrap_err();
+        assert!(!err.access_denied);
+    }
+}

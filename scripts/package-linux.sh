@@ -5,10 +5,16 @@
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 build="${1:-$repo/build-release}"
-out="$repo/dist/openhouse-linux-x64"
+out="$repo/dist/xjbhouse-linux-x64"
 rm -rf "$out"
 mkdir -p "$out/apps"
 python3 "$repo/scripts/package-driver.py" "$build/openvr/lighthouse/bin/linux64/driver_lighthouse.so" "$out" | tail -n1
+# XJBHouse C ABI hardware & OpenVR bridge
+if [[ -f "$build/libxjbhouse_bridge.so" ]]; then
+  cp "$build/libxjbhouse_bridge.so" "$out/"
+  strip "$out/libxjbhouse_bridge.so"
+  patchelf --remove-rpath "$out/libxjbhouse_bridge.so" || true
+fi
 # The installer (driver and firmware) and the firmware it flashes.
 cp "$build/openhouse-installer" "$out/"
 strip "$out/openhouse-installer"
@@ -44,5 +50,5 @@ python3 "$repo/scripts/fetch-lighthouse-ble.py" linux "$out/apps" > /dev/null
 # Runnable straight out of the archive.
 chmod 755 "$out/openhouse-installer" "$out"/apps/* "$out/apps/icons"
 chmod 644 "$out"/apps/icons/*.png
-tar czf "$repo/dist/openhouse-linux-x64.tar.gz" -C "$repo/dist" openhouse-linux-x64
-echo "Packaged $repo/dist/openhouse-linux-x64.tar.gz"
+tar czf "$repo/dist/xjbhouse-linux-x64.tar.gz" -C "$repo/dist" xjbhouse-linux-x64
+echo "Packaged $repo/dist/xjbhouse-linux-x64.tar.gz"

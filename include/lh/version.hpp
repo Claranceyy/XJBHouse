@@ -1,4 +1,4 @@
-// openhouse's release version (the driver log, the telemetry hello, the overlay, the installer).
+// xjbhouse's release version (the driver log, the telemetry hello, XJBHouse Studio, the installer).
 // Keep in sync with project(... VERSION) in CMakeLists.txt (numbers only there) and vcpkg.json.
 #pragma once
 
@@ -14,7 +14,7 @@
 
 // The release this source is. Builds add -<commit>[-dirty] unless built with --release
 // (cmake/build_id.cmake): LH_VERSION_STRING is what every app shows.
-#define LH_VERSION_BASE "1.0.6"
+#define LH_VERSION_BASE "2.0.0"
 #if __has_include("lh/build_id.h")
 #include "lh/build_id.h"
 #endif
@@ -27,9 +27,12 @@
 #define LH_VERSION_STRING LH_VERSION_BASE LH_BUILD_SUFFIX
 
 namespace lh {
+inline constexpr const char* kProductName = "xjbhouse";
+inline constexpr const char* kProductDisplayName = "XJBHouse";
 inline constexpr const char* kVersion = LH_VERSION_STRING;
 inline constexpr const char* kBuildCommit = LH_BUILD_COMMIT;
-// In the driver binary as is, so openhouse-installer can read which version is installed.
+// In the driver binary as is, so xjbhouse and legacy openhouse installers can read which version is installed.
+inline constexpr const char* kXjbVersionMarker = "xjbhouse-version:" LH_VERSION_STRING ";";
 inline constexpr const char* kVersionMarker = "openhouse-version:" LH_VERSION_STRING ";";
 
 // "v1.0.5", "1.0.5-rc1", "1.0.5-zh1", "1.0.5.1" -> {major, minor, patch, rc, rev}; missing parts are 0.

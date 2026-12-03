@@ -148,8 +148,11 @@ struct DongleState {
   std::array<SlotState, kSlots> slots;
   // last band scan: -dBm per 1 MHz channel from 2400 + scanFirst (255: none)
   std::vector<uint8_t> scan;         // peak -dBm across passes (smallest magnitude = strongest RF)
+  std::vector<uint8_t> scanLive;     // latest instantaneous single sweep -dBm (not peak-held)
   std::vector<uint8_t> scanAvg;      // average -dBm across passes
   std::vector<uint8_t> scanBusyPct;  // % of passes stronger than -75 dBm (0..100)
+  uint64_t scanSeq = 0;              // increments on every completed hardware sweep
+  std::deque<std::pair<uint64_t, std::vector<uint8_t>>> scanFrames;  // recent instantaneous sweeps for waterfall
   int scanFirst = 0;
   double scanTime = 0;
   bool scanPeakHold = false;

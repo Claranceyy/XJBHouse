@@ -225,7 +225,7 @@ void TelemetryServer::Main() {
     {
       std::unique_lock lock(mutex_);
       for (net::Socket s; (s = net::Accept(listener_)) != net::kInvalid;) {
-        Client c{s, json{{"type", "hello"}, {"protocol", telemetry::kProtocolVersion}, {"name", "openhouse"}, {"version", lh::kVersion}, {"host", host_},
+        Client c{s, json{{"type", "hello"}, {"protocol", telemetry::kProtocolVersion}, {"name", "xjbhouse"}, {"version", lh::kVersion}, {"host", host_},
                          {"pid", int(LH_GETPID())}}.dump() + "\n"};
         for (const auto& line : backlog_) c.out += line;
         c.id = nextClient_++;

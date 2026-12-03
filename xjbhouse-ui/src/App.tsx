@@ -1,0 +1,1205 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  CommandLineIcon,
+  ComputerDesktopIcon,
+  CpuChipIcon,
+  CubeTransparentIcon,
+  EyeIcon,
+  MoonIcon,
+  SignalIcon,
+  SunIcon,
+  ViewfinderCircleIcon,
+  WrenchScrewdriverIcon,
+} from '@heroicons/react/20/solid';
+import {
+  callBridge,
+  getAppInfo,
+  getTelemetrySnapshot,
+  onEvent,
+  setWindowTheme,
+  showVrKeyboard,
+  toggleVrOverlay,
+  type VrInputEvent,
+} from './backend';
+import { PixelAuroraBackdrop, PixelClickSparks } from './components/PointerEffects';
+import { HBadge, HButton, PixelBrandMark } from './components/ui';
+import {
+  EASE_MORPH,
+  EASE_SHIFT,
+  MOTION_DURATIONS,
+  REDUCED_FADE_MS,
+  animateSlidingPill,
+  captureFlipRects,
+  getMotionDuration,
+  playFlipTranslations,
+  prefersReducedMotion,
+  snapSlidingPill,
+} from './lib/motion';
+import { RfAndTopologyRenderer } from './render_rf';
+import type {
+  AppInfo,
+  BridgeDongle,
+  InstallerStatus,
+  TelemetryLog,
+  TelemetryState,
+} from './types';
+import { BasesView } from './views/BasesView';
+import { DevicesView } from './views/DevicesView';
+import { FirmwareView, type FwSubTab } from './views/FirmwareView';
+import { LogsView } from './views/LogsView';
+import { RfView } from './views/RfView';
+import { RoomView } from './views/RoomView';
+
+type TabId = 'room' | 'rf' | 'devices' | 'bases' | 'firmware' | 'logs';
+type ThemeMode = 'system' | 'light' | 'dark';
+
+interface ToastItem {
+  id: number;
+  msg: string;
+  err: boolean;
+  leaving?: boolean;
+}
+
+const MAX_ACTIVE_TOASTS = 4;
+const MAX_RENDERED_TOASTS = 5;
+
+const NAV_ITEMS: Array<{
+  id: TabId;
+  label: string;
+  icon: React.ComponentType<React.ComponentProps<'svg'>>;
+}> = [
+  { id: 'room', label: '房间定位', icon: CubeTransparentIcon },
+  { id: 'rf', label: '射频频谱', icon: SignalIcon },
+  { id: 'devices', label: '设备中继', icon: CpuChipIcon },
+  { id: 'bases', label: '基站管理', icon: ViewfinderCircleIcon },
+  { id: 'firmware', label: '驱动固件', icon: WrenchScrewdriverIcon },
+  { id: 'logs', label: '实时日志', icon: CommandLineIcon },
+];
+
+const THEME_OPTIONS: ReadonlyArray<{
+  id: ThemeMode;
+  title: string;
+  icon: React.ComponentType<React.ComponentProps<'svg'>>;
+}> = [
+  { id: 'system', title: '跟随系统', icon: ComputerDesktopIcon },
+  { id: 'light', title: '浅色陶瓷', icon: SunIcon },
+  { id: 'dark', title: '暗夜石墨', icon: MoonIcon },
+];
+
+function getToastExitDurationMs(): number {
+  if (prefersReducedMotion()) return REDUCED_FADE_MS;
+  const shiftMs = getMotionDuration(
+    MOTION_DURATIONS.toastShift.desktop,
+    MOTION_DURATIONS.toastShift.keyboard,
+  );
+  // First ~30% of toast choreography budget (25%-35% window)
+  return Math.round(shiftMs * 0.34);
+}
+
+const STEAMVR_PROCS = new Set([
+  'vrserver.exe',
+  'vrmonitor.exe',
+  'vrcompositor.exe',
+  'vrdashboard.exe',
+  'vrstartup.exe',
+  'vrserver',
+  'vrmonitor',
+  'vrcompositor',
+  'monado-service.exe',
+  'monado-service',
+  'wivrn-server',
+]);
+
+export function App() {
+  const [activeTab, setActiveTab] = useState<TabId>('room');
+  const activeTabRef = useRef<TabId>('room');
+  activeTabRef.current = activeTab;
+  const [tabAnnouncement, setTabAnnouncement] = useState('');
+
+  const cliThemeOverrideRef = useRef(false);
+  const cliThemeSnapPendingRef = useRef(false);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
+    try {
+      const saved = localStorage.getItem('xjb-theme');
+      if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
+    } catch {
+      // ignore
+    }
+    return 'system';
+  });
+  const themeModeRef = useRef<ThemeMode>(themeMode);
+  themeModeRef.current = themeMode;
+  const [systemDark, setSystemDark] = useState<boolean>(() =>
+    typeof window !== 'undefined'
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : true,
+  );
+  const isDark = themeMode === 'dark' || (themeMode === 'system' && systemDark);
+
+  // Item #1: Main 6-tab sliding pill & same-side view entrance refs
+  const navListRef = useRef<HTMLDivElement | null>(null);
+  const navPillRef = useRef<HTMLDivElement | null>(null);
+  const navTabRefs = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
+  const navPillAnimRef = useRef<Animation | null>(null);
+  const navPillVisibleRef = useRef(false);
+  const navPillInitializedRef = useRef(false);
+  const viewStageRef = useRef<HTMLDivElement | null>(null);
+  const viewStageAnimRef = useRef<Animation | null>(null);
+  const prevRenderedTabRef = useRef<TabId>('room');
+  const viewMountedRef = useRef(false);
+
+  // Item #7: Top-right 3-state theme switcher sliding pill refs
+  const themeGroupRef = useRef<HTMLDivElement | null>(null);
+  const themePillRef = useRef<HTMLDivElement | null>(null);
+  const themeBtnRefs = useRef<Partial<Record<ThemeMode, HTMLButtonElement | null>>>({});
+  const themePillAnimRef = useRef<Animation | null>(null);
+  const themePillVisibleRef = useRef(false);
+  const themePillInitializedRef = useRef(false);
+
+  // Item #8: Toast stack enter/exit & FLIP reflow refs
+  const toastContainerRef = useRef<HTMLDivElement | null>(null);
+  const toastsRef = useRef<ToastItem[]>([]);
+  const toastFlipRectsRef = useRef<Map<string, DOMRect> | null>(null);
+  const toastKnownIdsRef = useRef<Set<number>>(new Set());
+  const toastLeavingAnimatedRef = useRef<Set<number>>(new Set());
+  const toastAutoTimersRef = useRef<Map<number, number>>(new Map());
+  const toastRemoveTimersRef = useRef<Map<number, number>>(new Map());
+
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    setSystemDark(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', isDark);
+    if (!cliThemeOverrideRef.current) {
+      try {
+        localStorage.setItem('xjb-theme', themeMode);
+      } catch {
+        // ignore
+      }
+    }
+    void setWindowTheme(themeMode);
+  }, [isDark, themeMode]);
+
+  const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [telemetryConnected, setTelemetryConnected] = useState(false);
+  const [steamvrRunning, setSteamvrRunning] = useState(false);
+  const [liveState, setLiveState] = useState<TelemetryState | null>(null);
+  const [liveLogs, setLiveLogs] = useState<TelemetryLog[]>([]);
+
+  const [dongles, setDongles] = useState<BridgeDongle[]>([]);
+  const [selectedDongleSerial, setSelectedDongleSerial] = useState('');
+  const fastRfPollRef = useRef(false);
+  fastRfPollRef.current = activeTab === 'rf' && dongles.some((d) => d.diag.active);
+
+  const [installerStatus, setInstallerStatus] = useState<InstallerStatus | null>(null);
+  const [fwInitialSubTab, setFwInitialSubTab] = useState<FwSubTab | undefined>(undefined);
+  const [fwInitialBoardId, setFwInitialBoardId] = useState<number | undefined>(undefined);
+
+  const [vrOverlayActive, setVrOverlayActive] = useState(false);
+  const [vrOverlayVisible, setVrOverlayVisible] = useState(false);
+
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastSeq = useRef(1);
+
+  const rfRenderer = useMemo(() => new RfAndTopologyRenderer(), []);
+
+  const vrCursorRef = useRef<HTMLDivElement | null>(null);
+  const vrPosRef = useRef({ x: 0, y: 0 });
+  const activeVrInputRef = useRef<HTMLInputElement | null>(null);
+
+  const clearToastTimer = (map: Map<number, number>, id: number) => {
+    const timer = map.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      map.delete(id);
+    }
+  };
+
+  const finalizeRemoveToast = useCallback((id: number) => {
+    clearToastTimer(toastAutoTimersRef.current, id);
+    clearToastTimer(toastRemoveTimersRef.current, id);
+
+    const cur = toastsRef.current;
+    if (!cur.some((t) => t.id === id)) return;
+
+    // Capture surviving active toast rects immediately before removal for vertical FLIP reflow
+    if (!toastFlipRectsRef.current) {
+      toastFlipRectsRef.current = captureFlipRects(toastContainerRef.current);
+    }
+    toastKnownIdsRef.current.delete(id);
+    toastLeavingAnimatedRef.current.delete(id);
+
+    const next = cur.filter((t) => t.id !== id);
+    toastsRef.current = next;
+    setToasts(next);
+  }, []);
+
+  const dismissToast = useCallback(
+    (id: number) => {
+      clearToastTimer(toastAutoTimersRef.current, id);
+      const cur = toastsRef.current;
+      const target = cur.find((t) => t.id === id);
+      if (!target || target.leaving) return;
+
+      const exitMs = getToastExitDurationMs();
+      const next = cur.map((t) => (t.id === id ? { ...t, leaving: true } : t));
+      toastsRef.current = next;
+      setToasts(next);
+
+      clearToastTimer(toastRemoveTimersRef.current, id);
+      const rmTimer = window.setTimeout(() => {
+        finalizeRemoveToast(id);
+      }, exitMs);
+      toastRemoveTimersRef.current.set(id, rmTimer);
+    },
+    [finalizeRemoveToast],
+  );
+
+  const toast = useCallback(
+    (msg: string, err = false) => {
+      const id = toastSeq.current++;
+
+      // Capture surviving active toast rects before insert / overflow eviction
+      if (!toastFlipRectsRef.current) {
+        toastFlipRectsRef.current = captureFlipRects(toastContainerRef.current);
+      }
+
+      const exitMs = getToastExitDurationMs();
+      let next: ToastItem[] = [...toastsRef.current, { id, msg, err }];
+
+      // Cap active (non-leaving) toasts at MAX_ACTIVE_TOASTS by gracefully fading oldest excess
+      let activeCount = next.reduce((acc, item) => acc + (item.leaving ? 0 : 1), 0);
+      if (activeCount > MAX_ACTIVE_TOASTS) {
+        next = next.map((item) => {
+          if (activeCount > MAX_ACTIVE_TOASTS && !item.leaving && item.id !== id) {
+            activeCount -= 1;
+            clearToastTimer(toastAutoTimersRef.current, item.id);
+            if (!toastRemoveTimersRef.current.has(item.id)) {
+              const rmTimer = window.setTimeout(() => {
+                finalizeRemoveToast(item.id);
+              }, exitMs);
+              toastRemoveTimersRef.current.set(item.id, rmTimer);
+            }
+            return { ...item, leaving: true };
+          }
+          return item;
+        });
+      }
+
+      // Under rapid bursts (>4 cap), drop oldest already-leaving toasts at top so stack never jumps
+      while (next.length > MAX_RENDERED_TOASTS) {
+        const dropIdx = next.findIndex((item) => item.leaving);
+        const idx = dropIdx >= 0 ? dropIdx : 0;
+        const [dropped] = next.splice(idx, 1);
+        if (dropped) {
+          clearToastTimer(toastAutoTimersRef.current, dropped.id);
+          clearToastTimer(toastRemoveTimersRef.current, dropped.id);
+          toastKnownIdsRef.current.delete(dropped.id);
+          toastLeavingAnimatedRef.current.delete(dropped.id);
+        }
+      }
+
+      toastsRef.current = next;
+      setToasts(next);
+
+      const autoTimer = window.setTimeout(() => {
+        dismissToast(id);
+      }, 4000);
+      toastAutoTimersRef.current.set(id, autoTimer);
+    },
+    [dismissToast, finalizeRemoveToast],
+  );
+
+  const pushLocalLog = useCallback((level: string, text: string) => {
+    setLiveLogs((prev) => [
+      ...prev.slice(-599),
+      { type: 'log', t: Date.now() / 1000, level, serial: 'XJBHouse', text },
+    ]);
+  }, []);
+
+  const refreshDongles = useCallback(async () => {
+    try {
+      const res = await callBridge<{ dongles: BridgeDongle[] }>('dongles.snapshot', {
+        ensureActive: true,
+      });
+      const list = res.dongles ?? [];
+      setDongles(list);
+      setSelectedDongleSerial((prev) =>
+        list.length > 0 && !list.some((d) => d.serial === prev) ? list[0].serial : prev,
+      );
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshInstallerStatus = useCallback(async (customPath?: string) => {
+    try {
+      const st = await callBridge<InstallerStatus>(
+        'installer.status',
+        customPath ? { steamvr: customPath } : {},
+      );
+      setInstallerStatus(st);
+      const vrActive = (st.runningRuntimes ?? []).some((p) => STEAMVR_PROCS.has(p.toLowerCase()));
+      setSteamvrRunning(vrActive);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshSteamvrStatus = useCallback(async () => {
+    try {
+      const res = await callBridge<{ running: string[] }>('runtimes.list');
+      const vrActive = (res.running ?? []).some((p) => STEAMVR_PROCS.has(p.toLowerCase()));
+      setSteamvrRunning(vrActive);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const switchTab = useCallback(
+    async (next: TabId) => {
+      const prev = activeTabRef.current;
+      setActiveTab(next);
+      activeTabRef.current = next;
+      if (next !== prev) {
+        const nextItem = NAV_ITEMS.find((item) => item.id === next);
+        if (nextItem) {
+          setTabAnnouncement(`已切换至${nextItem.label}`);
+        }
+      }
+
+      const needsUsb = next === 'rf' || next === 'devices';
+      const hadUsb = prev === 'rf' || prev === 'devices';
+      if (hadUsb && !needsUsb) {
+        callBridge('dongles.set_active', { active: false }).catch(() => {});
+      }
+
+      if (needsUsb) {
+        await refreshDongles();
+        window.setTimeout(() => {
+          if (activeTabRef.current === 'rf' || activeTabRef.current === 'devices') {
+            void refreshDongles();
+          }
+        }, 280);
+        window.setTimeout(() => {
+          if (activeTabRef.current === 'rf' || activeTabRef.current === 'devices') {
+            void refreshDongles();
+          }
+        }, 650);
+      } else if (next === 'firmware') {
+        await refreshInstallerStatus();
+      }
+    },
+    [refreshDongles, refreshInstallerStatus],
+  );
+
+  useEffect(() => {
+    const unsubs: Array<() => void> = [];
+
+    void (async () => {
+      const info = await getAppInfo();
+      setAppInfo(info);
+      setVrOverlayActive(info.vr_overlay_running);
+      setVrOverlayVisible(info.vr_overlay_visible);
+
+      const cliTheme = info.launch.initial_theme?.toLowerCase();
+      if (cliTheme === 'light' || cliTheme === 'dark' || cliTheme === 'system') {
+        cliThemeOverrideRef.current = true;
+        if (cliTheme !== themeModeRef.current) {
+          cliThemeSnapPendingRef.current = true;
+        }
+        setThemeMode(cliTheme);
+      }
+
+      const snap = await getTelemetrySnapshot();
+      setTelemetryConnected(snap.connected);
+      setLiveState(snap.state);
+      setLiveLogs(snap.logs ?? []);
+
+      unsubs.push(
+        await onEvent<{ connected: boolean }>('xjb://telemetry-status', (p) => {
+          setTelemetryConnected(p.connected);
+          if (!p.connected) setLiveState(null);
+          void refreshSteamvrStatus();
+        }),
+      );
+
+      unsubs.push(
+        await onEvent<TelemetryState>('xjb://telemetry-state', (st) => {
+          setTelemetryConnected(true);
+          setLiveState(st);
+        }),
+      );
+
+      unsubs.push(
+        await onEvent<TelemetryLog>('xjb://telemetry-log', (lg) => {
+          setLiveLogs((prev) => [...prev.slice(-599), lg]);
+        }),
+      );
+
+      unsubs.push(
+        await onEvent<{ ok?: boolean; error?: string }>('xjb://telemetry-reply', (rep) => {
+          if (rep && rep.ok === false && rep.error) {
+            toast(`驱动拒绝指令: ${rep.error}`, true);
+          }
+        }),
+      );
+
+      unsubs.push(
+        await onEvent<{ visible: boolean }>('xjb://vr-visibility', (v) => {
+          setVrOverlayVisible(v.visible);
+        }),
+      );
+
+      unsubs.push(
+        await onEvent<VrInputEvent>('xjb://vr-input', (ev) => {
+          const cursor = vrCursorRef.current;
+          if (!cursor) return;
+          const sx = window.innerWidth / 1440;
+          const sy = window.innerHeight / 900;
+          if (typeof ev.x === 'number' && typeof ev.y === 'number') {
+            vrPosRef.current = { x: ev.x * sx, y: ev.y * sy };
+          }
+          const { x, y } = vrPosRef.current;
+
+          if (ev.kind === 'leave') {
+            cursor.classList.add('hidden');
+            return;
+          }
+
+          if (ev.kind === 'key_done' && activeVrInputRef.current && typeof ev.text === 'string') {
+            const inp = activeVrInputRef.current;
+            const nativeSetter = Object.getOwnPropertyDescriptor(
+              window.HTMLInputElement.prototype,
+              'value',
+            )?.set;
+            nativeSetter?.call(inp, ev.text);
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+            inp.dispatchEvent(new Event('change', { bubbles: true }));
+            activeVrInputRef.current = null;
+            return;
+          }
+
+          cursor.classList.remove('hidden');
+          cursor.style.left = `${x}px`;
+          cursor.style.top = `${y}px`;
+
+          const target = document.elementFromPoint(x, y) as HTMLElement | null;
+          if (!target) return;
+
+          if (ev.kind === 'move') {
+            target.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: x, clientY: y }));
+          } else if (ev.kind === 'down') {
+            cursor.style.transform = 'scale(0.82)';
+            target.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: x, clientY: y }));
+          } else if (ev.kind === 'up') {
+            cursor.style.transform = 'scale(1)';
+            target.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: x, clientY: y }));
+            if (target instanceof HTMLInputElement && (target.type === 'text' || target.type === 'number')) {
+              activeVrInputRef.current = target;
+              void showVrKeyboard(target.placeholder || '输入内容', target.value, 1);
+            } else {
+              target.click();
+            }
+          } else if (ev.kind === 'scroll') {
+            target.dispatchEvent(
+              new WheelEvent('wheel', {
+                bubbles: true,
+                deltaX: (ev.dx ?? 0) * -120,
+                deltaY: (ev.dy ?? 0) * -120,
+              }),
+            );
+          }
+        }),
+      );
+
+      await refreshInstallerStatus();
+
+      const page = info.launch.initial_page?.toLowerCase() ?? '';
+      if (page === 'installer' || page === 'firmware' || page.startsWith('firmware:')) {
+        const parts = page.split(':');
+        const sub = parts[1] as FwSubTab | undefined;
+        if (sub && ['existing', 'first', 'radio', 'basestation', 'devicetype'].includes(sub)) {
+          setFwInitialSubTab(sub);
+        }
+        if (parts[2] !== undefined && !Number.isNaN(Number(parts[2]))) {
+          setFwInitialBoardId(Number(parts[2]));
+        }
+        await switchTab('firmware');
+      } else if (page === 'rf' || page === 'dongle' || page === 'rf:scan') {
+        await switchTab('rf');
+        if (page === 'rf:scan') {
+          window.setTimeout(async () => {
+            try {
+              const snap = await callBridge<{ dongles: BridgeDongle[] }>('dongles.snapshot', {
+                ensureActive: true,
+              });
+              const first = snap.dongles?.[0];
+              if (first) {
+                await callBridge('dongles.scan_rf', { serial: first.serial, passes: 2 });
+                await refreshDongles();
+              }
+            } catch {
+              // ignore
+            }
+          }, 1500);
+        }
+      } else if (page === 'devices') {
+        await switchTab('devices');
+      }
+    })();
+
+    let tickCount = 0;
+    const pollId = window.setInterval(() => {
+      tickCount += 1;
+      const cur = activeTabRef.current;
+      if (cur === 'rf' && fastRfPollRef.current) {
+        // High-frequency ~5 Hz live RF spectrum + continuous waterfall polling
+        void refreshDongles();
+      } else if (tickCount % 6 === 0) {
+        if (cur === 'rf' || cur === 'devices') {
+          void refreshDongles();
+        } else if (cur === 'firmware') {
+          void refreshInstallerStatus();
+        }
+      }
+      if (tickCount % 10 === 0 && cur !== 'firmware') {
+        // Continuously detect whether SteamVR is running across every tab (~2s cadence)
+        void refreshSteamvrStatus();
+      }
+    }, 200);
+
+    return () => {
+      window.clearInterval(pollId);
+      unsubs.forEach((fn) => fn());
+    };
+  }, [refreshDongles, refreshInstallerStatus, refreshSteamvrStatus, switchTab, toast]);
+
+  // Item #1: Main 6-tab shared sliding pill & same-side view entrance
+  useLayoutEffect(() => {
+    const container = navListRef.current;
+    const pill = navPillRef.current;
+    const target = navTabRefs.current[activeTab] ?? null;
+
+    if (container && pill && target) {
+      if (!navPillInitializedRef.current) {
+        const snapped = snapSlidingPill(container, pill, target, navPillAnimRef.current);
+        navPillAnimRef.current = null;
+        if (snapped) {
+          navPillVisibleRef.current = true;
+          navPillInitializedRef.current = true;
+        }
+      } else {
+        const res = animateSlidingPill(container, pill, target, {
+          desktopMs: MOTION_DURATIONS.pillNav.desktop,
+          keyboardMs: MOTION_DURATIONS.pillNav.keyboard,
+          wasVisible: navPillVisibleRef.current,
+          runningAnim: navPillAnimRef.current,
+        });
+        navPillAnimRef.current = res.animation;
+        navPillVisibleRef.current = res.visible;
+        const anim = res.animation;
+        if (anim) {
+          const clear = () => {
+            if (navPillAnimRef.current === anim) navPillAnimRef.current = null;
+          };
+          anim.onfinish = clear;
+          anim.oncancel = clear;
+        }
+      }
+    }
+
+    const stage = viewStageRef.current;
+    const prevTab = prevRenderedTabRef.current;
+    prevRenderedTabRef.current = activeTab;
+
+    if (!viewMountedRef.current) {
+      viewMountedRef.current = true;
+      return;
+    }
+    if (!stage || prevTab === activeTab) return;
+
+    const prevIdx = NAV_ITEMS.findIndex((item) => item.id === prevTab);
+    const nextIdx = NAV_ITEMS.findIndex((item) => item.id === activeTab);
+    const dir = nextIdx > prevIdx ? 1 : -1;
+
+    if (viewStageAnimRef.current) {
+      viewStageAnimRef.current.cancel();
+      viewStageAnimRef.current = null;
+    }
+
+    const reduced = prefersReducedMotion();
+    const duration = getMotionDuration(
+      MOTION_DURATIONS.pillNav.desktop,
+      MOTION_DURATIONS.pillNav.keyboard,
+    );
+    const viewAnim = stage.animate(
+      reduced
+        ? [{ opacity: 0 }, { opacity: 1 }]
+        : [
+            { opacity: 0, transform: `translate3d(${dir * 24}px, 0, 0)` },
+            { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+          ],
+      {
+        duration,
+        easing: reduced ? 'ease-out' : EASE_MORPH,
+      },
+    );
+    viewStageAnimRef.current = viewAnim;
+    const clearViewAnim = () => {
+      if (viewStageAnimRef.current === viewAnim) viewStageAnimRef.current = null;
+    };
+    viewAnim.onfinish = clearViewAnim;
+    viewAnim.oncancel = clearViewAnim;
+  }, [activeTab]);
+
+  // Item #7: Top-right 3-state theme switcher shared sliding pill
+  useLayoutEffect(() => {
+    const container = themeGroupRef.current;
+    const pill = themePillRef.current;
+    const target = themeBtnRefs.current[themeMode] ?? null;
+    if (!container || !pill || !target) return;
+
+    if (!themePillInitializedRef.current || cliThemeSnapPendingRef.current) {
+      cliThemeSnapPendingRef.current = false;
+      const snapped = snapSlidingPill(container, pill, target, themePillAnimRef.current);
+      themePillAnimRef.current = null;
+      if (snapped) {
+        themePillVisibleRef.current = true;
+        themePillInitializedRef.current = true;
+      }
+      return;
+    }
+
+    const res = animateSlidingPill(container, pill, target, {
+      desktopMs: MOTION_DURATIONS.pillTheme.desktop,
+      keyboardMs: MOTION_DURATIONS.pillTheme.keyboard,
+      wasVisible: themePillVisibleRef.current,
+      runningAnim: themePillAnimRef.current,
+    });
+    themePillAnimRef.current = res.animation;
+    themePillVisibleRef.current = res.visible;
+    const anim = res.animation;
+    if (anim) {
+      const clear = () => {
+        if (themePillAnimRef.current === anim) themePillAnimRef.current = null;
+      };
+      anim.onfinish = clear;
+      anim.oncancel = clear;
+    }
+  }, [themeMode]);
+
+  // Resize static exemption for both nav & theme sliding pills + unmount cleanup
+  useEffect(() => {
+    const snapNav = () => {
+      const container = navListRef.current;
+      const pill = navPillRef.current;
+      const target = navTabRefs.current[activeTabRef.current] ?? null;
+      const snapped = snapSlidingPill(container, pill, target, navPillAnimRef.current);
+      navPillAnimRef.current = null;
+      if (snapped) {
+        navPillVisibleRef.current = true;
+        navPillInitializedRef.current = true;
+      }
+    };
+
+    const snapTheme = () => {
+      const container = themeGroupRef.current;
+      const pill = themePillRef.current;
+      const target = themeBtnRefs.current[themeModeRef.current] ?? null;
+      const snapped = snapSlidingPill(container, pill, target, themePillAnimRef.current);
+      themePillAnimRef.current = null;
+      if (snapped) {
+        themePillVisibleRef.current = true;
+        themePillInitializedRef.current = true;
+      }
+    };
+
+    const navContainer = navListRef.current;
+    const themeContainer = themeGroupRef.current;
+    const initialNavRect = navContainer?.getBoundingClientRect();
+    const initialThemeRect = themeContainer?.getBoundingClientRect();
+    let lastNavW = initialNavRect?.width ?? 0;
+    let lastNavH = initialNavRect?.height ?? 0;
+    let lastThemeW = initialThemeRect?.width ?? 0;
+    let lastThemeH = initialThemeRect?.height ?? 0;
+
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver((entries) => {
+            for (const entry of entries) {
+              const rect = entry.target.getBoundingClientRect();
+              if (entry.target === navContainer) {
+                if (
+                  Math.abs(rect.width - lastNavW) >= 0.5 ||
+                  Math.abs(rect.height - lastNavH) >= 0.5
+                ) {
+                  lastNavW = rect.width;
+                  lastNavH = rect.height;
+                  snapNav();
+                }
+              } else if (entry.target === themeContainer) {
+                if (
+                  Math.abs(rect.width - lastThemeW) >= 0.5 ||
+                  Math.abs(rect.height - lastThemeH) >= 0.5
+                ) {
+                  lastThemeW = rect.width;
+                  lastThemeH = rect.height;
+                  snapTheme();
+                }
+              }
+            }
+          })
+        : null;
+
+    if (ro && navContainer) ro.observe(navContainer);
+    if (ro && themeContainer) ro.observe(themeContainer);
+
+    const onWindowResize = () => {
+      if (navContainer) {
+        const r = navContainer.getBoundingClientRect();
+        lastNavW = r.width;
+        lastNavH = r.height;
+      }
+      if (themeContainer) {
+        const r = themeContainer.getBoundingClientRect();
+        lastThemeW = r.width;
+        lastThemeH = r.height;
+      }
+      snapNav();
+      snapTheme();
+    };
+
+    window.addEventListener('resize', onWindowResize);
+    const autoTimers = toastAutoTimersRef.current;
+    const removeTimers = toastRemoveTimersRef.current;
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', onWindowResize);
+      navPillAnimRef.current?.cancel();
+      navPillAnimRef.current = null;
+      themePillAnimRef.current?.cancel();
+      themePillAnimRef.current = null;
+      viewStageAnimRef.current?.cancel();
+      viewStageAnimRef.current = null;
+      autoTimers.forEach((id) => window.clearTimeout(id));
+      autoTimers.clear();
+      removeTimers.forEach((id) => window.clearTimeout(id));
+      removeTimers.clear();
+    };
+  }, []);
+
+  // Item #8: Toast stack enter/exit WAAPI choreography + vertical FLIP reflow
+  useLayoutEffect(() => {
+    const container = toastContainerRef.current;
+    const prevRects = toastFlipRectsRef.current;
+    toastFlipRectsRef.current = null;
+    if (!container) return;
+
+    const reduced = prefersReducedMotion();
+    const enterMs = getMotionDuration(
+      MOTION_DURATIONS.toastEnter.desktop,
+      MOTION_DURATIONS.toastEnter.keyboard,
+    );
+    const exitMs = getToastExitDurationMs();
+
+    // Cancel in-flight shift/enter transforms on surviving active toasts before FLIP measurement
+    if (prevRects && prevRects.size > 0) {
+      const activeNodes = container.querySelectorAll<HTMLElement>('[data-flip-id]');
+      activeNodes.forEach((el) => {
+        const idAttr = el.getAttribute('data-flip-id');
+        if (!idAttr || !prevRects.has(idAttr)) return;
+        const anims = el.getAnimations();
+        if (anims.length === 0) return;
+        const curOpacity = Number.parseFloat(window.getComputedStyle(el).opacity);
+        anims.forEach((a) => a.cancel());
+        if (Number.isFinite(curOpacity) && curOpacity < 0.99) {
+          el.animate([{ opacity: curOpacity }, { opacity: 1 }], {
+            duration: Math.max(80, Math.round(enterMs * (1 - curOpacity))),
+            easing: 'ease-out',
+          });
+        }
+      });
+
+      playFlipTranslations(container, prevRects, {
+        desktopMs: MOTION_DURATIONS.toastShift.desktop,
+        keyboardMs: MOTION_DURATIONS.toastShift.keyboard,
+        easing: EASE_SHIFT,
+      });
+    }
+
+    const liveIds = new Set(toasts.map((t) => t.id));
+    toastKnownIdsRef.current.forEach((id) => {
+      if (!liveIds.has(id)) toastKnownIdsRef.current.delete(id);
+    });
+    toastLeavingAnimatedRef.current.forEach((id) => {
+      if (!liveIds.has(id)) toastLeavingAnimatedRef.current.delete(id);
+    });
+
+    for (const t of toasts) {
+      const el = container.querySelector<HTMLElement>(`[data-toast-id="${t.id}"]`);
+      if (!el) continue;
+
+      if (!toastKnownIdsRef.current.has(t.id)) {
+        toastKnownIdsRef.current.add(t.id);
+        if (!t.leaving) {
+          el.animate(
+            reduced
+              ? [{ opacity: 0 }, { opacity: 1 }]
+              : [
+                  { opacity: 0, transform: 'translate3d(0, 14px, 0) scale(0.96)' },
+                  { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+                ],
+            {
+              duration: enterMs,
+              easing: reduced ? 'ease-out' : EASE_MORPH,
+            },
+          );
+        }
+      }
+
+      if (t.leaving && !toastLeavingAnimatedRef.current.has(t.id)) {
+        toastLeavingAnimatedRef.current.add(t.id);
+        const curOpacity = Number.parseFloat(window.getComputedStyle(el).opacity);
+        const startOpacity = Number.isFinite(curOpacity) ? curOpacity : 1;
+        const liveRect = el.getBoundingClientRect();
+        el.getAnimations().forEach((a) => a.cancel());
+
+        let dy = 0;
+        if (!reduced) {
+          const refRect = prevRects?.get(String(t.id)) ?? liveRect;
+          const restRect = el.getBoundingClientRect();
+          const deltaY = refRect.top - restRect.top;
+          if (Math.abs(deltaY) >= 0.75) {
+            dy = deltaY;
+          }
+        }
+
+        el.animate(
+          reduced
+            ? [{ opacity: startOpacity }, { opacity: 0 }]
+            : [
+                { opacity: startOpacity, transform: `translate3d(0, ${dy}px, 0) scale(1)` },
+                { opacity: 0, transform: `translate3d(12px, ${dy}px, 0) scale(0.97)` },
+              ],
+          {
+            duration: exitMs,
+            easing: 'ease-out',
+            fill: 'forwards',
+          },
+        );
+      }
+    }
+  }, [toasts]);
+
+  const handleNavKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
+      let nextIdx: number | null = null;
+      if (e.key === 'ArrowRight') {
+        nextIdx = (idx + 1) % NAV_ITEMS.length;
+      } else if (e.key === 'ArrowLeft') {
+        nextIdx = (idx - 1 + NAV_ITEMS.length) % NAV_ITEMS.length;
+      } else if (e.key === 'Home') {
+        nextIdx = 0;
+      } else if (e.key === 'End') {
+        nextIdx = NAV_ITEMS.length - 1;
+      }
+      if (nextIdx === null) return;
+      e.preventDefault();
+      const targetItem = NAV_ITEMS[nextIdx];
+      if (!targetItem) return;
+      navTabRefs.current[targetItem.id]?.focus();
+      void switchTab(targetItem.id);
+    },
+    [switchTab],
+  );
+
+  const handleThemeKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
+      let nextIdx: number | null = null;
+      if (e.key === 'ArrowRight') {
+        nextIdx = (idx + 1) % THEME_OPTIONS.length;
+      } else if (e.key === 'ArrowLeft') {
+        nextIdx = (idx - 1 + THEME_OPTIONS.length) % THEME_OPTIONS.length;
+      } else if (e.key === 'Home') {
+        nextIdx = 0;
+      } else if (e.key === 'End') {
+        nextIdx = THEME_OPTIONS.length - 1;
+      }
+      if (nextIdx === null) return;
+      e.preventDefault();
+      const nextOpt = THEME_OPTIONS[nextIdx];
+      if (!nextOpt) return;
+      cliThemeOverrideRef.current = false;
+      cliThemeSnapPendingRef.current = false;
+      themeBtnRefs.current[nextOpt.id]?.focus();
+      setThemeMode(nextOpt.id);
+    },
+    [],
+  );
+
+  const isSteamvrActive = telemetryConnected || steamvrRunning;
+
+  return (
+    <div className="glass-scene relative flex h-screen w-screen flex-col overflow-hidden text-zinc-900 dark:text-zinc-100">
+      {/* Top Flowing Pixel-Block Aurora + Interactive Mouse Pixel Illumination Grid */}
+      <PixelAuroraBackdrop isDark={isDark} />
+
+      {/* Screen-reader polite announcement for tab changes */}
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {tabAnnouncement}
+      </div>
+
+      {/* Restrained Floating Monochrome Header Dock */}
+      <header className="relative z-20 mx-4 mt-3.5 flex shrink-0 items-center justify-between gap-3">
+        {/* Left: Brand Mark + Live SteamVR Running Status */}
+        <div className="glass-dock flex items-center gap-2.5 rounded-xl py-1.5 pr-3 pl-2">
+          <div className="flex size-7 items-center justify-center rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950">
+            <PixelBrandMark className="size-4" />
+          </div>
+          <div className="flex items-baseline gap-1.5 pr-1">
+            <span className="text-sm font-semibold tracking-tight text-zinc-900 dark:text-white">
+              XJBHouse
+            </span>
+            <span className="font-mono text-[11px] font-medium text-zinc-400 dark:text-zinc-500">
+              v2.0
+            </span>
+          </div>
+
+          <HBadge
+            tone={isSteamvrActive ? 'emerald' : 'zinc'}
+            dot
+            onClick={() => void switchTab('firmware')}
+          >
+            {isSteamvrActive ? 'SteamVR 运行中' : 'SteamVR 未启动'}
+          </HBadge>
+        </div>
+
+        {/* Center: Clean Monochrome Navigation Bar */}
+        <nav aria-label="主功能导航" className="glass-dock rounded-xl p-1">
+          <div
+            ref={navListRef}
+            role="tablist"
+            aria-label="主功能视图"
+            className="relative flex items-center gap-0.5"
+          >
+            <div
+              ref={navPillRef}
+              className="xjb-sliding-pill rounded-lg bg-zinc-900 dark:bg-zinc-100"
+              aria-hidden="true"
+            />
+            {NAV_ITEMS.map((item, idx) => {
+              const Icon = item.icon;
+              const selected = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  id={`nav-tab-${item.id}`}
+                  ref={(el) => {
+                    navTabRefs.current[item.id] = el;
+                  }}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  aria-controls={`tab-panel-${item.id}`}
+                  tabIndex={selected ? 0 : -1}
+                  onClick={() => void switchTab(item.id)}
+                  onKeyDown={(e) => handleNavKeyDown(e, idx)}
+                  className={`group relative z-1 flex cursor-pointer items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs transition-colors duration-150 ${
+                    selected
+                      ? 'text-white dark:text-zinc-950'
+                      : 'text-zinc-600 hover:bg-zinc-900/[0.05] hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/[0.07] dark:hover:text-white'
+                  }`}
+                >
+                  <Icon
+                    className={`size-3.5 ${
+                      selected
+                        ? 'text-white/90 dark:text-zinc-900'
+                        : 'text-zinc-400 group-hover:text-zinc-700 dark:text-zinc-500 dark:group-hover:text-zinc-300'
+                    }`}
+                  />
+                  <span className="inline-grid">
+                    <span
+                      className="col-start-1 row-start-1 invisible font-semibold"
+                      aria-hidden="true"
+                    >
+                      {item.label}
+                    </span>
+                    <span
+                      className={`col-start-1 row-start-1 ${selected ? 'font-semibold' : 'font-medium'}`}
+                    >
+                      {item.label}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+
+        {/* Right: Telemetry Status + System/Light/Dark Switcher + VR Overlay */}
+        <div className="glass-dock flex items-center gap-2 rounded-xl py-1.5 pr-2 pl-2.5">
+          <HBadge tone={telemetryConnected ? 'emerald' : 'zinc'} dot>
+            {telemetryConnected ? '定位在线' : '未连接'}
+          </HBadge>
+
+          <div
+            ref={themeGroupRef}
+            role="radiogroup"
+            aria-label="外观主题"
+            className="relative flex items-center rounded-lg bg-zinc-900/[0.05] p-0.5 dark:bg-white/[0.06]"
+          >
+            <div
+              ref={themePillRef}
+              className="xjb-sliding-pill rounded-md bg-white shadow-xs dark:bg-zinc-100"
+              aria-hidden="true"
+            />
+            {THEME_OPTIONS.map((opt, idx) => {
+              const Icon = opt.icon;
+              const on = themeMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  ref={(el) => {
+                    themeBtnRefs.current[opt.id] = el;
+                  }}
+                  type="button"
+                  role="radio"
+                  aria-checked={on}
+                  aria-label={opt.title}
+                  tabIndex={on ? 0 : -1}
+                  title={opt.title}
+                  onClick={() => {
+                    cliThemeOverrideRef.current = false;
+                    cliThemeSnapPendingRef.current = false;
+                    setThemeMode(opt.id);
+                  }}
+                  onKeyDown={(e) => handleThemeKeyDown(e, idx)}
+                  className={`relative z-1 flex size-6.5 cursor-pointer items-center justify-center rounded-md transition-colors duration-150 ${
+                    on
+                      ? 'text-zinc-950 dark:text-zinc-950'
+                      : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
+                  }`}
+                >
+                  <Icon className="size-3.5" />
+                </button>
+              );
+            })}
+          </div>
+
+          <HButton
+            variant={vrOverlayActive ? 'soft' : 'secondary'}
+            size="xs"
+            onClick={async () => {
+              try {
+                const next = await toggleVrOverlay(!vrOverlayActive);
+                setVrOverlayActive(next);
+                if (!next) setVrOverlayVisible(false);
+              } catch (e) {
+                toast(`切换头显面板失败: ${String(e)}`, true);
+              }
+            }}
+          >
+            <EyeIcon className="size-3.5" />
+            {vrOverlayActive ? (vrOverlayVisible ? 'VR 显示中' : 'VR 待命') : 'VR 面板'}
+          </HButton>
+        </div>
+      </header>
+
+      {/* Main Content Stage */}
+      <main className="relative z-10 min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-4 pt-3.5 pb-4">
+        <div
+          ref={viewStageRef}
+          id={`tab-panel-${activeTab}`}
+          role="tabpanel"
+          aria-labelledby={`nav-tab-${activeTab}`}
+          className="h-full"
+        >
+          {activeTab === 'room' && (
+            <RoomView
+              isDark={isDark}
+              telemetryConnected={telemetryConnected}
+              liveState={liveState}
+              toast={toast}
+            />
+          )}
+          {activeTab === 'rf' && (
+            <RfView
+              isDark={isDark}
+              dongles={dongles}
+              selectedSerial={selectedDongleSerial}
+              onSelectSerial={setSelectedDongleSerial}
+              refreshDongles={refreshDongles}
+              rfRenderer={rfRenderer}
+              toast={toast}
+            />
+          )}
+          {activeTab === 'devices' && (
+            <DevicesView
+              isDark={isDark}
+              dongles={dongles}
+              selectedSerial={selectedDongleSerial}
+              onSelectSerial={setSelectedDongleSerial}
+              refreshDongles={refreshDongles}
+              telemetryConnected={telemetryConnected}
+              liveState={liveState}
+              rfRenderer={rfRenderer}
+              toast={toast}
+            />
+          )}
+          {activeTab === 'bases' && <BasesView liveState={liveState} toast={toast} />}
+          {activeTab === 'firmware' && (
+            <FirmwareView
+              installerStatus={installerStatus}
+              refreshInstallerStatus={refreshInstallerStatus}
+              pushLocalLog={pushLocalLog}
+              toast={toast}
+              initialSubTab={fwInitialSubTab}
+              initialBoardId={fwInitialBoardId}
+            />
+          )}
+          {activeTab === 'logs' && (
+            <LogsView logs={liveLogs} onClearLogs={() => setLiveLogs([])} toast={toast} />
+          )}
+        </div>
+      </main>
+
+      {/* Crisp Micro-Pixel Click Sparks */}
+      <PixelClickSparks isDark={isDark} />
+
+      {/* Toast Stack */}
+      <div
+        ref={toastContainerRef}
+        className="pointer-events-none fixed right-5 bottom-5 z-50 flex flex-col items-end gap-2"
+      >
+        {toasts.map((t) => (
+          <div
+            key={t.id}
+            data-toast-id={String(t.id)}
+            data-flip-id={t.leaving ? undefined : String(t.id)}
+            role={t.err ? 'alert' : 'status'}
+            title="点击关闭"
+            onClick={() => dismissToast(t.id)}
+            className={`max-w-sm rounded-xl px-4 py-2.5 text-xs font-semibold backdrop-blur-2xl ring-1 shadow-xl select-none ${
+              t.leaving ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer'
+            } ${
+              t.err
+                ? 'bg-rose-600/90 text-white ring-rose-400/50'
+                : 'bg-white/92 text-zinc-900 ring-zinc-900/10 dark:bg-zinc-900/92 dark:text-white dark:ring-white/15'
+            }`}
+          >
+            {t.msg}
+          </div>
+        ))}
+      </div>
+
+      {/* VR Overlay Laser Cursor */}
+      <div ref={vrCursorRef} id="vrLaserCursor" className="hidden" />
+    </div>
+  );
+}
