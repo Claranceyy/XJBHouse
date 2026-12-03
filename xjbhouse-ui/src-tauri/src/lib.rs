@@ -18,11 +18,35 @@ pub struct LaunchConfig {
     pub initial_theme: Option<String>,
 }
 
+#[cfg(target_os = "windows")]
+struct SingleInstanceGuard(*mut core::ffi::c_void);
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for SingleInstanceGuard {}
+#[cfg(target_os = "windows")]
+unsafe impl Sync for SingleInstanceGuard {}
+
+#[cfg(target_os = "windows")]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(
+                    windows::Win32::Foundation::HANDLE(self.0),
+                );
+            }
+            self.0 = core::ptr::null_mut();
+        }
+    }
+}
+
 pub struct AppState {
     pub launch: LaunchConfig,
     pub bridge: NativeBridge,
     pub telemetry: TelemetryHub,
     pub vr: VrOverlayController,
+    #[cfg(target_os = "windows")]
+    _single_instance: Option<SingleInstanceGuard>,
 }
 
 #[derive(Serialize)]
@@ -206,9 +230,171 @@ fn xjb_toggle_vr_overlay(
     }
 }
 
+#[cfg(target_os = "windows")]
+const WIN_SUBCLASS_ID: usize = 0x584A_4201;
+
+#[cfg(target_os = "windows")]
+const WM_APP_RESTORE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x42;
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn xjb_main_subclass_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+    uid_subclass: usize,
+    _dw_ref_data: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use std::cell::Cell;
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, IsZoomed, SetForegroundWindow, ShowWindow, SC_MINIMIZE, SC_RESTORE, SW_RESTORE,
+        WA_INACTIVE, WM_ACTIVATE, WM_NCDESTROY, WM_SYSCOMMAND,
+    };
+
+    thread_local! {
+        static IN_RESTORE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    match msg {
+        WM_SYSCOMMAND => {
+            let cmd = wparam.0 & 0xFFF0;
+            if cmd == SC_RESTORE as usize {
+                return DefSubclassProc(hwnd, msg, WPARAM(SC_RESTORE as usize), lparam);
+            }
+            if cmd == SC_MINIMIZE as usize {
+                return DefSubclassProc(hwnd, msg, WPARAM(SC_MINIMIZE as usize), lparam);
+            }
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) != WA_INACTIVE as usize && IsIconic(hwnd).as_bool() {
+                let reentrant = IN_RESTORE.with(|f| f.replace(true));
+                if !reentrant {
+                    let _ = DefSubclassProc(
+                        hwnd,
+                        WM_SYSCOMMAND,
+                        WPARAM(SC_RESTORE as usize),
+                        LPARAM(0),
+                    );
+                    if IsIconic(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    IN_RESTORE.with(|f| f.set(false));
+                }
+            }
+        }
+        m if m == WM_APP_RESTORE => {
+            if IsIconic(hwnd).as_bool() {
+                let _ = DefSubclassProc(
+                    hwnd,
+                    WM_SYSCOMMAND,
+                    WPARAM(SC_RESTORE as usize),
+                    LPARAM(0),
+                );
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+            } else if !IsZoomed(hwnd).as_bool() {
+                // Keep tao's internal WindowFlags::MINIMIZED cleared if cross-process
+                // ShowWindow(SW_RESTORE) already unminimized the HWND before this message ran.
+                let _ = DefSubclassProc(
+                    hwnd,
+                    WM_SYSCOMMAND,
+                    WPARAM(SC_RESTORE as usize),
+                    LPARAM(0),
+                );
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+            return LRESULT(0);
+        }
+        WM_NCDESTROY => {
+            let _ = RemoveWindowSubclass(hwnd, Some(xjb_main_subclass_proc), uid_subclass);
+        }
+        _ => {}
+    }
+
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(target_os = "windows")]
+fn install_main_window_subclass(app: &AppHandle) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::SetWindowSubclass;
+
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let Ok(handle) = win.window_handle() else {
+        return;
+    };
+    let hwnd = match handle.as_raw() {
+        RawWindowHandle::Win32(h) => HWND(h.hwnd.get() as *mut core::ffi::c_void),
+        _ => return,
+    };
+    unsafe {
+        let _ = SetWindowSubclass(hwnd, Some(xjb_main_subclass_proc), WIN_SUBCLASS_ID, 0);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn acquire_desktop_single_instance() -> Option<SingleInstanceGuard> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *mut core::ffi::c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut core::ffi::c_void;
+        fn GetLastError() -> u32;
+    }
+
+    let mutex_name: Vec<u16> = "Local\\XJBHouse_Desktop_SingleInstance\0"
+        .encode_utf16()
+        .collect();
+    unsafe {
+        let handle = CreateMutexW(core::ptr::null_mut(), 0, mutex_name.as_ptr());
+        if handle.is_null() {
+            return None;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(HANDLE(handle));
+            let class_w: Vec<u16> = "Tauri Window\0".encode_utf16().collect();
+            let title_w: Vec<u16> = "XJBHouse\0".encode_utf16().collect();
+            let existing = FindWindowW(PCWSTR(class_w.as_ptr()), PCWSTR(title_w.as_ptr()))
+                .ok()
+                .filter(|h| !h.is_invalid())
+                .or_else(|| {
+                    FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr()))
+                        .ok()
+                        .filter(|h| !h.is_invalid())
+                });
+            if let Some(hwnd) = existing {
+                let _ = PostMessageW(hwnd, WM_APP_RESTORE, WPARAM(0), LPARAM(0));
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            std::process::exit(0);
+        }
+        Some(SingleInstanceGuard(handle))
+    }
+}
+
 #[tauri::command]
 fn xjb_set_theme(app: AppHandle, mode: String) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("main") {
+        if win.is_minimized().unwrap_or(false) {
+            return Ok(());
+        }
         let theme = match mode.as_str() {
             "light" => Some(tauri::Theme::Light),
             "dark" => Some(tauri::Theme::Dark),
@@ -333,6 +519,13 @@ pub fn run() {
         return;
     }
 
+    #[cfg(target_os = "windows")]
+    let single_instance = if !launch.overlay_mode && launch.initial_page.is_none() {
+        acquire_desktop_single_instance()
+    } else {
+        None
+    };
+
     let bridge = NativeBridge::load_default();
     let telemetry = TelemetryHub::new(resolve_telemetry_port());
     let vr = VrOverlayController::new(launch.overlay_mode);
@@ -343,6 +536,8 @@ pub fn run() {
         bridge: bridge.clone(),
         telemetry: telemetry.clone(),
         vr: vr.clone(),
+        #[cfg(target_os = "windows")]
+        _single_instance: single_instance,
     };
 
     tauri::Builder::default()
@@ -353,6 +548,9 @@ pub fn run() {
                 if vr.start(app.handle().clone(), bridge.clone()).is_err() {
                     std::process::exit(0);
                 }
+            } else {
+                #[cfg(target_os = "windows")]
+                install_main_window_subclass(app.handle());
             }
             Ok(())
         })

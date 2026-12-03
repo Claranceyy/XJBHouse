@@ -25,7 +25,7 @@ import {
 } from '../lib/motion';
 import type { BridgeDongle, FirmwareScanAll, InstallerStatus, JobStatus } from '../types';
 import type { FwSubTab } from '../views/FirmwareView';
-import { BoardBootloaderGuide, type BoardGuideInfo } from './BoardBootloaderGuide';
+import { BaseStationCrpGuide, BoardBootloaderGuide, type BoardGuideInfo } from './BoardBootloaderGuide';
 import {
   HBadge,
   HButton,
@@ -384,7 +384,6 @@ export function SetupGuideModal({
   pushLocalLog,
   toast,
   onClose,
-  onNavigateTab,
   initialStep,
 }: SetupGuideModalProps) {
   const [rendered, setRendered] = useState(open);
@@ -407,10 +406,11 @@ export function SetupGuideModal({
   const [jobStatus, setJobStatus] = useState<JobStatus | null>(null);
   const [selectedBoardId, setSelectedBoardId] = useState<number>(1);
   const [boardDir, setBoardDir] = useState<number>(1);
-  const [radioSubTab, setRadioSubTab] = useState<'tk' | 'index'>('tk');
+  const [radioSubTab, setRadioSubTab] = useState<'tk' | 'index' | 'basestation'>('tk');
   const [wiredSel, setWiredSel] = useState<Record<string, boolean>>({});
   const [wirelessSel, setWirelessSel] = useState<Record<string, boolean>>({});
   const [idxConfirm, setIdxConfirm] = useState(false);
+  const [bsConfirm, setBsConfirm] = useState(false);
 
   // Pair state
   const [pairDongleSerial, setPairDongleSerial] = useState('');
@@ -479,6 +479,7 @@ export function SetupGuideModal({
       setWirelessMode(resolveInitialMode(initialStep, donglesCountRef.current));
       setRadioSubTab('tk');
       setIdxConfirm(false);
+      setBsConfirm(false);
       setInstallerLogs([]);
       setJobStatus(null);
       setRendered(true);
@@ -1713,11 +1714,12 @@ export function SetupGuideModal({
                     </div>
 
                     <div className="flex items-center justify-between gap-3">
-                      <HSegmented<'tk' | 'index'>
+                      <HSegmented<'tk' | 'index' | 'basestation'>
                         value={radioSubTab}
                         items={[
                           { id: 'tk', label: 'TK / 手柄' },
                           { id: 'index', label: 'Index 头显' },
+                          { id: 'basestation', label: '1.0 基站' },
                         ]}
                         onChange={setRadioSubTab}
                       />
@@ -1861,7 +1863,7 @@ export function SetupGuideModal({
                           </div>
                         </div>
                       </div>
-                    ) : (
+                    ) : radioSubTab === 'index' ? (
                       <div className="space-y-3 rounded-xl bg-zinc-50 p-4 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
                         <div className="flex items-center gap-2 rounded-lg bg-amber-500/[0.09] px-3 py-2 text-xs font-semibold text-amber-900 ring-1 ring-inset ring-amber-500/25 dark:bg-amber-400/[0.08] dark:text-amber-200 dark:ring-amber-300/20">
                           <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-300" />
@@ -1909,22 +1911,71 @@ export function SetupGuideModal({
                           );
                         })()}
                       </div>
+                    ) : (
+                      <div className="space-y-3">
+                        <BaseStationCrpGuide />
+
+                        <div className="space-y-3 rounded-xl bg-zinc-50 p-3.5 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
+                          <HSwitchRow
+                            label="确认当前接入的是平前面板 1.0 基站"
+                            accent
+                            checked={bsConfirm}
+                            onChange={setBsConfirm}
+                          />
+
+                          {fwScan && fwScan.baseStations.length > 0 ? (
+                            <div className="space-y-2">
+                              {fwScan.baseStations.map((d) => (
+                                <div
+                                  key={d.mount}
+                                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white px-3 py-2 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-950/80 dark:ring-white/10"
+                                >
+                                  <span className="truncate font-mono text-xs text-zinc-800 dark:text-zinc-100">
+                                    {d.name} ({d.mount})
+                                  </span>
+                                  <div className="flex items-center gap-1.5">
+                                    <HButton
+                                      variant="primary"
+                                      size="xs"
+                                      disabled={jobBusy || !bsConfirm || !fwScan.hasLhbsImage}
+                                      onClick={() =>
+                                        void startJob('firmware.flash_basestation', {
+                                          restore: false,
+                                          driveMount: d.mount,
+                                          steamvr,
+                                        })
+                                      }
+                                    >
+                                      刷入四基站固件
+                                    </HButton>
+                                    <HButton
+                                      variant="amber"
+                                      size="xs"
+                                      disabled={jobBusy || !bsConfirm || !fwScan.hasStockBaseImage}
+                                      onClick={() =>
+                                        void startJob('firmware.flash_basestation', {
+                                          restore: true,
+                                          driveMount: d.mount,
+                                          steamvr,
+                                        })
+                                      }
+                                    >
+                                      还原原厂
+                                    </HButton>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="rounded-lg bg-white px-3 py-2 text-xs text-zinc-500 ring-1 ring-inset ring-zinc-900/[0.07] dark:bg-zinc-950/70 dark:text-zinc-400 dark:ring-white/8">
+                              按图示进 CRP DISABLD 盘后点「扫描」
+                            </div>
+                          )}
+                        </div>
+                      </div>
                     )}
 
                     <GuideJobProgress jobStatus={jobStatus} />
-
-                    <div className="flex justify-end">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onNavigateTab('firmware', 'basestation');
-                          onClose('dismissed');
-                        }}
-                        className="cursor-pointer text-xs font-medium text-zinc-500 transition-colors hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white"
-                      >
-                        有 3–4 台 1.0 基站？去解锁 →
-                      </button>
-                    </div>
                   </>
                 )}
 

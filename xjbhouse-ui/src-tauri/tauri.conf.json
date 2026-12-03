@@ -20,6 +20,11 @@
         "minWidth": 1120,
         "minHeight": 720,
         "resizable": true,
+        "minimizable": true,
+        "maximizable": true,
+        "closable": true,
+        "visible": true,
+        "skipTaskbar": false,
         "center": true,
         "decorations": true
       }

@@ -225,11 +225,13 @@ export function PixelAuroraBackdrop({
       }
     };
 
+    const isPaused = () => pausedRef.current || document.hidden;
+
     const renderLoop = (nowMs: number) => {
       raf = 0;
-      if (pausedRef.current) return;
+      if (isPaused()) return;
       drawFrame(nowMs);
-      if (!reduced && !pausedRef.current) {
+      if (!reduced && !isPaused()) {
         raf = window.requestAnimationFrame(renderLoop);
       }
     };
@@ -240,10 +242,12 @@ export function PixelAuroraBackdrop({
       if (reduced) {
         energy.fill(0);
         pulses.length = 0;
-        drawFrame(4000);
-      } else if (pausedRef.current) {
-        // Freeze on last rendered frame behind dimmed modals (zero GPU burn under backdrop-blur)
-        if (!hasDrawn) {
+        if (!document.hidden) {
+          drawFrame(4000);
+        }
+      } else if (isPaused()) {
+        // Freeze on last rendered frame behind dimmed modals or minimized window (0% GPU/CPU)
+        if (!hasDrawn && !document.hidden) {
           drawFrame(lastDrawMs);
         }
       } else {
@@ -260,6 +264,7 @@ export function PixelAuroraBackdrop({
       const dpr = window.devicePixelRatio || 1;
       const w = window.innerWidth;
       const h = window.innerHeight;
+      if (w <= 0 || h <= 0) return;
       cvs.width = Math.round(w * dpr);
       cvs.height = Math.round(h * dpr);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -273,12 +278,13 @@ export function PixelAuroraBackdrop({
           cellSeed[r * cols + c] = hashCell(c, r);
         }
       }
-      if (reduced || pausedRef.current) {
+      if (!document.hidden && (reduced || pausedRef.current)) {
         drawFrame(reduced ? 4000 : lastDrawMs);
       }
     };
 
     redrawStaticRef.current = () => {
+      if (document.hidden) return;
       if (reduced) {
         drawFrame(4000);
       } else if (pausedRef.current) {
@@ -289,9 +295,10 @@ export function PixelAuroraBackdrop({
 
     resize();
     window.addEventListener('resize', resize);
+    document.addEventListener('visibilitychange', syncLoop);
 
     const onMove = (e: PointerEvent) => {
-      if (reduced || pausedRef.current) return;
+      if (reduced || isPaused()) return;
       pointerX = e.clientX;
       pointerY = e.clientY;
       if (!pointerActive) {
@@ -306,7 +313,7 @@ export function PixelAuroraBackdrop({
     };
 
     const onDown = (e: PointerEvent) => {
-      if (reduced || pausedRef.current) return;
+      if (reduced || isPaused()) return;
       const gx = e.clientX / CELL;
       const gy = e.clientY / CELL;
       pulses.push({ gx, gy, r: 0.5, maxR: 4.2, life: 1.0 });
@@ -326,6 +333,7 @@ export function PixelAuroraBackdrop({
       unsubReduced();
       window.cancelAnimationFrame(raf);
       window.removeEventListener('resize', resize);
+      document.removeEventListener('visibilitychange', syncLoop);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerleave', onLeave);
       window.removeEventListener('pointerdown', onDown);

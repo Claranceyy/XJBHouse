@@ -116,7 +116,11 @@ export function RfView({
 
   useEffect(() => {
     let raf = 0;
+    let disposed = false;
+
     const draw = () => {
+      raf = 0;
+      if (disposed || document.hidden) return;
       if (canvasRef.current) {
         rfRenderer.drawSpectrumWaterfall(
           canvasRef.current,
@@ -127,8 +131,35 @@ export function RfView({
       }
       raf = window.requestAnimationFrame(draw);
     };
-    raf = window.requestAnimationFrame(draw);
-    return () => window.cancelAnimationFrame(raf);
+
+    const start = () => {
+      if (disposed || document.hidden || raf !== 0) return;
+      raf = window.requestAnimationFrame(draw);
+    };
+
+    const stop = () => {
+      if (raf !== 0) {
+        window.cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        start();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    start();
+
+    return () => {
+      disposed = true;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      stop();
+    };
   }, [rfRenderer]);
 
   // Item #9: Sliding single-frame hover highlight over the 16-channel dock (pure transform/opacity)
@@ -410,17 +441,42 @@ export function RfView({
             onClick={async () => {
               if (!dongle) return;
               try {
-                toast('正在执行 2.4GHz 硬件快速扫频...');
+                toast('正在执行单次 2.4GHz 扫描...');
                 await callBridge('dongles.scan_rf', { serial: dongle.serial, passes: 2 });
                 await refreshDongles();
-                toast('频谱扫描完成');
+                toast('单次扫描完成');
               } catch (e) {
                 toast(String(e), true);
               }
             }}
           >
             <BoltIcon className="size-3.5" />
-            2.4G 频谱扫描
+            单次扫描
+          </HButton>
+
+          <HButton
+            variant={dongle?.diag.active ? 'amber' : 'secondary'}
+            size="sm"
+            disabled={!dongle}
+            onClick={async () => {
+              if (!dongle) return;
+              try {
+                await callBridge(dongle.diag.active ? 'dongles.diag_stop' : 'dongles.diag_start', {
+                  serial: dongle.serial,
+                  mode: 2,
+                });
+                await refreshDongles();
+              } catch (e) {
+                toast(String(e), true);
+              }
+            }}
+          >
+            {dongle?.diag.active ? (
+              <StopIcon className="size-3.5" />
+            ) : (
+              <PlayIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
+            )}
+            {dongle?.diag.active ? '停止扫描' : '连续扫描'}
           </HButton>
 
           <HButton
@@ -471,49 +527,6 @@ export function RfView({
             onClick={async () => {
               if (!dongle) return;
               try {
-                await callBridge('dongles.set_home_mask', { serial: dongle.serial, mask: 0xffff });
-                await refreshDongles();
-                toast('已全开 16 信道');
-              } catch (e) {
-                toast(String(e), true);
-              }
-            }}
-          >
-            全开 16 信道
-          </HButton>
-
-          <HButton
-            variant={dongle?.diag.active ? 'amber' : 'secondary'}
-            size="sm"
-            disabled={!dongle}
-            onClick={async () => {
-              if (!dongle) return;
-              try {
-                await callBridge(dongle.diag.active ? 'dongles.diag_stop' : 'dongles.diag_start', {
-                  serial: dongle.serial,
-                  mode: 2,
-                });
-                await refreshDongles();
-              } catch (e) {
-                toast(String(e), true);
-              }
-            }}
-          >
-            {dongle?.diag.active ? (
-              <StopIcon className="size-3.5" />
-            ) : (
-              <PlayIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
-            )}
-            {dongle?.diag.active ? '停止诊断' : '连续诊断'}
-          </HButton>
-
-          <HButton
-            variant="secondary"
-            size="sm"
-            disabled={!dongle}
-            onClick={async () => {
-              if (!dongle) return;
-              try {
                 await callBridge('dongles.diag_clear', { serial: dongle.serial });
                 rfRenderer.clearWaterfall();
                 await refreshDongles();
@@ -549,12 +562,34 @@ export function RfView({
       <div className="grid min-h-0 flex-1 grid-cols-12 gap-3.5">
         {/* LEFT: Unified Vertically-Aligned Spectrum + Waterfall + 16-Channel Control Dock */}
         <HCard className="col-span-8 flex min-h-0 flex-col p-4">
-          <div className="mb-1.5 flex shrink-0 flex-wrap items-center justify-between gap-2">
-            <span className="text-sm font-bold text-zinc-900 dark:text-white">
-              2402 – 2480 MHz 频谱 · 瀑布 · 16 信道联动
-            </span>
+          <div className="mb-2 flex min-h-[26px] shrink-0 flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-1 items-center overflow-hidden">
+              {hoveredInfo && dongle && (
+                <HBadge
+                  tone={
+                    hoveredInfo.rfValid
+                      ? hoveredInfo.rfGrade >= 3
+                        ? 'rose'
+                        : hoveredInfo.rfGrade >= 2
+                          ? 'amber'
+                          : 'sky'
+                      : 'zinc'
+                  }
+                  className="max-w-full font-mono tabular-nums"
+                >
+                  <span className="truncate">
+                    Ch{hoveredInfo.index} · {hoveredInfo.freqMHz}MHz
+                    {hoveredInfo.wifiHint ? ` (${hoveredInfo.wifiHint})` : ''}
+                    {hoveredInfo.rfValid
+                      ? ` · ${gradeLabelCn(hoveredInfo.rfGrade)} · 拥堵 ${hoveredInfo.rfBusyPct}% · 均 ${hoveredInfo.rfAvgDbm} / 峰 ${hoveredInfo.rfPeakDbm} dBm`
+                      : ` · 丢包 ${hoveredInfo.lossAvg.toFixed(1)}%`}
+                    {hoveredInfo.autoDropCount > 0 ? ` · 避让 ${hoveredInfo.autoDropCount}次` : ''}
+                  </span>
+                </HBadge>
+              )}
+            </div>
 
-            <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs tabular-nums">
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5 font-mono text-xs tabular-nums">
               {dongle ? (
                 <>
                   <HBadge tone="sky">
@@ -576,39 +611,6 @@ export function RfView({
             </div>
           </div>
 
-          {/* Dedicated Fixed-Height Zero-Reflow Hover Channel Readout Slot */}
-          <div className="mb-2 flex h-7 shrink-0 items-center overflow-hidden">
-            {hoveredInfo && dongle ? (
-              <HBadge
-                tone={
-                  hoveredInfo.rfValid
-                    ? hoveredInfo.rfGrade >= 3
-                      ? 'rose'
-                      : hoveredInfo.rfGrade >= 2
-                        ? 'amber'
-                        : 'sky'
-                    : 'zinc'
-                }
-                className="max-w-full font-mono tabular-nums"
-              >
-                <span className="truncate">
-                  Ch{hoveredInfo.index} · {hoveredInfo.freqMHz}MHz
-                  {hoveredInfo.wifiHint ? ` (${hoveredInfo.wifiHint})` : ''}
-                  {hoveredInfo.rfValid
-                    ? ` · ${gradeLabelCn(hoveredInfo.rfGrade)} · 拥堵 ${hoveredInfo.rfBusyPct}% · 均 ${hoveredInfo.rfAvgDbm} / 峰 ${hoveredInfo.rfPeakDbm} dBm`
-                    : ` · 丢包 ${hoveredInfo.lossAvg.toFixed(1)}%`}
-                  {hoveredInfo.autoDropCount > 0 ? ` · 避让 ${hoveredInfo.autoDropCount}次` : ''}
-                </span>
-              </HBadge>
-            ) : (
-              <span className="truncate font-mono text-[11px] text-zinc-400 dark:text-zinc-500">
-                {dongle
-                  ? '悬停频谱或下方 C0–C15 查看单信道实时指标 · 点击切换 Home 跳频掩码'
-                  : '连接 Doorman 接收器后可查看 16 信道实时频谱与单信道指标'}
-              </span>
-            )}
-          </div>
-
           {/* Firmware RF Sweep Telemetry Strip (Cmd 0x01 / 0x22 / 0x27) */}
           {dongle && rfSummary && (
             <div className="glass-well mb-2.5 flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-1.5 rounded-xl px-3 py-2 font-mono text-[11px] tabular-nums">
@@ -628,43 +630,41 @@ export function RfView({
                 </span>
               </div>
 
-              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                {dongle.scanTotal > 0 ? (
-                  <span className="font-medium text-zinc-800 dark:text-zinc-200">
-                    硬件扫频中 {dongle.scanProgress}/{dongle.scanTotal} 轮...
-                  </span>
-                ) : rfSummary.hasRf ? (
-                  <>
-                    <span className="text-zinc-500 dark:text-zinc-400">
-                      扫频 {Math.max(1, dongle.scanPasses)} 轮
-                      {typeof dongle.scanAgeSec === 'number' && dongle.scanAgeSec >= 0 && !dongle.diag.active
-                        ? ` (${Math.round(dongle.scanAgeSec)}s前)`
-                        : ''}
+              {(dongle.scanTotal > 0 || rfSummary.hasRf) && (
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                  {dongle.scanTotal > 0 ? (
+                    <span className="font-medium text-zinc-800 dark:text-zinc-200">
+                      硬件扫频中 {dongle.scanProgress}/{dongle.scanTotal} 轮...
                     </span>
-                    <span className="text-emerald-700/90 dark:text-emerald-300/80">
-                      纯净 {rfSummary.grades[0]}
-                    </span>
-                    <span className="text-zinc-600 dark:text-zinc-300">
-                      良好 {rfSummary.grades[1]}
-                    </span>
-                    <span className="text-amber-700/90 dark:text-amber-300/85">
-                      繁忙 {rfSummary.grades[2]}
-                    </span>
-                    <span className="text-rose-700/90 dark:text-rose-300/85">
-                      拥堵 {rfSummary.grades[3]}
-                    </span>
-                    {rfSummary.bandAvgDbm !== null && rfSummary.bandPeakDbm !== null && (
-                      <span className="text-zinc-600 dark:text-zinc-400">
-                        均 {rfSummary.bandAvgDbm} / 峰 {rfSummary.bandPeakDbm} dBm
+                  ) : (
+                    <>
+                      <span className="text-zinc-500 dark:text-zinc-400">
+                        扫频 {Math.max(1, dongle.scanPasses)} 轮
+                        {typeof dongle.scanAgeSec === 'number' && dongle.scanAgeSec >= 0 && !dongle.diag.active
+                          ? ` (${Math.round(dongle.scanAgeSec)}s前)`
+                          : ''}
                       </span>
-                    )}
-                  </>
-                ) : (
-                  <span className="text-zinc-500 dark:text-zinc-400">
-                    Cmd 0x22 待扫频 · 点击上方「2.4G 频谱扫描」或「连续诊断」读取硬件频谱
-                  </span>
-                )}
-              </div>
+                      <span className="text-emerald-700/90 dark:text-emerald-300/80">
+                        纯净 {rfSummary.grades[0]}
+                      </span>
+                      <span className="text-zinc-600 dark:text-zinc-300">
+                        良好 {rfSummary.grades[1]}
+                      </span>
+                      <span className="text-amber-700/90 dark:text-amber-300/85">
+                        繁忙 {rfSummary.grades[2]}
+                      </span>
+                      <span className="text-rose-700/90 dark:text-rose-300/85">
+                        拥堵 {rfSummary.grades[3]}
+                      </span>
+                      {rfSummary.bandAvgDbm !== null && rfSummary.bandPeakDbm !== null && (
+                        <span className="text-zinc-600 dark:text-zinc-400">
+                          均 {rfSummary.bandAvgDbm} / 峰 {rfSummary.bandPeakDbm} dBm
+                        </span>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -874,23 +874,9 @@ export function RfView({
               写入跳频策略
             </HButton>
 
-            {dongle && (
-              <div className="glass-well rounded-xl px-2.5 py-1.5 font-mono text-[11px] tabular-nums text-zinc-600 dark:text-zinc-300">
-                {dongle.haveHopTuning ? (
-                  <>
-                    固件实测: +{dongle.hopTuning.badPct}% · 最少{' '}
-                    {dongle.hopTuning.minOn === 0 ? '自动' : dongle.hopTuning.minOn} · 遮挡{' '}
-                    {dongle.hopTuning.everywherePct}%
-                    {dongle.hopTuning.lowerQuartile ? ' · 下四分位' : ''}
-                    {dongle.hopTuning.lockManual ? ' · 已锁定' : ''}
-                  </>
-                ) : dongle.firmware > 0 && dongle.firmware < 0x0034 ? (
-                  <span className="text-amber-600 dark:text-amber-300">
-                    当前固件 {fmtFwHex(dongle.firmware)} 需升级至 0x0034+ 才支持在线调参
-                  </span>
-                ) : (
-                  '等待读取接收器固件策略...'
-                )}
+            {dongle && dongle.firmware > 0 && dongle.firmware < 0x0034 && (
+              <div className="glass-well rounded-xl px-2.5 py-1.5 font-mono text-[11px] tabular-nums text-amber-600 dark:text-amber-300">
+                当前固件 {fmtFwHex(dongle.firmware)} 需升级至 0x0034+ 才支持在线调参
               </div>
             )}
           </HCard>
@@ -974,24 +960,7 @@ export function RfView({
                   </div>
                 </div>
 
-                {/* 4-Grade Congestion Breakdown */}
-                <div className="grid grid-cols-4 gap-1.5 text-center">
-                  {[
-                    { label: '纯净', count: rfSummary.grades[0], cls: 'text-emerald-700/90 dark:text-emerald-300/85' },
-                    { label: '良好', count: rfSummary.grades[1], cls: 'text-zinc-700 dark:text-zinc-200' },
-                    { label: '繁忙', count: rfSummary.grades[2], cls: 'text-amber-700/90 dark:text-amber-300/85' },
-                    { label: '拥堵', count: rfSummary.grades[3], cls: 'text-rose-700/90 dark:text-rose-300/85' },
-                  ].map((g) => (
-                    <div key={g.label} className="glass-well rounded-lg px-1.5 py-1.5">
-                      <div className={`text-sm font-bold leading-none ${g.cls}`}>
-                        {rfSummary.hasRf ? g.count : '--'}
-                      </div>
-                      <div className="mt-0.5 text-[10px] text-zinc-500 dark:text-zinc-500">{g.label}</div>
-                    </div>
-                  ))}
-                </div>
-
-                {rfSummary.hasRf ? (
+                {rfSummary.hasRf && (
                   <div className="space-y-1 text-[11px]">
                     <div className="flex items-center justify-between gap-2">
                       <span className="shrink-0 text-zinc-500 dark:text-zinc-400">最安静</span>
@@ -1009,10 +978,6 @@ export function RfView({
                           .join(' · ')}
                       </span>
                     </div>
-                  </div>
-                ) : (
-                  <div className="text-center text-[11px] text-zinc-500 dark:text-zinc-400">
-                    点击「2.4G 频谱扫描」「深度扫频 12x」或「连续诊断」读取接收器 Cmd 0x22 硬件扫频结果
                   </div>
                 )}
               </div>

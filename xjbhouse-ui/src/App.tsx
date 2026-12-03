@@ -84,8 +84,8 @@ const NAV_ITEMS: Array<{
   icon: React.ComponentType<React.ComponentProps<'svg'>>;
 }> = [
   { id: 'room', label: '房间定位', icon: CubeTransparentIcon },
-  { id: 'rf', label: '射频频谱', icon: SignalIcon },
-  { id: 'devices', label: '设备中继', icon: CpuChipIcon },
+  { id: 'rf', label: '信道', icon: SignalIcon },
+  { id: 'devices', label: '设备', icon: CpuChipIcon },
   { id: 'bases', label: '基站管理', icon: ViewfinderCircleIcon },
   { id: 'firmware', label: '驱动固件', icon: WrenchScrewdriverIcon },
   { id: 'logs', label: '实时日志', icon: CommandLineIcon },
@@ -1128,12 +1128,12 @@ export function App() {
 
       {/* Restrained Floating Monochrome Header Dock */}
       <header className="relative z-20 mx-4 mt-3.5 flex shrink-0 items-center justify-between gap-3">
-        {/* Left: Brand Mark + Live SteamVR Running Status */}
+        {/* Left: Brand Mark + Clean Version + Optional Update Badge */}
         <div className="glass-dock flex items-center gap-2.5 rounded-xl py-1.5 pr-3 pl-2">
           <div className="flex size-7 items-center justify-center rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950">
             <PixelBrandMark className="size-4" />
           </div>
-          <div className="flex items-baseline gap-1.5 pr-1">
+          <div className="flex items-baseline gap-1.5 pr-0.5">
             <span className="text-sm font-semibold tracking-tight text-zinc-900 dark:text-white">
               XJBHouse
             </span>
@@ -1141,14 +1141,6 @@ export function App() {
               v{(appInfo?.version || '1.0.0').split('-')[0]}
             </span>
           </div>
-
-          <HBadge
-            tone={isSteamvrActive ? 'emerald' : 'zinc'}
-            dot
-            onClick={() => void switchTab('firmware')}
-          >
-            {isSteamvrActive ? 'SteamVR 运行中' : 'SteamVR 未启动'}
-          </HBadge>
 
           {otaInfo?.hasUpdate && (
             <HBadge
@@ -1223,12 +1215,8 @@ export function App() {
           </div>
         </nav>
 
-        {/* Right: Telemetry Status + System/Light/Dark Switcher + VR Overlay */}
-        <div className="glass-dock flex items-center gap-2 rounded-xl py-1.5 pr-2 pl-2.5">
-          <HBadge tone={telemetryConnected ? 'emerald' : 'zinc'} dot>
-            {telemetryConnected ? '定位在线' : '未连接'}
-          </HBadge>
-
+        {/* Right: System/Light/Dark Switcher + Setup Guide + VR Overlay */}
+        <div className="glass-dock flex items-center gap-2 rounded-xl px-2 py-1.5">
           <div
             ref={themeGroupRef}
             role="radiogroup"
@@ -1315,6 +1303,7 @@ export function App() {
             <RoomView
               isDark={isDark}
               telemetryConnected={telemetryConnected}
+              steamvrRunning={isSteamvrActive}
               liveState={liveState}
               toast={toast}
             />
@@ -1348,6 +1337,7 @@ export function App() {
             <FirmwareView
               installerStatus={installerStatus}
               refreshInstallerStatus={refreshInstallerStatusVoid}
+              dongles={dongles}
               pushLocalLog={pushLocalLog}
               toast={toast}
               initialSubTab={fwInitialSubTab}

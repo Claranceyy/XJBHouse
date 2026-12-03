@@ -19,11 +19,13 @@ export function RoomView({
   telemetryConnected,
   liveState,
   toast,
+  steamvrRunning = false,
 }: {
   isDark: boolean;
   telemetryConnected: boolean;
   liveState: TelemetryState | null;
   toast: (msg: string, err?: boolean) => void;
+  steamvrRunning?: boolean;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [showCones, setShowCones] = useState(true);
@@ -92,8 +94,12 @@ export function RoomView({
     const renderer = new HolographicRoomRenderer(cvs);
 
     let raf = 0;
+    let disposed = false;
     let lastLabel = '';
+
     const tick = (nowMs: number) => {
+      raf = 0;
+      if (disposed || document.hidden) return;
       renderer.resize();
       const cur = stateRef.current;
       const lbl = renderer.draw(nowMs * 0.001, cur.telemetryConnected ? cur.liveState : null, {
@@ -108,9 +114,34 @@ export function RoomView({
       }
       raf = window.requestAnimationFrame(tick);
     };
-    raf = window.requestAnimationFrame(tick);
+
+    const startLoop = () => {
+      if (disposed || document.hidden || raf !== 0) return;
+      raf = window.requestAnimationFrame(tick);
+    };
+
+    const stopLoop = () => {
+      if (raf !== 0) {
+        window.cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stopLoop();
+      } else {
+        startLoop();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    startLoop();
+
     return () => {
-      window.cancelAnimationFrame(raf);
+      disposed = true;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      stopLoop();
       renderer.dispose();
     };
   }, []);
@@ -185,30 +216,49 @@ export function RoomView({
   const onlineDevs = liveState ? liveState.devices.filter((d) => d.connected).length : 0;
   const sigmaMm = liveState ? (liveState.room.settleSigma * 1000).toFixed(1) : '--';
 
+  const isSteamvrLive = steamvrRunning || telemetryConnected;
   const kpis = [
     {
-      label: '定位引擎',
-      value: telemetryConnected ? (liveState?.room.id ? `Room ${liveState.room.id}` : '运行中') : '未连接',
+      label: 'SteamVR 状态',
+      value: isSteamvrLive ? '运行中' : '未启动',
+      badge: telemetryConnected ? '定位在线' : steamvrRunning ? '等待驱动' : '未连接',
+      badgeTone: telemetryConnected
+        ? ('emerald' as const)
+        : steamvrRunning
+          ? ('amber' as const)
+          : ('zinc' as const),
+      badgeDot: telemetryConnected,
       icon: SignalIcon,
-      accent: telemetryConnected ? 'text-zinc-900 dark:text-zinc-100' : 'text-zinc-400 dark:text-zinc-500',
+      accent: telemetryConnected
+        ? 'text-emerald-600/90 dark:text-emerald-400/90'
+        : steamvrRunning
+          ? 'text-amber-600/90 dark:text-amber-300/90'
+          : 'text-zinc-400 dark:text-zinc-500',
     },
     {
       label: '房间几何收敛',
       value: telemetryConnected && liveState ? `${sigmaMm} mm` : '--',
       badge: telemetryConnected && liveState ? (liveState.room.settled ? '已收敛' : '收敛中') : null,
       badgeTone: liveState?.room.settled ? ('emerald' as const) : ('amber' as const),
+      badgeDot: false,
       icon: CubeTransparentIcon,
       accent: 'text-zinc-600 dark:text-zinc-300',
     },
     {
       label: '在线基站',
       value: `${seenBases} / ${totalBases}`,
+      badge: null,
+      badgeTone: 'zinc' as const,
+      badgeDot: false,
       icon: ViewfinderCircleIcon,
       accent: 'text-zinc-600 dark:text-zinc-300',
     },
     {
       label: '追踪设备',
       value: `${onlineDevs}`,
+      badge: null,
+      badgeTone: 'zinc' as const,
+      badgeDot: false,
       icon: CpuChipIcon,
       accent: 'text-zinc-600 dark:text-zinc-300',
     },
@@ -231,7 +281,11 @@ export function RoomView({
                   <span className="truncate font-mono text-base font-bold tabular-nums text-zinc-900 dark:text-white">
                     {k.value}
                   </span>
-                  {k.badge && <HBadge tone={k.badgeTone}>{k.badge}</HBadge>}
+                  {k.badge && (
+                    <HBadge tone={k.badgeTone} dot={k.badgeDot}>
+                      {k.badge}
+                    </HBadge>
+                  )}
                 </div>
               </div>
             </HCard>
@@ -251,7 +305,7 @@ export function RoomView({
             <div className="flex flex-wrap items-center gap-1.5">
               <div className="flex items-center gap-1 rounded-xl bg-zinc-900/[0.06] p-1 dark:bg-white/[0.06]">
                 {[
-                  { label: '扇面', on: showCones, toggle: () => setShowCones((v) => !v) },
+                  { label: '光域', on: showCones, toggle: () => setShowCones((v) => !v) },
                   { label: '光路', on: showRays, toggle: () => setShowRays((v) => !v) },
                   { label: '轨迹', on: showTrails, toggle: () => setShowTrails((v) => !v) },
                 ].map((chip) => (
@@ -259,7 +313,7 @@ export function RoomView({
                     key={chip.label}
                     type="button"
                     onClick={chip.toggle}
-                    className={`cursor-pointer rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                    className={`cursor-pointer rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors duration-150 ${
                       chip.on
                         ? 'bg-zinc-900 text-white shadow-xs dark:bg-zinc-100 dark:text-zinc-950'
                         : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
@@ -353,9 +407,6 @@ export function RoomView({
         <HCard className="col-span-4 flex flex-col gap-4 overflow-y-auto p-5">
           <div className="flex items-center justify-between border-b border-zinc-900/[0.08] pb-3 dark:border-white/10">
             <span className="text-sm font-bold text-zinc-900 dark:text-white">驱动定位参数</span>
-            <HBadge tone={telemetryConnected ? 'emerald' : 'zinc'} dot={telemetryConnected}>
-              {telemetryConnected ? '实时同步' : '等待 SteamVR'}
-            </HBadge>
           </div>
 
           <div

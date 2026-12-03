@@ -9,6 +9,35 @@ export interface RoomRenderOptions {
 
 type V3 = [number, number, number];
 type Quat = [number, number, number, number]; // [w, x, y, z]
+type RGB = [number, number, number];
+
+interface CameraFrame {
+  ex: number;
+  ey: number;
+  ez: number;
+  fx: number;
+  fy: number;
+  fz: number;
+  rx: number;
+  ry: number;
+  rz: number;
+  ux: number;
+  uy: number;
+  uz: number;
+  w: number;
+  h: number;
+  focal: number;
+}
+
+const NEAR_Z = 0.08;
+const DEG2RAD = Math.PI / 180;
+
+function normalizeQuat(q: Quat | undefined): Quat {
+  if (!q || q.length !== 4) return [1, 0, 0, 0];
+  const n = Math.hypot(q[0], q[1], q[2], q[3]);
+  if (n < 1e-6) return [1, 0, 0, 0];
+  return [q[0] / n, q[1] / n, q[2] / n, q[3] / n];
+}
 
 function rotateByQuat(q: Quat, v: V3): V3 {
   const [w, x, y, z] = q;
@@ -24,6 +53,103 @@ function rotateByQuat(q: Quat, v: V3): V3 {
 
 function add3(a: V3, b: V3): V3 {
   return [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+}
+
+function rgba(rgb: RGB, alpha: number): string {
+  return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha.toFixed(4)})`;
+}
+
+function rgbCss(rgb: RGB): string {
+  return `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`;
+}
+
+function wrapPi(angle: number): number {
+  let a = angle;
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
+
+/** Local unit ray pointing down base station -Z at horizontal azimuth az and vertical elevation el */
+function localOpticalDir(az: number, el: number): V3 {
+  const ce = Math.cos(el);
+  return [ce * Math.sin(az), Math.sin(el), -ce * Math.cos(az)];
+}
+
+/** Sutherland-Hodgman polygon clipping in camera space against z >= NEAR_Z */
+function clipPolyNear(pts: V3[]): V3[] {
+  const out: V3[] = [];
+  const n = pts.length;
+  if (n < 3) return out;
+  let prev = pts[n - 1];
+  let prevIn = prev[2] >= NEAR_Z;
+  for (let i = 0; i < n; i++) {
+    const cur = pts[i];
+    const curIn = cur[2] >= NEAR_Z;
+    if (curIn !== prevIn) {
+      const denom = cur[2] - prev[2];
+      const t = Math.abs(denom) > 1e-8 ? (NEAR_Z - prev[2]) / denom : 0;
+      out.push([
+        prev[0] + t * (cur[0] - prev[0]),
+        prev[1] + t * (cur[1] - prev[1]),
+        NEAR_Z,
+      ]);
+    }
+    if (curIn) {
+      out.push(cur);
+    }
+    prev = cur;
+    prevIn = curIn;
+  }
+  return out;
+}
+
+/**
+ * Solve elevation interval [elA, elB] inside [-halfV, +halfV] where a ray at azimuth `az`
+ * intersects the floor plane y = floorY within `reach` meters (valid for any 3D base quaternion,
+ * including tilted or upside-down mounts).
+ */
+function floorElevationSpan(
+  q: Quat,
+  az: number,
+  halfV: number,
+  heightAboveFloor: number,
+  reach: number,
+): [number, number] | null {
+  if (heightAboveFloor <= 0.02 || reach <= heightAboveFloor) return null;
+  const hWorld = rotateByQuat(q, [Math.sin(az), 0, -Math.cos(az)]);
+  const yWorld = rotateByQuat(q, [0, 1, 0]);
+  const A = hWorld[1];
+  const B = yWorld[1];
+  const targetDy = -heightAboveFloor / reach;
+  const M = Math.hypot(A, B);
+
+  const evalDy = (el: number) => A * Math.cos(el) + B * Math.sin(el);
+  const splits: number[] = [-halfV, halfV];
+
+  if (M > 1e-6 && Math.abs(targetDy) <= M) {
+    const phi = Math.atan2(B, A);
+    const alpha = Math.acos(Math.max(-1, Math.min(1, targetDy / M)));
+    const r1 = wrapPi(phi + alpha);
+    const r2 = wrapPi(phi - alpha);
+    if (r1 > -halfV + 1e-5 && r1 < halfV - 1e-5) splits.push(r1);
+    if (r2 > -halfV + 1e-5 && r2 < halfV - 1e-5 && Math.abs(r2 - r1) > 1e-5) splits.push(r2);
+  }
+
+  splits.sort((u, v) => u - v);
+
+  let elMin = Infinity;
+  let elMax = -Infinity;
+  for (let i = 0; i < splits.length - 1; i++) {
+    const mid = (splits[i] + splits[i + 1]) * 0.5;
+    if (evalDy(mid) <= targetDy + 1e-6) {
+      if (splits[i] < elMin) elMin = splits[i];
+      if (splits[i + 1] > elMax) elMax = splits[i + 1];
+    }
+  }
+
+  if (!Number.isFinite(elMin) || !Number.isFinite(elMax)) return null;
+  return [elMin, elMax];
 }
 
 export class HolographicRoomRenderer {
@@ -148,10 +274,10 @@ export class HolographicRoomRenderer {
   }
 
   /**
-   * Exact right-handed Y-up perspective LookAt camera (identical to openhouse-viewer/views.cpp).
-   * Returns null when point is behind camera near plane.
+   * Build exact right-handed Y-up perspective LookAt camera basis (identical to openhouse-viewer/views.cpp).
+   * Camera Up unit vector u = cross(r, f) has u.y = +cos(pitch) > 0.
    */
-  private project(p: V3, w: number, h: number): { sx: number; sy: number; z: number } | null {
+  private buildCamera(w: number, h: number): CameraFrame {
     const cy = Math.cos(this.yaw);
     const sy = Math.sin(this.yaw);
     const cp = Math.cos(this.pitch);
@@ -183,35 +309,250 @@ export class HolographicRoomRenderer {
     const uy = rz * fx - rx * fz;
     const uz = rx * fy - ry * fx;
 
-    const dx = p[0] - ex;
-    const dy = p[1] - ey;
-    const dz = p[2] - ez;
-
-    const z = dx * fx + dy * fy + dz * fz;
-    if (z < 0.08) return null;
-
-    const x = dx * rx + dy * ry + dz * rz;
-    const y = dx * ux + dy * uy + dz * uz;
-    const focal = Math.min(w, h) * 1.05;
     return {
-      sx: w * 0.5 + (focal * x) / z,
-      sy: h * 0.5 - (focal * y) / z,
-      z,
+      ex,
+      ey,
+      ez,
+      fx,
+      fy,
+      fz,
+      rx,
+      ry,
+      rz,
+      ux,
+      uy,
+      uz,
+      w,
+      h,
+      focal: Math.min(w, h) * 1.05,
     };
   }
 
-  private drawLine3(a: V3, b: V3, w: number, h: number): void {
-    const pa = this.project(a, w, h);
-    const pb = this.project(b, w, h);
-    if (!pa || !pb) return;
+  private worldToCamera(p: V3, cam: CameraFrame): V3 {
+    const dx = p[0] - cam.ex;
+    const dy = p[1] - cam.ey;
+    const dz = p[2] - cam.ez;
+    return [
+      dx * cam.rx + dy * cam.ry + dz * cam.rz,
+      dx * cam.ux + dy * cam.uy + dz * cam.uz,
+      dx * cam.fx + dy * cam.fy + dz * cam.fz,
+    ];
+  }
+
+  private projectCam(c: V3, cam: CameraFrame): { sx: number; sy: number; z: number } {
+    return {
+      sx: cam.w * 0.5 + (cam.focal * c[0]) / c[2],
+      sy: cam.h * 0.5 - (cam.focal * c[1]) / c[2],
+      z: c[2],
+    };
+  }
+
+  /**
+   * Exact right-handed Y-up perspective LookAt camera (identical to openhouse-viewer/views.cpp).
+   * Returns null when point is behind camera near plane.
+   */
+  private project(p: V3, cam: CameraFrame): { sx: number; sy: number; z: number } | null {
+    const c = this.worldToCamera(p, cam);
+    if (c[2] < NEAR_Z) return null;
+    return this.projectCam(c, cam);
+  }
+
+  /** Clip a 3D line segment cleanly against camera near plane z = NEAR_Z before projecting */
+  private drawLine3(a: V3, b: V3, cam: CameraFrame): void {
+    let ca = this.worldToCamera(a, cam);
+    let cb = this.worldToCamera(b, cam);
+    if (ca[2] < NEAR_Z && cb[2] < NEAR_Z) return;
+
+    if (ca[2] < NEAR_Z) {
+      const t = (NEAR_Z - ca[2]) / (cb[2] - ca[2]);
+      ca = [ca[0] + t * (cb[0] - ca[0]), ca[1] + t * (cb[1] - ca[1]), NEAR_Z];
+    } else if (cb[2] < NEAR_Z) {
+      const t = (NEAR_Z - ca[2]) / (cb[2] - ca[2]);
+      cb = [ca[0] + t * (cb[0] - ca[0]), ca[1] + t * (cb[1] - ca[1]), NEAR_Z];
+    }
+
+    const pa = this.projectCam(ca, cam);
+    const pb = this.projectCam(cb, cam);
     this.ctx.beginPath();
     this.ctx.moveTo(pa.sx, pa.sy);
     this.ctx.lineTo(pb.sx, pb.sy);
     this.ctx.stroke();
   }
 
+  /** Stroke a 3D polyline (open or closed) with exact near-plane segment clipping */
+  private drawPolyline3(pts: V3[], cam: CameraFrame, closed = false): void {
+    const n = pts.length;
+    if (n < 2) return;
+    const segCount = closed ? n : n - 1;
+    const camPts = pts.map((p) => this.worldToCamera(p, cam));
+
+    this.ctx.beginPath();
+    let penDown = false;
+    let drewAny = false;
+
+    for (let i = 0; i < segCount; i++) {
+      const a0 = camPts[i];
+      const b0 = camPts[(i + 1) % n];
+      const aIn = a0[2] >= NEAR_Z;
+      const bIn = b0[2] >= NEAR_Z;
+      if (!aIn && !bIn) {
+        penDown = false;
+        continue;
+      }
+
+      let ca = a0;
+      let cb = b0;
+      if (!aIn) {
+        const t = (NEAR_Z - a0[2]) / (b0[2] - a0[2]);
+        ca = [a0[0] + t * (b0[0] - a0[0]), a0[1] + t * (b0[1] - a0[1]), NEAR_Z];
+        penDown = false;
+      } else if (!bIn) {
+        const t = (NEAR_Z - a0[2]) / (b0[2] - a0[2]);
+        cb = [a0[0] + t * (b0[0] - a0[0]), a0[1] + t * (b0[1] - a0[1]), NEAR_Z];
+      }
+
+      const pa = this.projectCam(ca, cam);
+      const pb = this.projectCam(cb, cam);
+      if (!penDown) {
+        this.ctx.moveTo(pa.sx, pa.sy);
+      }
+      this.ctx.lineTo(pb.sx, pb.sy);
+      penDown = bIn;
+      drewAny = true;
+    }
+
+    if (drewAny) {
+      this.ctx.stroke();
+    }
+  }
+
+  /** Fill a 3D polygon cleanly clipped against camera near plane z = NEAR_Z */
+  private fillPoly3(worldPts: V3[], cam: CameraFrame): void {
+    if (worldPts.length < 3) return;
+    const clipped = clipPolyNear(worldPts.map((p) => this.worldToCamera(p, cam)));
+    if (clipped.length < 3) return;
+
+    this.ctx.beginPath();
+    const p0 = this.projectCam(clipped[0], cam);
+    this.ctx.moveTo(p0.sx, p0.sy);
+    for (let i = 1; i < clipped.length; i++) {
+      const pi = this.projectCam(clipped[i], cam);
+      this.ctx.lineTo(pi.sx, pi.sy);
+    }
+    this.ctx.closePath();
+    this.ctx.fill();
+  }
+
+  /** Render real static optical FOV coverage volume & floor footprint for a placed base station */
+  private drawBaseOpticalFov(
+    tip: V3,
+    q: Quat,
+    lh2: boolean,
+    seen: boolean,
+    floorY: number,
+    rgb: RGB,
+    dark: boolean,
+    dpr: number,
+    cam: CameraFrame,
+  ): void {
+    const ctx = this.ctx;
+    // Lighthouse 2.0: 150° H (±75°) × 110° V (±55°), reach 4.6m
+    // Lighthouse 1.0: 120° H (±60°) × 120° V (±60°), reach 3.8m
+    const halfH = (lh2 ? 75 : 60) * DEG2RAD;
+    const halfV = (lh2 ? 55 : 60) * DEG2RAD;
+    const reach = lh2 ? 4.6 : 3.8;
+    const segH = 6;
+    const segV = 4;
+    const dim = seen ? 1 : 0.55;
+
+    const castRay = (az: number, el: number): V3 => {
+      const d = rotateByQuat(q, localOpticalDir(az, el));
+      let t = reach;
+      if (d[1] < -1e-4 && tip[1] > floorY) {
+        const tFloor = (floorY - tip[1]) / d[1];
+        if (tFloor > 0 && tFloor < reach) {
+          t = tFloor;
+        }
+      }
+      return [tip[0] + d[0] * t, tip[1] + d[1] * t, tip[2] + d[2] * t];
+    };
+
+    // Sample upper (+halfV) and lower (-halfV) horizontal arcs across N = 6 segments
+    const upperArc: V3[] = [];
+    const lowerArc: V3[] = [];
+    for (let i = 0; i <= segH; i++) {
+      const az = -halfH + (2 * halfH * i) / segH;
+      upperArc.push(castRay(az, halfV));
+      lowerArc.push(castRay(az, -halfV));
+    }
+
+    // Sample left (-halfH) and right (+halfH) vertical boundary arcs
+    const leftArc: V3[] = [];
+    const rightArc: V3[] = [];
+    for (let j = 0; j <= segV; j++) {
+      const el = -halfV + (2 * halfV * j) / segV;
+      leftArc.push(castRay(-halfH, el));
+      rightArc.push(castRay(halfH, el));
+    }
+
+    // 1. Floor illumination footprint polygon on y = floorY
+    const heightAboveFloor = tip[1] - floorY;
+    if (heightAboveFloor > 0.02) {
+      const floorSegs = 12;
+      const edgeA: V3[] = [];
+      const edgeB: V3[] = [];
+      const floorPointAt = (az: number, el: number): V3 => {
+        const d = rotateByQuat(q, localOpticalDir(az, el));
+        const t = d[1] < -1e-4 ? Math.min(reach, heightAboveFloor / -d[1]) : reach;
+        return [tip[0] + d[0] * t, floorY, tip[2] + d[2] * t];
+      };
+
+      for (let i = 0; i <= floorSegs; i++) {
+        const az = -halfH + (2 * halfH * i) / floorSegs;
+        const span = floorElevationSpan(q, az, halfV, heightAboveFloor, reach);
+        if (!span) continue;
+        edgeA.push(floorPointAt(az, span[0]));
+        edgeB.push(floorPointAt(az, span[1]));
+      }
+
+      if (edgeA.length >= 2) {
+        const floorPoly: V3[] = [...edgeA];
+        for (let i = edgeB.length - 1; i >= 0; i--) {
+          floorPoly.push(edgeB[i]);
+        }
+        ctx.fillStyle = rgba(rgb, (dark ? 0.055 : 0.05) * dim);
+        this.fillPoly3(floorPoly, cam);
+
+        ctx.lineWidth = 1.0 * dpr;
+        ctx.strokeStyle = rgba(rgb, (dark ? 0.28 : 0.26) * dim);
+        this.drawPolyline3(floorPoly, cam, true);
+      }
+    }
+
+    // 2. Subtle translucent side faces (top arc fan, bottom arc fan, left & right side fans)
+    ctx.fillStyle = rgba(rgb, (dark ? 0.045 : 0.04) * dim);
+    this.fillPoly3([tip, ...upperArc], cam);
+    this.fillPoly3([tip, ...lowerArc], cam);
+    this.fillPoly3([tip, ...leftArc], cam);
+    this.fillPoly3([tip, ...rightArc], cam);
+
+    // 3. Crisp thin outer boundary rays (4 corner edges + top/bottom boundary arcs + subtle side arcs)
+    ctx.lineWidth = 1.0 * dpr;
+    ctx.strokeStyle = rgba(rgb, (dark ? 0.32 : 0.28) * dim);
+    this.drawLine3(tip, upperArc[0], cam);
+    this.drawLine3(tip, upperArc[segH], cam);
+    this.drawLine3(tip, lowerArc[0], cam);
+    this.drawLine3(tip, lowerArc[segH], cam);
+    this.drawPolyline3(upperArc, cam, false);
+    this.drawPolyline3(lowerArc, cam, false);
+
+    ctx.strokeStyle = rgba(rgb, (dark ? 0.2 : 0.18) * dim);
+    this.drawPolyline3(leftArc, cam, false);
+    this.drawPolyline3(rightArc, cam, false);
+  }
+
   public draw(
-    timeSec: number,
+    _timeSec: number,
     liveState: TelemetryState | null,
     opts: RoomRenderOptions,
   ): string {
@@ -227,6 +568,7 @@ export class HolographicRoomRenderer {
     const dpr = window.devicePixelRatio || 1;
     const ctx = this.ctx;
     const dark = opts.isDark;
+    const cam = this.buildCamera(w, h);
     ctx.clearRect(0, 0, w, h);
 
     // Ultra-subtle architectural floor vignette (zero neon tint)
@@ -268,8 +610,8 @@ export class HolographicRoomRenderer {
         : major
           ? 'rgba(24, 24, 27, 0.22)'
           : 'rgba(24, 24, 27, 0.08)';
-      this.drawLine3([gx + off, floorY, gz - half], [gx + off, floorY, gz + half], w, h);
-      this.drawLine3([gx - half, floorY, gz + off], [gx + half, floorY, gz + off], w, h);
+      this.drawLine3([gx + off, floorY, gz - half], [gx + off, floorY, gz + half], cam);
+      this.drawLine3([gx - half, floorY, gz + off], [gx + half, floorY, gz + off], cam);
     }
 
     // Crisp neutral dots at 1m Floor Grid Intersections
@@ -277,7 +619,7 @@ export class HolographicRoomRenderer {
     ctx.fillStyle = dark ? 'rgba(212, 212, 216, 0.28)' : 'rgba(24, 24, 27, 0.30)';
     for (let ix = -half; ix <= half; ix++) {
       for (let iz = -half; iz <= half; iz++) {
-        const pt = this.project([gx + ix, floorY, gz + iz], w, h);
+        const pt = this.project([gx + ix, floorY, gz + iz], cam);
         if (pt) ctx.fillRect(pt.sx - dotSize * 0.5, pt.sy - dotSize * 0.5, dotSize, dotSize);
       }
     }
@@ -285,37 +627,62 @@ export class HolographicRoomRenderer {
     // World Origin Triad (calibrated studio RGB)
     ctx.lineWidth = 1.8 * dpr;
     ctx.strokeStyle = dark ? '#d6666c' : '#be3e48';
-    this.drawLine3([0, floorY, 0], [0.42, floorY, 0], w, h);
+    this.drawLine3([0, floorY, 0], [0.42, floorY, 0], cam);
     ctx.strokeStyle = dark ? '#68aea2' : '#367c72';
-    this.drawLine3([0, floorY, 0], [0, floorY + 0.42, 0], w, h);
+    this.drawLine3([0, floorY, 0], [0, floorY + 0.42, 0], cam);
     ctx.strokeStyle = dark ? '#7e9ec4' : '#4a6e96';
-    this.drawLine3([0, floorY, 0], [0, floorY, 0.42], w, h);
+    this.drawLine3([0, floorY, 0], [0, floorY, 0.42], cam);
 
     if (!liveState) {
       this.trailMap.clear();
       return '未连接';
     }
 
-    const palette = dark
-      ? ['#d4d4d8', '#8ab4ae', '#9cb4cc', '#c4b89b', '#b8a8c8', '#c89b9e']
-      : ['#27272a', '#367c72', '#4a6e96', '#9a7b42', '#6b5e85', '#9e474f'];
+    const paletteRgb: RGB[] = dark
+      ? [
+          [212, 212, 216],
+          [138, 180, 174],
+          [156, 180, 204],
+          [196, 184, 155],
+          [184, 168, 200],
+          [200, 155, 158],
+        ]
+      : [
+          [39, 39, 42],
+          [54, 124, 114],
+          [74, 110, 150],
+          [154, 123, 66],
+          [107, 94, 133],
+          [158, 71, 79],
+        ];
+    const unseenRgb: RGB = [113, 113, 122];
 
     const bases = liveState.bases.filter((b) => b.placed || b.seen);
     const devices = liveState.devices.filter((d) => d.connected && d.valid);
 
-    // Optical Rays (Base -> Tracked Devices)
+    // 1. Static Base Station Optical FOV Coverage Volumes (drawn underneath markers & rays)
+    if (opts.showCones) {
+      bases.forEach((b, idx) => {
+        if (!b.placed) return;
+        const rgb = b.seen ? paletteRgb[idx % paletteRgb.length] : unseenRgb;
+        const q = normalizeQuat(b.q);
+        this.drawBaseOpticalFov(b.p, q, Boolean(b.lh2), b.seen, floorY, rgb, dark, dpr, cam);
+      });
+    }
+
+    // 2. Optical Rays (Base -> Tracked Devices)
     if (opts.showRays) {
       ctx.lineWidth = 1.0 * dpr;
       ctx.strokeStyle = dark ? 'rgba(212, 212, 216, 0.14)' : 'rgba(24, 24, 27, 0.14)';
       for (const b of bases) {
         if (!b.seen) continue;
         for (const d of devices) {
-          this.drawLine3(b.p, d.p, w, h);
+          this.drawLine3(b.p, d.p, cam);
         }
       }
     }
 
-    // Device Pixel Motion Trails
+    // 3. Device Pixel Motion Trails
     if (opts.showTrails) {
       for (const d of devices) {
         let hist = this.trailMap.get(d.serial);
@@ -327,7 +694,7 @@ export class HolographicRoomRenderer {
         if (hist.length > 28) hist.shift();
 
         for (let i = 0; i < hist.length; i++) {
-          const pt = this.project(hist[i], w, h);
+          const pt = this.project(hist[i], cam);
           if (!pt) continue;
           const alpha = ((i + 1) / hist.length) * 0.45;
           const sz = (1.8 + (i / hist.length) * 2.0) * dpr;
@@ -339,63 +706,53 @@ export class HolographicRoomRenderer {
       }
     }
 
-    // Base Stations: Real Quaternion-Oriented 3D Pyramid Frustum (-Z sweep direction) + Drop Line
+    // 4. Base Stations: Compact Realistic 3D Body (len = 0.14, hw = 0.075 along -Z) + Drop Line
     ctx.font = `600 ${Math.round(11 * dpr)}px ui-monospace, SFMono-Regular, Consolas, monospace`;
     bases.forEach((b, idx) => {
-      const col = b.seen ? palette[idx % palette.length] : '#71717a';
+      const rgb = b.seen ? paletteRgb[idx % paletteRgb.length] : unseenRgb;
+      const col = rgbCss(rgb);
       const tip: V3 = b.p;
-      const q: Quat = b.q && b.q.length === 4 ? b.q : [1, 0, 0, 0];
+      const q = normalizeQuat(b.q);
 
       // Drop line to floor (height reference)
       ctx.lineWidth = 1 * dpr;
       ctx.strokeStyle = dark ? 'rgba(255, 255, 255, 0.18)' : 'rgba(24, 24, 27, 0.24)';
       ctx.setLineDash([3 * dpr, 3 * dpr]);
-      this.drawLine3(tip, [tip[0], floorY, tip[2]], w, h);
+      this.drawLine3(tip, [tip[0], floorY, tip[2]], cam);
       ctx.setLineDash([]);
 
-      // Base station 3D frustum pointing along local -Z
-      const len = 0.36;
-      const hw = 0.18;
-      const corners: V3[] = [
+      // Compact realistic base station housing pointing along local -Z
+      const len = 0.14;
+      const hw = 0.075;
+      const bw = hw * 0.78;
+      const backCorners: V3[] = [
+        add3(tip, rotateByQuat(q, [-bw, -bw, 0])),
+        add3(tip, rotateByQuat(q, [bw, -bw, 0])),
+        add3(tip, rotateByQuat(q, [bw, bw, 0])),
+        add3(tip, rotateByQuat(q, [-bw, bw, 0])),
+      ];
+      const frontCorners: V3[] = [
         add3(tip, rotateByQuat(q, [-hw, -hw, -len])),
         add3(tip, rotateByQuat(q, [hw, -hw, -len])),
         add3(tip, rotateByQuat(q, [hw, hw, -len])),
         add3(tip, rotateByQuat(q, [-hw, hw, -len])),
       ];
 
-      ctx.lineWidth = 1.6 * dpr;
+      // Subtle translucent front optical window fill
+      ctx.fillStyle = rgba(rgb, dark ? 0.16 : 0.14);
+      this.fillPoly3(frontCorners, cam);
+
+      ctx.lineWidth = 1.4 * dpr;
       ctx.strokeStyle = col;
+      this.drawPolyline3(backCorners, cam, true);
+      this.drawPolyline3(frontCorners, cam, true);
       for (let k = 0; k < 4; k++) {
-        this.drawLine3(tip, corners[k], w, h);
-        this.drawLine3(corners[k], corners[(k + 1) % 4], w, h);
+        this.drawLine3(backCorners[k], frontCorners[k], cam);
       }
 
-      // Animated Optical Scan Cone along real base -Z axis
-      if (opts.showCones && b.seen) {
-        const sweepAngle = Math.sin(timeSec * 2.2 + idx * 1.57) * 0.65;
-        const reach = 1.75;
-        const c1 = add3(tip, rotateByQuat(q, [Math.sin(sweepAngle - 0.18) * reach, -0.35, -Math.cos(sweepAngle - 0.18) * reach]));
-        const c2 = add3(tip, rotateByQuat(q, [Math.sin(sweepAngle + 0.18) * reach, 0.35, -Math.cos(sweepAngle + 0.18) * reach]));
-        const pTip = this.project(tip, w, h);
-        const p1 = this.project(c1, w, h);
-        const p2 = this.project(c2, w, h);
-        if (pTip && p1 && p2) {
-          const coneGrad = ctx.createLinearGradient(pTip.sx, pTip.sy, (p1.sx + p2.sx) * 0.5, (p1.sy + p2.sy) * 0.5);
-          coneGrad.addColorStop(0, dark ? 'rgba(212, 212, 216, 0.14)' : 'rgba(24, 24, 27, 0.11)');
-          coneGrad.addColorStop(1, 'rgba(212, 212, 216, 0)');
-          ctx.fillStyle = coneGrad;
-          ctx.beginPath();
-          ctx.moveTo(pTip.sx, pTip.sy);
-          ctx.lineTo(p1.sx, p1.sy);
-          ctx.lineTo(p2.sx, p2.sy);
-          ctx.closePath();
-          ctx.fill();
-        }
-      }
-
-      const p = this.project(tip, w, h);
+      const p = this.project(tip, cam);
       if (p) {
-        const bs = 8 * dpr;
+        const bs = 7 * dpr;
         ctx.fillStyle = col;
         ctx.fillRect(p.sx - bs * 0.5, p.sy - bs * 0.5, bs, bs);
         ctx.fillStyle = dark ? '#e4e4e7' : '#18181b';
@@ -403,26 +760,26 @@ export class HolographicRoomRenderer {
       }
     });
 
-    // Tracked Devices: Pixel Beacon + Real Quaternion Local Axes + Drop Line
+    // 5. Tracked Devices: Pixel Beacon + Real Quaternion Local Axes + Drop Line
     for (const d of devices) {
-      const q: Quat = d.q && d.q.length === 4 ? d.q : [1, 0, 0, 0];
+      const q = normalizeQuat(d.q);
 
       ctx.lineWidth = 1 * dpr;
       ctx.strokeStyle = dark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(24, 24, 27, 0.16)';
       ctx.setLineDash([2 * dpr, 3 * dpr]);
-      this.drawLine3(d.p, [d.p[0], floorY, d.p[2]], w, h);
+      this.drawLine3(d.p, [d.p[0], floorY, d.p[2]], cam);
       ctx.setLineDash([]);
 
       // 14cm local orientation axes (calibrated studio RGB)
       ctx.lineWidth = 1.7 * dpr;
       ctx.strokeStyle = '#d6666c';
-      this.drawLine3(d.p, add3(d.p, rotateByQuat(q, [0.14, 0, 0])), w, h);
+      this.drawLine3(d.p, add3(d.p, rotateByQuat(q, [0.14, 0, 0])), cam);
       ctx.strokeStyle = '#68aea2';
-      this.drawLine3(d.p, add3(d.p, rotateByQuat(q, [0, 0.14, 0])), w, h);
+      this.drawLine3(d.p, add3(d.p, rotateByQuat(q, [0, 0.14, 0])), cam);
       ctx.strokeStyle = '#7e9ec4';
-      this.drawLine3(d.p, add3(d.p, rotateByQuat(q, [0, 0, 0.14])), w, h);
+      this.drawLine3(d.p, add3(d.p, rotateByQuat(q, [0, 0, 0.14])), cam);
 
-      const p = this.project(d.p, w, h);
+      const p = this.project(d.p, cam);
       if (p) {
         const outer = (d.role === 'hmd' ? 14 : 11) * dpr;
         const inner = (d.role === 'hmd' ? 7 : 5) * dpr;
