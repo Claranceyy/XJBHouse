@@ -5,12 +5,14 @@ import {
   ComputerDesktopIcon,
   CpuChipIcon,
   CubeTransparentIcon,
+  ExclamationTriangleIcon,
   EyeIcon,
   MoonIcon,
   SignalIcon,
   SunIcon,
   ViewfinderCircleIcon,
   WrenchScrewdriverIcon,
+  XMarkIcon,
 } from '@heroicons/react/20/solid';
 import {
   callBridge,
@@ -213,6 +215,9 @@ export function App() {
   fastRfPollRef.current = activeTab === 'rf' && dongles.some((d) => d.diag.active);
 
   const [installerStatus, setInstallerStatus] = useState<InstallerStatus | null>(null);
+  const prevReplacedRef = useRef(false);
+  const [replacedBannerDismissed, setReplacedBannerDismissed] = useState(false);
+  const [repairingDriver, setRepairingDriver] = useState(false);
   const [fwInitialSubTab, setFwInitialSubTab] = useState<FwSubTab | undefined>(undefined);
   const [fwInitialBoardId, setFwInitialBoardId] = useState<number | undefined>(undefined);
 
@@ -542,7 +547,10 @@ export function App() {
       unsubs.push(
         await onEvent<{ connected: boolean }>('xjb://telemetry-status', (p) => {
           setTelemetryConnected(p.connected);
-          if (!p.connected) setLiveState(null);
+          if (!p.connected) {
+            setLiveState(null);
+            void refreshInstallerStatus();
+          }
           void refreshSteamvrStatus();
         }),
       );
@@ -693,7 +701,7 @@ export function App() {
             } catch {
               // ignore
             }
-          } else if (st !== null) {
+          } else if (st !== null && !st.replaced) {
             setGuideTriggerEl(null);
             setGuideInitialStep('hello');
             guideOpenRef.current = true;
@@ -706,8 +714,8 @@ export function App() {
     let tickCount = 0;
     const pollId = window.setInterval(() => {
       tickCount += 1;
-      // Pause background polling while onboarding wizard manages its own step-scoped refreshes
-      if (guideOpenRef.current) return;
+      // Pause background polling while onboarding wizard is open or window is minimized/hidden
+      if (guideOpenRef.current || document.hidden) return;
       const cur = activeTabRef.current;
       if (cur === 'rf' && fastRfPollRef.current) {
         // High-frequency ~5 Hz live RF spectrum + continuous waterfall polling
@@ -723,13 +731,71 @@ export function App() {
         // Continuously detect whether SteamVR is running across every tab (~2s cadence)
         void refreshSteamvrStatus();
       }
+      if (tickCount % 25 === 0) {
+        // Continuously monitor SteamVR driver overwrite across all tabs (~5s cadence)
+        void refreshInstallerStatus();
+      }
     }, 200);
+
+    const onFocusOrVisible = () => {
+      if (document.hidden || guideOpenRef.current) return;
+      void refreshInstallerStatus();
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
 
     return () => {
       window.clearInterval(pollId);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
       unsubs.forEach((fn) => fn());
     };
   }, [refreshDongles, refreshInstallerStatus, refreshSteamvrStatus, switchTab, toast]);
+
+  const isDriverReplaced = Boolean(installerStatus?.replaced);
+  const runningRuntimesCount = installerStatus?.runningRuntimes?.length ?? 0;
+
+  // Immediate alert toast & log on false -> true driver-overwrite transition
+  useEffect(() => {
+    const prev = prevReplacedRef.current;
+    prevReplacedRef.current = isDriverReplaced;
+    if (!prev && isDriverReplaced) {
+      setReplacedBannerDismissed(false);
+      toast('检测到 SteamVR 更新覆盖了 XJBHouse 驱动，请点击上方一键修复', true);
+      pushLocalLog(
+        'warn',
+        '检测到 SteamVR 更新覆盖了 XJBHouse 驱动（driver_lighthouse.dll 已回退为原厂版本）',
+      );
+    } else if (prev && !isDriverReplaced) {
+      setReplacedBannerDismissed(false);
+    }
+  }, [isDriverReplaced, pushLocalLog, toast]);
+
+  const handleRepairReplacedDriver = useCallback(async () => {
+    if (repairingDriver || !installerStatus) return;
+    const hadRunning = (installerStatus.runningRuntimes?.length ?? 0) > 0;
+    setRepairingDriver(true);
+    try {
+      if (hadRunning) {
+        await callBridge('runtimes.close');
+      }
+      await callBridge('installer.install', { steamvr: installerStatus.steamvrRoot });
+      await refreshInstallerStatus();
+      toast(
+        hadRunning
+          ? '已重新注入 XJBHouse 驱动，重新启动 SteamVR 即可生效'
+          : '已重新注入 XJBHouse 驱动',
+      );
+      pushLocalLog('info', '已通过一键修复重新注入 XJBHouse SteamVR 驱动');
+    } catch (e) {
+      const msg = String(e);
+      toast(`驱动修复失败: ${msg}`, true);
+      pushLocalLog('error', `驱动一键修复失败: ${msg}`);
+      await refreshInstallerStatus();
+    } finally {
+      setRepairingDriver(false);
+    }
+  }, [installerStatus, pushLocalLog, refreshInstallerStatus, repairingDriver, toast]);
 
   // Silent non-blocking background OTA check ~3s after mount (ignores offline/network errors)
   useEffect(() => {
@@ -1142,6 +1208,16 @@ export function App() {
             </span>
           </div>
 
+          {isDriverReplaced && replacedBannerDismissed && (
+            <HBadge
+              tone="amber"
+              dot
+              onClick={() => setReplacedBannerDismissed(false)}
+            >
+              驱动被覆盖
+            </HBadge>
+          )}
+
           {otaInfo?.hasUpdate && (
             <HBadge
               tone="amber"
@@ -1289,6 +1365,58 @@ export function App() {
           </HButton>
         </div>
       </header>
+
+      {/* Global SteamVR Driver-Overwrite Repair Banner */}
+      {isDriverReplaced && !replacedBannerDismissed && installerStatus && (
+        <div
+          role="alert"
+          className="relative z-20 mx-4 mt-2.5 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-amber-500/[0.11] px-3.5 py-2 text-xs ring-1 ring-inset ring-amber-600/25 backdrop-blur-xl dark:bg-amber-400/[0.10] dark:ring-amber-300/25"
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-700 dark:text-amber-300" />
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <span className="font-semibold text-amber-950 dark:text-amber-100">
+                检测到 SteamVR 更新覆盖了 XJBHouse 驱动
+              </span>
+              <span className="text-[11px] text-amber-900/80 dark:text-amber-200/80">
+                当前已回退为原厂驱动
+                {runningRuntimesCount > 0 ? ' · Steam/SteamVR 运行中' : ''}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            <HButton
+              variant="amber"
+              size="xs"
+              disabled={repairingDriver || !installerStatus.packageHasDriver}
+              onClick={() => void handleRepairReplacedDriver()}
+            >
+              {repairingDriver
+                ? '正在修复...'
+                : runningRuntimesCount > 0
+                  ? '关闭 SteamVR 并一键修复'
+                  : '一键重新注入驱动'}
+            </HButton>
+            <HButton
+              variant="secondary"
+              size="xs"
+              onClick={() => void switchTab('firmware')}
+            >
+              查看状态
+            </HButton>
+            <button
+              type="button"
+              aria-label="暂时收起提示"
+              title="暂时收起提示"
+              onClick={() => setReplacedBannerDismissed(true)}
+              className="flex size-6 cursor-pointer items-center justify-center rounded-md text-amber-800/75 transition-colors duration-150 hover:bg-amber-500/15 hover:text-amber-950 dark:text-amber-200/75 dark:hover:bg-amber-300/15 dark:hover:text-amber-50"
+            >
+              <XMarkIcon className="size-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main Content Stage */}
       <main className="relative z-10 min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-4 pt-3.5 pb-4">

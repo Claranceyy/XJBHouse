@@ -536,25 +536,25 @@ export class HolographicRoomRenderer {
         for (let i = edgeB.length - 1; i >= 0; i--) {
           floorPoly.push(edgeB[i]);
         }
-        ctx.fillStyle = rgba(rgb, 0.055 * dim);
+        ctx.fillStyle = rgba(rgb, (dark ? 0.095 : 0.085) * dim);
         this.fillPoly3(floorPoly, cam);
 
         ctx.lineWidth = 1.0 * dpr;
-        ctx.strokeStyle = rgba(rgb, 0.28 * dim);
+        ctx.strokeStyle = rgba(rgb, (dark ? 0.48 : 0.44) * dim);
         this.drawPolyline3(floorPoly, cam, true);
       }
     }
 
-    // 2. Restrained translucent side faces (top arc fan, bottom arc fan, left & right side fans)
-    ctx.fillStyle = rgba(rgb, (dark ? 0.032 : 0.028) * dim);
+    // 2. Translucent side faces (top arc fan, bottom arc fan, left & right side fans)
+    ctx.fillStyle = rgba(rgb, (dark ? 0.055 : 0.05) * dim);
     this.fillPoly3([tip, ...upperArc], cam);
     this.fillPoly3([tip, ...lowerArc], cam);
     this.fillPoly3([tip, ...leftArc], cam);
     this.fillPoly3([tip, ...rightArc], cam);
 
-    // 3. Crisp thin outer boundary rays (4 corner edges + top/bottom boundary arcs + subtle side arcs)
+    // 3. Crisp thin outer boundary rays (4 corner edges + top/bottom boundary arcs + side arcs)
     ctx.lineWidth = 1.0 * dpr;
-    ctx.strokeStyle = rgba(rgb, 0.24 * dim);
+    ctx.strokeStyle = rgba(rgb, (dark ? 0.42 : 0.38) * dim);
     this.drawLine3(tip, upperArc[0], cam);
     this.drawLine3(tip, upperArc[segH], cam);
     this.drawLine3(tip, lowerArc[0], cam);
@@ -562,7 +562,7 @@ export class HolographicRoomRenderer {
     this.drawPolyline3(upperArc, cam, false);
     this.drawPolyline3(lowerArc, cam, false);
 
-    ctx.strokeStyle = rgba(rgb, 0.16 * dim);
+    ctx.strokeStyle = rgba(rgb, (dark ? 0.28 : 0.24) * dim);
     this.drawPolyline3(leftArc, cam, false);
     this.drawPolyline3(rightArc, cam, false);
   }
@@ -656,22 +656,21 @@ export class HolographicRoomRenderer {
 
     const paletteRgb: RGB[] = dark
       ? [
-          [212, 212, 216],
-          [138, 180, 174],
-          [156, 180, 204],
-          [196, 184, 155],
-          [184, 168, 200],
-          [200, 155, 158],
+          [56, 189, 248], // Sky Cyan
+          [52, 211, 153], // Emerald Mint
+          [251, 191, 36], // Warm Amber
+          [167, 139, 250], // Soft Violet
+          [251, 113, 133], // Coral Rose
+          [163, 230, 53], // Lime
         ]
       : [
-          [39, 39, 42],
-          [54, 124, 114],
-          [74, 110, 150],
-          [154, 123, 66],
-          [107, 94, 133],
-          [158, 71, 79],
+          [2, 132, 199], // Deep Sky
+          [5, 150, 105], // Deep Emerald
+          [217, 119, 6], // Deep Amber
+          [124, 58, 237], // Deep Violet
+          [225, 29, 72], // Deep Rose
+          [101, 163, 13], // Deep Lime
         ];
-    const unseenRgb: RGB = [113, 113, 122];
 
     const bases = liveState.bases.filter((b) => b.placed || b.seen);
     const devices = liveState.devices.filter((d) => d.connected && d.valid);
@@ -680,22 +679,23 @@ export class HolographicRoomRenderer {
     if (opts.showCones) {
       bases.forEach((b, idx) => {
         if (!b.placed) return;
-        const rgb = b.seen ? paletteRgb[idx % paletteRgb.length] : unseenRgb;
+        const rgb = paletteRgb[idx % paletteRgb.length];
         const q = normalizeQuat(b.q);
         this.drawBaseOpticalFov(b.p, q, Boolean(b.lh2), b.seen, floorY, rgb, dark, dpr, cam);
       });
     }
 
-    // 2. Optical Rays (Base -> Tracked Devices)
+    // 2. Optical Rays (Base -> Tracked Devices, tinted per base station)
     if (opts.showRays) {
       ctx.lineWidth = 1.0 * dpr;
-      ctx.strokeStyle = dark ? 'rgba(212, 212, 216, 0.14)' : 'rgba(24, 24, 27, 0.14)';
-      for (const b of bases) {
-        if (!b.seen) continue;
+      bases.forEach((b, idx) => {
+        if (!b.seen) return;
+        const rgb = paletteRgb[idx % paletteRgb.length];
+        ctx.strokeStyle = rgba(rgb, dark ? 0.24 : 0.22);
         for (const d of devices) {
           this.drawLine3(b.p, d.p, cam);
         }
-      }
+      });
     }
 
     // 3. Device Pixel Motion Trails
@@ -725,15 +725,15 @@ export class HolographicRoomRenderer {
     // 4. Base Stations: Front optical glass at z = 0 (tip = b.p), rear housing behind at z = +0.085
     ctx.font = `600 ${Math.round(11 * dpr)}px ui-monospace, SFMono-Regular, Consolas, monospace`;
     bases.forEach((b, idx) => {
-      const rgb = b.seen ? paletteRgb[idx % paletteRgb.length] : unseenRgb;
+      const rgb = paletteRgb[idx % paletteRgb.length];
       const col = rgbCss(rgb);
-      const dim = b.seen ? 1 : 0.65;
+      const dim = b.seen ? 1 : 0.55;
       const tip: V3 = b.p;
       const q = normalizeQuat(b.q);
 
       // Drop line to floor (height reference)
       ctx.lineWidth = 1 * dpr;
-      ctx.strokeStyle = dark ? 'rgba(255, 255, 255, 0.18)' : 'rgba(24, 24, 27, 0.24)';
+      ctx.strokeStyle = rgba(rgb, (dark ? 0.24 : 0.26) * dim);
       ctx.setLineDash([3 * dpr, 3 * dpr]);
       this.drawLine3(tip, [tip[0], floorY, tip[2]], cam);
       ctx.setLineDash([]);
@@ -770,19 +770,35 @@ export class HolographicRoomRenderer {
       }
 
       // Crisp luminous front optical glass face at z = 0
-      ctx.fillStyle = rgba(rgb, 0.28 * dim);
+      ctx.fillStyle = rgba(rgb, (dark ? 0.36 : 0.32) * dim);
       this.fillPoly3(frontCorners, cam);
       ctx.lineWidth = 1.5 * dpr;
-      ctx.strokeStyle = col;
+      ctx.strokeStyle = rgba(rgb, dim);
       this.drawPolyline3(frontCorners, cam, true);
 
       const p = this.project(tip, cam);
       if (p) {
         const bs = 4.5 * dpr;
-        ctx.fillStyle = col;
+        ctx.fillStyle = rgba(rgb, dim);
         ctx.fillRect(p.sx - bs * 0.5, p.sy - bs * 0.5, bs, bs);
+
+        // Colored legend dot + matched channel tag for instant base-to-FOV association
+        const dotR = 3.2 * dpr;
+        const labelX = p.sx + 10 * dpr;
+        const labelY = p.sy - 6 * dpr;
+        ctx.beginPath();
+        ctx.arc(labelX + dotR, labelY - 3.5 * dpr, dotR, 0, Math.PI * 2);
+        ctx.fillStyle = rgba(rgb, dim);
+        ctx.fill();
+
+        const serialPart = `${b.serial} · `;
+        const chPart = `Ch${b.channel || '?'}`;
+        const textX = labelX + dotR * 2 + 4 * dpr;
         ctx.fillStyle = dark ? '#e4e4e7' : '#18181b';
-        ctx.fillText(`${b.serial} · Ch${b.channel || '?'}`, p.sx + 9 * dpr, p.sy - 6 * dpr);
+        ctx.fillText(serialPart, textX, labelY);
+        const serialW = ctx.measureText(serialPart).width;
+        ctx.fillStyle = b.seen ? col : rgba(rgb, 0.7);
+        ctx.fillText(chPart, textX + serialW, labelY);
       }
     });
 

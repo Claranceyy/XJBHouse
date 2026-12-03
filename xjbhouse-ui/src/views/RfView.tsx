@@ -409,8 +409,6 @@ export function RfView({
     };
   })();
 
-  const [deepScanning, setDeepScanning] = useState(false);
-
   return (
     <div className="flex h-full flex-col gap-3.5">
       {/* Top Toolbar */}
@@ -437,7 +435,7 @@ export function RfView({
           <HButton
             variant="primary"
             size="sm"
-            disabled={!dongle || deepScanning || Boolean(dongle.diag.active)}
+            disabled={!dongle || Boolean(dongle.diag.active)}
             onClick={async () => {
               if (!dongle) return;
               try {
@@ -477,28 +475,6 @@ export function RfView({
               <PlayIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
             )}
             {dongle?.diag.active ? '停止扫描' : '连续扫描'}
-          </HButton>
-
-          <HButton
-            variant="secondary"
-            size="sm"
-            disabled={!dongle || deepScanning || Boolean(dongle.diag.active)}
-            onClick={async () => {
-              if (!dongle) return;
-              setDeepScanning(true);
-              try {
-                toast('正在执行 12 轮深度固件扫频（测量峰/均噪声与拥堵率）...');
-                await callBridge('dongles.scan_rf', { serial: dongle.serial, passes: 12 });
-                await refreshDongles();
-                toast('12 轮深度固件扫频完成');
-              } catch (e) {
-                toast(String(e), true);
-              } finally {
-                setDeepScanning(false);
-              }
-            }}
-          >
-            {deepScanning ? '深度扫频中...' : '深度扫频 12x'}
           </HButton>
 
           <HButton
