@@ -9,15 +9,15 @@ on:
   workflow_dispatch:
 
 # A newer push to the same branch or pull request cancels the run still going. Manual runs
-# (release builds, signed) are never cancelled: they wait up to 2 h for approval in SignPath.
+# and version tag builds (refs/tags/v*) are never cancelled.
 concurrency:
   group: build-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/v') }}
 
 env:
-  # Release builds (the plain version, signed): only a manual run ("Run workflow") by the
-  # repository owner. Every other run builds with the commit in the version (scripts/build-*.sh).
-  RELEASE_FLAG: ${{ (github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner) && '--release' || '' }}
+  # Release builds (the plain version): triggered by version tags (refs/tags/v*) or a manual
+  # run ("Run workflow") by the repository owner. Every other run includes the commit hash.
+  RELEASE_FLAG: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner)) && '--release' || '' }}
   # OpenVR's public headers (MIT), fetched at build time, never stored in the repo.
   OPENVR_TAG: v2.15.6
   LIGHTHOUSE_TAG: 2.1.0
@@ -219,6 +219,71 @@ jobs:
           name: xjbhouse-windows-x64-studio
           path: dist/xjbhouse-windows-x64.zip
           if-no-files-found: error
+
+  release:
+    needs: [windows-studio, linux]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.windows-studio.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows Studio package
+        uses: actions/download-artifact@v4
+        with:
+          name: xjbhouse-windows-x64-studio
+          path: release-assets
+      - name: Download Linux package (optional)
+        if: needs.linux.result == 'success'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: xjbhouse-linux-x64
+          path: release-assets
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          shopt -s nullglob
+          archives=(*.zip *.tar.gz)
+          if [[ ${#archives[@]} -eq 0 ]]; then
+            echo "No release archives found in release-assets/" >&2
+            exit 1
+          fi
+          sha256sum "${archives[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          printf '## XJBHouse Studio %s (OpenHouse 中文优化版)\n\n' "$TAG" > release-notes.md
+          cat <<'EOF' >> release-notes.md
+          面向中文用户与国内网络环境深度优化的 SteamVR Lighthouse 光学定位与 Doorman 2.4GHz 无线控制工作台。
+
+          ### 核心亮点
+          - **五合一全中文工作台 (`xjbhouse.exe`)**：整合房间定位、射频频谱、设备中继、基站管理、驱动固件与实时日志，并支持头显内 VR 面板（进入游戏关闭后自动休眠零占用）。
+          - **内置离线固件 · 国内网络友好**：发行包完整内置接收器、头显无线电与 1.0 四基站离线固件，注驱、刷机、配对与扫频全程无需联网。
+          - **国内友好 OTA 自动更新**：支持「自动优选（国内友好）/ 国内镜像加速 / GitHub 直连」多通道版本检查与一键热更新。
+          - **新手 PCB 首刷图文引导**：内置 Holyiot 21017（磁铁触发 DFU）、Nordic PCA10059、ProMicro nRF52840、Kuroshin 与 HTC 1.0 基站矢量 PCB 图文步骤。
+          - **2.4GHz 频谱瀑布与 16 信道联动**：81 频点 LED 频谱、实时瀑布图、Wi-Fi 1/6/11 频段提示与 `Cmd 0x30` 自适应跳频策略。
+          - **全站连续性微动效与三态主题**：暗夜石墨 / 浅色陶瓷 / 跟随系统切换，支持系统减弱动态效果与键盘导航。
+
+          ### 新手快速使用
+          1. 下载下方 `xjbhouse-windows-x64.zip`，解压至不含中文及特殊符号的目录，双击运行 `xjbhouse.exe`。
+          2. 进入「驱动固件」页关闭 SteamVR 后点击「注入驱动」（自动保留原厂 `.stock` 备份，随时可一键无损还原）。
+          3. 启动 SteamVR 即可在桌面或头显内「VR 面板」实时调参。校验哈希见 `SHA256SUMS.txt`。
+          EOF
+
+          shopt -s nullglob
+          assets=(release-assets/*.zip release-assets/*.tar.gz release-assets/SHA256SUMS.txt)
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$REPO" --title "XJBHouse Studio $TAG" --notes-file release-notes.md --latest
+            gh release upload "$TAG" "${assets[@]}" --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" --repo "$REPO" --title "XJBHouse Studio $TAG" --notes-file release-notes.md --latest
+          fi
 
   # Code signing through SignPath (signpath.io), for release builds only: a manual run ("Run
   # workflow") by the repository owner, which builds with --release. Pushes, tags, pull

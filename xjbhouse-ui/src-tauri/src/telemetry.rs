@@ -203,9 +203,11 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
-            sock.write_all(b"{\"type\":\"hello\",\"protocol\":1,\"name\":\"xjbhouse\",\"version\":\"2.0.0\"}\n")
-                .await
-                .unwrap();
+            let hello = format!(
+                "{{\"type\":\"hello\",\"protocol\":1,\"name\":\"xjbhouse\",\"version\":\"{}\"}}\n",
+                env!("CARGO_PKG_VERSION")
+            );
+            sock.write_all(hello.as_bytes()).await.unwrap();
             sock.write_all(b"{\"type\":\"state\",\"t\":1.25,\"room\":{\"settled\":true}}\n")
                 .await
                 .unwrap();

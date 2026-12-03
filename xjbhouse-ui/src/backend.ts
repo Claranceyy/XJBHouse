@@ -1,6 +1,14 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import type { AppInfo, TelemetryLog, TelemetryState, VrInputEvent } from './types';
+import type {
+  AppInfo,
+  OtaChannelMode,
+  OtaCheckResult,
+  OtaProgressEvent,
+  TelemetryLog,
+  TelemetryState,
+  VrInputEvent,
+} from './types';
 
 function hasTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -10,7 +18,7 @@ export async function getAppInfo(): Promise<AppInfo> {
   if (!hasTauri()) {
     return {
       product: 'XJBHouse',
-      version: '2.0.0-web',
+      version: '1.0.0-web',
       bridge_loaded: false,
       bridge_path: null,
       telemetry_port: 36840,
@@ -80,4 +88,46 @@ export async function onEvent<T>(name: string, handler: (payload: T) => void): P
   return listen<T>(name, (ev) => handler(ev.payload));
 }
 
-export type { VrInputEvent };
+export async function checkAppUpdate(
+  channel: OtaChannelMode = 'auto',
+  customMirror = '',
+): Promise<OtaCheckResult> {
+  if (!hasTauri()) {
+    return {
+      currentVersion: '1.0.0-web',
+      latestVersion: '1.0.0',
+      hasUpdate: false,
+      releaseName: '',
+      notes: '',
+      publishedAt: '',
+      assetName: '',
+      assetSize: 0,
+      downloadUrl: '',
+      releasePageUrl: 'https://github.com/Claranceyy/openhouse-CN/releases/latest',
+      source: 'preview',
+      error: '',
+    };
+  }
+  return invoke<OtaCheckResult>('xjb_check_update', { channel, customMirror });
+}
+
+export async function downloadAndApplyUpdate(
+  downloadUrl: string,
+  channel: OtaChannelMode = 'auto',
+  customMirror = '',
+): Promise<void> {
+  if (!hasTauri()) {
+    throw new Error('在线更新仅在桌面端可用');
+  }
+  await invoke('xjb_apply_update', { downloadUrl, channel, customMirror });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!hasTauri()) {
+    window.open(url, '_blank', 'noopener,noreferrer');
+    return;
+  }
+  await invoke('xjb_open_external', { url });
+}
+
+export type { OtaChannelMode, OtaCheckResult, OtaProgressEvent, VrInputEvent };

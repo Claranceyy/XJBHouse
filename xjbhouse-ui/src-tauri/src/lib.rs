@@ -1,5 +1,6 @@
 pub mod bridge;
 pub mod telemetry;
+pub mod updater;
 pub mod vr_overlay;
 
 use bridge::NativeBridge;
@@ -218,6 +219,41 @@ fn xjb_set_theme(app: AppHandle, mode: String) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+async fn xjb_check_update(
+    state: State<'_, AppState>,
+    channel: Option<String>,
+    custom_mirror: Option<String>,
+) -> Result<updater::OtaCheckResult, String> {
+    let current = state.bridge.version();
+    let ch = channel.unwrap_or_else(|| "auto".to_string());
+    let mirror = custom_mirror.unwrap_or_default();
+    tokio::task::spawn_blocking(move || updater::check_update(&current, &ch, &mirror))
+        .await
+        .map_err(|e| format!("更新检查任务异常: {}", e))
+}
+
+#[tauri::command]
+async fn xjb_apply_update(
+    app: AppHandle,
+    download_url: String,
+    channel: Option<String>,
+    custom_mirror: Option<String>,
+) -> Result<(), String> {
+    let ch = channel.unwrap_or_else(|| "auto".to_string());
+    let mirror = custom_mirror.unwrap_or_default();
+    tokio::task::spawn_blocking(move || {
+        updater::download_and_apply_update(app, &download_url, &ch, &mirror)
+    })
+    .await
+    .map_err(|e| format!("更新任务异常: {}", e))?
+}
+
+#[tauri::command]
+fn xjb_open_external(url: String) -> Result<(), String> {
+    updater::open_external_url(&url)
+}
+
 fn parse_cli_args() -> (LaunchConfig, bool) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cfg = LaunchConfig::default();
@@ -328,6 +364,9 @@ pub fn run() {
             xjb_vr_keyboard,
             xjb_toggle_vr_overlay,
             xjb_set_theme,
+            xjb_check_update,
+            xjb_apply_update,
+            xjb_open_external,
         ])
         .build(tauri::generate_context!())
         .expect("error while building XJBHouse")

@@ -26,7 +26,8 @@ namespace {
 #ifdef _WIN32
 constexpr const char* kPlatform = "windows";
 constexpr const char* kSuffix = ".zip";
-constexpr const char* kInstaller = "openhouse-installer.exe";
+constexpr const char* kInstaller = "xjbhouse.exe";
+constexpr const char* kLegacyInstaller = "openhouse-installer.exe";
 #else
 constexpr const char* kPlatform = "linux";
 constexpr const char* kSuffix = ".tar.gz";
@@ -140,10 +141,17 @@ fs::path DownloadLatestPackage(const std::function<void(float, const std::string
   if (rc != 0) throw std::runtime_error("Couldn't unpack the update");
 #endif
   // At the top or in the package's own folder.
+  fs::path legacy_fallback;
   for (auto it = fs::recursive_directory_iterator(unpacked, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
     if (it.depth() > 1) { it.disable_recursion_pending(); continue; }
-    if (it->path().filename() == kInstaller && it->is_regular_file(ec)) return it->path();
+    if (!it->is_regular_file(ec)) continue;
+    const auto name = it->path().filename();
+    if (name == kInstaller) return it->path();
+#ifdef _WIN32
+    if (legacy_fallback.empty() && name == kLegacyInstaller) legacy_fallback = it->path();
+#endif
   }
+  if (!legacy_fallback.empty()) return legacy_fallback;
   throw std::runtime_error("The update has no installer in it");
 }
 

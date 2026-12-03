@@ -1,12 +1,20 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  ArrowDownTrayIcon,
   ArrowPathIcon,
+  ArrowTopRightOnSquareIcon,
   BoltIcon,
   ExclamationTriangleIcon,
   FolderOpenIcon,
   ShieldCheckIcon,
 } from '@heroicons/react/20/solid';
-import { callBridge } from '../backend';
+import {
+  callBridge,
+  checkAppUpdate,
+  downloadAndApplyUpdate,
+  onEvent,
+  openExternalUrl,
+} from '../backend';
 import { BaseStationCrpGuide, BoardBootloaderGuide } from '../components/BoardBootloaderGuide';
 import {
   HBadge,
@@ -34,6 +42,9 @@ import type {
   FirmwareScanAll,
   InstallerStatus,
   JobStatus,
+  OtaChannelMode,
+  OtaCheckResult,
+  OtaProgressEvent,
 } from '../types';
 
 export type FwSubTab = 'existing' | 'first' | 'radio' | 'basestation' | 'devicetype';
@@ -200,6 +211,43 @@ function QuickBoardPillBar({
   );
 }
 
+const OTA_CHANNEL_STORAGE_KEY = 'xjb-ota-channel';
+const OTA_MIRROR_STORAGE_KEY = 'xjb-ota-mirror';
+
+function loadStoredOtaChannel(): OtaChannelMode {
+  try {
+    const raw = window.localStorage.getItem(OTA_CHANNEL_STORAGE_KEY);
+    if (raw === 'auto' || raw === 'direct' || raw === 'mirror') return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return 'auto';
+}
+
+function loadStoredOtaMirror(): string {
+  try {
+    return window.localStorage.getItem(OTA_MIRROR_STORAGE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function formatBytesMB(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function normalizeOtaPercent(ev: OtaProgressEvent | null): number {
+  if (!ev) return 0;
+  const raw = Number.isFinite(ev.percent) ? ev.percent : 0;
+  const pct =
+    raw > 0 && raw <= 1 && ev.totalBytes > 0 && ev.downloadedBytes / ev.totalBytes >= 0.05
+      ? raw * 100
+      : raw;
+  return Math.max(0, Math.min(100, Math.round(pct)));
+}
+
 function fmtFwHex(v: number): string {
   return v ? `0x${v.toString(16).toUpperCase().padStart(4, '0')}` : '--';
 }
@@ -211,6 +259,9 @@ export function FirmwareView({
   toast,
   initialSubTab,
   initialBoardId,
+  otaInfo,
+  onOtaInfoChange,
+  appVersion,
 }: {
   installerStatus: InstallerStatus | null;
   refreshInstallerStatus: (customPath?: string) => Promise<void>;
@@ -218,6 +269,9 @@ export function FirmwareView({
   toast: (msg: string, err?: boolean) => void;
   initialSubTab?: FwSubTab;
   initialBoardId?: number;
+  otaInfo?: OtaCheckResult | null;
+  onOtaInfoChange?: (info: OtaCheckResult | null) => void;
+  appVersion?: string;
 }) {
   const [steamvrDraft, setSteamvrDraft] = useState('');
   const [installerBusy, setInstallerBusy] = useState(false);
@@ -225,6 +279,27 @@ export function FirmwareView({
   const [installerLogs, setInstallerLogs] = useState<string[]>([]);
   const [confirmUninstallOpen, setConfirmUninstallOpen] = useState(false);
   const [uninstallTriggerEl, setUninstallTriggerEl] = useState<HTMLElement | null>(null);
+
+  const [localOtaInfo, setLocalOtaInfo] = useState<OtaCheckResult | null>(null);
+  const [otaChannel, setOtaChannel] = useState<OtaChannelMode>(() => loadStoredOtaChannel());
+  const [customMirror, setCustomMirror] = useState<string>(() => loadStoredOtaMirror());
+  const [otaChecking, setOtaChecking] = useState(false);
+  const [otaApplying, setOtaApplying] = useState(false);
+  const [otaProgress, setOtaProgress] = useState<OtaProgressEvent | null>(null);
+  const otaUnlistenRef = useRef<(() => void) | null>(null);
+
+  const effectiveOtaInfo = otaInfo !== undefined ? otaInfo : localOtaInfo;
+  const updateOtaInfo = (info: OtaCheckResult | null) => {
+    setLocalOtaInfo(info);
+    onOtaInfoChange?.(info);
+  };
+
+  useEffect(() => {
+    return () => {
+      otaUnlistenRef.current?.();
+      otaUnlistenRef.current = null;
+    };
+  }, []);
 
   const [subTab, setSubTab] = useState<FwSubTab>(initialSubTab ?? 'existing');
   const [fwScan, setFwScan] = useState<FirmwareScanAll | null>(null);
@@ -344,6 +419,94 @@ export function FirmwareView({
   const jobBusy = Boolean(jobStatus?.running);
   const steamvr = st?.steamvrRoot || '';
   const pct = Math.round((jobStatus?.progress ?? 0) * 100);
+  const cleanVersion = (appVersion || st?.version || '1.0.0').split('-')[0].replace(/^v/i, '');
+  const otaPct = normalizeOtaPercent(otaProgress);
+
+  const handleChannelChange = (next: OtaChannelMode) => {
+    setOtaChannel(next);
+    try {
+      window.localStorage.setItem(OTA_CHANNEL_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleMirrorChange = (next: string) => {
+    setCustomMirror(next);
+    try {
+      window.localStorage.setItem(OTA_MIRROR_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleCheckUpdate = async () => {
+    if (otaChecking || otaApplying) return;
+    setOtaChecking(true);
+    setOtaProgress(null);
+    try {
+      const mirrorArg = otaChannel === 'mirror' ? customMirror.trim() : '';
+      const res = await checkAppUpdate(otaChannel, mirrorArg);
+      updateOtaInfo(res);
+      if (res.error) {
+        toast(`检查更新失败: ${res.error}`, true);
+      } else if (res.hasUpdate) {
+        toast(`发现新版本 ${res.latestVersion}`);
+      } else {
+        toast('当前已是最新版本');
+      }
+    } catch (e) {
+      toast(`检查更新失败: ${String(e)}`, true);
+    } finally {
+      setOtaChecking(false);
+    }
+  };
+
+  const handleApplyUpdate = async () => {
+    if (!effectiveOtaInfo?.downloadUrl || otaApplying || otaChecking) return;
+    setOtaApplying(true);
+    setOtaProgress({
+      stage: 'checking',
+      percent: 0,
+      downloadedBytes: 0,
+      totalBytes: effectiveOtaInfo.assetSize || 0,
+      message: '正在准备下载更新...',
+    });
+
+    let applyingStarted = false;
+    try {
+      otaUnlistenRef.current?.();
+      const unlisten = await onEvent<OtaProgressEvent>('xjb://ota-progress', (ev) => {
+        if (ev.stage === 'applying') applyingStarted = true;
+        setOtaProgress(ev);
+        if (ev.stage === 'error') {
+          setOtaApplying(false);
+        }
+      });
+      otaUnlistenRef.current = unlisten;
+
+      const mirrorArg = otaChannel === 'mirror' ? customMirror.trim() : '';
+      await downloadAndApplyUpdate(effectiveOtaInfo.downloadUrl, otaChannel, mirrorArg);
+      if (!applyingStarted) {
+        setOtaApplying(false);
+        otaUnlistenRef.current?.();
+        otaUnlistenRef.current = null;
+      }
+    } catch (e) {
+      const msg = String(e);
+      setOtaProgress((prev) => ({
+        stage: 'error',
+        percent: prev?.percent ?? 0,
+        downloadedBytes: prev?.downloadedBytes ?? 0,
+        totalBytes: prev?.totalBytes ?? 0,
+        message: msg,
+      }));
+      toast(`自动更新失败: ${msg}`, true);
+      setOtaApplying(false);
+      otaUnlistenRef.current?.();
+      otaUnlistenRef.current = null;
+    }
+  };
 
   const selectBoard = (nextId: number) => {
     if (nextId === selectedBoardId) return;
@@ -444,7 +607,7 @@ export function FirmwareView({
     }
 
     prevDriverRectsRef.current = nextRects;
-  }, [hasRunning, runningRuntimesKey]);
+  }, [hasRunning, runningRuntimesKey, otaChannel, Boolean(effectiveOtaInfo?.hasUpdate), Boolean(otaProgress)]);
 
   useEffect(() => {
     const container = driverFlipRef.current;
@@ -651,12 +814,150 @@ export function FirmwareView({
 
           <div
             data-flip-id="driver-logs"
-            className="glass-well min-h-[130px] flex-1 overflow-y-auto rounded-2xl p-3.5 font-mono text-xs leading-relaxed text-slate-700 dark:text-slate-200"
+            className="glass-well min-h-[96px] flex-1 overflow-y-auto rounded-2xl p-3.5 font-mono text-xs leading-relaxed text-slate-700 dark:text-slate-200"
           >
             {installerLogs.length === 0 ? (
               <span className="text-slate-400 dark:text-slate-500">就绪</span>
             ) : (
               installerLogs.map((l, idx) => <div key={idx}>{l}</div>)
+            )}
+          </div>
+
+          <div
+            data-flip-id="ota-card"
+            className="glass-well shrink-0 space-y-2.5 rounded-xl p-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                  软件版本与在线更新
+                </span>
+                <HBadge tone="zinc" className="font-mono">
+                  v{cleanVersion}
+                </HBadge>
+              </div>
+
+              {effectiveOtaInfo?.hasUpdate ? (
+                <HBadge tone="amber" dot>
+                  发现新版 {effectiveOtaInfo.latestVersion}
+                </HBadge>
+              ) : effectiveOtaInfo && !effectiveOtaInfo.error ? (
+                <HBadge tone="emerald">已是最新</HBadge>
+              ) : (
+                <HBadge tone="zinc">未检查</HBadge>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <HSelect<OtaChannelMode>
+                value={otaChannel}
+                disabled={otaChecking || otaApplying}
+                options={[
+                  { value: 'auto', label: '自动优选（国内友好）' },
+                  { value: 'mirror', label: '国内镜像加速' },
+                  { value: 'direct', label: 'GitHub 直连' },
+                ]}
+                onChange={handleChannelChange}
+                className="min-w-0 flex-1"
+              />
+              <HButton
+                variant="secondary"
+                size="xs"
+                disabled={otaChecking || otaApplying}
+                onClick={() => void handleCheckUpdate()}
+                className="shrink-0"
+              >
+                <ArrowPathIcon
+                  className={`size-3.5 text-zinc-500 dark:text-zinc-300 ${otaChecking ? 'animate-spin' : ''}`}
+                />
+                {otaChecking ? '检查中...' : '检查更新'}
+              </HButton>
+            </div>
+
+            {otaChannel === 'mirror' && (
+              <HInput
+                mono
+                value={customMirror}
+                onChange={handleMirrorChange}
+                placeholder="默认自动优选国内镜像，或填 https://..."
+                className="w-full"
+              />
+            )}
+
+            {effectiveOtaInfo?.hasUpdate && (
+              <div className="space-y-2 rounded-lg bg-zinc-900/[0.04] p-2.5 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-white/[0.035] dark:ring-white/8">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="truncate font-medium text-zinc-800 dark:text-zinc-200">
+                    {effectiveOtaInfo.releaseName || effectiveOtaInfo.latestVersion}
+                  </span>
+                  {effectiveOtaInfo.assetSize > 0 && (
+                    <span className="shrink-0 font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
+                      {formatBytesMB(effectiveOtaInfo.assetSize)}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <HButton
+                    variant="primary"
+                    size="xs"
+                    disabled={otaApplying || !effectiveOtaInfo.downloadUrl}
+                    onClick={() => void handleApplyUpdate()}
+                    className="flex-1"
+                  >
+                    <ArrowDownTrayIcon className="size-3.5" />
+                    {otaApplying ? '正在更新...' : '下载并自动更新'}
+                  </HButton>
+                  {effectiveOtaInfo.releasePageUrl && (
+                    <HButton
+                      variant="secondary"
+                      size="xs"
+                      onClick={async () => {
+                        try {
+                          await openExternalUrl(effectiveOtaInfo.releasePageUrl);
+                        } catch (e) {
+                          toast(`打开发布页失败: ${String(e)}`, true);
+                        }
+                      }}
+                    >
+                      <ArrowTopRightOnSquareIcon className="size-3.5 text-zinc-500 dark:text-zinc-300" />
+                      打开发布页
+                    </HButton>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {otaProgress && (
+              <div className="space-y-1.5 pt-0.5">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span
+                    className={`truncate font-medium ${
+                      otaProgress.stage === 'error'
+                        ? 'text-rose-700 dark:text-rose-300/90'
+                        : otaProgress.stage === 'done' || otaProgress.stage === 'applying'
+                          ? 'text-emerald-700 dark:text-emerald-300/90'
+                          : 'text-zinc-700 dark:text-zinc-300'
+                    }`}
+                  >
+                    {otaProgress.message || '正在处理更新...'}
+                  </span>
+                  <span className="shrink-0 font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
+                    {otaProgress.downloadedBytes > 0
+                      ? otaProgress.totalBytes > 0
+                        ? `${formatBytesMB(otaProgress.downloadedBytes)} / ${formatBytesMB(otaProgress.totalBytes)}`
+                        : formatBytesMB(otaProgress.downloadedBytes)
+                      : `${otaPct}%`}
+                  </span>
+                </div>
+                <div className="relative h-1.5 w-full overflow-hidden rounded-[3px] bg-zinc-900/12 dark:bg-white/10">
+                  <div
+                    className="h-full w-full origin-left bg-zinc-800 transition-transform duration-180 ease-in-out motion-reduce:transition-none dark:bg-zinc-200"
+                    style={{ transform: `scaleX(${otaPct / 100})` }}
+                  />
+                  <div className="pixel-segment-overlay absolute inset-0" />
+                </div>
+              </div>
             )}
           </div>
         </div>

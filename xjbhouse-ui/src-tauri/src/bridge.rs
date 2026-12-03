@@ -146,12 +146,12 @@ impl NativeBridge {
 
     pub fn version(&self) -> String {
         let Some(b) = &self.inner else {
-            return "2.0.0".to_string();
+            return env!("CARGO_PKG_VERSION").to_string();
         };
         unsafe {
             let ptr = (b.fn_version)();
             if ptr.is_null() {
-                "2.0.0".to_string()
+                env!("CARGO_PKG_VERSION").to_string()
             } else {
                 CStr::from_ptr(ptr).to_string_lossy().into_owned()
             }

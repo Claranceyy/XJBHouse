@@ -333,3 +333,28 @@ export interface AppInfo {
     initial_theme?: string | null;
   };
 }
+
+export type OtaChannelMode = 'auto' | 'direct' | 'mirror';
+
+export interface OtaCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  notes: string;
+  publishedAt: string;
+  assetName: string;
+  assetSize: number;
+  downloadUrl: string;
+  releasePageUrl: string;
+  source: string;
+  error: string;
+}
+
+export interface OtaProgressEvent {
+  stage: 'checking' | 'downloading' | 'verifying' | 'extracting' | 'applying' | 'done' | 'error';
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  message: string;
+}

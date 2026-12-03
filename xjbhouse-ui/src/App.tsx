@@ -13,6 +13,7 @@ import {
 } from '@heroicons/react/20/solid';
 import {
   callBridge,
+  checkAppUpdate,
   getAppInfo,
   getTelemetrySnapshot,
   onEvent,
@@ -40,6 +41,7 @@ import type {
   AppInfo,
   BridgeDongle,
   InstallerStatus,
+  OtaCheckResult,
   TelemetryLog,
   TelemetryState,
 } from './types';
@@ -186,6 +188,7 @@ export function App() {
   }, [isDark, themeMode]);
 
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [otaInfo, setOtaInfo] = useState<OtaCheckResult | null>(null);
   const [telemetryConnected, setTelemetryConnected] = useState(false);
   const [steamvrRunning, setSteamvrRunning] = useState(false);
   const [liveState, setLiveState] = useState<TelemetryState | null>(null);
@@ -580,6 +583,26 @@ export function App() {
     };
   }, [refreshDongles, refreshInstallerStatus, refreshSteamvrStatus, switchTab, toast]);
 
+  // Silent non-blocking background OTA check ~3s after mount (ignores offline/network errors)
+  useEffect(() => {
+    let cancelled = false;
+    const timerId = window.setTimeout(() => {
+      void checkAppUpdate('auto')
+        .then((res) => {
+          if (!cancelled && res && !res.error) {
+            setOtaInfo((prev) => prev ?? res);
+          }
+        })
+        .catch(() => {
+          // Silently ignore background check errors for offline/domestic networks
+        });
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
+  }, []);
+
   // Item #1: Main 6-tab shared sliding pill & same-side view entrance
   useLayoutEffect(() => {
     const container = navListRef.current;
@@ -967,7 +990,7 @@ export function App() {
               XJBHouse
             </span>
             <span className="font-mono text-[11px] font-medium text-zinc-400 dark:text-zinc-500">
-              v2.0
+              v{(appInfo?.version || '1.0.0').split('-')[0]}
             </span>
           </div>
 
@@ -978,6 +1001,16 @@ export function App() {
           >
             {isSteamvrActive ? 'SteamVR 运行中' : 'SteamVR 未启动'}
           </HBadge>
+
+          {otaInfo?.hasUpdate && (
+            <HBadge
+              tone="amber"
+              dot
+              onClick={() => void switchTab('firmware')}
+            >
+              发现新版 {otaInfo.latestVersion}
+            </HBadge>
+          )}
         </div>
 
         {/* Center: Clean Monochrome Navigation Bar */}
@@ -1161,6 +1194,9 @@ export function App() {
               toast={toast}
               initialSubTab={fwInitialSubTab}
               initialBoardId={fwInitialBoardId}
+              otaInfo={otaInfo}
+              onOtaInfoChange={setOtaInfo}
+              appVersion={appInfo?.version || '1.0.0'}
             />
           )}
           {activeTab === 'logs' && (
