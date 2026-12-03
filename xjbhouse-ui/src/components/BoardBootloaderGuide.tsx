@@ -16,9 +16,9 @@ export interface BoardGuideInfo {
 }
 
 /* ---- 1. Holyiot 21017: Magnetic Reed Switch near LED Window ---- */
-function HolyiotSvg() {
+function HolyiotSvg({ heightClass = 'h-36' }: { heightClass?: string }) {
   return (
-    <svg viewBox="0 0 280 154" className="h-36 w-full select-none" role="img" aria-label="Holyiot 21017 磁铁进 DFU 图示">
+    <svg viewBox="0 0 280 154" className={`${heightClass} w-full select-none`} role="img" aria-label="Holyiot 21017 磁铁进 DFU 图示">
       {/* Tapered horizontal antenna extending left from bottom hinge */}
       <polygon
         points="20,104 94,99 94,121 20,116"
@@ -94,9 +94,9 @@ function HolyiotSvg() {
 }
 
 /* ---- 2. Nordic PCA10059 Dongle: Press Square RESET Button ---- */
-function NordicSvg() {
+function NordicSvg({ heightClass = 'h-36' }: { heightClass?: string }) {
   return (
-    <svg viewBox="0 0 280 154" className="h-36 w-full select-none" role="img" aria-label="Nordic PCA10059 按 RESET 进 DFU 图示">
+    <svg viewBox="0 0 280 154" className={`${heightClass} w-full select-none`} role="img" aria-label="Nordic PCA10059 按 RESET 进 DFU 图示">
       {/* Narrower USB PCB tongue on left */}
       <rect x="20" y="38" width="52" height="58" rx="4" fill="#1d68ae" stroke="#60a5fa" strokeWidth="1.2" />
       {/* 4 Gold USB contact fingers */}
@@ -150,10 +150,10 @@ function NordicSvg() {
 }
 
 /* ---- 3. ProMicro nRF52840: Double-tap GND + RST & Optional 31.2mm Wire ---- */
-function ProMicroSvg() {
+function ProMicroSvg({ heightClass = 'h-36' }: { heightClass?: string }) {
   const leftPins = Array.from({ length: 12 }, (_, i) => 22 + i * 8.2);
   return (
-    <svg viewBox="0 0 280 162" className="h-36 w-full select-none" role="img" aria-label="ProMicro nRF52840 短接 GND 与 RST 及天线焊点图示">
+    <svg viewBox="0 0 280 162" className={`${heightClass} w-full select-none`} role="img" aria-label="ProMicro nRF52840 短接 GND 与 RST 及天线焊点图示">
       {/* Main Charcoal PCB */}
       <rect x="74" y="14" width="68" height="114" rx="5" fill="#181a20" stroke="#71717a" strokeWidth="1.4" />
 
@@ -235,10 +235,10 @@ function ProMicroSvg() {
 }
 
 /* ---- 4. Kuroshin: Open Case & Briefly Short Pads 1 and 5 ---- */
-function KuroshinSvg() {
+function KuroshinSvg({ heightClass = 'h-36' }: { heightClass?: string }) {
   const padXs = [99, 108, 117, 126, 135];
   return (
-    <svg viewBox="0 0 280 158" className="h-36 w-full select-none" role="img" aria-label="Kuroshin 短接 1 号与 5 号焊盘进 DFU 图示">
+    <svg viewBox="0 0 280 158" className={`${heightClass} w-full select-none`} role="img" aria-label="Kuroshin 短接 1 号与 5 号焊盘进 DFU 图示">
       {/* USB-A metal plug at bottom */}
       <rect x="86" y="128" width="38" height="22" rx="2.5" fill="#cbd5e1" stroke="#64748b" strokeWidth="1.2" />
 
@@ -316,9 +316,17 @@ function KuroshinSvg() {
 }
 
 /* ---- 5. Generic nRF52840 / nRF52833 Dongle ---- */
-function GenericBoardSvg({ isUf2, soc }: { isUf2: boolean; soc: string }) {
+function GenericBoardSvg({
+  isUf2,
+  soc,
+  heightClass = 'h-36',
+}: {
+  isUf2: boolean;
+  soc: string;
+  heightClass?: string;
+}) {
   return (
-    <svg viewBox="0 0 280 144" className="h-36 w-full select-none" role="img" aria-label="通用 nRF52840/833 进入刷机模式图示">
+    <svg viewBox="0 0 280 144" className={`${heightClass} w-full select-none`} role="img" aria-label="通用 nRF52840/833 进入刷机模式图示">
       {/* USB connector */}
       <rect x="26" y="44" width="38" height="44" rx="3" fill="#cbd5e1" stroke="#64748b" strokeWidth="1.2" />
       <rect x="33" y="52" width="8" height="8" rx="1" fill="#52525b" />
@@ -349,9 +357,11 @@ function GenericBoardSvg({ isUf2, soc }: { isUf2: boolean; soc: string }) {
 export function BoardBootloaderGuide({
   board,
   transitionDir = 1,
+  compact = false,
 }: {
   board: BoardGuideInfo | null;
   transitionDir?: number;
+  compact?: boolean;
 }) {
   const contentRef = useRef<HTMLDivElement | null>(null);
   const prevBoardIdRef = useRef<number | null>(board?.id ?? null);
@@ -477,35 +487,55 @@ export function BoardBootloaderGuide({
     tip = '如刷新失败，请确认 SteamVR 已关闭并重新插拔接收器。';
   }
 
+  const svgHeightClass = compact ? 'h-32' : 'h-36';
+
   return (
-    <div className="overflow-hidden rounded-2xl bg-zinc-900/[0.04] p-3.5 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-black/25 dark:ring-white/10">
+    <div
+      className={`overflow-hidden bg-zinc-900/[0.04] ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-black/25 dark:ring-white/10 ${
+        compact ? 'rounded-xl p-3' : 'rounded-2xl p-3.5'
+      }`}
+    >
       <div ref={contentRef}>
-        <div className="mb-2.5 flex min-h-[26px] flex-wrap items-center justify-between gap-2">
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 ${
+            compact ? 'mb-2 min-h-[24px]' : 'mb-2.5 min-h-[26px]'
+          }`}
+        >
           <div className="flex items-center gap-2">
             <span className="text-xs font-bold text-zinc-900 dark:text-white">
-              {board.display} · 进入刷机模式指南
+              {compact ? board.display : `${board.display} · 进入刷机模式指南`}
             </span>
             <HBadge tone={isUf2 ? 'sky' : 'indigo'}>{badgeText}</HBadge>
-            {highlightTag && <HBadge tone="amber">{highlightTag}</HBadge>}
+            {!compact && highlightTag && <HBadge tone="amber">{highlightTag}</HBadge>}
           </div>
-          <span className="font-mono text-[11px] uppercase text-zinc-500 dark:text-zinc-400">
-            {board.soc}
-          </span>
+          {!compact && (
+            <span className="font-mono text-[11px] uppercase text-zinc-500 dark:text-zinc-400">
+              {board.soc}
+            </span>
+          )}
         </div>
 
-        <div className="grid min-h-[184px] grid-cols-12 items-center gap-3.5">
+        <div
+          className={`grid grid-cols-12 items-center ${
+            compact ? 'min-h-[144px] gap-3' : 'min-h-[184px] gap-3.5'
+          }`}
+        >
           {/* Vector Hardware Schematic */}
-          <div className="col-span-5 flex h-40 items-center justify-center rounded-xl bg-zinc-950/[0.05] p-2 ring-1 ring-inset ring-zinc-900/[0.06] dark:bg-black/45 dark:ring-white/[0.07]">
+          <div
+            className={`col-span-5 flex items-center justify-center rounded-xl bg-zinc-950/[0.05] p-2 ring-1 ring-inset ring-zinc-900/[0.06] dark:bg-black/45 dark:ring-white/[0.07] ${
+              compact ? 'h-36' : 'h-40'
+            }`}
+          >
             {board.id === 1 ? (
-              <HolyiotSvg />
+              <HolyiotSvg heightClass={svgHeightClass} />
             ) : board.id === 2 ? (
-              <NordicSvg />
+              <NordicSvg heightClass={svgHeightClass} />
             ) : board.id === 0 ? (
-              <ProMicroSvg />
+              <ProMicroSvg heightClass={svgHeightClass} />
             ) : board.id === 3 || board.dfuByPads ? (
-              <KuroshinSvg />
+              <KuroshinSvg heightClass={svgHeightClass} />
             ) : (
-              <GenericBoardSvg isUf2={isUf2} soc={board.soc} />
+              <GenericBoardSvg isUf2={isUf2} soc={board.soc} heightClass={svgHeightClass} />
             )}
           </div>
 
@@ -522,7 +552,7 @@ export function BoardBootloaderGuide({
               ))}
             </ol>
 
-            {tip && (
+            {!compact && tip && (
               <div className="rounded-xl bg-zinc-900/[0.04] px-2.5 py-1.5 text-[11px] leading-snug text-zinc-600 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-white/[0.035] dark:text-zinc-300 dark:ring-white/8">
                 {tip}
               </div>
