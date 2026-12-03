@@ -456,46 +456,62 @@ export class HolographicRoomRenderer {
     cam: CameraFrame,
   ): void {
     const ctx = this.ctx;
-    // Lighthouse 2.0: 150° H (±75°) × 110° V (±55°), reach 4.6m
-    // Lighthouse 1.0: 120° H (±60°) × 120° V (±60°), reach 3.8m
+    // Lighthouse 2.0: 150° H (±75°), 48° center half-V with elliptical curved-window taper, reach 3.6m
+    // Lighthouse 1.0: 120° H (±60°), 55° center half-V with gentle rounded-corner taper, reach 3.2m
     const halfH = (lh2 ? 75 : 60) * DEG2RAD;
-    const halfV = (lh2 ? 55 : 60) * DEG2RAD;
-    const reach = lh2 ? 4.6 : 3.8;
-    const segH = 6;
+    const halfV = (lh2 ? 48 : 55) * DEG2RAD;
+    const reach = lh2 ? 3.6 : 3.2;
+    const segH = 10;
     const segV = 4;
     const dim = seen ? 1 : 0.55;
+    const ceilY = Math.max(tip[1] + 0.35, floorY + 2.55);
+
+    const elLimit = (az: number): number => {
+      const u = az / halfH;
+      const factor = lh2
+        ? Math.sqrt(Math.max(0.28, 1 - 0.65 * u * u))
+        : Math.sqrt(Math.max(0.45, 1 - 0.4 * u * u));
+      return halfV * factor;
+    };
 
     const castRay = (az: number, el: number): V3 => {
       const d = rotateByQuat(q, localOpticalDir(az, el));
       let t = reach;
       if (d[1] < -1e-4 && tip[1] > floorY) {
         const tFloor = (floorY - tip[1]) / d[1];
-        if (tFloor > 0 && tFloor < reach) {
+        if (tFloor > 0 && tFloor < t) {
           t = tFloor;
+        }
+      } else if (d[1] > 1e-4 && tip[1] < ceilY) {
+        const tCeil = (ceilY - tip[1]) / d[1];
+        if (tCeil > 0 && tCeil < t) {
+          t = tCeil;
         }
       }
       return [tip[0] + d[0] * t, tip[1] + d[1] * t, tip[2] + d[2] * t];
     };
 
-    // Sample upper (+halfV) and lower (-halfV) horizontal arcs across N = 6 segments
+    // Sample upper (+elLimit(az)) and lower (-elLimit(az)) horizontal arcs from front glass center (tip)
     const upperArc: V3[] = [];
     const lowerArc: V3[] = [];
     for (let i = 0; i <= segH; i++) {
       const az = -halfH + (2 * halfH * i) / segH;
-      upperArc.push(castRay(az, halfV));
-      lowerArc.push(castRay(az, -halfV));
+      const vLim = elLimit(az);
+      upperArc.push(castRay(az, vLim));
+      lowerArc.push(castRay(az, -vLim));
     }
 
-    // Sample left (-halfH) and right (+halfH) vertical boundary arcs
+    // Sample left (-halfH) and right (+halfH) vertical boundary arcs matching edge elLimit
     const leftArc: V3[] = [];
     const rightArc: V3[] = [];
+    const edgeHalfV = elLimit(halfH);
     for (let j = 0; j <= segV; j++) {
-      const el = -halfV + (2 * halfV * j) / segV;
+      const el = -edgeHalfV + (2 * edgeHalfV * j) / segV;
       leftArc.push(castRay(-halfH, el));
       rightArc.push(castRay(halfH, el));
     }
 
-    // 1. Floor illumination footprint polygon on y = floorY
+    // 1. Floor illumination footprint polygon on y = floorY (1:1 with elLimit(az) taper)
     const heightAboveFloor = tip[1] - floorY;
     if (heightAboveFloor > 0.02) {
       const floorSegs = 12;
@@ -509,7 +525,7 @@ export class HolographicRoomRenderer {
 
       for (let i = 0; i <= floorSegs; i++) {
         const az = -halfH + (2 * halfH * i) / floorSegs;
-        const span = floorElevationSpan(q, az, halfV, heightAboveFloor, reach);
+        const span = floorElevationSpan(q, az, elLimit(az), heightAboveFloor, reach);
         if (!span) continue;
         edgeA.push(floorPointAt(az, span[0]));
         edgeB.push(floorPointAt(az, span[1]));
@@ -520,17 +536,17 @@ export class HolographicRoomRenderer {
         for (let i = edgeB.length - 1; i >= 0; i--) {
           floorPoly.push(edgeB[i]);
         }
-        ctx.fillStyle = rgba(rgb, (dark ? 0.055 : 0.05) * dim);
+        ctx.fillStyle = rgba(rgb, 0.055 * dim);
         this.fillPoly3(floorPoly, cam);
 
         ctx.lineWidth = 1.0 * dpr;
-        ctx.strokeStyle = rgba(rgb, (dark ? 0.28 : 0.26) * dim);
+        ctx.strokeStyle = rgba(rgb, 0.28 * dim);
         this.drawPolyline3(floorPoly, cam, true);
       }
     }
 
-    // 2. Subtle translucent side faces (top arc fan, bottom arc fan, left & right side fans)
-    ctx.fillStyle = rgba(rgb, (dark ? 0.045 : 0.04) * dim);
+    // 2. Restrained translucent side faces (top arc fan, bottom arc fan, left & right side fans)
+    ctx.fillStyle = rgba(rgb, (dark ? 0.032 : 0.028) * dim);
     this.fillPoly3([tip, ...upperArc], cam);
     this.fillPoly3([tip, ...lowerArc], cam);
     this.fillPoly3([tip, ...leftArc], cam);
@@ -538,7 +554,7 @@ export class HolographicRoomRenderer {
 
     // 3. Crisp thin outer boundary rays (4 corner edges + top/bottom boundary arcs + subtle side arcs)
     ctx.lineWidth = 1.0 * dpr;
-    ctx.strokeStyle = rgba(rgb, (dark ? 0.32 : 0.28) * dim);
+    ctx.strokeStyle = rgba(rgb, 0.24 * dim);
     this.drawLine3(tip, upperArc[0], cam);
     this.drawLine3(tip, upperArc[segH], cam);
     this.drawLine3(tip, lowerArc[0], cam);
@@ -546,7 +562,7 @@ export class HolographicRoomRenderer {
     this.drawPolyline3(upperArc, cam, false);
     this.drawPolyline3(lowerArc, cam, false);
 
-    ctx.strokeStyle = rgba(rgb, (dark ? 0.2 : 0.18) * dim);
+    ctx.strokeStyle = rgba(rgb, 0.16 * dim);
     this.drawPolyline3(leftArc, cam, false);
     this.drawPolyline3(rightArc, cam, false);
   }
@@ -706,11 +722,12 @@ export class HolographicRoomRenderer {
       }
     }
 
-    // 4. Base Stations: Compact Realistic 3D Body (len = 0.14, hw = 0.075 along -Z) + Drop Line
+    // 4. Base Stations: Front optical glass at z = 0 (tip = b.p), rear housing behind at z = +0.085
     ctx.font = `600 ${Math.round(11 * dpr)}px ui-monospace, SFMono-Regular, Consolas, monospace`;
     bases.forEach((b, idx) => {
       const rgb = b.seen ? paletteRgb[idx % paletteRgb.length] : unseenRgb;
       const col = rgbCss(rgb);
+      const dim = b.seen ? 1 : 0.65;
       const tip: V3 = b.p;
       const q = normalizeQuat(b.q);
 
@@ -721,38 +738,47 @@ export class HolographicRoomRenderer {
       this.drawLine3(tip, [tip[0], floorY, tip[2]], cam);
       ctx.setLineDash([]);
 
-      // Compact realistic base station housing pointing along local -Z
-      const len = 0.14;
-      const hw = 0.075;
-      const bw = hw * 0.78;
-      const backCorners: V3[] = [
-        add3(tip, rotateByQuat(q, [-bw, -bw, 0])),
-        add3(tip, rotateByQuat(q, [bw, -bw, 0])),
-        add3(tip, rotateByQuat(q, [bw, bw, 0])),
-        add3(tip, rotateByQuat(q, [-bw, bw, 0])),
-      ];
+      // Front optical glass window sits right at z = 0 (emitting forward along -Z);
+      // rear housing sits BEHIND the lens along positive +Z (z = +0.085).
+      const depth = 0.085;
+      const hw = b.lh2 ? 0.052 : 0.055;
+      const hh = b.lh2 ? 0.06 : 0.055;
+      const bw = hw * 0.86;
+      const bh = hh * 0.86;
       const frontCorners: V3[] = [
-        add3(tip, rotateByQuat(q, [-hw, -hw, -len])),
-        add3(tip, rotateByQuat(q, [hw, -hw, -len])),
-        add3(tip, rotateByQuat(q, [hw, hw, -len])),
-        add3(tip, rotateByQuat(q, [-hw, hw, -len])),
+        add3(tip, rotateByQuat(q, [-hw, -hh, 0])),
+        add3(tip, rotateByQuat(q, [hw, -hh, 0])),
+        add3(tip, rotateByQuat(q, [hw, hh, 0])),
+        add3(tip, rotateByQuat(q, [-hw, hh, 0])),
+      ];
+      const backCorners: V3[] = [
+        add3(tip, rotateByQuat(q, [-bw, -bh, depth])),
+        add3(tip, rotateByQuat(q, [bw, -bh, depth])),
+        add3(tip, rotateByQuat(q, [bw, bh, depth])),
+        add3(tip, rotateByQuat(q, [-bw, bh, depth])),
       ];
 
-      // Subtle translucent front optical window fill
-      ctx.fillStyle = rgba(rgb, dark ? 0.16 : 0.14);
-      this.fillPoly3(frontCorners, cam);
+      // Subtle rear body tint + wireframe housing behind the emitting glass
+      ctx.fillStyle = dark ? 'rgba(24, 24, 27, 0.52)' : 'rgba(228, 228, 231, 0.55)';
+      this.fillPoly3(backCorners, cam);
 
-      ctx.lineWidth = 1.4 * dpr;
-      ctx.strokeStyle = col;
+      ctx.lineWidth = 1.2 * dpr;
+      ctx.strokeStyle = rgba(rgb, 0.65 * dim);
       this.drawPolyline3(backCorners, cam, true);
-      this.drawPolyline3(frontCorners, cam, true);
       for (let k = 0; k < 4; k++) {
         this.drawLine3(backCorners[k], frontCorners[k], cam);
       }
 
+      // Crisp luminous front optical glass face at z = 0
+      ctx.fillStyle = rgba(rgb, 0.28 * dim);
+      this.fillPoly3(frontCorners, cam);
+      ctx.lineWidth = 1.5 * dpr;
+      ctx.strokeStyle = col;
+      this.drawPolyline3(frontCorners, cam, true);
+
       const p = this.project(tip, cam);
       if (p) {
-        const bs = 7 * dpr;
+        const bs = 4.5 * dpr;
         ctx.fillStyle = col;
         ctx.fillRect(p.sx - bs * 0.5, p.sy - bs * 0.5, bs, bs);
         ctx.fillStyle = dark ? '#e4e4e7' : '#18181b';
