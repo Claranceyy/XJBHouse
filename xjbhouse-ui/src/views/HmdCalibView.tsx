@@ -17,7 +17,6 @@ import {
   HCard,
   HSelect,
   HSlider,
-  HSwitch,
   HSwitchRow,
   type BadgeTone,
   type SelectOption,
@@ -527,8 +526,33 @@ export function HmdCalibView({
     };
   }, []);
 
-  const spaceEnabled = optSwitches.enabled ?? spaceCalib?.enabled ?? savedConfig.enabled;
+  const backendSpaceEnabled = optSwitches.enabled ?? spaceCalib?.enabled ?? savedConfig.enabled;
+  const spaceEnabled = true;
   const autoApply = optSwitches.autoApply ?? spaceCalib?.autoApply ?? savedConfig.autoApply;
+  const autoEnabledLegacyRef = useRef(false);
+
+  useEffect(() => {
+    if (autoEnabledLegacyRef.current) return;
+    if ((savedConfigLoaded && !savedConfig.enabled) || (spaceCalib && !spaceCalib.enabled)) {
+      autoEnabledLegacyRef.current = true;
+      void persistSavedConfigPatch({ enabled: true });
+      if (telemetryConnected) {
+        void sendTelemetryCmd({
+          cmd: 'spaceCalib',
+          action: 'setEnabled',
+          enabled: true,
+          autoApply,
+        }).catch(() => {});
+      }
+    }
+  }, [
+    savedConfigLoaded,
+    savedConfig.enabled,
+    spaceCalib,
+    telemetryConnected,
+    autoApply,
+    persistSavedConfigPatch,
+  ]);
   const isContinuousOn =
     optSwitches.continuous ??
     (spaceCalib ? Boolean(spaceCalib.continuous) : savedConfig.continuous);
@@ -753,7 +777,7 @@ export function HmdCalibView({
           autoApply: nextAutoApply,
         });
       }
-      if (nextEnabled !== spaceEnabled) {
+      if (nextEnabled !== backendSpaceEnabled) {
         toast(nextEnabled ? '已开启内置空间校准' : '已关闭内置空间校准');
       }
     } catch (e) {
@@ -1161,63 +1185,14 @@ export function HmdCalibView({
         </HCard>
       )}
 
-      {/* 3. Prominent Master Switch & One-Click External Fallback Bar */}
-      <HCard className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-          <span className="text-sm font-bold text-zinc-900 dark:text-white">
-            XJBHouse 内置空间校准总开关
-          </span>
-          <HBetaBadge />
-          {spaceEnabled ? (
-            <HBadge tone="emerald" dot>
-              内置校准已开启
-            </HBadge>
-          ) : (
-            <HBadge tone="amber" dot>
-              内置校准已关闭
-            </HBadge>
-          )}
-        </div>
-
-        <div className="flex shrink-0 flex-wrap items-center gap-3">
-          {!spaceEnabled && extDisabledInstalled && (
-            <HButton
-              variant="amber"
-              size="sm"
-              disabled={togglingExt}
-              onClick={() => void handleSetExternalEnabled(true)}
-            >
-              {togglingExt ? '正在恢复...' : '一键恢复启用外部 SpaceCalibrator'}
-            </HButton>
-          )}
-
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">
-              {spaceEnabled ? '已启用' : '已关闭'}
-            </span>
-            <HSwitch
-              checked={spaceEnabled}
-              onChange={(v) => void handleSetEnabled(v, autoApply)}
-            />
-          </div>
-        </div>
-      </HCard>
-
-      {/* 4. Bottom 12-Column Dual-Pane Workspace (Folded/Dimmed in Pure Passthrough Mode) */}
-      <div
-        className={`grid grid-cols-12 items-start gap-3 transition-opacity ${
-          !spaceEnabled ? 'pointer-events-none opacity-45 select-none' : ''
-        }`}
-      >
+      {/* 3. Bottom 12-Column Dual-Pane Workspace */}
+      <div className="grid grid-cols-12 items-start gap-3">
         {/* Left Column (7 Cols): Unified Spatial Calibration Card */}
         <HCard className="col-span-12 space-y-3.5 p-4 lg:col-span-7">
           <div className="flex items-center justify-between border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
             <div className="flex items-center gap-2">
               <span className="text-sm font-bold text-zinc-900 dark:text-white">空间校准</span>
               <HBetaBadge />
-              <HBadge tone={diagMeta.tone} dot={diagMeta.dot}>
-                {diagMeta.label}
-              </HBadge>
             </div>
           </div>
 

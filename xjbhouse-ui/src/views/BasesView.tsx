@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { SparklesIcon, ViewfinderCircleIcon } from '@heroicons/react/20/solid';
 import { callBridge } from '../backend';
 import { HBadge, HButton, HCard, HSelect } from '../components/ui';
@@ -82,6 +82,19 @@ export function BasesView({
 
   const bases = liveState?.bases ?? [];
   const basesSig = bases.map((b) => b.serial).join('|');
+
+  const hasHtcHmd = useMemo(() => {
+    const hmd = liveState?.hmd;
+    if (hmd?.connected) {
+      const sig = `${hmd.manufacturer || ''} ${hmd.model || ''} ${hmd.trackingSystem || ''}`;
+      if (/\b(htc|vive|cosmos)\b/i.test(sig)) return true;
+    }
+    return Boolean(
+      liveState?.devices?.some(
+        (d) => d.role === 'hmd' && d.connected && /\b(htc|vive|cosmos)\b/i.test(d.model || ''),
+      ),
+    );
+  }, [liveState?.hmd, liveState?.devices]);
 
   const cleanupMotion = () => {
     activeAnimsRef.current.forEach((anim) => anim.cancel());
@@ -317,21 +330,28 @@ export function BasesView({
 
   return (
     <div ref={viewRootRef} className="flex h-full flex-col gap-4">
-      <HCard className="flex shrink-0 items-center justify-between p-4">
-        <div className="flex items-center gap-3">
+      <HCard className="flex shrink-0 flex-wrap items-center justify-between gap-3 p-4">
+        <div className="flex flex-wrap items-center gap-2.5">
           <div className="flex size-9 items-center justify-center rounded-xl bg-zinc-900/[0.06] text-zinc-700 ring-1 ring-inset ring-zinc-900/8 dark:bg-white/[0.07] dark:text-zinc-200 dark:ring-white/10">
             <ViewfinderCircleIcon className="size-5" />
           </div>
           <span className="text-sm font-bold text-zinc-900 dark:text-white">光学基站管理</span>
           <HBadge tone="zinc">{bases.length} 台</HBadge>
+          {hasHtcHmd ? (
+            <HBadge tone="emerald" dot>
+              HTC 头显蓝牙已连接
+            </HBadge>
+          ) : (
+            <HBadge tone="zinc">未检测到 HTC 头显 · 蓝牙调信道已禁用</HBadge>
+          )}
         </div>
 
         <HButton
-          variant="primary"
+          variant={hasHtcHmd ? 'primary' : 'secondary'}
           size="sm"
-          disabled={resolving || bases.length === 0}
+          disabled={!hasHtcHmd || resolving || bases.length === 0}
           onClick={async () => {
-            if (!liveState || bases.length === 0) return;
+            if (!hasHtcHmd || !liveState || bases.length === 0) return;
             setResolving(true);
             try {
               const res = await callBridge<{
@@ -413,18 +433,20 @@ export function BasesView({
                   </div>
 
                   {b.lh2 && (
-                    <div className="flex items-center gap-2 border-t border-zinc-900/[0.08] pt-3 dark:border-white/10">
+                    <div className="flex flex-wrap items-center gap-2 border-t border-zinc-900/[0.08] pt-3 dark:border-white/10">
                       <HSelect
                         value={chosenCh}
                         options={CH_OPTIONS}
+                        disabled={!hasHtcHmd || isBusy}
                         onChange={(v) => setTargetChMap((prev) => ({ ...prev, [b.serial]: v }))}
                         className="w-36"
                       />
                       <HButton
-                        variant="primary"
+                        variant={hasHtcHmd ? 'primary' : 'secondary'}
                         size="sm"
-                        disabled={isBusy}
+                        disabled={!hasHtcHmd || isBusy}
                         onClick={async () => {
+                          if (!hasHtcHmd) return;
                           setBusySerial(b.serial);
                           try {
                             await callBridge('ble.set_base_channel', {
@@ -442,6 +464,11 @@ export function BasesView({
                       >
                         {isBusy ? '写入中...' : '蓝牙写入信道'}
                       </HButton>
+                      {!hasHtcHmd && (
+                        <span className="ml-auto text-[11px] font-medium text-zinc-400 dark:text-zinc-500">
+                          需 HTC 头显
+                        </span>
+                      )}
                     </div>
                   )}
                 </HCard>

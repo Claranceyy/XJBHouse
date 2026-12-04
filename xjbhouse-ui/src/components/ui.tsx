@@ -259,7 +259,7 @@ export function HSwitchRow({
   disabled?: boolean;
 }) {
   return (
-    <div className="flex items-center justify-between gap-3 py-1">
+    <div className={`flex items-center justify-between gap-3 py-1 ${disabled ? 'opacity-45' : ''}`}>
       <span
         className={`inline-flex items-center gap-1.5 text-xs ${
           accent
@@ -891,10 +891,12 @@ export function HSegmented<T extends string>({
   value,
   items,
   onChange,
+  disabled = false,
 }: {
   value: T;
   items: Array<{ id: T; label: string }>;
   onChange: (val: T) => void;
+  disabled?: boolean;
 }) {
   const selectedIndex = Math.max(
     0,
@@ -993,7 +995,9 @@ export function HSegmented<T extends string>({
     >
       <TabList
         ref={listRef}
-        className="relative inline-flex flex-wrap gap-0.5 rounded-lg bg-zinc-900/[0.05] p-0.5 ring-1 ring-inset ring-zinc-900/[0.07] dark:bg-white/[0.045] dark:ring-white/8"
+        className={`relative inline-flex flex-wrap gap-0.5 rounded-lg bg-zinc-900/[0.05] p-0.5 ring-1 ring-inset ring-zinc-900/[0.07] dark:bg-white/[0.045] dark:ring-white/8 ${
+          disabled ? 'pointer-events-none opacity-40' : ''
+        }`}
       >
         <div
           ref={pillRef}
@@ -1004,6 +1008,7 @@ export function HSegmented<T extends string>({
         {items.map((it, idx) => (
           <Tab
             key={it.id}
+            disabled={disabled}
             ref={(el: HTMLElement | null) => {
               tabRefs.current[idx] = el;
             }}
@@ -1094,6 +1099,7 @@ export function HInput({
   type = 'text',
   className = '',
   mono = false,
+  disabled = false,
 }: {
   value: string | number;
   onChange: (val: string) => void;
@@ -1101,14 +1107,16 @@ export function HInput({
   type?: 'text' | 'number';
   className?: string;
   mono?: boolean;
+  disabled?: boolean;
 }) {
   return (
     <input
       type={type}
       value={value}
+      disabled={disabled}
       placeholder={placeholder}
       onChange={(e) => onChange(e.target.value)}
-      className={`rounded-lg bg-white/75 px-3 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400 ring-1 ring-inset ring-zinc-900/10 transition focus:bg-white focus:ring-zinc-900/35 focus:outline-none dark:bg-white/[0.05] dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:ring-white/10 dark:focus:bg-white/[0.09] dark:focus:ring-white/30 ${
+      className={`rounded-lg bg-white/75 px-3 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400 ring-1 ring-inset ring-zinc-900/10 transition focus:bg-white focus:ring-zinc-900/35 focus:outline-none disabled:cursor-not-allowed disabled:opacity-40 dark:bg-white/[0.05] dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:ring-white/10 dark:focus:bg-white/[0.09] dark:focus:ring-white/30 ${
         mono ? 'font-mono tabular-nums' : ''
       } ${className}`}
     />

@@ -545,11 +545,12 @@ export function RfView({
           <HSelect
             value={dongle?.serial ?? ''}
             options={selectOptions}
+            disabled={!dongle}
             onChange={(v) => {
               setSyncedKey('');
               onSelectSerial(v);
             }}
-            placeholder="未检测到 Doorman 接收器"
+            placeholder="未接入 Doorman（原装接收器不支持频谱调参）"
             className="w-80"
           />
           <HButton variant="secondary" size="sm" onClick={() => void refreshDongles()}>
@@ -894,18 +895,30 @@ export function RfView({
           {/* Unified Pixel-Aligned Column Container: Canvas (top) + 16 Hop Switches (bottom) */}
           <div
             onPointerLeave={() => setHoveredHop(null)}
-            className="glass-well flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl"
+            className="glass-well relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl"
           >
-            <div className="min-h-0 flex-1">
+            <div className="relative min-h-0 flex-1">
               <canvas
                 ref={canvasRef}
-                onPointerMove={(e) => setHoveredHop(hopFromPointerEvent(e))}
+                onPointerMove={(e) => {
+                  if (!dongle) return;
+                  setHoveredHop(hopFromPointerEvent(e));
+                }}
                 onClick={(e) => {
+                  if (!dongle) return;
                   const idx = hopFromPointerEvent(e);
                   if (idx !== null) void toggleHopBit(idx);
                 }}
-                className="h-full w-full cursor-pointer"
+                className={`h-full w-full ${dongle ? 'cursor-pointer' : 'invisible'}`}
               />
+              {!dongle && (
+                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 px-6 text-center">
+                  <HBadge tone="zinc">仅限 Doorman 接收器</HBadge>
+                  <p className="max-w-md text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+                    当前未检测到 Doorman 接收器。原装 Watchman / Index 接收器采用固定跳频无需手动配置；插上刷有 Doorman 固件的接收器后即可开启 2.4GHz 频谱扫描与信道掩码固化。
+                  </p>
+                </div>
+              )}
             </div>
 
             {/* 1:1 Aligned 16-Column Hop Control Dock Directly Below Waterfall */}
@@ -1048,11 +1061,14 @@ export function RfView({
           </div>
         </HCard>
 
-        {/* RIGHT: Adaptive Hop Tuning + Frame Timing + Firmware RF Sweep Telemetry */}
+        {/* RIGHT: Adaptive Hop Tuning + Frame Timing */}
         <div className="col-span-4 flex min-h-0 flex-col gap-2.5 overflow-y-auto">
-          <HCard className="space-y-2 p-3.5">
-            <div className="border-b border-zinc-900/[0.08] pb-1.5 text-sm font-bold text-zinc-900 dark:border-white/10 dark:text-white">
-              自适应跳频策略 (Cmd 0x30)
+          <HCard className={`space-y-2 p-3.5 transition-opacity ${!dongle ? 'opacity-60' : ''}`}>
+            <div className="flex items-center justify-between border-b border-zinc-900/[0.08] pb-1.5 dark:border-white/10">
+              <span className="text-sm font-bold text-zinc-900 dark:text-white">
+                自适应跳频策略 (Cmd 0x30)
+              </span>
+              {!dongle && <HBadge tone="zinc">仅 Doorman</HBadge>}
             </div>
 
             <HSlider
@@ -1061,6 +1077,7 @@ export function RfView({
               min={2}
               max={25}
               unit="%"
+              disabled={!dongle}
               onChange={setBadPct}
             />
 
@@ -1070,16 +1087,18 @@ export function RfView({
               min={10}
               max={50}
               unit="%"
+              disabled={!dongle}
               onChange={setEverywherePct}
             />
 
-            <div className="flex items-center justify-between gap-3">
+            <div className={`flex items-center justify-between gap-3 ${!dongle ? 'opacity-45' : ''}`}>
               <span className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">
                 最少保留信道数 (0=自动)
               </span>
               <HInput
                 type="number"
                 mono
+                disabled={!dongle}
                 value={minOn}
                 onChange={(v) => setMinOn(Math.max(0, Math.min(16, Number(v) || 0)))}
                 className="w-20 text-right"
@@ -1087,8 +1106,18 @@ export function RfView({
             </div>
 
             <div className="space-y-1 border-t border-zinc-900/[0.08] pt-2 dark:border-white/10">
-              <HSwitchRow label="下四分位拥塞估算" checked={lowerQuartile} onChange={setLowerQuartile} />
-              <HSwitchRow label="锁定手动信道掩码" checked={lockManual} onChange={setLockManual} />
+              <HSwitchRow
+                label="下四分位拥塞估算"
+                checked={lowerQuartile}
+                disabled={!dongle}
+                onChange={setLowerQuartile}
+              />
+              <HSwitchRow
+                label="锁定手动信道掩码"
+                checked={lockManual}
+                disabled={!dongle}
+                onChange={setLockManual}
+              />
             </div>
 
             <HButton
@@ -1129,16 +1158,17 @@ export function RfView({
             )}
           </HCard>
 
-          <HCard className="space-y-2 p-3.5">
+          <HCard className={`space-y-2 p-3.5 transition-opacity ${!dongle ? 'opacity-60' : ''}`}>
             <div className="flex items-center justify-between border-b border-zinc-900/[0.08] pb-1.5 dark:border-white/10">
               <span className="text-sm font-bold text-zinc-900 dark:text-white">无线帧时序模式</span>
               <HBadge tone="zinc">
-                {dongle?.haveTiming ? `${dongle.cycleUs}us / ${dongle.slotUs}us` : '--'}
+                {dongle?.haveTiming ? `${dongle.cycleUs}us / ${dongle.slotUs}us` : '仅 Doorman'}
               </HBadge>
             </div>
 
             <HSegmented
               value={dongle?.timingMode === 1 ? '1' : '3'}
+              disabled={!dongle}
               items={[
                 { id: '3', label: '3 槽标准模式' },
                 { id: '1', label: '单槽独占模式' },
@@ -1156,80 +1186,6 @@ export function RfView({
                 }
               }}
             />
-          </HCard>
-
-          {/* Dedicated Dongle Firmware & RF Sweep Telemetry Card */}
-          <HCard className="flex flex-1 flex-col gap-2 p-3.5">
-            <div className="flex items-center justify-between border-b border-zinc-900/[0.08] pb-1.5 dark:border-white/10">
-              <span className="text-sm font-bold text-zinc-900 dark:text-white">
-                接收器固件扫频信息
-              </span>
-              <HBadge tone={rfSummary?.hasRf ? 'emerald' : 'zinc'} dot={Boolean(rfSummary?.hasRf)}>
-                {dongle?.diag.active
-                  ? `连续扫频 ${dongle.diag.rfPasses} 轮`
-                  : rfSummary?.hasRf
-                    ? `已扫 ${Math.max(1, dongle?.scanPasses ?? 1)} 轮`
-                    : '待扫频'}
-              </HBadge>
-            </div>
-
-            {!dongle || !rfSummary ? (
-              <div className="glass-well flex flex-1 items-center justify-center rounded-xl py-4 text-xs text-zinc-500">
-                未检测到 Doorman 接收器
-              </div>
-            ) : (
-              <div className="space-y-2.5 font-mono text-[11px] tabular-nums">
-                <div className="glass-well grid grid-cols-2 gap-x-3 gap-y-1.5 rounded-xl px-3 py-2">
-                  <div>
-                    <div className="text-[10px] text-zinc-500 dark:text-zinc-400">接收器固件 / 分区</div>
-                    <div className="font-bold text-zinc-900 dark:text-white">
-                      {fmtFwHex(dongle.firmware)} · {rfSummary.bankLabel}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[10px] text-zinc-500 dark:text-zinc-500">实时跳频 / 活跃</div>
-                    <div className="font-semibold text-zinc-900 dark:text-zinc-100">
-                      {rfSummary.curFreqMHz ? `${rfSummary.curFreqMHz} MHz` : '--'} ({rfSummary.activeCount}/{rfSummary.homeCount})
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[10px] text-zinc-500 dark:text-zinc-500">全频段底噪 (均 / 峰)</div>
-                    <div className="font-semibold text-zinc-900 dark:text-zinc-100">
-                      {rfSummary.bandAvgDbm !== null && rfSummary.bandPeakDbm !== null
-                        ? `${rfSummary.bandAvgDbm} / ${rfSummary.bandPeakDbm} dBm`
-                        : '未采集'}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[10px] text-zinc-500 dark:text-zinc-500">运行时长 / 自动避让</div>
-                    <div className="font-semibold text-zinc-900 dark:text-zinc-100">
-                      {fmtUptime(dongle.uptimeMs)} · {dongle.hopAutoDropNow} 路
-                    </div>
-                  </div>
-                </div>
-
-                {rfSummary.hasRf && (
-                  <div className="space-y-1 text-[11px]">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="shrink-0 text-zinc-500 dark:text-zinc-400">最安静</span>
-                      <span className="truncate text-zinc-700 dark:text-zinc-300">
-                        {rfSummary.cleanest
-                          .map((c) => `C${c.index}(${c.freqMHz} · ${c.rfAvgDbm}dBm)`)
-                          .join(' · ')}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="shrink-0 text-zinc-500 dark:text-zinc-400">最拥堵</span>
-                      <span className="truncate text-zinc-700 dark:text-zinc-300">
-                        {rfSummary.busiest
-                          .map((c) => `C${c.index}(${c.freqMHz} · ${c.rfBusyPct}%)`)
-                          .join(' · ')}
-                      </span>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
           </HCard>
         </div>
       </div>

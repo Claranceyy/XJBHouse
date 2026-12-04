@@ -249,7 +249,7 @@ function getWebPreviewState(): WebPreviewState {
           serial: 'LHR-9A120001',
           model: 'VIVE Tracker 3.0',
           source: 'doorman',
-          nickname: '头顶基准追',
+          nickname: '头',
           rssiDongle: -55,
           rssiDevice: -57,
           pollsPerSec: 333,
@@ -271,7 +271,7 @@ function getWebPreviewState(): WebPreviewState {
           serial: 'LHR-9A120002',
           model: 'VIVE Tracker 3.0',
           source: 'doorman',
-          nickname: '左脚追踪器',
+          nickname: '左足',
           rssiDongle: -61,
           rssiDevice: -62,
           pollsPerSec: 333,
@@ -293,7 +293,7 @@ function getWebPreviewState(): WebPreviewState {
           serial: 'LHR-9A120003',
           model: 'VIVE Tracker 3.0',
           source: 'doorman',
-          nickname: '右脚追踪器',
+          nickname: '腰',
           rssiDongle: -68,
           rssiDevice: -70,
           pollsPerSec: 333,
@@ -303,6 +303,72 @@ function getWebPreviewState(): WebPreviewState {
           dropsPerSec: 0,
           resendsPerSec: 2,
           imuHz: 250,
+          lightPerSec: 0,
+          relayPerSec: 0,
+          relayRssi: 0,
+        },
+        {
+          slot: 3,
+          used: true,
+          active: true,
+          pairId: '33445566',
+          serial: 'LHR-9A120004',
+          model: 'VIVE Tracker 3.0',
+          source: 'doorman',
+          nickname: '胸',
+          rssiDongle: -59,
+          rssiDevice: -60,
+          pollsPerSec: 333,
+          lossPercent: 0.3,
+          framesPerSec: 250,
+          kBytesPerSec: 9.2,
+          dropsPerSec: 0,
+          resendsPerSec: 0,
+          imuHz: 250,
+          lightPerSec: 120,
+          relayPerSec: 0,
+          relayRssi: 0,
+        },
+        {
+          slot: 4,
+          used: true,
+          active: false,
+          pairId: '77665544',
+          serial: 'LHR-9A120005',
+          model: 'VIVE Tracker 3.0',
+          source: 'doorman',
+          nickname: '右足',
+          rssiDongle: 0,
+          rssiDevice: 0,
+          pollsPerSec: 0,
+          lossPercent: 0,
+          framesPerSec: 0,
+          kBytesPerSec: 0,
+          dropsPerSec: 0,
+          resendsPerSec: 0,
+          imuHz: 0,
+          lightPerSec: 0,
+          relayPerSec: 0,
+          relayRssi: 0,
+        },
+        {
+          slot: 5,
+          used: false,
+          active: false,
+          pairId: '',
+          serial: '',
+          model: '',
+          source: '',
+          nickname: '',
+          rssiDongle: 0,
+          rssiDevice: 0,
+          pollsPerSec: 0,
+          lossPercent: 0,
+          framesPerSec: 0,
+          kBytesPerSec: 0,
+          dropsPerSec: 0,
+          resendsPerSec: 0,
+          imuHz: 0,
           lightPerSec: 0,
           relayPerSec: 0,
           relayRssi: 0,
@@ -440,6 +506,29 @@ function getWebPreviewState(): WebPreviewState {
           ],
           basesSeen: 0,
           result: 'calibrating, out of range',
+        },
+        {
+          serial: 'LHR-9A120004',
+          role: 'tracker',
+          model: 'VIVE Tracker 3.0',
+          connected: true,
+          enabled: true,
+          imuDisabled: false,
+          hidden: false,
+          battery: 32,
+          charging: false,
+          state: 'tracking',
+          valid: true,
+          p: [0.0, 1.25, 0.02],
+          q: [1, 0, 0, 0],
+          bases: ['LHB-99A10001', 'LHB-99B20002'],
+          seeing: ['LHB-99A10001', 'LHB-99B20002'],
+          coverage: [
+            { base: 'LHB-99A10001', frames: 118, sensors: 12 },
+            { base: 'LHB-99B20002', frames: 110, sensors: 10 },
+          ],
+          basesSeen: 2,
+          result: 'ok',
         },
       ],
       receivers: [
@@ -655,8 +744,55 @@ function mockBridgeInvoke<T>(method: string, params: Record<string, unknown>): T
   const d = st.dongle;
 
   switch (method) {
-    case 'dongles.snapshot':
-      return { dongles: [cloneMockDongle(d)] } as unknown as T;
+    case 'dongles.snapshot': {
+      const stockPreview =
+        typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).get('stock') === '1';
+      return { dongles: stockPreview ? [] : [cloneMockDongle(d)] } as unknown as T;
+    }
+
+    case 'dongles.set_name': {
+      const slotIdx = Number(params.slot ?? -1);
+      const nextName = typeof params.name === 'string' ? params.name : '';
+      const found = d.slots.find((s) => s.slot === slotIdx);
+      if (found) {
+        found.nickname = nextName;
+      }
+      return { ok: true } as unknown as T;
+    }
+
+    case 'dongles.forget': {
+      const slotIdx = Number(params.slot ?? -1);
+      if (slotIdx < 0) {
+        d.slots.forEach((s) => {
+          s.used = false;
+          s.active = false;
+          s.nickname = '';
+          s.serial = '';
+          s.pairId = '';
+        });
+        d.paired = 0;
+        d.joined = 0;
+      } else {
+        const found = d.slots.find((s) => s.slot === slotIdx);
+        if (found) {
+          found.used = false;
+          found.active = false;
+          found.nickname = '';
+          found.serial = '';
+          found.pairId = '';
+        }
+        d.paired = d.slots.filter((s) => s.used).length;
+        d.joined = d.slots.filter((s) => s.active).length;
+      }
+      return { ok: true } as unknown as T;
+    }
+
+    case 'dongles.identify':
+    case 'dongles.power_off':
+    case 'dongles.pair':
+    case 'dongles.stop_pair':
+      return { ok: true } as unknown as T;
 
     case 'dongles.set_active':
       return { ok: true, active: Boolean(params.active) } as unknown as T;
@@ -807,6 +943,9 @@ function mockBridgeInvoke<T>(method: string, params: Record<string, unknown>): T
       return { ok: true } as unknown as T;
 
     case 'installer.status': {
+      const isOutdatedMock =
+        typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).get('outdated') === '1';
       const mockInstaller: InstallerStatus = {
         product: 'XJBHouse',
         version: '1.2.0-web',
@@ -815,7 +954,8 @@ function mockBridgeInvoke<T>(method: string, params: Record<string, unknown>): T
         steamvrValid: true,
         driverFound: true,
         installed: true,
-        installedVersion: '1.2.0',
+        installedVersion: isOutdatedMock ? '1.1.0' : '1.2.0',
+        driverOutdated: isOutdatedMock,
         buildTime: 0,
         hasStockBackup: true,
         replaced: false,
@@ -829,6 +969,97 @@ function mockBridgeInvoke<T>(method: string, params: Record<string, unknown>): T
 
     case 'runtimes.list':
       return { running: ['vrserver.exe'] } as unknown as T;
+
+    case 'firmware.scan_all':
+      return {
+        firmwareFolder: 'C:\\Users\\user\\AppData\\Local\\xjbhouse\\firmwares',
+        packagedDongleVersion: 0x0035,
+        hasLhbsImage: true,
+        hasStockBaseImage: true,
+        boards: [],
+        baseStations: [],
+        uf2Drives: [],
+        dfuPorts: [],
+        doormanDongles: [],
+        indexRadios: [],
+        pickedIndexRadio: '',
+        indexBootloaders: [],
+        wiredDevices: [
+          {
+            serial: 'LHR-9A120001',
+            pid: 0x2015,
+            hwid: 0x0900000d,
+            modelName: 'VIVE Tracker 3.0',
+            known: true,
+            family: 'newer',
+            hasOurImage: true,
+            hasStockImage: true,
+          },
+        ],
+        wirelessDevices: [
+          {
+            key: 'DML-35A8C012:0',
+            route: 'doorman',
+            dongle: 'DML-35A8C012',
+            slot: 0,
+            serial: 'LHR-9A120001',
+            hwid: 0x0900000d,
+            modelName: 'VIVE Tracker 3.0',
+            known: true,
+            family: 'newer',
+            radioVersion: 1715000000,
+            isDoormanRadio: true,
+            needsUpdate: false,
+            hasOurImage: true,
+            hasStockImage: true,
+          },
+          {
+            key: 'DML-35A8C012:1',
+            route: 'doorman',
+            dongle: 'DML-35A8C012',
+            slot: 1,
+            serial: 'LHR-9A120002',
+            hwid: 0x0900000d,
+            modelName: 'VIVE Tracker 3.0',
+            known: true,
+            family: 'newer',
+            radioVersion: 1715000000,
+            isDoormanRadio: true,
+            needsUpdate: false,
+            hasOurImage: true,
+            hasStockImage: true,
+          },
+        ],
+        stockModels: [
+          { index: 0, hwid: 0x0900000d, name: 'VIVE Tracker 3.0' },
+          { index: 1, hwid: 0x09000008, name: 'VIVE Tracker (2018)' },
+          { index: 2, hwid: 0x09000001, name: 'VIVE Tracker (1.0)' },
+          { index: 3, hwid: 0x0900000a, name: 'Valve Index Controller' },
+        ],
+      } as unknown as T;
+
+    case 'job.status':
+      return {
+        running: false,
+        finished: true,
+        ok: true,
+        progress: 1,
+        statusText: '已恢复追踪器原厂 Watchman 固件',
+        error: '',
+        logs: ['VIVE Tracker 3.0 (LHR-9A120001): 原厂固件恢复成功'],
+      } as unknown as T;
+
+    case 'firmware.flash_wired':
+    case 'firmware.flash_wireless':
+      return {
+        running: true,
+        finished: false,
+        ok: false,
+        progress: 0.45,
+        statusText: '正在写入 SteamVR 原厂无线电固件...',
+        error: '',
+        logs: [],
+      } as unknown as T;
 
     case 'spacecalib.external_status':
       return { ...st.extCalib } as unknown as T;
@@ -1050,16 +1281,21 @@ export async function checkAppUpdate(
   customMirror = '',
 ): Promise<OtaCheckResult> {
   if (!hasTauri()) {
+    const isOutdatedMock =
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('outdated') === '1';
     return {
       currentVersion: '1.2.0-web',
-      latestVersion: '1.2.0',
-      hasUpdate: false,
-      releaseName: '',
-      notes: '',
-      publishedAt: '',
-      assetName: '',
-      assetSize: 0,
-      downloadUrl: '',
+      latestVersion: isOutdatedMock ? '1.3.0' : '1.2.0',
+      hasUpdate: isOutdatedMock,
+      releaseName: isOutdatedMock ? 'XJBHouse v1.3.0 稳定版' : '',
+      notes: isOutdatedMock
+        ? '1. 逃离塔科夫风格躯体电量面板\n2. 连续校准光学抗闪烁与头追防休眠优化'
+        : '',
+      publishedAt: isOutdatedMock ? '2026-12-05' : '',
+      assetName: isOutdatedMock ? 'xjbhouse-windows-x64.zip' : '',
+      assetSize: isOutdatedMock ? 18_432_000 : 0,
+      downloadUrl: isOutdatedMock ? 'https://example.com/xjbhouse-windows-x64.zip' : '',
       releasePageUrl: 'https://github.com/Claranceyy/XJBHouse/releases/latest',
       source: 'preview',
       error: '',
