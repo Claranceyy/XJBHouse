@@ -124,6 +124,7 @@ export function FirmwareView({
   const [installerLogs, setInstallerLogs] = useState<string[]>([]);
   const [confirmUninstallOpen, setConfirmUninstallOpen] = useState(false);
   const [uninstallTriggerEl, setUninstallTriggerEl] = useState<HTMLElement | null>(null);
+  const [driverActionPrompted, setDriverActionPrompted] = useState(false);
 
   const [localOtaInfo, setLocalOtaInfo] = useState<OtaCheckResult | null>(null);
   const [otaChannel, setOtaChannel] = useState<OtaChannelMode>(() => loadStoredOtaChannel());
@@ -195,7 +196,19 @@ export function FirmwareView({
   const runningRuntimesKey = st?.runningRuntimes.join('|') ?? '';
   const cleanVersion = (appVersion || st?.version || '1.2.0').split('-')[0].replace(/^v/i, '');
   const outdated = isInstalledDriverOutdated(st, appVersion);
+  const needsDriverInstall = Boolean(
+    st?.steamvrValid && (!st.installed || outdated || Boolean(st.replaced)),
+  );
+  const showRunningBanner = Boolean(
+    st && hasRunning && (needsDriverInstall || driverActionPrompted),
+  );
   const otaPct = normalizeOtaPercent(otaProgress);
+
+  useEffect(() => {
+    if (!hasRunning) {
+      setDriverActionPrompted(false);
+    }
+  }, [hasRunning]);
 
   const handleChannelChange = (next: OtaChannelMode) => {
     setOtaChannel(next);
@@ -295,7 +308,7 @@ export function FirmwareView({
   const driverFlipRef = useRef<HTMLDivElement | null>(null);
   const runningBannerRef = useRef<HTMLDivElement | null>(null);
   const prevDriverRectsRef = useRef<Map<string, DOMRect>>(new Map());
-  const prevHasRunningRef = useRef<boolean>(hasRunning);
+  const prevShowRunningRef = useRef<boolean>(showRunningBanner);
   const driverFlipInitRef = useRef<boolean>(false);
 
   useLayoutEffect(() => {
@@ -304,18 +317,18 @@ export function FirmwareView({
 
     if (!driverFlipInitRef.current) {
       driverFlipInitRef.current = true;
-      prevHasRunningRef.current = hasRunning;
+      prevShowRunningRef.current = showRunningBanner;
       prevDriverRectsRef.current = captureFlipRects(container);
       return;
     }
 
-    if (prevHasRunningRef.current === hasRunning) {
+    if (prevShowRunningRef.current === showRunningBanner) {
       prevDriverRectsRef.current = captureFlipRects(container);
       return;
     }
 
-    const appeared = hasRunning && !prevHasRunningRef.current;
-    prevHasRunningRef.current = hasRunning;
+    const appeared = showRunningBanner && !prevShowRunningRef.current;
+    prevShowRunningRef.current = showRunningBanner;
 
     container.querySelectorAll<HTMLElement>('[data-flip-id]').forEach((el) => {
       el.getAnimations().forEach((a) => a.cancel());
@@ -341,7 +354,7 @@ export function FirmwareView({
     }
 
     prevDriverRectsRef.current = nextRects;
-  }, [hasRunning, runningRuntimesKey, installerLogs.length]);
+  }, [showRunningBanner, runningRuntimesKey, installerLogs.length]);
 
   useEffect(() => {
     const container = driverFlipRef.current;
@@ -560,7 +573,7 @@ export function FirmwareView({
 
         {/* FLIP Reflow Region: Running Warning + Driver Actions + Conditional Logs */}
         <div ref={driverFlipRef} className="-m-1 flex flex-1 flex-col gap-3.5 overflow-clip p-1">
-          {hasRunning && st && (
+          {showRunningBanner && st && (
             <div
               ref={runningBannerRef}
               className="shrink-0 space-y-2 rounded-xl bg-amber-500/[0.08] p-3.5 ring-1 ring-inset ring-amber-500/22 dark:bg-amber-400/[0.07] dark:ring-amber-300/20"
@@ -599,8 +612,20 @@ export function FirmwareView({
           <div data-flip-id="driver-actions" className="grid shrink-0 grid-cols-2 gap-2.5">
             <HButton
               variant="primary"
-              disabled={installerBusy || hasRunning || !st?.steamvrValid || !st?.packageHasDriver}
-              onClick={() => void runInstallerMutation('installer.install')}
+              disabled={
+                installerBusy ||
+                (showRunningBanner && hasRunning) ||
+                !st?.steamvrValid ||
+                !st?.packageHasDriver
+              }
+              onClick={() => {
+                if (hasRunning) {
+                  setDriverActionPrompted(true);
+                  toast('请先关闭运行中的 Steam / SteamVR 再注入驱动');
+                  return;
+                }
+                void runInstallerMutation('installer.install');
+              }}
             >
               <BoltIcon className="size-3.5" />
               {st?.installed
@@ -616,11 +641,16 @@ export function FirmwareView({
               variant="danger"
               disabled={
                 installerBusy ||
-                hasRunning ||
+                (showRunningBanner && hasRunning) ||
                 !st?.steamvrValid ||
                 (!st?.installed && !st?.hasStockBackup)
               }
               onClick={(e) => {
+                if (hasRunning) {
+                  setDriverActionPrompted(true);
+                  toast('请先关闭运行中的 Steam / SteamVR 再卸载驱动');
+                  return;
+                }
                 setUninstallTriggerEl(e.currentTarget);
                 setConfirmUninstallOpen(true);
               }}

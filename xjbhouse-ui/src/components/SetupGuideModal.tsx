@@ -406,6 +406,7 @@ export function SetupGuideModal({
   const [installerBusy, setInstallerBusy] = useState(false);
   const [closingRuntimes, setClosingRuntimes] = useState(false);
   const [installerLogs, setInstallerLogs] = useState<string[]>([]);
+  const [driverPrompted, setDriverPrompted] = useState(false);
 
   // Hardware scan & flashing state (dongle + radio)
   const [fwScan, setFwScan] = useState<FirmwareScanAll | null>(null);
@@ -489,6 +490,7 @@ export function SetupGuideModal({
       setIdxConfirm(false);
       setBsConfirm(false);
       setInstallerLogs([]);
+      setDriverPrompted(false);
       setJobStatus(null);
       setMismatchError(null);
       setRendered(true);
@@ -1131,6 +1133,14 @@ export function SetupGuideModal({
 
   const st = installerStatus;
   const hasRunning = Boolean(st && st.runningRuntimes.length > 0);
+  const guideNeedsDriverInstall = Boolean(st?.steamvrValid && (!st.installed || Boolean(st.replaced)));
+  const showGuideRunningBanner = Boolean(hasRunning && (guideNeedsDriverInstall || driverPrompted));
+
+  useEffect(() => {
+    if (!hasRunning) {
+      setDriverPrompted(false);
+    }
+  }, [hasRunning]);
   const jobBusy = Boolean(jobStatus?.running);
   const totalPaired = dongles.reduce((acc, d) => acc + d.paired, 0);
   const totalJoined = dongles.reduce((acc, d) => acc + d.joined, 0);
@@ -1353,6 +1363,10 @@ export function SetupGuideModal({
                         <div className="mt-2.5">
                           {!st ? (
                             <HBadge tone="zinc">检测中</HBadge>
+                          ) : st.installed && !st.replaced ? (
+                            <HBadge tone="emerald" dot>
+                              无需操作
+                            </HBadge>
                           ) : st.runningRuntimes.length === 0 ? (
                             <HBadge tone="emerald" dot>
                               已关闭
@@ -1364,9 +1378,11 @@ export function SetupGuideModal({
                           )}
                         </div>
                         <p className="mt-2.5 truncate font-mono text-xs text-zinc-500 dark:text-zinc-400">
-                          {st && st.runningRuntimes.length > 0
-                            ? st.runningRuntimes.join(' · ')
-                            : '可直接操作'}
+                          {st?.installed && !st?.replaced
+                            ? '驱动已注入就绪'
+                            : st && st.runningRuntimes.length > 0
+                              ? st.runningRuntimes.join(' · ')
+                              : '可直接操作'}
                         </p>
                       </div>
                     </div>
@@ -1437,11 +1453,11 @@ export function SetupGuideModal({
                       </HButton>
                     </div>
 
-                    {hasRunning && (
+                    {showGuideRunningBanner && (
                       <div className="flex items-center justify-between gap-3 rounded-xl bg-amber-500/[0.08] px-4 py-3 ring-1 ring-inset ring-amber-500/25 dark:bg-amber-400/[0.07] dark:ring-amber-300/20">
                         <span className="inline-flex items-center gap-2 text-xs font-semibold text-amber-900 dark:text-amber-200">
                           <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-300" />
-                          SteamVR 运行中
+                          Steam / SteamVR 运行中
                         </span>
                         <HButton
                           variant="amber"
@@ -1459,11 +1475,18 @@ export function SetupGuideModal({
                         variant="primary"
                         disabled={
                           installerBusy ||
-                          hasRunning ||
+                          (showGuideRunningBanner && hasRunning) ||
                           !st?.steamvrValid ||
                           !st?.packageHasDriver
                         }
-                        onClick={() => void handleInstallDriver()}
+                        onClick={() => {
+                          if (hasRunning) {
+                            setDriverPrompted(true);
+                            toast('请先关闭运行中的 Steam / SteamVR 再注入驱动');
+                            return;
+                          }
+                          void handleInstallDriver();
+                        }}
                         className="min-w-[140px]"
                       >
                         <BoltIcon className="size-4" />

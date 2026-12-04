@@ -8,7 +8,6 @@ import {
   CpuChipIcon,
   CubeTransparentIcon,
   ExclamationTriangleIcon,
-  EyeIcon,
   MoonIcon,
   SignalIcon,
   SunIcon,
@@ -25,7 +24,6 @@ import {
   onEvent,
   setWindowTheme,
   showVrKeyboard,
-  toggleVrOverlay,
   type VrInputEvent,
 } from './backend';
 import { PixelAuroraBackdrop, PixelClickSparks } from './components/PointerEffects';
@@ -289,7 +287,6 @@ export function App() {
   const [fwInitialSubTab, setFwInitialSubTab] = useState<FwSubTab | undefined>(undefined);
   const [fwInitialBoardId, setFwInitialBoardId] = useState<number | undefined>(undefined);
 
-  const [vrOverlayActive, setVrOverlayActive] = useState(false);
   const [vrOverlayVisible, setVrOverlayVisible] = useState(false);
 
   const [guideOpen, setGuideOpen] = useState(false);
@@ -573,7 +570,6 @@ export function App() {
       const info = await getAppInfo();
       postOtaHandledRef.current = Boolean(info.launch.post_ota);
       setAppInfo(info);
-      setVrOverlayActive(info.vr_overlay_running);
       setVrOverlayVisible(info.vr_overlay_visible);
 
       const cliTheme = info.launch.initial_theme?.toLowerCase();
@@ -1666,7 +1662,7 @@ export function App() {
           </div>
         </nav>
 
-        {/* Right: System/Light/Dark Switcher + Setup Guide + VR Overlay */}
+        {/* Right: System/Light/Dark Switcher + Setup Guide */}
         <div className="glass-dock flex shrink-0 items-center gap-2 rounded-xl px-2 py-1.5 whitespace-nowrap">
           <div
             ref={themeGroupRef}
@@ -1720,23 +1716,6 @@ export function App() {
           >
             <BookOpenIcon className="size-3.5" />
             向导
-          </HButton>
-
-          <HButton
-            variant={vrOverlayActive ? 'soft' : 'secondary'}
-            size="xs"
-            onClick={async () => {
-              try {
-                const next = await toggleVrOverlay(!vrOverlayActive);
-                setVrOverlayActive(next);
-                if (!next) setVrOverlayVisible(false);
-              } catch (e) {
-                toast(`切换头显面板失败: ${String(e)}`, true);
-              }
-            }}
-          >
-            <EyeIcon className="size-3.5" />
-            {vrOverlayActive ? (vrOverlayVisible ? 'VR 显示中' : 'VR 待命') : 'VR 面板'}
           </HButton>
         </div>
       </header>
