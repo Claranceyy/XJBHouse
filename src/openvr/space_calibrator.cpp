@@ -24,6 +24,13 @@ constexpr double kStaticMinPosStepM = 0.015;
 constexpr double kMountMinRotStepRad = 1.8 * kDegToRad;
 constexpr std::size_t kMountMaxWindow = 100;
 
+// 持续校准抗野值与分轴阻尼常数
+constexpr double kMaxRigidRotMismatchDeg = 6.5;
+constexpr double kMaxStepPosM = 0.045;
+constexpr double kMaxStepYawDeg = 2.5;
+constexpr double kMaxStepTiltDeg = 1.2;
+constexpr double kMaxTiltSpikeDeg = 8.0;
+
 bool IsFiniteIsometry(const Eigen::Isometry3d& iso) {
   return iso.matrix().allFinite();
 }
@@ -249,6 +256,35 @@ int SpaceCalibrator::SamplesTargetForSpeed(const std::string& speed) {
   return 150;
 }
 
+void SpaceCalibrator::ResetContinuousRuntimeState() {
+  coastingFrozen_ = false;
+  recenterCalmFrames_ = 0;
+  recenterFromHmd_ = false;
+  recenterCandidateY_ = Eigen::Isometry3d::Identity();
+  wasDisconnected_ = false;
+  wasCoasting_ = false;
+  recoveryReadyAt_ = -1e300;
+  hasLastStepPose_ = false;
+  lastStepTime_ = -1e300;
+  lastHmdRaw_ = Eigen::Isometry3d::Identity();
+  lastTargetWorld_ = Eigen::Isometry3d::Identity();
+  hasGoodAnchor_ = false;
+  lastGoodTime_ = -1e300;
+  lastGoodHmdRaw_ = Eigen::Isometry3d::Identity();
+  lastGoodTargetWorld_ = Eigen::Isometry3d::Identity();
+  hasOutlierCandidate_ = false;
+  outlierCandidateY_ = Eigen::Isometry3d::Identity();
+  outlierStableSince_ = -1e300;
+  hostRecenterPending_ = false;
+  hostRecenterUntil_ = -1e300;
+  lastContTime_ = -1e300;
+  liveOffsetMm_.reset();
+}
+
+void SpaceCalibrator::NotifyHostRecenter() {
+  hostRecenterPending_ = true;
+}
+
 void SpaceCalibrator::LoadFromJson(const json& j) {
   if (!j.is_object()) return;
   auto flag = [&](const char* k, bool def) {
@@ -302,8 +338,7 @@ void SpaceCalibrator::LoadFromJson(const json& j) {
   }
 
   instantAligned_ = false;
-  coastingFrozen_ = false;
-  liveOffsetMm_.reset();
+  ResetContinuousRuntimeState();
   samples_.clear();
   lastError_.clear();
 
@@ -316,6 +351,140 @@ void SpaceCalibrator::LoadFromJson(const json& j) {
     state_ = (continuous_ && enabled_ && !contTrackerSerial_.empty())
                  ? (mountLearned_ ? "idle" : "learning_mount")
                  : "idle";
+  }
+  if (!enabled_) {
+    state_ = hasCalibration_ ? "aligned" : "idle";
+  }
+  dirty_ = false;
+}
+
+void SpaceCalibrator::SyncExternalConfig(const json& j) {
+  if (!j.is_object()) return;
+  auto optBool = [&](const char* k) -> std::optional<bool> {
+    const auto it = j.find(k);
+    return (it != j.end() && it->is_boolean()) ? std::optional<bool>(it->get<bool>()) : std::nullopt;
+  };
+  auto optStr = [&](const char* k) -> std::optional<std::string> {
+    const auto it = j.find(k);
+    return (it != j.end() && it->is_string()) ? std::optional<std::string>(it->get<std::string>()) : std::nullopt;
+  };
+
+  if (const auto spd = optStr("speed")) {
+    if (*spd == "fast" || *spd == "normal" || *spd == "slow") speed_ = *spd;
+  }
+  if (const auto ref = optStr("refSerial")) {
+    refSerial_ = ref->empty() ? "hmd" : *ref;
+  }
+  if (const auto tgt = optStr("targetSerial")) {
+    targetSerial_ = *tgt;
+  }
+  if (const auto hide = optBool("hideHeadTracker")) {
+    hideHeadTracker_ = *hide;
+  }
+
+  // 检查绑头追踪器切换与外部支架数据同步（不破坏当前内存中刚学到的 mountC_）
+  const std::string prevContSerial = contTrackerSerial_;
+  if (const auto contSer = optStr("contTrackerSerial")) {
+    contTrackerSerial_ = *contSer;
+  }
+  const bool trackerChanged = (contTrackerSerial_ != prevContSerial);
+  if (j.contains("mount")) {
+    const auto& m = j["mount"];
+    if (m.is_null() || (m.is_object() && m.empty())) {
+      mountLearned_ = false;
+      mountTrackerSerial_.clear();
+      mountC_ = Eigen::Isometry3d::Identity();
+      instantAligned_ = false;
+    } else if (m.is_object()) {
+      const bool extLearned = m.value("learned", false);
+      const std::string extTrk = m.value("trackerSerial", std::string());
+      Eigen::Isometry3d extC;
+      if (!mountLearned_ && extLearned && JsonToIsometry(m, &extC)) {
+        mountC_ = extC;
+        mountTrackerSerial_ = extTrk;
+        if (!contTrackerSerial_.empty() && extTrk == contTrackerSerial_) {
+          mountLearned_ = true;
+        }
+      }
+    }
+  }
+  if (trackerChanged) {
+    if (contTrackerSerial_.empty() || mountTrackerSerial_ != contTrackerSerial_) {
+      mountLearned_ = false;
+    } else {
+      mountLearned_ = true;
+    }
+    samples_.clear();
+    instantAligned_ = false;
+    ResetContinuousRuntimeState();
+  }
+
+  // 同步房间 manual 与外部清空操作，同时保留内存中已生效/实时平滑的 y_
+  if (j.contains("rooms") && j["rooms"].is_object()) {
+    const auto& rMap = j["rooms"];
+    const std::string curKey = CurrentSlotKey();
+    for (const auto& [roomKey, rj] : rMap.items()) {
+      if (!rj.is_object()) continue;
+      RoomSlot parsed;
+      if (rj.contains("manual")) parsed.manual = JsonToManual(rj["manual"]);
+      if (rj.value("hasY", false) && JsonToIsometry(rj, &parsed.y)) {
+        parsed.hasY = true;
+        parsed.rmsErrorMm = rj.value("rmsErrorMm", 0.0);
+      }
+      if (roomKey == curKey) {
+        if (rj.contains("manual")) {
+          manual_ = parsed.manual;
+          rooms_[curKey].manual = manual_;
+        }
+        if (!hasCalibration_ && parsed.hasY && optBool("autoApply").value_or(autoApply_)) {
+          y_ = parsed.y;
+          lastSavedY_ = y_;
+          rmsErrorMm_ = parsed.rmsErrorMm;
+          hasCalibration_ = true;
+          rooms_[curKey].hasY = true;
+          rooms_[curKey].y = y_;
+          rooms_[curKey].rmsErrorMm = rmsErrorMm_;
+        }
+      } else {
+        rooms_[roomKey] = parsed;
+      }
+    }
+    // 若外部显式清空了当前房间槽位
+    if (rooms_.count(curKey) && !rMap.contains(curKey)) {
+      rooms_.erase(curKey);
+      hasCalibration_ = false;
+      y_ = Eigen::Isometry3d::Identity();
+      lastSavedY_ = y_;
+      rmsErrorMm_ = 0.0;
+      manual_ = {};
+      instantAligned_ = false;
+      ResetContinuousRuntimeState();
+    }
+  }
+
+  if (const auto cont = optBool("continuous")) {
+    if (*cont != continuous_) {
+      continuous_ = *cont;
+      ResetContinuousRuntimeState();
+      samples_.clear();
+      if (continuous_) {
+        instantAligned_ = false;
+      }
+    }
+  }
+
+  const bool nextEnabled = optBool("enabled").value_or(enabled_);
+  const bool nextAutoApply = optBool("autoApply").value_or(autoApply_);
+  SetEnabled(nextEnabled, nextAutoApply);
+
+  if (enabled_) {
+    if (continuous_ && !contTrackerSerial_.empty()) {
+      if (state_ != "frozen_coasting") {
+        state_ = mountLearned_ ? (hasCalibration_ ? "aligned" : "idle") : "learning_mount";
+      }
+    } else if (state_ != "sampling" && state_ != "computing") {
+      state_ = hasCalibration_ ? "aligned" : "idle";
+    }
   }
   dirty_ = false;
 }
@@ -412,8 +581,7 @@ void SpaceCalibrator::SetRoomId(const std::string& roomId) {
 
   // 切换到新房间：重置瞬时对齐标记，以便持续模式在新房间首帧立即对齐
   instantAligned_ = false;
-  coastingFrozen_ = false;
-  liveOffsetMm_.reset();
+  ResetContinuousRuntimeState();
   if (state_ != "sampling" && state_ != "computing") {
     ApplyRoomSlot(CurrentSlotKey());
   }
@@ -433,8 +601,7 @@ bool SpaceCalibrator::StartStatic(const std::string& refSerial, const std::strin
 
   enabled_ = true;
   continuous_ = false;
-  coastingFrozen_ = false;
-  liveOffsetMm_.reset();
+  ResetContinuousRuntimeState();
   speed_ = spd;
   refSerial_ = refSerial.empty() ? "hmd" : refSerial;
   targetSerial_ = targetSerial;
@@ -478,8 +645,7 @@ bool SpaceCalibrator::SetContinuous(bool enabled, const std::optional<std::strin
   }
 
   continuous_ = enabled;
-  coastingFrozen_ = false;
-  liveOffsetMm_.reset();
+  ResetContinuousRuntimeState();
   lastError_.clear();
   samples_.clear();
   lastSampleTime_ = -1e300;
@@ -500,8 +666,7 @@ void SpaceCalibrator::ResetMount() {
   mountTrackerSerial_.clear();
   mountC_ = Eigen::Isometry3d::Identity();
   instantAligned_ = false;
-  coastingFrozen_ = false;
-  liveOffsetMm_.reset();
+  ResetContinuousRuntimeState();
   samples_.clear();
   lastSampleTime_ = -1e300;
   lastError_.clear();
@@ -530,22 +695,39 @@ void SpaceCalibrator::ResetManual() {
 
 void SpaceCalibrator::SetEnabled(std::optional<bool> enabled, std::optional<bool> autoApply) {
   bool changed = false;
-  if (enabled.has_value() && *enabled != enabled_) {
-    enabled_ = *enabled;
-    changed = true;
-    if (!enabled_) {
-      coastingFrozen_ = false;
-      liveOffsetMm_.reset();
-    } else if (continuous_ && !contTrackerSerial_.empty()) {
-      instantAligned_ = false;
-      state_ = mountLearned_ ? (hasCalibration_ ? "aligned" : "idle") : "learning_mount";
-    }
-  }
   if (autoApply.has_value() && *autoApply != autoApply_) {
     autoApply_ = *autoApply;
     changed = true;
     if (autoApply_ && !hasCalibration_) {
       ApplyRoomSlot(CurrentSlotKey());
+    }
+  }
+  if (enabled.has_value()) {
+    const bool prevEnabled = enabled_;
+    if (*enabled != enabled_) {
+      enabled_ = *enabled;
+      changed = true;
+    }
+    if (!enabled_) {
+      samples_.clear();
+      lastError_.clear();
+      ResetContinuousRuntimeState();
+      pendingStartBuzz_.clear();
+      pendingSuccessBuzz_.clear();
+      if (state_ == "sampling" || state_ == "computing" || state_ == "learning_mount" || state_ == "frozen_coasting") {
+        state_ = hasCalibration_ ? "aligned" : "idle";
+      }
+    } else if (!prevEnabled) {
+      ResetContinuousRuntimeState();
+      if (!hasCalibration_ && autoApply_) {
+        ApplyRoomSlot(CurrentSlotKey());
+      }
+      if (continuous_ && !contTrackerSerial_.empty()) {
+        instantAligned_ = false;
+        state_ = mountLearned_ ? (hasCalibration_ ? "aligned" : "idle") : "learning_mount";
+      } else {
+        state_ = hasCalibration_ ? "aligned" : "idle";
+      }
     }
   }
   if (changed) dirty_ = true;
@@ -563,9 +745,8 @@ void SpaceCalibrator::ClearCurrentRoom() {
   manual_ = {};
   samples_.clear();
   lastError_.clear();
-  coastingFrozen_ = false;
   instantAligned_ = false;
-  liveOffsetMm_.reset();
+  ResetContinuousRuntimeState();
   continuous_ = false;
   state_ = "idle";
   dirty_ = true;
@@ -575,6 +756,16 @@ void SpaceCalibrator::Step(double now,
                            const CalibRefPose* hmd,
                            const std::vector<CalibRefPose>& externalRefs,
                            const std::vector<CalibTargetPose>& targets) {
+  if (!enabled_) {
+    ResetContinuousRuntimeState();
+    return;
+  }
+
+  if (hostRecenterPending_) {
+    hostRecenterPending_ = false;
+    hostRecenterUntil_ = now + 2.5;
+  }
+
   auto findTarget = [&](const std::string& serial) -> const CalibTargetPose* {
     if (serial.empty()) return nullptr;
     for (const auto& t : targets) {
@@ -641,11 +832,21 @@ void SpaceCalibrator::Step(double now,
   if (continuous_ && enabled_ && !contTrackerSerial_.empty()) {
     const CalibTargetPose* tgt = findTarget(contTrackerSerial_);
     if (!hmd || !hmd->connected || !hmd->valid || !IsFiniteIsometry(hmd->rawFromRef)) {
+      hasLastStepPose_ = false;
+      recenterCalmFrames_ = 0;
+      recenterFromHmd_ = false;
       liveOffsetMm_.reset();
       return;
     }
     if (!tgt || !tgt->connected) {
+      if (instantAligned_) {
+        wasDisconnected_ = true;
+      }
+      hasLastStepPose_ = false;
       coastingFrozen_ = false;
+      recenterCalmFrames_ = 0;
+      recenterFromHmd_ = false;
+      hasOutlierCandidate_ = false;
       liveOffsetMm_.reset();
       state_ = mountLearned_ ? (hasCalibration_ ? "aligned" : "idle") : "learning_mount";
       return;
@@ -655,13 +856,35 @@ void SpaceCalibrator::Step(double now,
     const bool opticalValid = tgt->valid && tgt->state == TrackingState::Tracking &&
                               tgt->basesSeen >= 1 && IsFiniteIsometry(tgt->worldFromTarget);
     if (!opticalValid) {
+      if (instantAligned_) {
+        if (tgt->state == TrackingState::Uninitialized) {
+          wasDisconnected_ = true;
+        } else {
+          wasCoasting_ = true;
+        }
+      }
+      hasLastStepPose_ = false;
       coastingFrozen_ = true;
+      recenterCalmFrames_ = 0;
+      recenterFromHmd_ = false;
+      hasOutlierCandidate_ = false;
       state_ = "frozen_coasting";
       liveOffsetMm_.reset();
       return;
     }
 
     coastingFrozen_ = false;
+    if (wasDisconnected_ || wasCoasting_) {
+      const double warmupSec = wasDisconnected_ ? kReconnectWarmupSec : kCoastingWarmupSec;
+      recoveryReadyAt_ = std::max(recoveryReadyAt_, now + warmupSec);
+      wasDisconnected_ = false;
+      wasCoasting_ = false;
+      hasLastStepPose_ = false;
+      recenterCalmFrames_ = 0;
+      recenterFromHmd_ = false;
+      hasOutlierCandidate_ = false;
+    }
+
     const bool calmMotion = tgt->angularSpeedRad < kMaxAngularSpeedRad &&
                             hmd->angularSpeedRad < kMaxAngularSpeedRad;
 
@@ -697,7 +920,16 @@ void SpaceCalibrator::Step(double now,
           hasCalibration_ = true;
           instantAligned_ = true;
           rmsErrorMm_ = rmsMm;
+          ResetContinuousRuntimeState();
           lastContTime_ = now;
+          hasLastStepPose_ = true;
+          lastStepTime_ = now;
+          lastHmdRaw_ = hmd->rawFromRef;
+          lastTargetWorld_ = tgt->worldFromTarget;
+          hasGoodAnchor_ = true;
+          lastGoodTime_ = now;
+          lastGoodHmdRaw_ = hmd->rawFromRef;
+          lastGoodTargetWorld_ = tgt->worldFromTarget;
           liveOffsetMm_ = 0.0;
           state_ = "aligned";
           lastError_.clear();
@@ -712,19 +944,53 @@ void SpaceCalibrator::Step(double now,
 
     // mountLearned == true：支架偏移已知
     state_ = "aligned";
-    if (!calmMotion) return;
 
     // 瞬时理想变换：A_t * C = Y_inst * B_t  =>  Y_inst = A_t * C * B_t^-1
     const Eigen::Isometry3d expectedTargetInRaw = hmd->rawFromRef * mountC_;
     const Eigen::Isometry3d yInst = expectedTargetInRaw * tgt->worldFromTarget.inverse();
     if (!IsFiniteIsometry(yInst)) return;
 
+    auto recordStepPose = [&]() {
+      hasLastStepPose_ = true;
+      lastStepTime_ = now;
+      lastHmdRaw_ = hmd->rawFromRef;
+      lastTargetWorld_ = tgt->worldFromTarget;
+    };
+    auto recordGoodAnchor = [&]() {
+      hasGoodAnchor_ = true;
+      lastGoodTime_ = now;
+      lastGoodHmdRaw_ = hmd->rawFromRef;
+      lastGoodTargetWorld_ = tgt->worldFromTarget;
+    };
+
+    // 断连重连（BOOTSTRAPPED -> CALIBRATED）或遮挡恢复后的光学热身门控：冻结 y_ 等待光学位姿彻底稳定
+    if (instantAligned_ && hasCalibration_ && now < recoveryReadyAt_) {
+      lastContTime_ = now;
+      recordStepPose();
+      const Eigen::Vector3d currentMapped = (y_ * tgt->worldFromTarget).translation();
+      liveOffsetMm_ = (expectedTargetInRaw.translation() - currentMapped).norm() * 1000.0;
+      return;
+    }
+
+    if (!calmMotion) {
+      recenterCalmFrames_ = 0;
+      recenterFromHmd_ = false;
+      hasOutlierCandidate_ = false;
+      recordStepPose();
+      return;
+    }
+
     if (!instantAligned_ || !hasCalibration_) {
       // 开机 0 秒瞬时对齐！第 1 帧有效光学数据即刻精确恢复
       y_ = yInst;
       hasCalibration_ = true;
       instantAligned_ = true;
+      recenterCalmFrames_ = 0;
+      recenterFromHmd_ = false;
+      hasOutlierCandidate_ = false;
       lastContTime_ = now;
+      recordStepPose();
+      recordGoodAnchor();
       liveOffsetMm_ = 0.0;
       SaveToCurrentSlot();
       lastAutoSaveTime_ = now;
@@ -732,25 +998,187 @@ void SpaceCalibrator::Step(double now,
       return;
     }
 
+    const bool haveRecentStep = hasLastStepPose_ && (now - lastStepTime_ >= 1e-4) && (now - lastStepTime_ <= 0.5);
+    const double stepRotA =
+        haveRecentStep ? RotationDistanceRad(lastHmdRaw_.linear(), hmd->rawFromRef.linear()) : 0.0;
+    const double stepRotB =
+        haveRecentStep ? RotationDistanceRad(lastTargetWorld_.linear(), tgt->worldFromTarget.linear()) : 0.0;
+    const double stepPosB =
+        haveRecentStep ? (tgt->worldFromTarget.translation() - lastTargetWorld_.translation()).norm() : 0.0;
+
+    // 区分“头显重置中心”与“绑头追踪器光学野值/反射跳变”：
+    //  - 仅当头显自身位姿发生阶跃（或收到宿主重置中心事件）且头顶 TK 连续平稳时，确认 3 帧后 0 秒瞬时吸附；
+    //  - 若头显平滑而头顶 TK / yInst 突跳（> 150mm 或 > 12°），判定为光学反射/异常跳变并严格冻结 y_，拒绝带飞全身！
+    const double instHeadOffsetMm =
+        (expectedTargetInRaw.translation() - (y_ * tgt->worldFromTarget).translation()).norm() * 1000.0;
+    const double instTransDiffMm = (yInst.translation() - y_.translation()).norm() * 1000.0;
+    const double instRotDiffRad = RotationDistanceRad(y_.linear(), yInst.linear());
+    const bool isRecenterMagnitude = (instHeadOffsetMm > kRecenterJumpMm) ||
+                                     (instTransDiffMm > kRecenterJumpMm) ||
+                                     (instRotDiffRad > kRecenterJumpDeg * kDegToRad);
+    const bool isOutlierMagnitude = isRecenterMagnitude ||
+                                    (instHeadOffsetMm > kOutlierFreezeMm) ||
+                                    (instTransDiffMm > kOutlierFreezeMm) ||
+                                    (instRotDiffRad > kOutlierFreezeDeg * kDegToRad);
+    if (isOutlierMagnitude) {
+      const bool hostSignaledRecenter = (now <= hostRecenterUntil_);
+      bool hmdStepDetected = false;
+      if (hasGoodAnchor_ && (now - lastGoodTime_ <= 1.0)) {
+        const double hmdAnchorPos = (hmd->rawFromRef.translation() - lastGoodHmdRaw_.translation()).norm();
+        const double hmdAnchorRot = RotationDistanceRad(lastGoodHmdRaw_.linear(), hmd->rawFromRef.linear());
+        const double tkAnchorPos = (tgt->worldFromTarget.translation() - lastGoodTargetWorld_.translation()).norm();
+        const double tkAnchorRot = RotationDistanceRad(lastGoodTargetWorld_.linear(), tgt->worldFromTarget.linear());
+        const bool hmdJumped = (hmdAnchorPos > 0.20) || (hmdAnchorRot > 15.0 * kDegToRad);
+        const bool tkStayedContinuous = (tkAnchorPos < 0.20) && (tkAnchorRot < 20.0 * kDegToRad);
+        hmdStepDetected = hmdJumped && tkStayedContinuous;
+      }
+
+      if (recenterFromHmd_ || (isRecenterMagnitude && (hostSignaledRecenter || hmdStepDetected)) ||
+          (hostSignaledRecenter && hmdStepDetected)) {
+        if (!recenterFromHmd_) {
+          recenterFromHmd_ = true;
+          recenterCandidateY_ = yInst;
+          recenterCalmFrames_ = 1;
+        } else {
+          const double candPosMm = (yInst.translation() - recenterCandidateY_.translation()).norm() * 1000.0;
+          const double candRotDeg = RotationDistanceRad(recenterCandidateY_.linear(), yInst.linear()) / kDegToRad;
+          const bool tkStepCalm = !haveRecentStep || (stepPosB < 0.12 && stepRotB < 12.0 * kDegToRad);
+          if (candPosMm < 35.0 && candRotDeg < 3.5 && tkStepCalm) {
+            ++recenterCalmFrames_;
+          } else {
+            recenterCandidateY_ = yInst;
+            recenterCalmFrames_ = 1;
+          }
+        }
+        hasOutlierCandidate_ = false;
+        if (recenterCalmFrames_ >= kRecenterConfirmFrames) {
+          y_ = yInst;
+          recenterCalmFrames_ = 0;
+          recenterFromHmd_ = false;
+          hostRecenterUntil_ = -1e300;
+          lastContTime_ = now;
+          recordStepPose();
+          recordGoodAnchor();
+          liveOffsetMm_ = 0.0;
+          SaveToCurrentSlot();
+          lastAutoSaveTime_ = now;
+          dirty_ = true;
+          return;
+        }
+        lastContTime_ = now;
+        recordStepPose();
+        liveOffsetMm_ = instHeadOffsetMm;
+        return;
+      }
+
+      recenterCalmFrames_ = 0;
+      recenterFromHmd_ = false;
+      const bool rigidStepOk =
+          !haveRecentStep || (std::abs(stepRotA - stepRotB) < 5.0 * kDegToRad && stepPosB < 0.10);
+      if (!hasOutlierCandidate_) {
+        hasOutlierCandidate_ = true;
+        outlierCandidateY_ = yInst;
+        outlierStableSince_ = now;
+      } else {
+        const double candPosMm = (yInst.translation() - outlierCandidateY_.translation()).norm() * 1000.0;
+        const double candRotDeg = RotationDistanceRad(outlierCandidateY_.linear(), yInst.linear()) / kDegToRad;
+        if (!rigidStepOk || candPosMm > 30.0 || candRotDeg > 3.0) {
+          outlierCandidateY_ = yInst;
+          outlierStableSince_ = now;
+        } else {
+          const double holdNeedSec = (hasGoodAnchor_ && (outlierStableSince_ - lastGoodTime_) <= 1.5)
+                                         ? kOutlierConfirmSec
+                                         : kPostOutageConfirmSec;
+          if (now - outlierStableSince_ >= holdNeedSec) {
+            y_ = yInst;
+            hasOutlierCandidate_ = false;
+            lastContTime_ = now;
+            recordStepPose();
+            recordGoodAnchor();
+            liveOffsetMm_ = 0.0;
+            SaveToCurrentSlot();
+            lastAutoSaveTime_ = now;
+            dirty_ = true;
+            return;
+          }
+        }
+      }
+      lastContTime_ = now;
+      recordStepPose();
+      liveOffsetMm_ = instHeadOffsetMm;
+      return;
+    }
+
+    recenterCalmFrames_ = 0;
+    recenterFromHmd_ = false;
+    hasOutlierCandidate_ = false;
+
+    // 刚体运动一致性门控：头显与头顶追踪器刚性绑定，单步旋转角增量不一致（如遮挡前夕扭曲）时跳过更新
+    if (haveRecentStep && std::abs(stepRotA - stepRotB) > kMaxRigidRotMismatchDeg * kDegToRad) {
+      lastContTime_ = now;
+      recordStepPose();
+      const Eigen::Vector3d currentMapped = (y_ * tgt->worldFromTarget).translation();
+      liveOffsetMm_ = (expectedTargetInRaw.translation() - currentMapped).norm() * 1000.0;
+      return;
+    }
+
     const double dt = (lastContTime_ > -1e200) ? std::clamp(now - lastContTime_, 0.0, 0.25) : 0.0;
     lastContTime_ = now;
     if (dt > 0.0) {
-      const double alpha = 1.0 - std::exp(-dt / kContinuousTauSec);
       Eigen::Quaterniond qCur(y_.linear());
       Eigen::Quaterniond qTarget(yInst.linear());
       qCur.normalize();
       qTarget.normalize();
-      const Eigen::Quaterniond qNext = qCur.slerp(alpha, qTarget).normalized();
 
-      // 围绕当前绑头追踪器中心平滑过渡平移，消除远原点旋转杠杆效应
+      // 左乘世界旋转残差并绕宿主重力 +Y 轴做 Swing-Twist 分解（水平 Yaw 与俯仰/横滚 Tilt 分轴阻尼）
+      Eigen::Quaterniond qDelta = (qTarget * qCur.conjugate()).normalized();
+      if (qDelta.w() < 0.0) qDelta.coeffs() = -qDelta.coeffs();
+
+      Eigen::Quaterniond qYaw = Eigen::Quaterniond::Identity();
+      const double twistNorm = std::hypot(qDelta.w(), qDelta.y());
+      if (twistNorm > 1e-9) {
+        qYaw = Eigen::Quaterniond(qDelta.w() / twistNorm, 0.0, qDelta.y() / twistNorm, 0.0);
+        if (qYaw.w() < 0.0) qYaw.coeffs() = -qYaw.coeffs();
+      }
+      Eigen::Quaterniond qTilt = (qDelta * qYaw.conjugate()).normalized();
+      if (qTilt.w() < 0.0) qTilt.coeffs() = -qTilt.coeffs();
+
+      const double alphaYaw = 1.0 - std::exp(-dt / kContinuousTauSec);
+      const double alphaTilt = 1.0 - std::exp(-dt / kContinuousTiltTauSec);
+
+      const double rawYawAngle = 2.0 * std::atan2(std::abs(qYaw.y()), qYaw.w());
+      const double clampedYawAngle = std::min(rawYawAngle, kMaxStepYawDeg * kDegToRad);
+      const Eigen::Vector3d yawAxis(0.0, qYaw.y() >= 0.0 ? 1.0 : -1.0, 0.0);
+      const Eigen::Quaterniond qYawStep(Eigen::AngleAxisd(alphaYaw * clampedYawAngle, yawAxis));
+
+      const double tiltVecNorm = qTilt.vec().norm();
+      const Eigen::Vector3d tiltAxis =
+          (tiltVecNorm > 1e-12) ? (qTilt.vec() / tiltVecNorm) : Eigen::Vector3d::UnitX();
+      const double rawTiltAngle = 2.0 * std::atan2(tiltVecNorm, qTilt.w());
+      const double clampedTiltAngle = (rawTiltAngle > kMaxTiltSpikeDeg * kDegToRad)
+                                          ? 0.0
+                                          : std::min(rawTiltAngle, kMaxStepTiltDeg * kDegToRad);
+      const Eigen::Quaterniond qTiltStep(Eigen::AngleAxisd(alphaTilt * clampedTiltAngle, tiltAxis));
+
+      const Eigen::Quaterniond qNext = (qTiltStep * qYawStep * qCur).normalized();
+
+      // 围绕当前绑头追踪器中心平滑过渡平移（带单步创新度限幅，防止瞬态毛刺拉偏全身），消除远原点旋转杠杆效应
       const Eigen::Vector3d pB = tgt->worldFromTarget.translation();
       const Eigen::Vector3d mappedCur = y_ * pB;
       const Eigen::Vector3d mappedTarget = yInst * pB;
-      const Eigen::Vector3d mappedNext = mappedCur + alpha * (mappedTarget - mappedCur);
+      Eigen::Vector3d deltaPos = mappedTarget - mappedCur;
+      const double deltaPosNorm = deltaPos.norm();
+      if (deltaPosNorm > kMaxStepPosM) {
+        deltaPos *= (kMaxStepPosM / deltaPosNorm);
+      }
+      const Eigen::Vector3d mappedNext = mappedCur + alphaYaw * deltaPos;
 
       y_.linear() = qNext.toRotationMatrix();
       y_.translation() = mappedNext - y_.linear() * pB;
     }
+
+    recordStepPose();
+    recordGoodAnchor();
 
     const Eigen::Vector3d currentMapped = (y_ * tgt->worldFromTarget).translation();
     liveOffsetMm_ = (expectedTargetInRaw.translation() - currentMapped).norm() * 1000.0;
@@ -799,6 +1227,10 @@ double SpaceCalibrator::EffectiveScale() const {
 
 bool SpaceCalibrator::ShouldHideTracker(const std::string& serial) const {
   return enabled_ && continuous_ && hideHeadTracker_ && !contTrackerSerial_.empty() && serial == contTrackerSerial_;
+}
+
+bool SpaceCalibrator::IsProtectedHeadTracker(const std::string& serial) const {
+  return enabled_ && continuous_ && !contTrackerSerial_.empty() && serial == contTrackerSerial_;
 }
 
 bool SpaceCalibrator::TakeDirty() {

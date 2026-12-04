@@ -330,3 +330,364 @@ TEST(SpaceCalibrator, ManualAdjustmentsScaleAndRoomPersistenceRoundTrip) {
   EXPECT_FALSE(loaded.Active());
   EXPECT_EQ(loaded.Telemetry().state, "idle");
 }
+
+TEST(SpaceCalibrator, HardBypassWhenDisabledAbortsSamplingAndRestoresPassThrough) {
+  const Eigen::Isometry3d trueY = MakeIso(Eigen::Vector3d(1.10, -0.20, -0.90), -72.0, 2.0, -1.0);
+  const Eigen::Isometry3d trueC = MakeIso(Eigen::Vector3d(0.02, 0.10, -0.04), 30.0, -10.0, 5.0);
+  const Eigen::Isometry3d trueCInv = trueC.inverse();
+  const Eigen::Isometry3d fallback = MakeIso(Eigen::Vector3d(-3.5, 0.4, 2.1), 19.0, 0.0, 0.0);
+
+  SpaceCalibrator cal;
+  cal.SetRoomId("room-bypass");
+
+  // 1. 在采样中途关闭总开关：采样立即中断清空，状态退回 idle
+  std::string err;
+  ASSERT_TRUE(cal.StartStatic("hmd", "LHR-TK1", "fast", &err)) << err;
+  double now = 0.0;
+  for (int i = 0; i < 15; ++i) {
+    now += 0.025;
+    const Eigen::Isometry3d b = FigureEightPose(i * 0.06);
+    const Eigen::Isometry3d a = trueY * b * trueCInv;
+    CalibRefPose hmd{"QUEST3", true, true, 0.7, a};
+    CalibTargetPose tgt{"LHR-TK1", true, true, TrackingState::Tracking, 2, 0.7, b};
+    cal.Step(now, &hmd, {}, {tgt});
+  }
+  EXPECT_GT(cal.Telemetry().samplesCollected, 5);
+
+  cal.SetEnabled(false, std::nullopt);
+  EXPECT_FALSE(cal.Enabled());
+  EXPECT_FALSE(cal.Active());
+  EXPECT_EQ(cal.Telemetry().state, "idle");
+  EXPECT_EQ(cal.Telemetry().samplesCollected, 0);
+
+  // 关闭期间调用 Step 完全硬旁路，不采集任何样本
+  for (int i = 20; i < 40; ++i) {
+    now += 0.025;
+    const Eigen::Isometry3d b = FigureEightPose(i * 0.06);
+    const Eigen::Isometry3d a = trueY * b * trueCInv;
+    CalibRefPose hmd{"QUEST3", true, true, 0.7, a};
+    CalibTargetPose tgt{"LHR-TK1", true, true, TrackingState::Tracking, 2, 0.7, b};
+    cal.Step(now, &hmd, {}, {tgt});
+  }
+  EXPECT_EQ(cal.Telemetry().samplesCollected, 0);
+  EXPECT_FALSE(cal.Active());
+
+  // 2. 开启连续校准并完成支架标定 + 设置缩放与隐藏头追，再测试关闭总开关 100% 直通还原
+  ASSERT_TRUE(cal.SetContinuous(true, "LHR-HEAD", true, &err)) << err;
+  for (int i = 0; i < 260 && !cal.Telemetry().mountLearned; ++i) {
+    now += 0.025;
+    const Eigen::Isometry3d b = FigureEightPose(i * 0.05);
+    const Eigen::Isometry3d a = trueY * b * trueCInv;
+    CalibRefPose hmd{"QUEST3", true, true, 0.9, a};
+    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.9, b};
+    cal.Step(now, &hmd, {}, {headTk});
+  }
+  ASSERT_TRUE(cal.Telemetry().mountLearned);
+  SpaceCalibManual m;
+  m.scalePct = 112.0;
+  m.xCm = 6.0;
+  cal.SetManual(m);
+  ASSERT_TRUE(cal.Active());
+  ASSERT_TRUE(cal.ShouldHideTracker("LHR-HEAD"));
+  ASSERT_NEAR(cal.EffectiveScale(), 1.12, 1e-9);
+
+  // 关闭总开关：矩阵/缩放/隐藏标志 100% 还原直通，coastingFrozen 与 liveOffsetMm 归零
+  cal.SetEnabled(false, std::nullopt);
+  EXPECT_FALSE(cal.Enabled());
+  EXPECT_FALSE(cal.Active());
+  EXPECT_DOUBLE_EQ(cal.EffectiveScale(), 1.0);
+  EXPECT_FALSE(cal.ShouldHideTracker("LHR-HEAD"));
+  EXPECT_FALSE(cal.Telemetry().coastingFrozen);
+  EXPECT_FALSE(cal.Telemetry().liveOffsetMm.has_value());
+  EXPECT_TRUE(cal.EffectiveRawFromWorld(fallback).matrix().isApprox(fallback.matrix(), 1e-12));
+
+  // 重新开启总开关后，立即恢复房间已存校准、手动微调与头追隐藏状态
+  cal.SetEnabled(true, true);
+  EXPECT_TRUE(cal.Enabled());
+  EXPECT_TRUE(cal.Active());
+  EXPECT_TRUE(cal.ShouldHideTracker("LHR-HEAD"));
+  EXPECT_NEAR(cal.EffectiveScale(), 1.12, 1e-9);
+  EXPECT_FALSE(cal.EffectiveRawFromWorld(fallback).matrix().isApprox(fallback.matrix(), 1e-6));
+}
+
+TEST(SpaceCalibrator, SyncExternalConfigHotReloadsSwitchesWithoutClobberingLiveAlignment) {
+  const Eigen::Isometry3d initialY = MakeIso(Eigen::Vector3d(0.60, 0.0, -1.20), 35.0, -1.0, 0.5);
+  const Eigen::Isometry3d mountC = MakeIso(Eigen::Vector3d(0.01, 0.12, -0.03), -90.0, 8.0, 2.0);
+  const Eigen::Isometry3d mountCInv = mountC.inverse();
+
+  SpaceCalibrator cal;
+  cal.SetRoomId("room-sync");
+  std::string err;
+  ASSERT_TRUE(cal.SetContinuous(true, "LHR-HEAD-A", false, &err)) << err;
+
+  double now = 0.0;
+  for (int i = 0; i < 260 && !cal.Telemetry().mountLearned; ++i) {
+    now += 0.025;
+    const Eigen::Isometry3d b = FigureEightPose(i * 0.05);
+    const Eigen::Isometry3d a = initialY * b * mountCInv;
+    CalibRefPose hmd{"QUEST3", true, true, 0.8, a};
+    CalibTargetPose headTk{"LHR-HEAD-A", true, true, TrackingState::Tracking, 2, 0.8, b};
+    cal.Step(now, &hmd, {}, {headTk});
+  }
+  ASSERT_TRUE(cal.Telemetry().mountLearned);
+
+  // 磁盘快照停留在 initialY，而驱动内存继续实时平滑跟踪到了 liveY (+4 cm)
+  nlohmann::json diskConfig = cal.ToJson();
+  const Eigen::Isometry3d liveY = MakeIso(initialY.translation() + Eigen::Vector3d(0.04, 0.0, -0.03), 36.2, -1.0, 0.5);
+  for (int i = 0; i < 150; ++i) {
+    now += 0.05;
+    const Eigen::Isometry3d b = FigureEightPose(i * 0.03);
+    const Eigen::Isometry3d a = liveY * b * mountCInv;
+    CalibRefPose hmd{"QUEST3", true, true, 0.4, a};
+    CalibTargetPose headTk{"LHR-HEAD-A", true, true, TrackingState::Tracking, 2, 0.4, b};
+    cal.Step(now, &hmd, {}, {headTk});
+  }
+  const Eigen::Isometry3d beforeSync = cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
+  ASSERT_LT(PosErrorMm(beforeSync.translation(), liveY.translation()), 1.5);
+
+  // 模拟外部桥接在旧 diskConfig 基础上打开了 hideHeadTracker 并修改了 speed：内存 liveY 绝不能被旧磁盘值回滚！
+  diskConfig["hideHeadTracker"] = true;
+  diskConfig["speed"] = "slow";
+  cal.SyncExternalConfig(diskConfig);
+
+  EXPECT_TRUE(cal.ShouldHideTracker("LHR-HEAD-A"));
+  EXPECT_EQ(cal.Telemetry().speed, "slow");
+  EXPECT_TRUE(cal.Telemetry().mountLearned);
+  const Eigen::Isometry3d afterSync = cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
+  EXPECT_TRUE(afterSync.matrix().isApprox(beforeSync.matrix(), 1e-12));
+
+  // 模拟外部桥接关闭了 enabled 总开关 -> 立即硬旁路；再重新打开 -> 无损恢复
+  diskConfig["enabled"] = false;
+  cal.SyncExternalConfig(diskConfig);
+  EXPECT_FALSE(cal.Active());
+  EXPECT_FALSE(cal.ShouldHideTracker("LHR-HEAD-A"));
+
+  diskConfig["enabled"] = true;
+  cal.SyncExternalConfig(diskConfig);
+  EXPECT_TRUE(cal.Active());
+  EXPECT_TRUE(cal.ShouldHideTracker("LHR-HEAD-A"));
+
+  // 模拟外部桥接切换了另一颗绑头追踪器 LHR-HEAD-B -> 转为 learning_mount 等待重新学习新支架
+  diskConfig["contTrackerSerial"] = "LHR-HEAD-B";
+  cal.SyncExternalConfig(diskConfig);
+  EXPECT_EQ(cal.Telemetry().contTrackerSerial, "LHR-HEAD-B");
+  EXPECT_FALSE(cal.Telemetry().mountLearned);
+  EXPECT_EQ(cal.Telemetry().state, "learning_mount");
+  EXPECT_TRUE(cal.ShouldHideTracker("LHR-HEAD-B"));
+  EXPECT_FALSE(cal.ShouldHideTracker("LHR-HEAD-A"));
+}
+
+TEST(SpaceCalibrator, ContinuousFastRecenterSnapAfterThreeCalmFrames) {
+  const Eigen::Isometry3d baseY = MakeIso(Eigen::Vector3d(0.40, -0.05, -0.80), 20.0, 0.5, -0.5);
+  const Eigen::Isometry3d mountC = MakeIso(Eigen::Vector3d(0.0, 0.11, -0.05), 0.0, -12.0, 0.0);
+  const Eigen::Isometry3d mountCInv = mountC.inverse();
+
+  SpaceCalibrator cal;
+  cal.SetRoomId("room-recenter");
+  std::string err;
+  ASSERT_TRUE(cal.SetContinuous(true, "LHR-HEAD", true, &err)) << err;
+
+  double now = 5.0;
+  for (int i = 0; i < 260 && !cal.Telemetry().mountLearned; ++i) {
+    now += 0.025;
+    const Eigen::Isometry3d b = FigureEightPose(i * 0.05);
+    const Eigen::Isometry3d a = baseY * b * mountCInv;
+    CalibRefPose hmd{"QUEST3", true, true, 0.9, a};
+    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.9, b};
+    cal.Step(now, &hmd, {}, {headTk});
+  }
+  ASSERT_TRUE(cal.Telemetry().mountLearned);
+  ASSERT_EQ(cal.Telemetry().state, "aligned");
+
+  const Eigen::Isometry3d steadyB = MakeIso(Eigen::Vector3d(0.10, 1.65, -0.15), 5.0, -2.0, 1.0);
+  // 1. 单帧偶发野值跳变 (> 50 cm) 随后立即恢复，验证第 1 帧不会误吸附污染当前矩阵
+  const Eigen::Isometry3d recenteredY = MakeIso(Eigen::Vector3d(-1.25, -0.05, 0.95), -85.0, 0.5, -0.5);
+  {
+    now += 0.02;
+    CalibRefPose glitchHmd{"QUEST3", true, true, 0.2, recenteredY * steadyB * mountCInv};
+    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.2, steadyB};
+    cal.Step(now, &glitchHmd, {}, {headTk});
+    EXPECT_LT(PosErrorMm(cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity()).translation(), baseY.translation()), 1.0);
+
+    now += 0.02;
+    CalibRefPose normalHmd{"QUEST3", true, true, 0.2, baseY * steadyB * mountCInv};
+    cal.Step(now, &normalHmd, {}, {headTk});
+    EXPECT_LT(PosErrorMm(cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity()).translation(), baseY.translation()), 1.0);
+  }
+
+  // 2. 用户在串流头显中长按重置中心（大位移 > 25cm 且大偏航跳变 > 20°）：
+  // 前 2 帧确认等待，第 3 帧平稳观测到达时立即 0 秒瞬时吸附至新中心 recenteredY！
+  for (int frame = 1; frame <= 3; ++frame) {
+    now += 0.02;
+    CalibRefPose hmd{"QUEST3", true, true, 0.25, recenteredY * steadyB * mountCInv};
+    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.25, steadyB};
+    cal.Step(now, &hmd, {}, {headTk});
+    if (frame < 3) {
+      EXPECT_GT(PosErrorMm(cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity()).translation(), recenteredY.translation()), 100.0);
+    }
+  }
+
+  const Eigen::Isometry3d snapped = cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
+  EXPECT_LT(PosErrorMm(snapped.translation(), recenteredY.translation()), 0.1);
+  EXPECT_LT(AngleErrorDeg(snapped.linear(), recenteredY.linear()), 0.02);
+  ASSERT_TRUE(cal.Telemetry().liveOffsetMm.has_value());
+  EXPECT_DOUBLE_EQ(*cal.Telemetry().liveOffsetMm, 0.0);
+}
+
+TEST(SpaceCalibrator, HeadTrackerOpticalOutlierJumpDoesNotFlyOffBody) {
+  const Eigen::Isometry3d baseY = MakeIso(Eigen::Vector3d(0.35, -0.02, -0.95), 28.0, 0.4, -0.3);
+  const Eigen::Isometry3d mountC = MakeIso(Eigen::Vector3d(0.0, 0.115, -0.045), 90.0, -14.0, 3.0);
+  const Eigen::Isometry3d mountCInv = mountC.inverse();
+
+  SpaceCalibrator cal;
+  cal.SetRoomId("room-outlier");
+  std::string err;
+  ASSERT_TRUE(cal.SetContinuous(true, "LHR-HEAD", true, &err)) << err;
+
+  double now = 1.0;
+  for (int i = 0; i < 260 && !cal.Telemetry().mountLearned; ++i) {
+    now += 0.025;
+    const Eigen::Isometry3d b = FigureEightPose(i * 0.05);
+    const Eigen::Isometry3d a = baseY * b * mountCInv;
+    CalibRefPose hmd{"QUEST3", true, true, 0.9, a};
+    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.9, b};
+    cal.Step(now, &hmd, {}, {headTk});
+  }
+  ASSERT_TRUE(cal.Telemetry().mountLearned);
+
+  // 先稳定跟踪数帧建立锚点
+  const Eigen::Isometry3d steadyB = MakeIso(Eigen::Vector3d(0.08, 1.63, -0.18), 10.0, -3.0, 1.5);
+  for (int k = 0; k < 5; ++k) {
+    now += 0.033;
+    CalibRefPose hmd{"QUEST3", true, true, 0.15, baseY * steadyB * mountCInv};
+    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.15, steadyB};
+    cal.Step(now, &hmd, {}, {headTk});
+  }
+  const Eigen::Isometry3d cleanY = cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
+
+  // 模拟头显完全平稳（未重置中心），仅头顶 TK 因镜面反射/单基站翻转突然跳偏 60cm + 35° 持续 1.0 秒（30 帧）：
+  // 严禁在第 3 帧误判为头显重置中心瞬移，也严禁拉偏全身校准矩阵！
+  const Eigen::Isometry3d reflectedB = MakeIso(Eigen::Vector3d(0.68, 1.48, -0.42), 45.0, 12.0, -8.0);
+  for (int frame = 1; frame <= 30; ++frame) {
+    now += 0.033;
+    CalibRefPose smoothHmd{"QUEST3", true, true, 0.12, baseY * steadyB * mountCInv};
+    CalibTargetPose glitchedTk{"LHR-HEAD", true, true, TrackingState::Tracking, 1, 0.18, reflectedB};
+    cal.Step(now, &smoothHmd, {}, {glitchedTk});
+
+    const Eigen::Isometry3d curY = cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
+    EXPECT_LT(PosErrorMm(curY.translation(), cleanY.translation()), 0.01) << "frame=" << frame;
+    EXPECT_LT(AngleErrorDeg(curY.linear(), cleanY.linear()), 0.001) << "frame=" << frame;
+  }
+
+  // 反射消除、头顶 TK 恢复正常双基站视线后，校准无缝衔接且零跳变
+  now += 0.033;
+  CalibRefPose smoothHmd{"QUEST3", true, true, 0.12, baseY * steadyB * mountCInv};
+  CalibTargetPose recoveredTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.12, steadyB};
+  cal.Step(now, &smoothHmd, {}, {recoveredTk});
+  EXPECT_LT(PosErrorMm(cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity()).translation(), baseY.translation()), 1.0);
+  ASSERT_TRUE(cal.Telemetry().liveOffsetMm.has_value());
+  EXPECT_LT(*cal.Telemetry().liveOffsetMm, 1.0);
+}
+
+TEST(SpaceCalibrator, MidSessionDisconnectWarmupBlocksBootstrappedPoseJump) {
+  const Eigen::Isometry3d baseY = MakeIso(Eigen::Vector3d(-0.65, 0.04, 1.25), -52.0, 0.6, -0.4);
+  const Eigen::Isometry3d mountC = MakeIso(Eigen::Vector3d(0.01, 0.12, -0.04), -90.0, 10.0, -2.0);
+  const Eigen::Isometry3d mountCInv = mountC.inverse();
+
+  SpaceCalibrator cal;
+  cal.SetRoomId("room-reconnect");
+  std::string err;
+  ASSERT_TRUE(cal.SetContinuous(true, "LHR-HEAD", true, &err)) << err;
+
+  double now = 2.0;
+  for (int i = 0; i < 260 && !cal.Telemetry().mountLearned; ++i) {
+    now += 0.025;
+    const Eigen::Isometry3d b = FigureEightPose(i * 0.05);
+    const Eigen::Isometry3d a = baseY * b * mountCInv;
+    CalibRefPose hmd{"QUEST3", true, true, 0.8, a};
+    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.8, b};
+    cal.Step(now, &hmd, {}, {headTk});
+  }
+  ASSERT_TRUE(cal.Telemetry().mountLearned);
+  const Eigen::Isometry3d beforeDisconnect = cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
+
+  // 1. 模拟中途绑头 TK 断电/断连（connected = false）持续 5 秒
+  const Eigen::Isometry3d headB = MakeIso(Eigen::Vector3d(0.05, 1.60, -0.10), 0.0, 0.0, 0.0);
+  const Eigen::Isometry3d headA = baseY * headB * mountCInv;
+  for (int i = 0; i < 10; ++i) {
+    now += 0.5;
+    CalibRefPose hmd{"QUEST3", true, true, 0.1, headA};
+    CalibTargetPose offTk{"LHR-HEAD", false, false, TrackingState::Uninitialized, 0, 0.0, Eigen::Isometry3d::Identity()};
+    cal.Step(now, &hmd, {}, {offTk});
+  }
+
+  // 2. 重新开机前 1.25 秒处于单基站未收敛 BOOTSTRAPPED 态（偏离真实位置 65cm / 28°）：
+  // 1.60s 重连热身门控必须严格冻结 y_，绝不允许发生 00:31:03 式的全身瞬移！
+  const Eigen::Isometry3d uncalibratedBootB = MakeIso(Eigen::Vector3d(0.70, 1.35, -0.45), 28.0, -9.0, 6.0);
+  for (int i = 0; i < 25; ++i) {
+    now += 0.05;  // 共 1.25s < 1.60s 热身门限
+    CalibRefPose hmd{"QUEST3", true, true, 0.15, headA};
+    CalibTargetPose bootTk{"LHR-HEAD", true, true, TrackingState::Tracking, 1, 0.2, uncalibratedBootB};
+    cal.Step(now, &hmd, {}, {bootTk});
+    const Eigen::Isometry3d curY = cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
+    EXPECT_TRUE(curY.matrix().isApprox(beforeDisconnect.matrix(), 1e-12));
+  }
+
+  // 3. 1.25s 后滤波器进入 CALIBRATED 准确位姿，跨过 1.60s 热身期后保持丝滑稳定对齐
+  for (int i = 0; i < 20; ++i) {
+    now += 0.05;
+    CalibRefPose hmd{"QUEST3", true, true, 0.15, headA};
+    CalibTargetPose cleanTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.15, headB};
+    cal.Step(now, &hmd, {}, {cleanTk});
+  }
+  EXPECT_LT(PosErrorMm(cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity()).translation(), baseY.translation()), 1.0);
+}
+
+TEST(SpaceCalibrator, ProtectedHeadTrackerFlagAndTiltDamping) {
+  const Eigen::Isometry3d baseY = MakeIso(Eigen::Vector3d(0.0, 0.0, 0.0), 0.0, 0.0, 0.0);
+
+  SpaceCalibrator cal;
+  cal.SetRoomId("room-protect");
+  std::string err;
+  ASSERT_TRUE(cal.SetContinuous(true, "LHR-HEAD", false, &err)) << err;
+  // 无论 hideHeadTracker 开启或关闭，绑头持续校准参考器均受防待机关机保护
+  EXPECT_TRUE(cal.IsProtectedHeadTracker("LHR-HEAD"));
+  EXPECT_FALSE(cal.ShouldHideTracker("LHR-HEAD"));
+  EXPECT_FALSE(cal.IsProtectedHeadTracker("LHR-LEFT-FOOT"));
+
+  ASSERT_TRUE(cal.SetContinuous(true, "LHR-HEAD", true, &err)) << err;
+  EXPECT_TRUE(cal.IsProtectedHeadTracker("LHR-HEAD"));
+  EXPECT_TRUE(cal.ShouldHideTracker("LHR-HEAD"));
+
+  cal.SetEnabled(false, std::nullopt);
+  EXPECT_FALSE(cal.IsProtectedHeadTracker("LHR-HEAD"));
+  cal.SetEnabled(true, true);
+  EXPECT_TRUE(cal.IsProtectedHeadTracker("LHR-HEAD"));
+
+  double now = 0.0;
+  for (int i = 0; i < 260 && !cal.Telemetry().mountLearned; ++i) {
+    now += 0.025;
+    const Eigen::Isometry3d b = FigureEightPose(i * 0.05);
+    CalibRefPose hmd{"QUEST3", true, true, 0.8, baseY * b};
+    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.8, b};
+    cal.Step(now, &hmd, {}, {headTk});
+  }
+  ASSERT_TRUE(cal.Telemetry().mountLearned);
+
+  // 验证 3° 水平偏航与 3° 俯仰倾斜同时出现 0.5 秒时：俯仰倾斜变化幅度显著小于水平偏航（4 倍慢阻尼抗脚部摆动）
+  const Eigen::Isometry3d headAtOrigin = MakeIso(Eigen::Vector3d(0.0, 1.60, 0.0), 0.0, 0.0, 0.0);
+  const Eigen::Isometry3d tiltedTargetY = MakeIso(Eigen::Vector3d(0.0, 0.0, 0.0), 3.0, 3.0, 0.0);
+  for (int i = 0; i < 15; ++i) {
+    now += 0.033;
+    CalibRefPose hmd{"QUEST3", true, true, 0.1, tiltedTargetY * headAtOrigin};
+    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.1, headAtOrigin};
+    cal.Step(now, &hmd, {}, {headTk});
+  }
+  const Eigen::Isometry3d dampedY = cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
+  const Eigen::Vector3d upAfter = dampedY.linear() * Eigen::Vector3d::UnitY();
+  const double tiltMovedDeg = std::acos(std::clamp(upAfter.y(), -1.0, 1.0)) * kRadToDeg;
+  const Eigen::Vector3d fwdAfter = dampedY.linear() * Eigen::Vector3d::UnitZ();
+  const double yawMovedDeg = std::atan2(fwdAfter.x(), fwdAfter.z()) * kRadToDeg;
+  EXPECT_GT(std::abs(yawMovedDeg), 0.7);
+  EXPECT_LT(tiltMovedDeg, std::abs(yawMovedDeg) * 0.45);
+}

@@ -472,11 +472,16 @@ class Device : public ITrackedDeviceServerDriver {
     active_ = true;
   }
   // SteamVR's idle power-off (power/turnOffControllersTimeout) calls this; the stock
-  // driver powers the device off here when it can (Prop_DeviceCanPowerOff), and so do we.
+  // driver powers the device off here when it can (Prop_DeviceCanPowerOff), and so do we,
+  // except for the continuous-calibration head tracker which must stay awake while worn.
   void EnterStandby() override {
-    const bool canPowerOff = info_.role == lh::DeviceRole::Controller || info_.role == lh::DeviceRole::Tracker;
-    Log("SteamVR put " + info_.serial + " in standby" + (canPowerOff ? ": powering it off" : " (not a device we power off)"));
-    if (canPowerOff) powerOffRequested_ = true;
+    const bool roleCanPowerOff = info_.role == lh::DeviceRole::Controller || info_.role == lh::DeviceRole::Tracker;
+    if (roleCanPowerOff && (protectedByCalib_ || hiddenByCalib_)) {
+      Log("SteamVR put " + info_.serial + " in standby: keeping it on (continuous calibration head tracker)");
+      return;
+    }
+    Log("SteamVR put " + info_.serial + " in standby" + (roleCanPowerOff ? ": powering it off" : " (not a device we power off)"));
+    if (roleCanPowerOff) powerOffRequested_ = true;
   }
   void* GetComponent(const char*) override { return nullptr; }
   void DebugRequest(const char*, char* response, uint32_t size) override {
@@ -522,6 +527,18 @@ class Device : public ITrackedDeviceServerDriver {
 
   void SetRawTransform(const Eigen::Isometry3d& t) { rawFromWorld_ = t; }
   void SetScale(double scale) { scale_ = std::isfinite(scale) && scale > 0.1 ? scale : 1.0; }
+  void SetProtectedByCalib(bool protect) {
+    if (protect == protectedByCalib_) return;
+    protectedByCalib_ = protect;
+    if (protectedByCalib_) {
+      powerOffRequested_ = false;
+    }
+    if (Active() && container_ != k_ulInvalidPropertyContainer) {
+      const bool canPowerOff = !protectedByCalib_ &&
+                               (info_.role == lh::DeviceRole::Controller || info_.role == lh::DeviceRole::Tracker);
+      VRProperties()->SetBoolProperty(container_, Prop_DeviceCanPowerOff_Bool, canPowerOff);
+    }
+  }
   void SetHiddenByCalib(bool hidden, double now) {
     if (hidden == hiddenByCalib_) return;
     hiddenByCalib_ = hidden;
@@ -658,10 +675,13 @@ class Device : public ITrackedDeviceServerDriver {
       p.deviceIsConnected = false;
       p.poseIsValid = false;
     }
-    const bool changed = pose.hostTime != lastPoseTime_ || p.poseIsValid != lastValid_ ||
-                         p.deviceIsConnected != lastConnected_ || p.result != lastResult_ ||
-                         std::abs(scale_ - publishedScale_) > 1e-9 ||
-                         !rawFromWorld_.matrix().isApprox(publishedRaw_.matrix(), 1e-12);
+    const bool suppressHiddenRepeat =
+        hiddenByCalib_ && !IsHmd() && lastPoseTime_ >= 0 && !p.deviceIsConnected && !lastConnected_;
+    const bool changed = !suppressHiddenRepeat &&
+                         (pose.hostTime != lastPoseTime_ || p.poseIsValid != lastValid_ ||
+                          p.deviceIsConnected != lastConnected_ || p.result != lastResult_ ||
+                          std::abs(scale_ - publishedScale_) > 1e-9 ||
+                          !rawFromWorld_.matrix().isApprox(publishedRaw_.matrix(), 1e-12));
     if (changed) {
       publishedRaw_ = rawFromWorld_;
       publishedScale_ = scale_;
@@ -769,7 +789,8 @@ class Device : public ITrackedDeviceServerDriver {
     props->SetStringProperty(c, Prop_Firmware_ManualUpdateURL_String, kUpdateUrl);
     props->SetBoolProperty(c, Prop_CanUnifyCoordinateSystemWithHmd_Bool, true);
     props->SetBoolProperty(c, Prop_DeviceCanPowerOff_Bool,
-                           info_.role == lh::DeviceRole::Controller || info_.role == lh::DeviceRole::Tracker);
+                           !protectedByCalib_ &&
+                               (info_.role == lh::DeviceRole::Controller || info_.role == lh::DeviceRole::Tracker));
     switch (info_.role) {
       case lh::DeviceRole::Controller: {
         const bool left = info_.controllerRole == "left_hand";
@@ -1229,6 +1250,7 @@ class Device : public ITrackedDeviceServerDriver {
   Eigen::Isometry3d publishedRaw_ = Eigen::Isometry3d::Identity();
   double scale_ = 1.0;
   double publishedScale_ = 1.0;
+  bool protectedByCalib_ = false;
   bool hiddenByCalib_ = false;
   DriverPose_t lastUnmasked_{};
   bool haveUnmasked_ = false;
@@ -1322,10 +1344,12 @@ class Provider : public IServerTrackedDeviceProvider {
     const bool steamvrHost = HostName().rfind("vrserver", 0) == 0;
     steamvrHost_ = steamvrHost;
     spaceCalib_ = {};
+    lastSpaceCalibSettingsJson_ = nlohmann::json{};
     {
       const nlohmann::json initSettings = ReadSettings();
       if (initSettings.contains("spaceCalibration") && initSettings["spaceCalibration"].is_object()) {
-        spaceCalib_.LoadFromJson(initSettings["spaceCalibration"]);
+        lastSpaceCalibSettingsJson_ = initSettings["spaceCalibration"];
+        spaceCalib_.LoadFromJson(lastSpaceCalibSettingsJson_);
       }
     }
     const char* hostFrame = std::getenv("LH_HOST_FRAME");
@@ -1551,6 +1575,7 @@ class Provider : public IServerTrackedDeviceProvider {
     secondBuzzSerial_.clear();
     secondBuzzAt_ = -1e300;
     spaceCalib_ = {};
+    lastSpaceCalibSettingsJson_ = nlohmann::json{};
     loggedHaptic_.clear();
     loggedUnrouted_ = false;
     step("state");
@@ -1600,6 +1625,11 @@ class Provider : public IServerTrackedDeviceProvider {
     VREvent_t event;
     while (VRServerDriverHost()->PollNextEvent(&event, sizeof(event))) {
       stock_.PushEvent(event);  // the stock driver (headset display) sees the host's events too
+      if (event.eventType == VREvent_StandingZeroPoseReset ||
+          event.eventType == VREvent_SeatedZeroPoseReset ||
+          event.eventType == VREvent_ChaperoneUniverseHasChanged) {
+        hostRecenterObserved_.store(true, std::memory_order_relaxed);
+      }
       if (event.eventType == VREvent_Input_HapticVibration) {
         std::lock_guard lock(eventMutex_);
         if (hapticEvents_.size() < 64) hapticEvents_.push_back(event);
@@ -2655,6 +2685,16 @@ class Provider : public IServerTrackedDeviceProvider {
     // Doorman Dongle channel blacklist / whitelist (settings.json "doormanChannels"): picked up within a second.
     const lh::DoormanChannelPolicy channelPolicy = lh::doorman_channels::ParsePolicy(f);
     if (channelPolicy != session_->DoormanChannelPolicyCurrent()) session_->SetDoormanChannelPolicy(channelPolicy);
+    // 外部桥接或离线设置对 settings.json["spaceCalibration"] 的修改热同步（保留内存中已学支架与平滑矩阵）
+    if (!first) {
+      if (const auto scIt = f.find("spaceCalibration"); scIt != f.end() && scIt->is_object()) {
+        if (*scIt != lastSpaceCalibSettingsJson_) {
+          spaceCalib_.SyncExternalConfig(*scIt);
+          lastSpaceCalibSettingsJson_ = *scIt;
+          forceBaseRefresh_ = true;
+        }
+      }
+    }
     // Record session (openhouse-overlay): raw device data to <data>/recordings while on
     // (replay with `lhtool session`); turning it off saves the bug report zip with it.
     if (recordWanted_ != !recording_.empty()) {
@@ -2758,6 +2798,7 @@ class Provider : public IServerTrackedDeviceProvider {
   };
 
   struct HostDevicesSnapshot {
+    uint64_t sampleSeq = 0;
     RawHmdRecord hmd;
     std::vector<RawExtDeviceRecord> externals;
   };
@@ -2768,6 +2809,10 @@ class Provider : public IServerTrackedDeviceProvider {
   HostDevicesSnapshot latestHostDevices_;
   std::array<SlotCache, k_unMaxTrackedDeviceCount> slotCache_{};
   double lastHostPosePoll_ = -1e300;
+  uint64_t hostPoseSeq_ = 0;
+  uint64_t lastCalibHostSeq_ = 0;
+  double lastContStepAt_ = -1e300;
+  std::atomic<bool> hostRecenterObserved_{false};
   std::atomic<bool> hmdStandbyAtom_{false};
   std::atomic<int> hmdActivityCode_{0};  // 0 unknown, 1 wearing, 2 idle, 3 standby
 
@@ -2778,6 +2823,7 @@ class Provider : public IServerTrackedDeviceProvider {
   double lastEffectiveScale_ = 1.0;
   uint64_t baseUniverse_ = 0;
   bool forceBaseRefresh_ = false;
+  nlohmann::json lastSpaceCalibSettingsJson_;
   std::string secondBuzzSerial_;
   double secondBuzzAt_ = -1e300;
 
@@ -2961,6 +3007,7 @@ class Provider : public IServerTrackedDeviceProvider {
     }
 
     std::lock_guard lock(hostPollMutex_);
+    out.sampleSeq = ++hostPoseSeq_;
     latestHostDevices_ = std::move(out);
   }
 
@@ -2999,63 +3046,104 @@ class Provider : public IServerTrackedDeviceProvider {
 
   void SaveSpaceCalibSettings() {
     const nlohmann::json calibJson = spaceCalib_.ToJson();
-    UpdateSettings([&](nlohmann::json& s) {
-      s["spaceCalibration"] = calibJson;
-      return true;
-    });
+    if (UpdateSettings([&](nlohmann::json& s) {
+          s["spaceCalibration"] = calibJson;
+          return true;
+        })) {
+      lastSpaceCalibSettingsJson_ = calibJson;
+    }
+    lastContStepAt_ = -1e300;
+    lastCalibHostSeq_ = 0;
+    forceBaseRefresh_ = true;
   }
 
   void StepSpaceCalibrationAndTransforms(double now, double steadyNow, const HostDevicesSnapshot& hostSnap) {
-    lh::openvr::CalibRefPose hmdRef;
-    const lh::openvr::CalibRefPose* hmdPtr = nullptr;
-    if (hostSnap.hmd.present) {
-      hmdRef.serial = hostSnap.hmd.serial;
-      hmdRef.connected = hostSnap.hmd.connected;
-      hmdRef.valid = hostSnap.hmd.valid;
-      hmdRef.angularSpeedRad = hostSnap.hmd.angularSpeedRad;
-      hmdRef.rawFromRef = hostSnap.hmd.rawFromDevice;
-      hmdPtr = &hmdRef;
+    const bool hostRecenter = hostRecenterObserved_.exchange(false, std::memory_order_relaxed);
+    if (hostRecenter) {
+      spaceCalib_.NotifyHostRecenter();
     }
 
-    std::vector<lh::openvr::CalibRefPose> extRefs;
-    extRefs.reserve(hostSnap.externals.size());
-    for (const auto& e : hostSnap.externals) {
-      lh::openvr::CalibRefPose r;
-      r.serial = e.serial;
-      r.connected = e.connected;
-      r.valid = e.valid;
-      r.angularSpeedRad = e.angularSpeedRad;
-      r.rawFromRef = e.rawFromDevice;
-      extRefs.push_back(std::move(r));
-    }
-
-    std::vector<lh::openvr::CalibTargetPose> targets;
-    targets.reserve(snapshot_.devices.size());
-    for (const auto& d : snapshot_.devices) {
-      if (d.info.role == lh::DeviceRole::BaseStation) continue;
-      auto itU = latestDeviceUpdates_.find(d.info.serial);
-      const lh::DevicePose& pose = (itU != latestDeviceUpdates_.end()) ? itU->second.pose : d.pose;
-      const bool connected = (itU != latestDeviceUpdates_.end()) ? (itU->second.connected && itU->second.enabled)
-                                                                 : (d.info.connected && d.info.enabled);
-      int seeing = 0;
-      for (const auto& c : pose.coverage) if (c.frames > 0) ++seeing;
-      if (seeing == 0 && pose.state == lh::TrackingState::Tracking && !pose.bases.empty()) {
-        seeing = static_cast<int>(pose.bases.size());
+    // 校准步进降频节流：
+    //  - 避免在 2000Hz 主循环中用 90Hz 的陈旧头显位姿反复匹配 250Hz 追踪器产生相位差噪声与无谓 CPU 开销；
+    //  - 静态采样与支架学习按宿主头显采样节拍运行（最高 ~90Hz）；
+    //  - 持续校准稳态平滑按 ~30Hz（>= 33ms 且宿主有新采样帧）步进，但若头顶追踪器丢光/断连则 0.5ms 立即触发冻结。
+    bool shouldStepCalib = false;
+    if (spaceCalib_.Enabled()) {
+      const bool hostFresh = !steamvrHost_ || (hostSnap.sampleSeq != 0 && hostSnap.sampleSeq != lastCalibHostSeq_);
+      if (spaceCalib_.IsSamplingOrLearning()) {
+        shouldStepCalib = hostFresh && (now - lastContStepAt_ >= 0.011);
+      } else if (spaceCalib_.IsContinuousMode()) {
+        bool urgentOpticalLoss = false;
+        if (!spaceCalib_.IsCoastingFrozen()) {
+          const std::string& contSer = spaceCalib_.ContinuousTrackerSerial();
+          auto itU = latestDeviceUpdates_.find(contSer);
+          if (itU != latestDeviceUpdates_.end()) {
+            const bool ok = itU->second.connected && itU->second.enabled &&
+                            itU->second.pose.valid && itU->second.pose.state == lh::TrackingState::Tracking;
+            urgentOpticalLoss = !ok;
+          }
+        }
+        shouldStepCalib = urgentOpticalLoss || hostRecenter || (hostFresh && (now - lastContStepAt_ >= 0.033));
       }
-      const Eigen::Vector3d w(pose.angularVelocity[0], pose.angularVelocity[1], pose.angularVelocity[2]);
-
-      lh::openvr::CalibTargetPose tp;
-      tp.serial = d.info.serial;
-      tp.connected = connected;
-      tp.valid = pose.valid;
-      tp.state = pose.state;
-      tp.basesSeen = seeing;
-      tp.angularSpeedRad = w.allFinite() ? w.norm() : 0.0;
-      tp.worldFromTarget = IsoFromLhPose(pose.worldFromHead);
-      targets.push_back(std::move(tp));
     }
 
-    spaceCalib_.Step(now, hmdPtr, extRefs, targets);
+    if (shouldStepCalib) {
+      if (hostSnap.sampleSeq != 0) {
+        lastCalibHostSeq_ = hostSnap.sampleSeq;
+      }
+      lastContStepAt_ = now;
+
+      lh::openvr::CalibRefPose hmdRef;
+      const lh::openvr::CalibRefPose* hmdPtr = nullptr;
+      if (hostSnap.hmd.present) {
+        hmdRef.serial = hostSnap.hmd.serial;
+        hmdRef.connected = hostSnap.hmd.connected;
+        hmdRef.valid = hostSnap.hmd.valid;
+        hmdRef.angularSpeedRad = hostSnap.hmd.angularSpeedRad;
+        hmdRef.rawFromRef = hostSnap.hmd.rawFromDevice;
+        hmdPtr = &hmdRef;
+      }
+
+      std::vector<lh::openvr::CalibRefPose> extRefs;
+      extRefs.reserve(hostSnap.externals.size());
+      for (const auto& e : hostSnap.externals) {
+        lh::openvr::CalibRefPose r;
+        r.serial = e.serial;
+        r.connected = e.connected;
+        r.valid = e.valid;
+        r.angularSpeedRad = e.angularSpeedRad;
+        r.rawFromRef = e.rawFromDevice;
+        extRefs.push_back(std::move(r));
+      }
+
+      std::vector<lh::openvr::CalibTargetPose> targets;
+      targets.reserve(snapshot_.devices.size());
+      for (const auto& d : snapshot_.devices) {
+        if (d.info.role == lh::DeviceRole::BaseStation) continue;
+        auto itU = latestDeviceUpdates_.find(d.info.serial);
+        const lh::DevicePose& pose = (itU != latestDeviceUpdates_.end()) ? itU->second.pose : d.pose;
+        const bool connected = (itU != latestDeviceUpdates_.end()) ? (itU->second.connected && itU->second.enabled)
+                                                                   : (d.info.connected && d.info.enabled);
+        int seeing = 0;
+        for (const auto& c : pose.coverage) if (c.frames > 0) ++seeing;
+        if (seeing == 0 && pose.state == lh::TrackingState::Tracking && !pose.bases.empty()) {
+          seeing = static_cast<int>(pose.bases.size());
+        }
+        const Eigen::Vector3d w(pose.angularVelocity[0], pose.angularVelocity[1], pose.angularVelocity[2]);
+
+        lh::openvr::CalibTargetPose tp;
+        tp.serial = d.info.serial;
+        tp.connected = connected;
+        tp.valid = pose.valid;
+        tp.state = pose.state;
+        tp.basesSeen = seeing;
+        tp.angularSpeedRad = w.allFinite() ? w.norm() : 0.0;
+        tp.worldFromTarget = IsoFromLhPose(pose.worldFromHead);
+        targets.push_back(std::move(tp));
+      }
+
+      spaceCalib_.Step(now, hmdPtr, extRefs, targets);
+    }
 
     // 手柄震动反馈：采样开始短震一次，静态校准成功双震反馈
     if (const std::string startBuzz = spaceCalib_.TakeStartBuzzSerial(); !startBuzz.empty()) {
@@ -3087,12 +3175,17 @@ class Provider : public IServerTrackedDeviceProvider {
       d->SetRawTransform(effectiveRaw);
       d->SetScale(effectiveScale);
       d->SetUniverse(effectiveUniverse);
+      d->SetProtectedByCalib(spaceCalib_.IsProtectedHeadTracker(serial));
       d->SetHiddenByCalib(spaceCalib_.ShouldHideTracker(serial), steadyNow);
     }
 
+    const double rawPosDiff = (effectiveRaw.translation() - lastEffectiveRaw_.translation()).norm();
+    const double rawRotDiff = Eigen::Quaterniond(effectiveRaw.linear())
+                                  .angularDistance(Eigen::Quaterniond(lastEffectiveRaw_.linear()));
     const bool frameMoved = forceBaseRefresh_ ||
-                            std::abs(effectiveScale - lastEffectiveScale_) > 1e-9 ||
-                            !effectiveRaw.matrix().isApprox(lastEffectiveRaw_.matrix(), 1e-12);
+                            std::abs(effectiveScale - lastEffectiveScale_) > 1e-6 ||
+                            rawPosDiff > 0.0005 ||      // 0.5 mm 死区，避免微米级持续平滑刷爆基站与共享内存 IPC
+                            rawRotDiff > 0.0008726646;  // 0.05° 死区
     if (frameMoved) {
       forceBaseRefresh_ = false;
       lastEffectiveRaw_ = effectiveRaw;

@@ -96,6 +96,8 @@ class SpaceCalibrator {
 
   // JSON 持久化读写（对应 settings.json 中的 "spaceCalibration" 字段）
   void LoadFromJson(const nlohmann::json& j);
+  // 外部离线/独立桥接修改 settings.json 时的热同步（保留内存中已学支架偏移与实时平滑矩阵）
+  void SyncExternalConfig(const nlohmann::json& j);
   nlohmann::json ToJson() const;
 
   // 更新当前房间 ID（若暂为空则使用通用槽，待 roomId 就绪时自动迁移/加载关联槽）
@@ -133,6 +135,19 @@ class SpaceCalibrator {
 
   // 判断某个本驱动追踪器是否应从 SteamVR 实时隐藏（启用持续校准且开启 hideHeadTracker）
   bool ShouldHideTracker(const std::string& serial) const;
+  // 判断某个本驱动追踪器是否为受保护的绑头持续校准参考器（阻止 SteamVR 空闲待机自动关机）
+  bool IsProtectedHeadTracker(const std::string& serial) const;
+  // 通知宿主发生了显式重置中心事件（StandingZeroPoseReset / SeatedZeroPoseReset / ChaperoneUniverseHasChanged）
+  void NotifyHostRecenter();
+
+  // 轻量运行态查询（供驱动高频主循环节流判断，避免每 0.5ms 构造完整 Telemetry）
+  bool IsContinuousMode() const { return enabled_ && continuous_ && !contTrackerSerial_.empty(); }
+  bool IsSamplingOrLearning() const {
+    return enabled_ && ((!continuous_ && state_ == "sampling") ||
+                        (continuous_ && !contTrackerSerial_.empty() && !mountLearned_));
+  }
+  bool IsCoastingFrozen() const { return coastingFrozen_; }
+  const std::string& ContinuousTrackerSerial() const { return contTrackerSerial_; }
 
   // 是否有待写入 settings.json 的持久化变更
   bool TakeDirty();
@@ -148,7 +163,17 @@ class SpaceCalibrator {
   static int SamplesTargetForSpeed(const std::string& speed);
   static constexpr int kMountLearnTarget = 60;
   static constexpr double kContinuousTauSec = 1.5;
+  static constexpr double kContinuousTiltTauSec = 6.0;
   static constexpr double kMaxAngularSpeedRad = 4.0;
+  static constexpr double kRecenterJumpMm = 250.0;
+  static constexpr double kRecenterJumpDeg = 20.0;
+  static constexpr int kRecenterConfirmFrames = 3;
+  static constexpr double kOutlierFreezeMm = 150.0;
+  static constexpr double kOutlierFreezeDeg = 12.0;
+  static constexpr double kReconnectWarmupSec = 1.60;
+  static constexpr double kCoastingWarmupSec = 0.35;
+  static constexpr double kOutlierConfirmSec = 2.50;
+  static constexpr double kPostOutageConfirmSec = 1.00;
 
  private:
   struct RoomSlot {
@@ -161,6 +186,7 @@ class SpaceCalibrator {
   std::string CurrentSlotKey() const { return roomId_.empty() ? std::string("default") : roomId_; }
   void SaveToCurrentSlot();
   void ApplyRoomSlot(const std::string& key);
+  void ResetContinuousRuntimeState();
   static Eigen::Isometry3d ApplyManualTransform(const Eigen::Isometry3d& baseY, const SpaceCalibManual& m);
 
   bool enabled_ = true;
@@ -188,6 +214,25 @@ class SpaceCalibrator {
   std::string lastError_;
   bool coastingFrozen_ = false;
   bool instantAligned_ = false;
+  int recenterCalmFrames_ = 0;
+  bool recenterFromHmd_ = false;
+  Eigen::Isometry3d recenterCandidateY_ = Eigen::Isometry3d::Identity();
+  bool wasDisconnected_ = false;
+  bool wasCoasting_ = false;
+  double recoveryReadyAt_ = -1e300;
+  bool hasLastStepPose_ = false;
+  double lastStepTime_ = -1e300;
+  Eigen::Isometry3d lastHmdRaw_ = Eigen::Isometry3d::Identity();
+  Eigen::Isometry3d lastTargetWorld_ = Eigen::Isometry3d::Identity();
+  bool hasGoodAnchor_ = false;
+  double lastGoodTime_ = -1e300;
+  Eigen::Isometry3d lastGoodHmdRaw_ = Eigen::Isometry3d::Identity();
+  Eigen::Isometry3d lastGoodTargetWorld_ = Eigen::Isometry3d::Identity();
+  bool hasOutlierCandidate_ = false;
+  Eigen::Isometry3d outlierCandidateY_ = Eigen::Isometry3d::Identity();
+  double outlierStableSince_ = -1e300;
+  bool hostRecenterPending_ = false;
+  double hostRecenterUntil_ = -1e300;
   double lastContTime_ = -1e300;
   std::optional<double> liveOffsetMm_;
 
