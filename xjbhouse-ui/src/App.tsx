@@ -1004,7 +1004,7 @@ export function App() {
   const isDriverOutdated =
     !isDriverReplaced && isInstalledDriverOutdated(installerStatus, appInfo?.version);
   const runningRuntimesCount = installerStatus?.runningRuntimes?.length ?? 0;
-  const cleanAppVersion = (appInfo?.version || '1.2.0').split('-')[0].replace(/^v/i, '');
+  const cleanAppVersion = (appInfo?.version || '1.3.0').split('-')[0].replace(/^v/i, '');
 
   // Immediate alert toast, log & native desktop/VR notification on false -> true driver-overwrite transition
   useEffect(() => {
@@ -1670,7 +1670,7 @@ export function App() {
               XJBHouse
             </span>
             <span className="font-mono text-[11px] font-medium text-zinc-400 dark:text-zinc-500">
-              v{(appInfo?.version || '1.2.0').split('-')[0]}
+              v{(appInfo?.version || '1.3.0').split('-')[0]}
             </span>
           </div>
 
@@ -2006,7 +2006,7 @@ export function App() {
                 发现 XJBHouse 新版本 {otaInfo.latestVersion}
               </span>
               <span className="text-[11px] text-sky-900/80 dark:text-sky-200/80">
-                当前 v{(appInfo?.version || '1.2.0').split('-')[0]} → {otaInfo.latestVersion}
+                当前 v{(appInfo?.version || '1.3.0').split('-')[0]} → {otaInfo.latestVersion}
                 {otaInfo.releaseName && otaInfo.releaseName !== otaInfo.latestVersion
                   ? ` · ${otaInfo.releaseName}`
                   : ''}
@@ -2105,7 +2105,7 @@ export function App() {
               initialBoardId={fwInitialBoardId}
               otaInfo={otaInfo}
               onOtaInfoChange={setOtaInfo}
-              appVersion={appInfo?.version || '1.2.0'}
+              appVersion={appInfo?.version || '1.3.0'}
               onOpenGuide={openGuide}
             />
           )}

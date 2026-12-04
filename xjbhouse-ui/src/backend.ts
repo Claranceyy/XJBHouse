@@ -948,13 +948,13 @@ function mockBridgeInvoke<T>(method: string, params: Record<string, unknown>): T
         new URLSearchParams(window.location.search).get('outdated') === '1';
       const mockInstaller: InstallerStatus = {
         product: 'XJBHouse',
-        version: '1.2.0-web',
+        version: '1.3.0-web',
         steamvrRoot: 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR',
         steamvrSaved: true,
         steamvrValid: true,
         driverFound: true,
         installed: true,
-        installedVersion: isOutdatedMock ? '1.1.0' : '1.2.0',
+        installedVersion: isOutdatedMock ? '1.2.0' : '1.3.0',
         driverOutdated: isOutdatedMock,
         buildTime: 0,
         hasStockBackup: true,
@@ -1184,7 +1184,7 @@ export async function getAppInfo(): Promise<AppInfo> {
       new URLSearchParams(window.location.search).get('overlay') === '1';
     return {
       product: 'XJBHouse',
-      version: '1.2.0-web',
+      version: '1.3.0-web',
       bridge_loaded: true,
       bridge_path: 'web-preview-mock',
       telemetry_port: 36840,
@@ -1285,10 +1285,10 @@ export async function checkAppUpdate(
       typeof window !== 'undefined' &&
       new URLSearchParams(window.location.search).get('outdated') === '1';
     return {
-      currentVersion: '1.2.0-web',
-      latestVersion: isOutdatedMock ? '1.3.0' : '1.2.0',
+      currentVersion: '1.3.0-web',
+      latestVersion: isOutdatedMock ? '1.4.0' : '1.3.0',
       hasUpdate: isOutdatedMock,
-      releaseName: isOutdatedMock ? 'XJBHouse v1.3.0 稳定版' : '',
+      releaseName: isOutdatedMock ? 'XJBHouse v1.4.0 稳定版' : '',
       notes: isOutdatedMock
         ? '1. 逃离塔科夫风格躯体电量面板\n2. 连续校准光学抗闪烁与头追防休眠优化'
         : '',
