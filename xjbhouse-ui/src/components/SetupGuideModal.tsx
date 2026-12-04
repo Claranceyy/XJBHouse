@@ -12,7 +12,7 @@ import {
   WifiIcon,
   XMarkIcon,
 } from '@heroicons/react/20/solid';
-import { callBridge } from '../backend';
+import { callBridge, formatBridgeError, parseDeviceMismatchError } from '../backend';
 import {
   EASE_MORPH,
   MOTION_DURATIONS,
@@ -23,9 +23,16 @@ import {
   saveActiveFocus,
   snapSlidingPill,
 } from '../lib/motion';
-import type { BridgeDongle, FirmwareScanAll, InstallerStatus, JobStatus } from '../types';
+import type {
+  BridgeDongle,
+  DeviceMismatchError,
+  FirmwareScanAll,
+  InstallerStatus,
+  JobStatus,
+} from '../types';
 import type { FwSubTab } from '../views/FirmwareView';
 import { BaseStationCrpGuide, BoardBootloaderGuide, type BoardGuideInfo } from './BoardBootloaderGuide';
+import { DeviceMismatchDialog } from './DeviceMismatchDialog';
 import {
   HBadge,
   HButton,
@@ -404,6 +411,7 @@ export function SetupGuideModal({
   const [fwScan, setFwScan] = useState<FirmwareScanAll | null>(null);
   const [scanningHw, setScanningHw] = useState(false);
   const [jobStatus, setJobStatus] = useState<JobStatus | null>(null);
+  const [mismatchError, setMismatchError] = useState<DeviceMismatchError | null>(null);
   const [selectedBoardId, setSelectedBoardId] = useState<number>(1);
   const [boardDir, setBoardDir] = useState<number>(1);
   const [radioSubTab, setRadioSubTab] = useState<'tk' | 'index' | 'basestation'>('tk');
@@ -482,6 +490,7 @@ export function SetupGuideModal({
       setBsConfirm(false);
       setInstallerLogs([]);
       setJobStatus(null);
+      setMismatchError(null);
       setRendered(true);
     } else if (open && triggerEl && originElRef.current !== triggerEl) {
       originElRef.current = triggerEl;
@@ -997,7 +1006,15 @@ export function SetupGuideModal({
       const snap = await callBridge<JobStatus>(method, params);
       setJobStatus(snap);
     } catch (e) {
-      toast(String(e), true);
+      const mismatch = parseDeviceMismatchError(e);
+      if (mismatch) {
+        setMismatchError(mismatch);
+        pushLocalLog('error', mismatch.message);
+        return;
+      }
+      const msg = formatBridgeError(e);
+      toast(msg, true);
+      pushLocalLog('error', msg);
     }
   };
 
@@ -1604,6 +1621,8 @@ export function SetupGuideModal({
                                 onClick={() =>
                                   void startJob('firmware.flash_dongle_existing', {
                                     serial: d.serial,
+                                    expectedBoardId: d.boardId,
+                                    expectedBoardName: d.boardName,
                                     updateRadios: true,
                                     steamvr,
                                   })
@@ -1647,6 +1666,9 @@ export function SetupGuideModal({
                                 void startJob('firmware.flash_dongle_uf2', {
                                   board: selectedBoardId,
                                   driveMount: u.mount,
+                                  expectedBoard: u.board,
+                                  expectedModel: u.model,
+                                  expectedSoftDevice: u.softDevice,
                                 })
                               }
                             >
@@ -1753,9 +1775,10 @@ export function SetupGuideModal({
                                 disabled={jobBusy || !fwScan || fwScan.wiredDevices.length === 0}
                                 onClick={() => {
                                   if (!fwScan) return;
-                                  const serials = fwScan.wiredDevices
-                                    .filter((w) => wiredSel[w.serial] ?? true)
-                                    .map((w) => w.serial);
+                                  const selected = fwScan.wiredDevices.filter(
+                                    (w) => wiredSel[w.serial] ?? true,
+                                  );
+                                  const serials = selected.map((w) => w.serial);
                                   if (serials.length === 0) {
                                     toast('请至少选择一台有线设备', true);
                                     return;
@@ -1763,6 +1786,13 @@ export function SetupGuideModal({
                                   void startJob('firmware.flash_wired', {
                                     restore: false,
                                     serials,
+                                    expectedDevices: selected.map((w) => ({
+                                      serial: w.serial,
+                                      pid: w.pid,
+                                      hwid: w.hwid,
+                                      modelName: w.modelName,
+                                      family: w.family,
+                                    })),
                                     steamvr,
                                   });
                                 }}
@@ -1812,9 +1842,10 @@ export function SetupGuideModal({
                                 disabled={jobBusy || !fwScan || fwScan.wirelessDevices.length === 0}
                                 onClick={() => {
                                   if (!fwScan) return;
-                                  const keys = fwScan.wirelessDevices
-                                    .filter((w) => wirelessSel[w.key] ?? true)
-                                    .map((w) => w.key);
+                                  const selected = fwScan.wirelessDevices.filter(
+                                    (w) => wirelessSel[w.key] ?? true,
+                                  );
+                                  const keys = selected.map((w) => w.key);
                                   if (keys.length === 0) {
                                     toast('请至少选择一台无线设备', true);
                                     return;
@@ -1822,6 +1853,16 @@ export function SetupGuideModal({
                                   void startJob('firmware.flash_wireless', {
                                     restore: false,
                                     keys,
+                                    expectedDevices: selected.map((w) => ({
+                                      key: w.key,
+                                      route: w.route,
+                                      dongle: w.dongle,
+                                      slot: w.slot,
+                                      serial: w.serial,
+                                      hwid: w.hwid,
+                                      modelName: w.modelName,
+                                      family: w.family ?? '',
+                                    })),
                                     stockModelIndex: -1,
                                     steamvr,
                                   });
@@ -1940,6 +1981,7 @@ export function SetupGuideModal({
                                         void startJob('firmware.flash_basestation', {
                                           restore: false,
                                           driveMount: d.mount,
+                                          expectedName: d.name,
                                           steamvr,
                                         })
                                       }
@@ -1954,6 +1996,7 @@ export function SetupGuideModal({
                                         void startJob('firmware.flash_basestation', {
                                           restore: true,
                                           driveMount: d.mount,
+                                          expectedName: d.name,
                                           steamvr,
                                         })
                                       }
@@ -2149,6 +2192,16 @@ export function SetupGuideModal({
           </div>
         </DialogPanel>
       </div>
+
+      <DeviceMismatchDialog
+        mismatch={mismatchError}
+        refreshing={scanningHw}
+        onRefresh={() => {
+          setMismatchError(null);
+          void scanHardware(stepRef.current === 'radio');
+        }}
+        onClose={() => setMismatchError(null)}
+      />
     </Dialog>
   );
 }

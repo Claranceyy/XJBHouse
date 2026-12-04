@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   AppInfo,
+  DeviceMismatchError,
   OtaChannelMode,
   OtaCheckResult,
   OtaProgressEvent,
@@ -9,6 +10,39 @@ import type {
   TelemetryState,
   VrInputEvent,
 } from './types';
+
+export const DEVICE_MISMATCH_PREFIX = 'XJB_DEVICE_MISMATCH::';
+
+export function parseDeviceMismatchError(err: unknown): DeviceMismatchError | null {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const idx = raw.indexOf(DEVICE_MISMATCH_PREFIX);
+  if (idx === -1) return null;
+  try {
+    const parsed = JSON.parse(raw.slice(idx + DEVICE_MISMATCH_PREFIX.length)) as Partial<DeviceMismatchError>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const reason = typeof parsed.reason === 'string' && parsed.reason.trim()
+      ? parsed.reason.trim()
+      : '目标设备的实际型号与界面上次扫描记录不一致。';
+    const message = typeof parsed.message === 'string' && parsed.message.trim()
+      ? parsed.message.trim()
+      : `设备型号校验未通过，已拒绝写入：${reason}`;
+    return {
+      message,
+      target: typeof parsed.target === 'string' ? parsed.target : '',
+      expectedModel: typeof parsed.expectedModel === 'string' ? parsed.expectedModel : '',
+      actualModel: typeof parsed.actualModel === 'string' ? parsed.actualModel : '',
+      reason,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function formatBridgeError(err: unknown): string {
+  const mismatch = parseDeviceMismatchError(err);
+  if (mismatch) return mismatch.message;
+  return err instanceof Error ? err.message : String(err);
+}
 
 function hasTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;

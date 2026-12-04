@@ -324,9 +324,18 @@ export interface BridgeDongle {
 export interface DeviceTypeEntry {
   serial: string;
   pid: number;
+  hwid?: number;
   modelName: string;
   kind: string;
   error: string;
+}
+
+export interface DeviceMismatchError {
+  message: string;
+  target: string;
+  expectedModel: string;
+  actualModel: string;
+  reason: string;
 }
 
 export interface DeviceTypeScan {
@@ -388,6 +397,7 @@ export interface FirmwareScanAll {
     hwid: number;
     modelName: string;
     known: boolean;
+    family?: string;
     radioVersion: number;
     isDoormanRadio: boolean;
     needsUpdate: boolean;
