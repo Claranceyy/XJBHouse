@@ -1,0 +1,1505 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AdjustmentsHorizontalIcon,
+  ArrowPathIcon,
+  CpuChipIcon,
+  ExclamationTriangleIcon,
+  InformationCircleIcon,
+  PlayIcon,
+  StopIcon,
+  TrashIcon,
+} from '@heroicons/react/20/solid';
+import { callBridge, sendTelemetryCmd } from '../backend';
+import {
+  HBadge,
+  HBetaBadge,
+  HButton,
+  HCard,
+  HSelect,
+  HSlider,
+  HSwitchRow,
+  type BadgeTone,
+  type SelectOption,
+} from '../components/ui';
+import type {
+  BridgeDongle,
+  ExternalSpaceCalibStatus,
+  SpaceCalibManual,
+  SpaceCalibState,
+  TelemetryDevice,
+  TelemetryExternalDevice,
+  TelemetryHmd,
+  TelemetryState,
+} from '../types';
+
+type CalibSpeed = 'fast' | 'normal' | 'slow';
+
+const SOUND_PREF_KEY = 'xjb-calib-sound';
+
+const DEFAULT_MANUAL: SpaceCalibManual = {
+  xCm: 0,
+  yCm: 0,
+  zCm: 0,
+  yawDeg: 0,
+  pitchDeg: 0,
+  rollDeg: 0,
+  scalePct: 100,
+};
+
+const SPEED_OPTIONS: SelectOption<CalibSpeed>[] = [
+  { value: 'fast', label: '快速' },
+  { value: 'normal', label: '标准' },
+  { value: 'slow', label: '精细' },
+];
+
+const COUNTDOWN_OPTIONS: SelectOption<number>[] = [
+  { value: 3, label: '3 秒' },
+  { value: 5, label: '5 秒' },
+  { value: 0, label: '立即' },
+];
+
+function normalizeBatteryPct(raw: number | null | undefined): number | null {
+  if (raw === null || raw === undefined || !Number.isFinite(raw)) return null;
+  const pct = raw <= 1 && !Number.isInteger(raw) ? Math.round(raw * 100) : Math.round(raw);
+  return Math.max(0, Math.min(100, pct));
+}
+
+function roundStep(v: number, step: number): number {
+  const inv = Math.round(1 / step);
+  return inv > 0 ? Math.round(v * inv) / inv : v;
+}
+
+function extDeviceLabel(ed: TelemetryExternalDevice): string {
+  if (ed.role === 'controller') {
+    if (ed.hand === 'left') return '左手柄';
+    if (ed.hand === 'right') return '右手柄';
+    return '串流手柄';
+  }
+  return '外部追踪器';
+}
+
+function lhRoleLabel(role: TelemetryDevice['role'], hand?: string): string {
+  if (role === 'controller') {
+    if (hand === 'left') return '基站左手柄';
+    if (hand === 'right') return '基站右手柄';
+    return '基站手柄';
+  }
+  if (role === 'hmd') return '原生头显';
+  return '追踪器';
+}
+
+function calibStateMeta(sc: SpaceCalibState | undefined): {
+  label: string;
+  tone: BadgeTone;
+  dot: boolean;
+} {
+  if (!sc) return { label: '等待遥测', tone: 'zinc', dot: false };
+  if (!sc.enabled) return { label: '已停用', tone: 'zinc', dot: false };
+  switch (sc.state) {
+    case 'sampling':
+      return { label: '采样中', tone: 'amber', dot: true };
+    case 'computing':
+      return { label: '解算中', tone: 'sky', dot: true };
+    case 'learning_mount':
+      return { label: '标定支架中', tone: 'amber', dot: true };
+    case 'aligned':
+      return { label: '空间已对齐', tone: 'emerald', dot: true };
+    case 'frozen_coasting':
+      return { label: '遮挡锁定', tone: 'amber', dot: true };
+    case 'error':
+      return { label: '校准异常', tone: 'rose', dot: true };
+    case 'idle':
+    default:
+      return sc.active
+        ? { label: '已应用', tone: 'emerald', dot: true }
+        : { label: '待校准', tone: 'zinc', dot: false };
+  }
+}
+
+class CalibSoundSynth {
+  private ctx: AudioContext | null = null;
+
+  private ensureContext(): AudioContext | null {
+    if (typeof window === 'undefined') return null;
+    if (!this.ctx) {
+      const Ctor =
+        window.AudioContext ??
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Ctor) return null;
+      this.ctx = new Ctor();
+    }
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {});
+    }
+    return this.ctx;
+  }
+
+  public play(kind: 'tick' | 'start' | 'aligned'): void {
+    try {
+      const ctx = this.ensureContext();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+
+      if (kind === 'tick') {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(880, now);
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.linearRampToValueAtTime(0.11, now + 0.006);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.075);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.08);
+        return;
+      }
+
+      if (kind === 'start') {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(783.99, now);
+        osc.frequency.exponentialRampToValueAtTime(1174.66, now + 0.14);
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.linearRampToValueAtTime(0.16, now + 0.012);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.23);
+        return;
+      }
+
+      const notes: Array<{ freq: number; delay: number; dur: number; peak: number }> = [
+        { freq: 523.25, delay: 0, dur: 0.22, peak: 0.11 },
+        { freq: 659.25, delay: 0, dur: 0.22, peak: 0.09 },
+        { freq: 783.99, delay: 0.11, dur: 0.3, peak: 0.12 },
+        { freq: 1046.5, delay: 0.11, dur: 0.32, peak: 0.1 },
+      ];
+      for (const n of notes) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        const t0 = now + n.delay;
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(n.freq, t0);
+        gain.gain.setValueAtTime(0.0001, t0);
+        gain.gain.linearRampToValueAtTime(n.peak, t0 + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + n.dur);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t0);
+        osc.stop(t0 + n.dur + 0.01);
+      }
+    } catch {
+      // Ignore audio errors on headless or restricted environments
+    }
+  }
+
+  public dispose(): void {
+    if (this.ctx) {
+      void this.ctx.close().catch(() => {});
+      this.ctx = null;
+    }
+  }
+}
+
+export function HmdCalibView({
+  telemetryConnected,
+  steamvrRunning = false,
+  liveState,
+  dongles = [],
+  toast,
+}: {
+  telemetryConnected: boolean;
+  steamvrRunning?: boolean;
+  liveState: TelemetryState | null;
+  dongles?: BridgeDongle[];
+  toast: (msg: string, err?: boolean) => void;
+}) {
+  const soundRef = useRef<CalibSoundSynth | null>(null);
+  if (!soundRef.current) {
+    soundRef.current = new CalibSoundSynth();
+  }
+
+  useEffect(() => {
+    return () => {
+      soundRef.current?.dispose();
+      soundRef.current = null;
+    };
+  }, []);
+
+  // 1. External OpenVR-SpaceCalibrator conflict status
+  const [extStatus, setExtStatus] = useState<ExternalSpaceCalibStatus | null>(null);
+  const [togglingExt, setTogglingExt] = useState(false);
+  const extPollInFlightRef = useRef<Promise<void> | null>(null);
+
+  const refreshExternalStatus = useCallback(async () => {
+    if (extPollInFlightRef.current) return extPollInFlightRef.current;
+    let task: Promise<void> | null = null;
+    task = (async () => {
+      try {
+        const res = await callBridge<ExternalSpaceCalibStatus>('spacecalib.external_status');
+        if (res && typeof res.installed === 'boolean') {
+          setExtStatus(res);
+        }
+      } catch {
+        // Ignore in browser preview or before bridge is loaded
+      } finally {
+        if (extPollInFlightRef.current === task) {
+          extPollInFlightRef.current = null;
+        }
+      }
+    })();
+    extPollInFlightRef.current = task;
+    return task;
+  }, []);
+
+  useEffect(() => {
+    void refreshExternalStatus();
+    const id = window.setInterval(() => {
+      if (!document.hidden) void refreshExternalStatus();
+    }, 15000);
+    const onFocus = () => {
+      if (!document.hidden) void refreshExternalStatus();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [refreshExternalStatus]);
+
+  const handleSetExternalEnabled = async (enable: boolean) => {
+    if (togglingExt) return;
+    setTogglingExt(true);
+    try {
+      const res = await callBridge<{
+        enabled?: boolean;
+        disabledByXjb?: boolean;
+        needsRestart?: boolean;
+      }>('spacecalib.set_external_enabled', { enabled: enable });
+      await refreshExternalStatus();
+      if (!enable) {
+        toast(
+          res?.needsRestart
+            ? '已停用外部 SpaceCalibrator，重启 SteamVR 后生效'
+            : '已停用外部 SpaceCalibrator',
+        );
+      } else {
+        toast(
+          res?.needsRestart
+            ? '已恢复启用外部 SpaceCalibrator，重启 SteamVR 后生效'
+            : '已恢复启用外部 SpaceCalibrator',
+        );
+      }
+    } catch (e) {
+      toast(`操作外部 SpaceCalibrator 失败: ${String(e)}`, true);
+    } finally {
+      setTogglingExt(false);
+    }
+  };
+
+  // 2. Resolve online HMD (prefer liveState.hmd, fallback to native devices[role==='hmd'])
+  const resolvedHmd = useMemo<TelemetryHmd | null>(() => {
+    if (!telemetryConnected || !liveState) return null;
+    if (liveState.hmd && liveState.hmd.connected) {
+      return liveState.hmd;
+    }
+    const fallback = liveState.devices.find((d) => d.role === 'hmd' && d.connected);
+    if (!fallback) return null;
+    return {
+      connected: true,
+      serial: fallback.serial,
+      model: fallback.model || 'SteamVR 头显',
+      manufacturer: '',
+      trackingSystem: 'lighthouse',
+      nativeLighthouse: true,
+      battery: fallback.battery,
+      charging: fallback.charging,
+      activity: fallback.valid ? 'wearing' : 'idle',
+      standby: false,
+      ipdMm: null,
+      refreshHz: null,
+      renderWidth: null,
+      renderHeight: null,
+      valid: fallback.valid,
+      result: fallback.result,
+      p: fallback.p,
+      q: fallback.q,
+      v: fallback.v,
+    };
+  }, [telemetryConnected, liveState]);
+
+  const externalDevices = useMemo<TelemetryExternalDevice[]>(() => {
+    if (!telemetryConnected || !liveState?.externalDevices) return [];
+    const order = (ed: TelemetryExternalDevice) =>
+      ed.hand === 'left' ? 0 : ed.hand === 'right' ? 1 : 2;
+    return [...liveState.externalDevices].sort((a, b) => order(a) - order(b));
+  }, [telemetryConnected, liveState?.externalDevices]);
+
+  // 3. Tracker / device remark lookup
+  const trackerNames = useMemo<Record<string, string>>(() => {
+    const out: Record<string, string> = {};
+    for (const d of dongles) {
+      for (const sl of d.slots) {
+        if (sl.serial && sl.nickname?.trim()) {
+          out[sl.serial] = sl.nickname.trim();
+        }
+      }
+    }
+    const raw = liveState?.settings?.trackerNames;
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [ser, name] of Object.entries(raw as Record<string, unknown>)) {
+        if (typeof name === 'string' && name.trim()) {
+          out[ser] = name.trim();
+        }
+      }
+    }
+    return out;
+  }, [dongles, liveState?.settings]);
+
+  const spaceCalib = telemetryConnected ? liveState?.spaceCalib : undefined;
+
+  // 4. Unified calibration state & controls
+  const [refSerial, setRefSerial] = useState('');
+  const [selectedDeviceSerial, setSelectedDeviceSerial] = useState('');
+  const [speed, setSpeed] = useState<CalibSpeed>('normal');
+  const [countdownSec, setCountdownSec] = useState<number>(3);
+  const [prepCountdown, setPrepCountdown] = useState<number>(0);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(SOUND_PREF_KEY);
+      if (saved === '0') return false;
+      if (saved === '1') return true;
+    } catch {
+      // ignore
+    }
+    return true;
+  });
+
+  const soundEnabledRef = useRef(soundEnabled);
+  soundEnabledRef.current = soundEnabled;
+
+  const toggleSoundEnabled = (val: boolean) => {
+    setSoundEnabled(val);
+    try {
+      localStorage.setItem(SOUND_PREF_KEY, val ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  };
+
+  const [hideHeadTrackerDraft, setHideHeadTrackerDraft] = useState<boolean>(true);
+  const hideSyncInitializedRef = useRef(false);
+
+  // Optimistic switches (enabled, autoApply, continuous)
+  const [optSwitches, setOptSwitches] = useState<{
+    enabled?: boolean;
+    autoApply?: boolean;
+    continuous?: boolean;
+  }>({});
+  const optSwitchTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!spaceCalib) return;
+    if (spaceCalib.speed && (spaceCalib.state === 'sampling' || spaceCalib.state === 'computing')) {
+      setSpeed(spaceCalib.speed);
+    }
+    if (!hideSyncInitializedRef.current || spaceCalib.continuous) {
+      setHideHeadTrackerDraft(spaceCalib.hideHeadTracker);
+      hideSyncInitializedRef.current = true;
+    }
+    setOptSwitches((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      if (prev.enabled !== undefined && prev.enabled === spaceCalib.enabled) {
+        delete next.enabled;
+        changed = true;
+      }
+      if (prev.autoApply !== undefined && prev.autoApply === spaceCalib.autoApply) {
+        delete next.autoApply;
+        changed = true;
+      }
+      if (prev.continuous !== undefined && prev.continuous === spaceCalib.continuous) {
+        delete next.continuous;
+        changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [spaceCalib]);
+
+  // Manual sliders state & drag/settle guard
+  const [manualDraft, setManualDraft] = useState<SpaceCalibManual>(DEFAULT_MANUAL);
+  const [draggingManual, setDraggingManual] = useState(false);
+  const manualSettleUntilRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!draggingManual) return;
+    const stop = () => setDraggingManual(false);
+    window.addEventListener('pointerup', stop);
+    window.addEventListener('pointercancel', stop);
+    window.addEventListener('blur', stop);
+    return () => {
+      window.removeEventListener('pointerup', stop);
+      window.removeEventListener('pointercancel', stop);
+      window.removeEventListener('blur', stop);
+    };
+  }, [draggingManual]);
+
+  useEffect(() => {
+    const m = spaceCalib?.manual;
+    if (!m || draggingManual || performance.now() < manualSettleUntilRef.current) return;
+    setManualDraft({
+      xCm: roundStep(m.xCm ?? 0, 0.5),
+      yCm: roundStep(m.yCm ?? 0, 0.5),
+      zCm: roundStep(m.zCm ?? 0, 0.5),
+      yawDeg: roundStep(m.yawDeg ?? 0, 0.5),
+      pitchDeg: roundStep(m.pitchDeg ?? 0, 0.5),
+      rollDeg: roundStep(m.rollDeg ?? 0, 0.5),
+      scalePct: roundStep(m.scalePct ?? 100, 0.1),
+    });
+  }, [spaceCalib?.manual, draggingManual]);
+
+  useEffect(() => {
+    return () => {
+      if (optSwitchTimerRef.current !== null) {
+        window.clearTimeout(optSwitchTimerRef.current);
+      }
+    };
+  }, []);
+
+  const spaceEnabled = optSwitches.enabled ?? spaceCalib?.enabled ?? true;
+  const autoApply = optSwitches.autoApply ?? spaceCalib?.autoApply ?? true;
+  const isContinuousOn = optSwitches.continuous ?? Boolean(spaceCalib?.continuous);
+  const hideHeadTracker = isContinuousOn
+    ? Boolean(spaceCalib?.hideHeadTracker ?? hideHeadTrackerDraft)
+    : hideHeadTrackerDraft;
+
+  // Build Reference Device options (no sublabels; locked to HMD when continuous calibration is on)
+  const refOptions = useMemo<SelectOption<string>[]>(() => {
+    const opts: SelectOption<string>[] = [];
+    if (resolvedHmd) {
+      const ser = resolvedHmd.serial || 'hmd';
+      opts.push({
+        value: ser,
+        label: `头显 · ${resolvedHmd.model || ser}`,
+      });
+    } else if (isContinuousOn) {
+      opts.push({ value: 'hmd', label: '当前头显' });
+    }
+    if (!isContinuousOn) {
+      for (const ed of externalDevices) {
+        if (!ed.connected) continue;
+        const roleTxt = extDeviceLabel(ed);
+        opts.push({
+          value: ed.serial,
+          label: ed.model ? `${roleTxt} · ${ed.model}` : roleTxt,
+        });
+      }
+    }
+    return opts;
+  }, [resolvedHmd, externalDevices, isContinuousOn]);
+
+  // Unified Target Device options (shared by static 8-figure target & continuous head tracker; no sublabels)
+  const deviceOptions = useMemo<SelectOption<string>[]>(() => {
+    const opts: SelectOption<string>[] = [];
+    if (telemetryConnected && liveState) {
+      const sorted = [...liveState.devices]
+        .filter((d) => d.connected && d.role !== 'base')
+        .sort((a, b) => {
+          const rank = (r: TelemetryDevice['role']) =>
+            r === 'tracker' ? 0 : r === 'controller' ? 1 : 2;
+          return rank(a.role) - rank(b.role);
+        });
+      for (const d of sorted) {
+        const remark = trackerNames[d.serial];
+        const roleTxt = lhRoleLabel(d.role, d.hand);
+        opts.push({
+          value: d.serial,
+          label: remark
+            ? `${remark} · ${d.model || roleTxt}`
+            : `${d.model || roleTxt} · ${d.serial}`,
+        });
+      }
+    }
+    const savedCont = spaceCalib?.contTrackerSerial;
+    if (savedCont && !opts.some((o) => o.value === savedCont)) {
+      const remark = trackerNames[savedCont];
+      opts.unshift({
+        value: savedCont,
+        label: remark ? `${remark} · ${savedCont}` : savedCont,
+      });
+    }
+    return opts;
+  }, [telemetryConnected, liveState, trackerNames, spaceCalib?.contTrackerSerial]);
+
+  const effectiveRefSerial = useMemo(() => {
+    if (isContinuousOn) {
+      return resolvedHmd ? resolvedHmd.serial || 'hmd' : 'hmd';
+    }
+    if (refOptions.some((o) => o.value === refSerial)) return refSerial;
+    if (spaceCalib?.refSerial && refOptions.some((o) => o.value === spaceCalib.refSerial)) {
+      return spaceCalib.refSerial;
+    }
+    return refOptions[0]?.value ?? '';
+  }, [isContinuousOn, resolvedHmd, refOptions, refSerial, spaceCalib?.refSerial]);
+
+  const effectiveDeviceSerial = useMemo(() => {
+    const nonSelf = deviceOptions.filter((o) => o.value !== effectiveRefSerial);
+    const pool = nonSelf.length > 0 ? nonSelf : deviceOptions;
+    if (pool.some((o) => o.value === selectedDeviceSerial)) return selectedDeviceSerial;
+    if (
+      isContinuousOn &&
+      spaceCalib?.contTrackerSerial &&
+      pool.some((o) => o.value === spaceCalib.contTrackerSerial)
+    ) {
+      return spaceCalib.contTrackerSerial;
+    }
+    if (spaceCalib?.targetSerial && pool.some((o) => o.value === spaceCalib.targetSerial)) {
+      return spaceCalib.targetSerial;
+    }
+    if (
+      spaceCalib?.contTrackerSerial &&
+      pool.some((o) => o.value === spaceCalib.contTrackerSerial)
+    ) {
+      return spaceCalib.contTrackerSerial;
+    }
+    return pool[0]?.value ?? '';
+  }, [
+    deviceOptions,
+    effectiveRefSerial,
+    selectedDeviceSerial,
+    isContinuousOn,
+    spaceCalib?.contTrackerSerial,
+    spaceCalib?.targetSerial,
+  ]);
+
+  const sendStartStatic = useCallback(
+    async (rSer: string, tSer: string, spd: CalibSpeed) => {
+      try {
+        await sendTelemetryCmd({
+          cmd: 'spaceCalib',
+          action: 'startStatic',
+          refSerial: rSer,
+          targetSerial: tSer,
+          speed: spd,
+        });
+      } catch (e) {
+        toast(`启动校准失败: ${String(e)}`, true);
+      }
+    },
+    [toast],
+  );
+
+  const pendingStartParamsRef = useRef<{
+    refSerial: string;
+    targetSerial: string;
+    speed: CalibSpeed;
+  } | null>(null);
+
+  useEffect(() => {
+    if (prepCountdown <= 0) return;
+    const timer = window.setTimeout(() => {
+      if (prepCountdown === 1) {
+        setPrepCountdown(0);
+        if (soundEnabledRef.current) {
+          soundRef.current?.play('start');
+        }
+        const params = pendingStartParamsRef.current;
+        if (params) {
+          void sendStartStatic(params.refSerial, params.targetSerial, params.speed);
+        }
+      } else {
+        const next = prepCountdown - 1;
+        setPrepCountdown(next);
+        if (soundEnabledRef.current) {
+          soundRef.current?.play('tick');
+        }
+      }
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [prepCountdown, sendStartStatic]);
+
+  // Listen for calibration completion
+  const prevCalibStateRef = useRef<SpaceCalibState['state'] | undefined>(undefined);
+  useEffect(() => {
+    const curState = spaceCalib?.state;
+    const prevState = prevCalibStateRef.current;
+    prevCalibStateRef.current = curState;
+
+    if (!curState || !prevState || prevState === curState) return;
+    if ((prevState === 'sampling' || prevState === 'computing') && curState === 'aligned') {
+      if (soundEnabledRef.current) {
+        soundRef.current?.play('aligned');
+      }
+      const rms =
+        typeof spaceCalib?.rmsErrorMm === 'number' && spaceCalib.rmsErrorMm > 0
+          ? ` · 残差 ${spaceCalib.rmsErrorMm.toFixed(2)} mm`
+          : '';
+      toast(`8 字空间校准完成${rms}`);
+    } else if ((prevState === 'sampling' || prevState === 'computing') && curState === 'error') {
+      if (spaceCalib?.lastError) {
+        toast(`校准未通过: ${spaceCalib.lastError}`, true);
+      }
+    }
+  }, [spaceCalib?.state, spaceCalib?.rmsErrorMm, spaceCalib?.lastError, toast]);
+
+  const scheduleOptReset = () => {
+    if (optSwitchTimerRef.current !== null) {
+      window.clearTimeout(optSwitchTimerRef.current);
+    }
+    optSwitchTimerRef.current = window.setTimeout(() => {
+      setOptSwitches({});
+    }, 1500);
+  };
+
+  const handleSetEnabled = async (nextEnabled: boolean, nextAutoApply: boolean) => {
+    if (!telemetryConnected) {
+      toast('SteamVR 定位驱动未连接', true);
+      return;
+    }
+    setOptSwitches((prev) => ({ ...prev, enabled: nextEnabled, autoApply: nextAutoApply }));
+    scheduleOptReset();
+
+    try {
+      await sendTelemetryCmd({
+        cmd: 'spaceCalib',
+        action: 'setEnabled',
+        enabled: nextEnabled,
+        autoApply: nextAutoApply,
+      });
+    } catch (e) {
+      setOptSwitches({});
+      toast(`更新设置失败: ${String(e)}`, true);
+    }
+  };
+
+  const handleSetContinuous = async (nextOn: boolean) => {
+    if (!telemetryConnected) {
+      toast('SteamVR 定位驱动未连接', true);
+      return;
+    }
+    if (nextOn && !effectiveDeviceSerial) {
+      toast('请先选择目标设备', true);
+      return;
+    }
+    if (nextOn && prepCountdown > 0) {
+      setPrepCountdown(0);
+      pendingStartParamsRef.current = null;
+    }
+    setOptSwitches((prev) => ({ ...prev, continuous: nextOn }));
+    scheduleOptReset();
+
+    try {
+      await sendTelemetryCmd({
+        cmd: 'spaceCalib',
+        action: 'setContinuous',
+        enabled: nextOn,
+        trackerSerial: effectiveDeviceSerial,
+        hideTracker: hideHeadTracker,
+        hideHeadTracker,
+      });
+      toast(nextOn ? '已开启绑头连续校准' : '已关闭绑头连续校准');
+    } catch (e) {
+      setOptSwitches({});
+      toast(`切换连续校准失败: ${String(e)}`, true);
+    }
+  };
+
+  const handleChangeDeviceSerial = async (nextSerial: string) => {
+    setSelectedDeviceSerial(nextSerial);
+    if (telemetryConnected && isContinuousOn && nextSerial) {
+      try {
+        await sendTelemetryCmd({
+          cmd: 'spaceCalib',
+          action: 'setContinuous',
+          enabled: true,
+          trackerSerial: nextSerial,
+          hideTracker: hideHeadTracker,
+          hideHeadTracker,
+        });
+      } catch (e) {
+        toast(String(e), true);
+      }
+    }
+  };
+
+  const handleToggleHideTracker = async (nextHide: boolean) => {
+    setHideHeadTrackerDraft(nextHide);
+    if (telemetryConnected && isContinuousOn && effectiveDeviceSerial) {
+      try {
+        await sendTelemetryCmd({
+          cmd: 'spaceCalib',
+          action: 'setContinuous',
+          enabled: true,
+          trackerSerial: effectiveDeviceSerial,
+          hideTracker: nextHide,
+          hideHeadTracker: nextHide,
+        });
+      } catch (e) {
+        toast(String(e), true);
+      }
+    }
+  };
+
+  const handleResetMount = async () => {
+    if (!telemetryConnected) return;
+    try {
+      await sendTelemetryCmd({ cmd: 'spaceCalib', action: 'resetMount' });
+      toast('已重置支架位置，请自然转头重新标定');
+    } catch (e) {
+      toast(String(e), true);
+    }
+  };
+
+  const handleStartStaticClick = () => {
+    if (!telemetryConnected) {
+      toast('SteamVR 定位驱动未连接', true);
+      return;
+    }
+    if (!effectiveRefSerial || !effectiveDeviceSerial) {
+      toast('请先选择参考设备与目标设备', true);
+      return;
+    }
+    if (effectiveRefSerial === effectiveDeviceSerial) {
+      toast('参考设备与目标设备不能相同', true);
+      return;
+    }
+
+    pendingStartParamsRef.current = {
+      refSerial: effectiveRefSerial,
+      targetSerial: effectiveDeviceSerial,
+      speed,
+    };
+
+    if (countdownSec <= 0) {
+      if (soundEnabled) soundRef.current?.play('start');
+      void sendStartStatic(effectiveRefSerial, effectiveDeviceSerial, speed);
+    } else {
+      setPrepCountdown(countdownSec);
+      if (soundEnabled) soundRef.current?.play('tick');
+    }
+  };
+
+  const handleCancelStatic = async () => {
+    if (prepCountdown > 0) {
+      setPrepCountdown(0);
+      pendingStartParamsRef.current = null;
+      return;
+    }
+    try {
+      await sendTelemetryCmd({ cmd: 'spaceCalib', action: 'cancel' });
+      toast('已取消校准');
+    } catch (e) {
+      toast(String(e), true);
+    }
+  };
+
+  const commitManual = async (nextManual: SpaceCalibManual) => {
+    if (!telemetryConnected) return;
+    manualSettleUntilRef.current = performance.now() + 650;
+    try {
+      await sendTelemetryCmd({
+        cmd: 'spaceCalib',
+        action: 'setManual',
+        ...nextManual,
+      });
+    } catch (e) {
+      toast(`保存微调失败: ${String(e)}`, true);
+    }
+  };
+
+  const handleResetManual = async () => {
+    if (!telemetryConnected) return;
+    setManualDraft(DEFAULT_MANUAL);
+    manualSettleUntilRef.current = performance.now() + 650;
+    try {
+      await sendTelemetryCmd({ cmd: 'spaceCalib', action: 'resetManual' });
+      toast('已重置手动微调');
+    } catch (e) {
+      toast(String(e), true);
+    }
+  };
+
+  const handleClearCalib = async () => {
+    if (!telemetryConnected) return;
+    setPrepCountdown(0);
+    setManualDraft(DEFAULT_MANUAL);
+    try {
+      await sendTelemetryCmd({ cmd: 'spaceCalib', action: 'clear' });
+      toast('已清除当前房间校准');
+    } catch (e) {
+      toast(String(e), true);
+    }
+  };
+
+  // Derived HMD display properties
+  const hmdBatPct = normalizeBatteryPct(resolvedHmd?.battery);
+  const hmdDisplayName = useMemo(() => {
+    if (!resolvedHmd) return '';
+    const model = (resolvedHmd.model || '').trim();
+    const mfg = (resolvedHmd.manufacturer || '').trim();
+    if (model && mfg && !model.toLowerCase().includes(mfg.toLowerCase())) {
+      return `${mfg} ${model}`;
+    }
+    return model || mfg || resolvedHmd.serial || 'SteamVR 头显';
+  }, [resolvedHmd]);
+
+  const activityMeta = useMemo<{ label: string; tone: BadgeTone }>(() => {
+    if (!resolvedHmd) return { label: '离线', tone: 'zinc' };
+    if (resolvedHmd.standby || resolvedHmd.activity === 'standby') {
+      return { label: '休眠待机', tone: 'zinc' };
+    }
+    if (resolvedHmd.activity === 'wearing') {
+      return { label: '佩戴中', tone: 'emerald' };
+    }
+    if (resolvedHmd.activity === 'idle') {
+      return { label: '闲置放置', tone: 'amber' };
+    }
+    return { label: '状态未知', tone: 'zinc' };
+  }, [resolvedHmd]);
+
+  const isSampling = spaceCalib?.state === 'sampling';
+  const isComputing = spaceCalib?.state === 'computing';
+  const isSamplingOrComputing = isSampling || isComputing;
+  const samplesCollected = spaceCalib?.samplesCollected ?? 0;
+  const samplesTarget =
+    spaceCalib?.samplesTarget && spaceCalib.samplesTarget > 0
+      ? spaceCalib.samplesTarget
+      : speed === 'fast'
+        ? 75
+        : speed === 'slow'
+          ? 300
+          : 150;
+  const samplePct = Math.max(
+    0,
+    Math.min(
+      100,
+      spaceCalib?.progress !== undefined && spaceCalib.progress > 0
+        ? spaceCalib.progress <= 1
+          ? spaceCalib.progress * 100
+          : spaceCalib.progress
+        : (samplesCollected / Math.max(1, samplesTarget)) * 100,
+    ),
+  );
+
+  const diagMeta = calibStateMeta(spaceCalib);
+  const extConflictActive = Boolean(
+    extStatus && (extStatus.enabled || (extStatus.processRunning && !extStatus.disabledByXjb)),
+  );
+  const extRestorable = Boolean(extStatus && !extStatus.enabled && extStatus.disabledByXjb);
+
+  return (
+    <div className="flex flex-col gap-3">
+      {/* 1. External SpaceCalibrator Single-Line Banner */}
+      {extConflictActive && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-amber-500/[0.13] px-3.5 py-2 text-xs ring-1 ring-inset ring-amber-600/25 dark:bg-amber-400/[0.12] dark:ring-amber-300/25"
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-700 dark:text-amber-300" />
+            <span className="font-semibold text-amber-950 dark:text-amber-100">
+              检测到外部 SpaceCalibrator 正在运行
+            </span>
+          </div>
+
+          <HButton
+            variant="amber"
+            size="xs"
+            disabled={togglingExt}
+            onClick={() => void handleSetExternalEnabled(false)}
+          >
+            {togglingExt ? '停用中...' : '一键停用'}
+          </HButton>
+        </div>
+      )}
+
+      {extRestorable && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-white/88 px-3.5 py-2 text-xs ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/88 dark:ring-white/10"
+        >
+          <div className="flex min-w-0 items-center gap-2 text-zinc-600 dark:text-zinc-300">
+            <InformationCircleIcon className="size-4 shrink-0 text-zinc-500 dark:text-zinc-400" />
+            <span className="font-medium">已停用外部 SpaceCalibrator</span>
+          </div>
+
+          <HButton
+            variant="secondary"
+            size="xs"
+            disabled={togglingExt}
+            onClick={() => void handleSetExternalEnabled(true)}
+          >
+            {togglingExt ? '恢复中...' : '恢复启用'}
+          </HButton>
+        </div>
+      )}
+
+      {/* 2. Top Full-Width HMD & Streaming Peripherals Card */}
+      {!telemetryConnected || !resolvedHmd ? (
+        <HCard className="flex items-center justify-between gap-3 p-3.5">
+          <div className="flex items-center gap-3">
+            <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-zinc-900/[0.06] text-zinc-500 ring-1 ring-inset ring-zinc-900/8 dark:bg-white/[0.07] dark:text-zinc-400 dark:ring-white/10">
+              <CpuChipIcon className="size-5" />
+            </div>
+            <span className="text-sm font-bold text-zinc-900 dark:text-white">
+              未检测到在线头显
+            </span>
+          </div>
+          <HBadge tone={steamvrRunning ? 'amber' : 'zinc'} dot={steamvrRunning}>
+            {!telemetryConnected ? '驱动未连接' : steamvrRunning ? '等待头显' : '未启动'}
+          </HBadge>
+        </HCard>
+      ) : (
+        <HCard className="space-y-3 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-zinc-900/[0.08] pb-3 dark:border-white/10">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-zinc-900/[0.06] text-zinc-800 ring-1 ring-inset ring-zinc-900/8 dark:bg-white/[0.07] dark:text-zinc-100 dark:ring-white/10">
+                <AdjustmentsHorizontalIcon className="size-5" />
+              </div>
+              <span className="text-sm font-bold text-zinc-900 dark:text-white">
+                {hmdDisplayName}
+              </span>
+              {resolvedHmd.serial && (
+                <HBadge tone="zinc" className="font-mono">
+                  {resolvedHmd.serial}
+                </HBadge>
+              )}
+              <HBadge tone={resolvedHmd.nativeLighthouse ? 'sky' : 'indigo'}>
+                {`${resolvedHmd.trackingSystem || (resolvedHmd.nativeLighthouse ? 'lighthouse' : 'stream')} · ${
+                  resolvedHmd.nativeLighthouse ? '原生光学' : '串流混搭'
+                }`}
+              </HBadge>
+              <HBadge tone={activityMeta.tone} dot>
+                {activityMeta.label}
+              </HBadge>
+            </div>
+
+            {externalDevices.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {externalDevices.map((ed) => {
+                  const roleTxt = extDeviceLabel(ed);
+                  const batPct = normalizeBatteryPct(ed.battery);
+                  const batText = !ed.connected
+                    ? '离线'
+                    : batPct !== null
+                      ? `${batPct}%${ed.charging ? ' ⚡' : ''}`
+                      : '在线';
+                  return (
+                    <HBadge
+                      key={`${ed.id}-${ed.serial}`}
+                      tone={ed.connected ? 'emerald' : 'zinc'}
+                      dot
+                      className="font-mono tabular-nums"
+                    >
+                      {`${roleTxt} ${batText}`}
+                    </HBadge>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+            <div className="glass-well min-w-0 rounded-xl px-3.5 py-2.5">
+              <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">电量</div>
+              <div className="mt-0.5 flex items-center gap-2">
+                <span className="font-mono text-base font-bold tabular-nums text-zinc-900 dark:text-white">
+                  {hmdBatPct !== null ? `${hmdBatPct}%` : '有线供电'}
+                </span>
+                {resolvedHmd.charging && <HBadge tone="amber">充电中</HBadge>}
+              </div>
+            </div>
+
+            <div className="glass-well min-w-0 rounded-xl px-3.5 py-2.5">
+              <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">瞳距 IPD</div>
+              <div className="mt-0.5 font-mono text-base font-bold tabular-nums text-zinc-900 dark:text-white">
+                {resolvedHmd.ipdMm !== null && Number.isFinite(resolvedHmd.ipdMm)
+                  ? `${resolvedHmd.ipdMm.toFixed(1)} mm`
+                  : '--'}
+              </div>
+            </div>
+
+            <div className="glass-well min-w-0 rounded-xl px-3.5 py-2.5">
+              <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">刷新率</div>
+              <div className="mt-0.5 font-mono text-base font-bold tabular-nums text-zinc-900 dark:text-white">
+                {resolvedHmd.refreshHz !== null && Number.isFinite(resolvedHmd.refreshHz)
+                  ? `${
+                      Number.isInteger(resolvedHmd.refreshHz)
+                        ? resolvedHmd.refreshHz
+                        : resolvedHmd.refreshHz.toFixed(1)
+                    } Hz`
+                  : '--'}
+              </div>
+            </div>
+
+            <div className="glass-well min-w-0 rounded-xl px-3.5 py-2.5">
+              <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                单眼分辨率
+              </div>
+              <div className="mt-0.5 truncate font-mono text-base font-bold tabular-nums text-zinc-900 dark:text-white">
+                {resolvedHmd.renderWidth && resolvedHmd.renderHeight
+                  ? `${resolvedHmd.renderWidth} × ${resolvedHmd.renderHeight}`
+                  : resolvedHmd.valid
+                    ? '追踪正常'
+                    : resolvedHmd.result || '等待定位'}
+              </div>
+            </div>
+
+            <div className="glass-well col-span-2 min-w-0 rounded-xl px-3.5 py-2.5 sm:col-span-1">
+              <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">空间坐标</div>
+              <div className="mt-0.5 truncate font-mono text-sm font-bold tabular-nums text-zinc-900 xl:text-base dark:text-white">
+                {resolvedHmd.valid
+                  ? `[${resolvedHmd.p[0].toFixed(2)}, ${resolvedHmd.p[1].toFixed(2)}, ${resolvedHmd.p[2].toFixed(2)}] m`
+                  : '--'}
+              </div>
+            </div>
+          </div>
+        </HCard>
+      )}
+
+      {/* 3. Bottom 12-Column Dual-Pane Workspace */}
+      <div className="grid grid-cols-12 items-start gap-3">
+        {/* Left Column (7 Cols): Unified Spatial Calibration Card */}
+        <HCard className="col-span-12 space-y-3.5 p-4 lg:col-span-7">
+          <div className="flex items-center justify-between border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-bold text-zinc-900 dark:text-white">空间校准</span>
+              <HBetaBadge />
+              <HBadge tone={diagMeta.tone} dot={diagMeta.dot}>
+                {diagMeta.label}
+              </HBadge>
+            </div>
+          </div>
+
+          {/* 2x2 Device & Parameter Grid */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">
+                参考设备
+              </label>
+              <HSelect
+                value={effectiveRefSerial}
+                options={refOptions}
+                onChange={setRefSerial}
+                placeholder="暂无参考设备"
+                disabled={
+                  !telemetryConnected || isContinuousOn || isSamplingOrComputing || prepCountdown > 0
+                }
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">
+                目标设备
+              </label>
+              <HSelect
+                value={effectiveDeviceSerial}
+                options={deviceOptions}
+                onChange={(v) => void handleChangeDeviceSerial(v)}
+                placeholder="暂无目标设备"
+                disabled={!telemetryConnected || isSamplingOrComputing || prepCountdown > 0}
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">
+                采样档位
+              </label>
+              <HSelect
+                value={speed}
+                options={SPEED_OPTIONS}
+                onChange={setSpeed}
+                disabled={
+                  !telemetryConnected || isContinuousOn || isSamplingOrComputing || prepCountdown > 0
+                }
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">
+                准备倒计时
+              </label>
+              <HSelect
+                value={countdownSec}
+                options={COUNTDOWN_OPTIONS}
+                onChange={setCountdownSec}
+                disabled={
+                  !telemetryConnected || isContinuousOn || isSamplingOrComputing || prepCountdown > 0
+                }
+              />
+            </div>
+          </div>
+
+          {/* Switches Section (RoomView HSwitchRow style) */}
+          <div className="space-y-1.5 border-t border-zinc-900/[0.08] pt-2.5 dark:border-white/10">
+            <HSwitchRow
+              label="启用空间对齐"
+              checked={spaceEnabled}
+              disabled={!telemetryConnected}
+              onChange={(v) => void handleSetEnabled(v, autoApply)}
+            />
+            <HSwitchRow
+              label="自动应用上次校准"
+              checked={autoApply}
+              disabled={!telemetryConnected}
+              onChange={(v) => void handleSetEnabled(spaceEnabled, v)}
+            />
+            <HSwitchRow
+              label="校准提示音"
+              checked={soundEnabled}
+              onChange={toggleSoundEnabled}
+            />
+          </div>
+
+          {/* Continuous Head-Tracker Calibration Switch + Compact Glass-Well */}
+          <div className="space-y-2 border-t border-zinc-900/[0.08] pt-2.5 dark:border-white/10">
+            <HSwitchRow
+              label="绑头连续校准"
+              accent
+              checked={isContinuousOn}
+              disabled={!telemetryConnected}
+              onChange={(v) => void handleSetContinuous(v)}
+            />
+            <div
+              className={`glass-well space-y-2 rounded-xl p-3 transition-opacity ${
+                !telemetryConnected || !isContinuousOn ? 'opacity-50' : ''
+              }`}
+            >
+              <HSwitchRow
+                label="游戏中隐藏该追踪器"
+                checked={hideHeadTracker}
+                disabled={!telemetryConnected || !isContinuousOn}
+                onChange={(v) => void handleToggleHideTracker(v)}
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-900/[0.06] pt-2 dark:border-white/8">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {isContinuousOn && spaceCalib?.state === 'learning_mount' ? (
+                    <HBadge tone="amber" dot>
+                      标定支架中
+                    </HBadge>
+                  ) : isContinuousOn &&
+                    (spaceCalib?.state === 'frozen_coasting' || spaceCalib?.coastingFrozen) ? (
+                    <HBadge tone="amber" dot>
+                      遮挡锁定
+                    </HBadge>
+                  ) : spaceCalib?.mountLearned ? (
+                    <HBadge tone="emerald" dot>
+                      支架已记忆
+                    </HBadge>
+                  ) : (
+                    <HBadge tone="zinc">支架未标定</HBadge>
+                  )}
+
+                  {isContinuousOn &&
+                    spaceCalib?.liveOffsetMm !== null &&
+                    spaceCalib?.liveOffsetMm !== undefined &&
+                    Number.isFinite(spaceCalib.liveOffsetMm) && (
+                      <HBadge tone="sky" className="font-mono tabular-nums">
+                        偏差 {spaceCalib.liveOffsetMm.toFixed(1)} mm
+                      </HBadge>
+                    )}
+                </div>
+
+                <HButton
+                  variant="secondary"
+                  size="xs"
+                  disabled={!telemetryConnected || (!isContinuousOn && !spaceCalib?.mountLearned)}
+                  onClick={() => void handleResetMount()}
+                >
+                  <ArrowPathIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
+                  重标支架
+                </HButton>
+              </div>
+            </div>
+          </div>
+
+          {/* Primary Action & Compact Progress / Error Area */}
+          <div className="space-y-2.5 border-t border-zinc-900/[0.08] pt-3 dark:border-white/10">
+            {prepCountdown > 0 ? (
+              <div className="flex items-center gap-2.5">
+                <div className="glass-well flex flex-1 items-center justify-between rounded-xl px-3.5 py-2 text-xs">
+                  <span className="font-semibold text-amber-800 dark:text-amber-200">
+                    准备开始采样
+                  </span>
+                  <span className="font-mono font-bold tabular-nums text-zinc-900 dark:text-white">
+                    {prepCountdown}s
+                  </span>
+                </div>
+                <HButton variant="danger" size="md" onClick={() => void handleCancelStatic()}>
+                  <StopIcon className="size-4" />
+                  取消校准
+                </HButton>
+              </div>
+            ) : isSamplingOrComputing ? (
+              <div className="flex items-center gap-2.5">
+                <div className="glass-well flex min-w-0 flex-1 items-center gap-3 rounded-xl px-3.5 py-2 text-xs">
+                  <span className="shrink-0 font-semibold text-zinc-900 dark:text-white">
+                    {isComputing ? '解算矩阵中' : '画 8 字采样中'}
+                  </span>
+                  <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-zinc-900/12 dark:bg-white/10">
+                    <div
+                      className="h-full w-full origin-left bg-zinc-900 transition-transform duration-150 ease-out dark:bg-zinc-100"
+                      style={{ transform: `scaleX(${samplePct / 100})` }}
+                    />
+                    <div className="pixel-segment-overlay absolute inset-0" />
+                  </div>
+                  <span className="shrink-0 font-mono font-semibold tabular-nums text-zinc-700 dark:text-zinc-200">
+                    {samplesCollected}/{samplesTarget}
+                  </span>
+                </div>
+                <HButton variant="danger" size="md" onClick={() => void handleCancelStatic()}>
+                  <StopIcon className="size-4" />
+                  取消校准
+                </HButton>
+              </div>
+            ) : (
+              <div className="flex items-center justify-end">
+                <HButton
+                  variant="primary"
+                  size="md"
+                  disabled={
+                    !telemetryConnected ||
+                    isContinuousOn ||
+                    !effectiveRefSerial ||
+                    !effectiveDeviceSerial
+                  }
+                  onClick={handleStartStaticClick}
+                >
+                  <PlayIcon className="size-4" />
+                  开始 8 字校准
+                </HButton>
+              </div>
+            )}
+
+            {spaceCalib?.lastError && (
+              <div
+                role="alert"
+                className="flex items-center gap-2 rounded-xl bg-rose-500/[0.08] px-3.5 py-2 text-xs font-medium text-rose-800 ring-1 ring-inset ring-rose-600/20 dark:bg-rose-400/[0.09] dark:text-rose-200 dark:ring-rose-400/25"
+              >
+                <ExclamationTriangleIcon className="size-4 shrink-0 text-rose-600 dark:text-rose-300" />
+                <span className="truncate">{spaceCalib.lastError}</span>
+              </div>
+            )}
+          </div>
+        </HCard>
+
+        {/* Right Column (5 Cols): Diagnostics & Manual Spatial Fine-Tuning */}
+        <div className="col-span-12 flex flex-col gap-3 lg:col-span-5">
+          {/* Card 1: Alignment Status Diagnostics */}
+          <HCard className="space-y-3 p-4">
+            <div className="flex items-center justify-between gap-2 border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-bold text-zinc-900 dark:text-white">对齐状态</span>
+                <HBadge tone={diagMeta.tone} dot={diagMeta.dot}>
+                  {diagMeta.label}
+                </HBadge>
+              </div>
+
+              <HButton
+                variant="danger"
+                size="xs"
+                disabled={!telemetryConnected}
+                onClick={() => void handleClearCalib()}
+              >
+                <TrashIcon className="size-3.5" />
+                清除校准
+              </HButton>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2.5">
+              <div className="glass-well min-w-0 rounded-xl px-3 py-2">
+                <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">房间 ID</div>
+                <div
+                  className="mt-0.5 truncate font-mono text-sm font-bold text-zinc-900 dark:text-white"
+                  title={spaceCalib?.roomId || liveState?.room.id || '--'}
+                >
+                  {spaceCalib?.roomId || liveState?.room.id || '--'}
+                </div>
+              </div>
+
+              <div className="glass-well min-w-0 rounded-xl px-3 py-2">
+                <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">拟合残差</div>
+                <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-zinc-900 dark:text-white">
+                  {spaceCalib && (spaceCalib.active || spaceCalib.rmsErrorMm > 0)
+                    ? `${spaceCalib.rmsErrorMm.toFixed(2)} mm`
+                    : '--'}
+                </div>
+              </div>
+
+              <div className="glass-well min-w-0 rounded-xl px-3 py-2">
+                <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">当前模式</div>
+                <div className="mt-0.5 truncate text-sm font-bold text-zinc-900 dark:text-white">
+                  {!spaceCalib?.active
+                    ? '未激活'
+                    : spaceCalib.continuous || spaceCalib.mode === 'continuous'
+                      ? '连续校准'
+                      : '单次校准'}
+                </div>
+              </div>
+            </div>
+          </HCard>
+
+          {/* Card 2: Manual Spatial Fine-Tuning */}
+          <HCard className="space-y-3 p-4">
+            <div className="flex items-center justify-between gap-2 border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
+              <span className="text-sm font-bold text-zinc-900 dark:text-white">手动空间微调</span>
+              <HButton
+                variant="secondary"
+                size="xs"
+                disabled={!telemetryConnected}
+                onClick={() => void handleResetManual()}
+              >
+                <ArrowPathIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
+                重置微调
+              </HButton>
+            </div>
+
+            <div
+              className="space-y-3"
+              onPointerDown={() => setDraggingManual(true)}
+              onPointerUp={() => setDraggingManual(false)}
+            >
+              <div className="space-y-2">
+                <HSlider
+                  label="X 位移"
+                  value={manualDraft.xCm}
+                  min={-100}
+                  max={100}
+                  step={0.5}
+                  unit=" cm"
+                  disabled={!telemetryConnected}
+                  onChange={(v) => {
+                    const next = roundStep(v, 0.5);
+                    setManualDraft((m) => ({ ...m, xCm: next }));
+                  }}
+                  onCommit={(v) => {
+                    const next = { ...manualDraft, xCm: roundStep(v, 0.5) };
+                    setManualDraft(next);
+                    void commitManual(next);
+                  }}
+                />
+                <HSlider
+                  label="Y 位移"
+                  value={manualDraft.yCm}
+                  min={-100}
+                  max={100}
+                  step={0.5}
+                  unit=" cm"
+                  disabled={!telemetryConnected}
+                  onChange={(v) => {
+                    const next = roundStep(v, 0.5);
+                    setManualDraft((m) => ({ ...m, yCm: next }));
+                  }}
+                  onCommit={(v) => {
+                    const next = { ...manualDraft, yCm: roundStep(v, 0.5) };
+                    setManualDraft(next);
+                    void commitManual(next);
+                  }}
+                />
+                <HSlider
+                  label="Z 位移"
+                  value={manualDraft.zCm}
+                  min={-100}
+                  max={100}
+                  step={0.5}
+                  unit=" cm"
+                  disabled={!telemetryConnected}
+                  onChange={(v) => {
+                    const next = roundStep(v, 0.5);
+                    setManualDraft((m) => ({ ...m, zCm: next }));
+                  }}
+                  onCommit={(v) => {
+                    const next = { ...manualDraft, zCm: roundStep(v, 0.5) };
+                    setManualDraft(next);
+                    void commitManual(next);
+                  }}
+                />
+              </div>
+
+              <div className="space-y-2 border-t border-zinc-900/[0.08] pt-2.5 dark:border-white/10">
+                <HSlider
+                  label="Yaw 偏航"
+                  value={manualDraft.yawDeg}
+                  min={-180}
+                  max={180}
+                  step={0.5}
+                  unit="°"
+                  disabled={!telemetryConnected}
+                  onChange={(v) => {
+                    const next = roundStep(v, 0.5);
+                    setManualDraft((m) => ({ ...m, yawDeg: next }));
+                  }}
+                  onCommit={(v) => {
+                    const next = { ...manualDraft, yawDeg: roundStep(v, 0.5) };
+                    setManualDraft(next);
+                    void commitManual(next);
+                  }}
+                />
+                <HSlider
+                  label="Pitch 俯仰"
+                  value={manualDraft.pitchDeg}
+                  min={-180}
+                  max={180}
+                  step={0.5}
+                  unit="°"
+                  disabled={!telemetryConnected}
+                  onChange={(v) => {
+                    const next = roundStep(v, 0.5);
+                    setManualDraft((m) => ({ ...m, pitchDeg: next }));
+                  }}
+                  onCommit={(v) => {
+                    const next = { ...manualDraft, pitchDeg: roundStep(v, 0.5) };
+                    setManualDraft(next);
+                    void commitManual(next);
+                  }}
+                />
+                <HSlider
+                  label="Roll 翻滚"
+                  value={manualDraft.rollDeg}
+                  min={-180}
+                  max={180}
+                  step={0.5}
+                  unit="°"
+                  disabled={!telemetryConnected}
+                  onChange={(v) => {
+                    const next = roundStep(v, 0.5);
+                    setManualDraft((m) => ({ ...m, rollDeg: next }));
+                  }}
+                  onCommit={(v) => {
+                    const next = { ...manualDraft, rollDeg: roundStep(v, 0.5) };
+                    setManualDraft(next);
+                    void commitManual(next);
+                  }}
+                />
+              </div>
+
+              <div className="border-t border-zinc-900/[0.08] pt-2.5 dark:border-white/10">
+                <HSlider
+                  label="空间缩放"
+                  value={manualDraft.scalePct}
+                  min={90}
+                  max={110}
+                  step={0.1}
+                  unit="%"
+                  disabled={!telemetryConnected}
+                  onChange={(v) => {
+                    const next = roundStep(v, 0.1);
+                    setManualDraft((m) => ({ ...m, scalePct: next }));
+                  }}
+                  onCommit={(v) => {
+                    const next = { ...manualDraft, scalePct: roundStep(v, 0.1) };
+                    setManualDraft(next);
+                    void commitManual(next);
+                  }}
+                />
+              </div>
+            </div>
+          </HCard>
+        </div>
+      </div>
+    </div>
+  );
+}

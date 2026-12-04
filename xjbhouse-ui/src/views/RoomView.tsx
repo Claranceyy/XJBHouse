@@ -10,7 +10,7 @@ import {
   ViewfinderCircleIcon,
 } from '@heroicons/react/20/solid';
 import { sendTelemetryCmd } from '../backend';
-import { HBadge, HButton, HCard, HSlider, HSwitchRow } from '../components/ui';
+import { HBadge, HBetaBadge, HButton, HCard, HSlider, HSwitchRow } from '../components/ui';
 import { HolographicRoomRenderer } from '../render3d';
 import type { TelemetryState } from '../types';
 
@@ -18,12 +18,16 @@ export function RoomView({
   isDark,
   telemetryConnected,
   liveState,
+  liveStateRef,
+  subscribeTelemetry,
   toast,
   steamvrRunning = false,
 }: {
   isDark: boolean;
   telemetryConnected: boolean;
   liveState: TelemetryState | null;
+  liveStateRef?: React.RefObject<TelemetryState | null>;
+  subscribeTelemetry?: (cb: () => void) => () => void;
   toast: (msg: string, err?: boolean) => void;
   steamvrRunning?: boolean;
 }) {
@@ -85,66 +89,121 @@ export function RoomView({
     };
   }, []);
 
-  const stateRef = useRef({ isDark, telemetryConnected, liveState, showCones, showRays, showTrails });
-  stateRef.current = { isDark, telemetryConnected, liveState, showCones, showRays, showTrails };
+  const stateRef = useRef({
+    isDark,
+    telemetryConnected,
+    liveState,
+    liveStateRef,
+    showCones,
+    showRays,
+    showTrails,
+  });
+  stateRef.current = {
+    isDark,
+    telemetryConnected,
+    liveState,
+    liveStateRef,
+    showCones,
+    showRays,
+    showTrails,
+  };
+  const requestDrawRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const cvs = canvasRef.current;
     if (!cvs) return;
-    const renderer = new HolographicRoomRenderer(cvs);
 
     let raf = 0;
     let disposed = false;
     let lastLabel = '';
+    let lastCoordUpdateAt = 0;
+    let coordTrailingTimer: number | null = null;
 
-    const tick = (nowMs: number) => {
+    const commitCoordLabel = (lbl: string, nowMs: number) => {
+      if (lbl === lastLabel) return;
+      const immediate = lbl === '未连接' || lastLabel === '未连接' || lastLabel === '';
+      if (immediate || nowMs - lastCoordUpdateAt >= 250) {
+        if (coordTrailingTimer !== null) {
+          window.clearTimeout(coordTrailingTimer);
+          coordTrailingTimer = null;
+        }
+        lastLabel = lbl;
+        lastCoordUpdateAt = nowMs;
+        setCoordText(lbl);
+      } else {
+        const pending = lbl;
+        if (coordTrailingTimer !== null) window.clearTimeout(coordTrailingTimer);
+        coordTrailingTimer = window.setTimeout(() => {
+          coordTrailingTimer = null;
+          if (!disposed && pending !== lastLabel) {
+            lastLabel = pending;
+            lastCoordUpdateAt = performance.now();
+            setCoordText(pending);
+          }
+        }, 250 - (nowMs - lastCoordUpdateAt));
+      }
+    };
+
+    let renderer: HolographicRoomRenderer | null = null;
+
+    const drawOnce = (nowMs: number) => {
       raf = 0;
-      if (disposed || document.hidden) return;
-      renderer.resize();
+      if (disposed || document.hidden || !renderer) return;
       const cur = stateRef.current;
-      const lbl = renderer.draw(nowMs * 0.001, cur.telemetryConnected ? cur.liveState : null, {
+      const latest = cur.liveStateRef ? cur.liveStateRef.current : cur.liveState;
+      const lbl = renderer.draw(nowMs * 0.001, cur.telemetryConnected ? latest : null, {
         showCones: cur.showCones,
         showRays: cur.showRays,
         showTrails: cur.showTrails,
         isDark: cur.isDark,
       });
-      if (lbl !== lastLabel) {
-        lastLabel = lbl;
-        setCoordText(lbl);
-      }
-      raf = window.requestAnimationFrame(tick);
+      commitCoordLabel(lbl, nowMs);
     };
 
-    const startLoop = () => {
+    const requestDraw = () => {
       if (disposed || document.hidden || raf !== 0) return;
-      raf = window.requestAnimationFrame(tick);
+      raf = window.requestAnimationFrame(drawOnce);
     };
 
-    const stopLoop = () => {
-      if (raf !== 0) {
-        window.cancelAnimationFrame(raf);
-        raf = 0;
-      }
-    };
+    renderer = new HolographicRoomRenderer(cvs, requestDraw);
+    requestDrawRef.current = requestDraw;
+
+    const unsubTelemetry = subscribeTelemetry ? subscribeTelemetry(requestDraw) : null;
 
     const onVisibilityChange = () => {
       if (document.hidden) {
-        stopLoop();
+        if (raf !== 0) {
+          window.cancelAnimationFrame(raf);
+          raf = 0;
+        }
       } else {
-        startLoop();
+        requestDraw();
       }
     };
 
     document.addEventListener('visibilitychange', onVisibilityChange);
-    startLoop();
+    requestDraw();
 
     return () => {
       disposed = true;
+      requestDrawRef.current = null;
+      unsubTelemetry?.();
       document.removeEventListener('visibilitychange', onVisibilityChange);
-      stopLoop();
-      renderer.dispose();
+      if (raf !== 0) {
+        window.cancelAnimationFrame(raf);
+        raf = 0;
+      }
+      if (coordTrailingTimer !== null) {
+        window.clearTimeout(coordTrailingTimer);
+      }
+      renderer?.dispose();
     };
-  }, []);
+  }, [subscribeTelemetry]);
+
+  // Trigger single-frame redraw when theme, toggle chips, or fallback React state changes
+  useEffect(() => {
+    requestDrawRef.current?.();
+  }, [isDark, telemetryConnected, liveState, showCones, showRays, showTrails]);
 
   useEffect(() => {
     if (floorCountdown <= 0) return;
@@ -456,6 +515,7 @@ export function RoomView({
           <div className="space-y-2.5 border-t border-zinc-900/[0.08] pt-3 dark:border-white/10">
             <HSwitchRow
               label="1.0 + 2.0 混光追踪"
+              badge={<HBetaBadge />}
               accent
               checked={mixedLightOn}
               disabled={!telemetryConnected}

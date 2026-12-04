@@ -89,7 +89,7 @@ export function PixelBrandMark({ className = 'size-5' }: { className?: string })
   );
 }
 
-/* ---- Architectural Matte-Frosted Card ---- */
+/* ---- Architectural Matte Surface Card (Zero Pointer-Move Reflow) ---- */
 export function HCard({
   children,
   className = '',
@@ -97,19 +97,17 @@ export function HCard({
   children: React.ReactNode;
   className?: string;
 }) {
-  const onPointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    e.currentTarget.style.setProperty('--mx', `${e.clientX - rect.left}px`);
-    e.currentTarget.style.setProperty('--my', `${e.clientY - rect.top}px`);
-  }, []);
+  return <div className={`glass-card rounded-2xl ${className}`}>{children}</div>;
+}
 
+/* ---- Compact Studio Beta Micro-Badge ---- */
+export function HBetaBadge({ className = '' }: { className?: string }) {
   return (
-    <div
-      onPointerMove={onPointerMove}
-      className={`glass-card rounded-2xl ${className}`}
+    <span
+      className={`inline-flex items-center rounded-md bg-amber-500/12 px-1.5 py-0.5 font-mono text-[10px] leading-none font-bold tracking-wider uppercase text-amber-800 ring-1 ring-inset ring-amber-600/25 dark:bg-amber-400/14 dark:text-amber-300 dark:ring-amber-300/25 ${className}`}
     >
-      {children}
-    </div>
+      Beta
+    </span>
   );
 }
 
@@ -247,12 +245,14 @@ export function HSwitch({
 
 export function HSwitchRow({
   label,
+  badge,
   checked,
   onChange,
   accent = false,
   disabled = false,
 }: {
-  label: string;
+  label: React.ReactNode;
+  badge?: React.ReactNode;
   checked: boolean;
   onChange: (val: boolean) => void;
   accent?: boolean;
@@ -261,13 +261,14 @@ export function HSwitchRow({
   return (
     <div className="flex items-center justify-between gap-3 py-1">
       <span
-        className={`text-xs ${
+        className={`inline-flex items-center gap-1.5 text-xs ${
           accent
             ? 'font-semibold text-zinc-900 dark:text-white'
             : 'font-medium text-zinc-600 dark:text-zinc-300'
         }`}
       >
-        {label}
+        <span>{label}</span>
+        {badge}
       </span>
       <HSwitch checked={checked} onChange={onChange} disabled={disabled} />
     </div>

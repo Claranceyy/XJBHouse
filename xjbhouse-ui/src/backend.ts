@@ -18,7 +18,7 @@ export async function getAppInfo(): Promise<AppInfo> {
   if (!hasTauri()) {
     return {
       product: 'XJBHouse',
-      version: '1.1.0-web',
+      version: '1.2.0-web',
       bridge_loaded: false,
       bridge_path: null,
       telemetry_port: 36840,
@@ -94,8 +94,8 @@ export async function checkAppUpdate(
 ): Promise<OtaCheckResult> {
   if (!hasTauri()) {
     return {
-      currentVersion: '1.1.0-web',
-      latestVersion: '1.1.0',
+      currentVersion: '1.2.0-web',
+      latestVersion: '1.2.0',
       hasUpdate: false,
       releaseName: '',
       notes: '',

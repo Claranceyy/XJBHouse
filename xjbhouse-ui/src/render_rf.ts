@@ -70,17 +70,15 @@ export class RfAndTopologyRenderer {
     hoveredHop: number | null = null,
   ): void {
     const nowMs = performance.now();
-    const dt = this.lastDrawMs > 0 ? Math.min(0.05, Math.max(0.004, (nowMs - this.lastDrawMs) * 0.001)) : 0.016;
+    const dt = this.lastDrawMs > 0 ? Math.min(0.25, Math.max(0.016, (nowMs - this.lastDrawMs) * 0.001)) : 0.05;
     this.lastDrawMs = nowMs;
 
     const dpr = window.devicePixelRatio || 1;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0) {
-      const tw = Math.round(rect.width * dpr);
-      const th = Math.round(rect.height * dpr);
-      if (canvas.width !== tw || canvas.height !== th) {
-        canvas.width = tw;
-        canvas.height = th;
+    if (!canvas.width || !canvas.height) {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        canvas.width = Math.round(rect.width * dpr);
+        canvas.height = Math.round(rect.height * dpr);
       }
     }
     const w = canvas.width;
@@ -151,27 +149,28 @@ export class RfAndTopologyRenderer {
       }
     }
 
-    // ---- 60fps Ballistic Bar Physics, Gravity Peak-Caps & Smooth Transitions ----
-    const attackAlpha = 1 - Math.exp(-dt * 24.0); // Crisp, lively rise (~45ms)
-    const releaseAlpha = 1 - Math.exp(-dt * 7.2); // Silky, fluid brick-by-brick decay
-    const flashDecay = Math.exp(-dt * 6.0);
+    // ---- Dirty-Driven Bar Levels & Peak-Caps (Exact on static/single scan, responsive at 5Hz diag) ----
+    const liveContinuous = Boolean(dongle.diag.active);
+    const attackAlpha = liveContinuous ? 0.78 : 1.0;
+    const releaseAlpha = liveContinuous ? 0.52 : 1.0;
+    const flashDecay = liveContinuous ? Math.exp(-dt * 4.5) : 0;
 
     for (let i = 0; i < BINS; i++) {
       const target = this.targetSpectrum[i];
       const cur = this.displaySpectrum[i];
       const next = cur + (target - cur) * (target > cur ? attackAlpha : releaseAlpha);
       this.displaySpectrum[i] = next;
-      this.surgeFlash[i] *= flashDecay;
+      this.surgeFlash[i] = receivedNewSweep ? this.surgeFlash[i] : this.surgeFlash[i] * flashDecay;
 
       if (hasLiveRf) {
-        if (next >= this.peakCap[i]) {
-          this.peakCap[i] = next;
-          this.peakHold[i] = 0.26; // Hover briefly at spike crest
+        if (next >= this.peakCap[i] || !liveContinuous) {
+          this.peakCap[i] = Math.max(this.peakCap[i], next);
+          this.peakHold[i] = 0.4;
           this.peakVel[i] = 0;
         } else if (this.peakHold[i] > 0) {
           this.peakHold[i] -= dt;
         } else {
-          this.peakVel[i] += 1.65 * dt; // Smooth gravity acceleration
+          this.peakVel[i] += 1.65 * dt;
           this.peakCap[i] = Math.max(next, this.peakCap[i] - this.peakVel[i] * dt);
         }
       } else {
@@ -179,24 +178,19 @@ export class RfAndTopologyRenderer {
       }
     }
 
-    // Smooth sub-pixel waterfall scroll easing
-    this.wfScrollOffset *= Math.exp(-dt * 11.5);
-    if (this.wfScrollOffset < 0.005) this.wfScrollOffset = 0;
+    this.wfScrollOffset = 0;
 
-    // Smooth per-channel lane dim & hover transitions
-    const laneEase = 1 - Math.exp(-dt * 14.0);
+    // Exact single-frame channel lane dim & hover state
     for (let k = 0; k < 16; k++) {
       const enabled = ((dongle.homeMask >> k) & 1) !== 0;
       const hovered = hoveredHop === k;
-      const targetDim = enabled || hovered ? 1.0 : 0.42;
-      const targetHov = hovered ? 1.0 : 0.0;
-      this.laneDim[k] += (targetDim - this.laneDim[k]) * laneEase;
-      this.laneHover[k] += (targetHov - this.laneHover[k]) * laneEase;
+      this.laneDim[k] = enabled || hovered ? 1.0 : 0.42;
+      this.laneHover[k] = hovered ? 1.0 : 0.0;
     }
 
     // Active continuous scan beam phase
-    if (dongle.diag.active) {
-      this.scanBeamPhase = (this.scanBeamPhase + dt * 0.58) % 1.0;
+    if (liveContinuous) {
+      this.scanBeamPhase = (this.scanBeamPhase + 0.14) % 1.0;
     }
 
     const padY = 18 * dpr;
@@ -215,7 +209,16 @@ export class RfAndTopologyRenderer {
       const dropped = enabled && !activeOn;
       const hov = this.laneHover[k];
 
-      if (hov > 0.01) {
+      if (!enabled) {
+        ctx.fillStyle = isDark
+          ? hov > 0.01
+            ? 'rgba(244, 63, 94, 0.21)'
+            : 'rgba(244, 63, 94, 0.135)'
+          : hov > 0.01
+            ? 'rgba(225, 29, 72, 0.165)'
+            : 'rgba(225, 29, 72, 0.105)';
+        ctx.fillRect(lx, 0, laneW, h);
+      } else if (hov > 0.01) {
         ctx.fillStyle = isDark
           ? `rgba(255, 255, 255, ${(0.065 * hov).toFixed(3)})`
           : `rgba(24, 24, 27, ${(0.065 * hov).toFixed(3)})`;
@@ -223,12 +226,13 @@ export class RfAndTopologyRenderer {
       } else if (dropped) {
         ctx.fillStyle = isDark ? 'rgba(217, 164, 78, 0.055)' : 'rgba(180, 120, 36, 0.055)';
         ctx.fillRect(lx, 0, laneW, h);
-      } else if (!enabled) {
-        ctx.fillStyle = isDark ? 'rgba(0, 0, 0, 0.24)' : 'rgba(24, 24, 27, 0.045)';
-        ctx.fillRect(lx, 0, laneW, h);
       }
 
-      if (k > 0) {
+      if (!enabled) {
+        ctx.fillStyle = isDark ? 'rgba(251, 113, 133, 0.28)' : 'rgba(225, 29, 72, 0.26)';
+        ctx.fillRect(Math.round(lx), 0, 1 * dpr, h);
+        ctx.fillRect(Math.round(lx + laneW - 1 * dpr), 0, 1 * dpr, h);
+      } else if (k > 0) {
         ctx.fillStyle = isDark ? 'rgba(255, 255, 255, 0.045)' : 'rgba(24, 24, 27, 0.06)';
         ctx.fillRect(Math.round(lx), 0, 1 * dpr, h);
       }
@@ -352,7 +356,36 @@ export class RfAndTopologyRenderer {
       }
     }
 
-    // 2. Centered Channel Lane Header Strip (C0..C15) + Active Firmware Channel Marker
+    // Prominent Red 'X' Badge in the Center of Disabled Spectrum Lanes
+    for (let k = 0; k < 16; k++) {
+      const enabled = ((dongle.homeMask >> k) & 1) !== 0;
+      if (enabled) continue;
+      const cx = (k + 0.5) * laneW;
+      const cy = padY + (topH - padY) * 0.5;
+      const boxR = Math.min(laneW * 0.32, 10.5 * dpr);
+      const arm = boxR * 0.46;
+
+      ctx.fillStyle = isDark ? 'rgba(28, 10, 16, 0.84)' : 'rgba(255, 241, 242, 0.92)';
+      ctx.strokeStyle = isDark ? 'rgba(251, 113, 133, 0.72)' : 'rgba(225, 29, 72, 0.62)';
+      ctx.lineWidth = 1.25 * dpr;
+      ctx.beginPath();
+      ctx.roundRect(cx - boxR, cy - boxR, boxR * 2, boxR * 2, 4 * dpr);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.strokeStyle = isDark ? '#fb7185' : '#e11d48';
+      ctx.lineWidth = 2.0 * dpr;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(cx - arm, cy - arm);
+      ctx.lineTo(cx + arm, cy + arm);
+      ctx.moveTo(cx + arm, cy - arm);
+      ctx.lineTo(cx - arm, cy + arm);
+      ctx.stroke();
+      ctx.lineCap = 'butt';
+    }
+
+    // 2. Centered Channel Lane Header Strip (C0..C15) + Active Firmware Channel Marker + Disabled Red Tag
     ctx.fillStyle = isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(24, 24, 27, 0.08)';
     ctx.fillRect(0, topH + 1 * dpr, w, 1 * dpr);
 
@@ -367,6 +400,21 @@ export class RfAndTopologyRenderer {
       const hopRf = hc?.rfChannel || 4 + 5 * k;
       const isCurrent = curRfCh > 0 && curRfCh === hopRf && activeOn;
       const hovered = hoveredHop === k;
+      if (!enabled) {
+        ctx.fillStyle = isDark ? 'rgba(244, 63, 94, 0.24)' : 'rgba(225, 29, 72, 0.16)';
+        ctx.fillRect(k * laneW + 2 * dpr, topH + 2 * dpr, laneW - 4 * dpr, axisH - 4 * dpr);
+        ctx.strokeStyle = isDark ? 'rgba(251, 113, 133, 0.48)' : 'rgba(225, 29, 72, 0.38)';
+        ctx.lineWidth = 1 * dpr;
+        ctx.strokeRect(
+          k * laneW + 2.5 * dpr,
+          topH + 2.5 * dpr,
+          laneW - 5 * dpr,
+          axisH - 5 * dpr,
+        );
+        ctx.fillStyle = isDark ? '#fda4af' : '#be123c';
+        ctx.fillText(`✕C${k}`, cx, topH + 13 * dpr);
+        continue;
+      }
       if (isCurrent) {
         ctx.fillStyle = isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(24, 24, 27, 0.12)';
         ctx.fillRect(k * laneW + 2 * dpr, topH + 2 * dpr, laneW - 4 * dpr, axisH - 4 * dpr);
@@ -376,17 +424,13 @@ export class RfAndTopologyRenderer {
           ? isDark
             ? '#ffffff'
             : '#09090b'
-          : enabled
-            ? activeOn
-              ? isDark
-                ? 'rgba(212, 212, 216, 0.85)'
-                : 'rgba(39, 39, 42, 0.85)'
-              : isDark
-                ? '#d8a856'
-                : '#b88026'
+          : activeOn
+            ? isDark
+              ? 'rgba(212, 212, 216, 0.85)'
+              : 'rgba(39, 39, 42, 0.85)'
             : isDark
-              ? 'rgba(161, 161, 170, 0.36)'
-              : 'rgba(113, 113, 122, 0.45)';
+              ? '#d8a856'
+              : '#b88026';
       ctx.fillText(`C${k}`, cx, topH + 13 * dpr);
     }
     ctx.textAlign = 'start';
@@ -463,13 +507,11 @@ export class RfAndTopologyRenderer {
     isDark: boolean,
   ): void {
     const dpr = window.devicePixelRatio || 1;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0) {
-      const tw = Math.round(rect.width * dpr);
-      const th = Math.round(rect.height * dpr);
-      if (canvas.width !== tw || canvas.height !== th) {
-        canvas.width = tw;
-        canvas.height = th;
+    if (!canvas.width || !canvas.height) {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        canvas.width = Math.round(rect.width * dpr);
+        canvas.height = Math.round(rect.height * dpr);
       }
     }
     const w = canvas.width;

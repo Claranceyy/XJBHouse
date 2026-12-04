@@ -4,11 +4,14 @@
 // clients and writes to them, so a slow or stuck viewer never stalls tracking (a
 // client more than kMaxQueued behind is dropped).
 #pragma once
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -16,6 +19,7 @@
 #include "common/net.hpp"
 #include "lh/log_level.hpp"
 #include "lh/session.hpp"
+#include "openvr/space_calibrator.hpp"
 
 namespace lh::openvr {
 
@@ -24,6 +28,51 @@ struct RoomStatus {
   unsigned long long epoch = 0;
   double settleSigma = 0;  // m: what a base needs to count as placed
   unsigned long long resets = 0;  // room resets this session
+};
+
+struct HmdTelemetry {
+  bool connected = false;
+  std::string serial;
+  std::string model;
+  std::string manufacturer;
+  std::string trackingSystem;
+  bool nativeLighthouse = false;
+  std::optional<int> battery;  // 0..100
+  bool charging = false;
+  std::string activity = "unknown";  // "wearing" | "idle" | "standby" | "unknown"
+  bool standby = false;
+  std::optional<double> ipdMm;
+  std::optional<double> refreshHz;
+  std::optional<int> renderWidth;
+  std::optional<int> renderHeight;
+  bool valid = false;
+  std::string result = "uninitialized";
+  std::array<double, 3> p{0.0, 0.0, 0.0};
+  std::array<double, 4> q{1.0, 0.0, 0.0, 0.0};
+  std::array<double, 3> v{0.0, 0.0, 0.0};
+};
+
+struct ExternalDeviceTelemetry {
+  int id = 0;
+  std::string serial;
+  std::string role = "controller";  // "controller" | "tracker"
+  std::string hand;                 // "left" | "right" | ""
+  std::string model;
+  std::string manufacturer;
+  std::string trackingSystem;
+  bool connected = false;
+  std::optional<int> battery;  // 0..100
+  bool charging = false;
+  bool valid = false;
+  std::array<double, 3> p{0.0, 0.0, 0.0};
+  std::array<double, 4> q{1.0, 0.0, 0.0, 0.0};
+};
+
+struct TelemetryExtra {
+  std::optional<HmdTelemetry> hmd;
+  std::vector<ExternalDeviceTelemetry> externalDevices;
+  SpaceCalibTelemetry spaceCalib;
+  std::set<std::string> hiddenSerials;
 };
 
 class TelemetryServer {
@@ -40,7 +89,8 @@ class TelemetryServer {
   void Log(double time, LogLevel level, const std::string& serial, const std::string& text);
   void PublishState(double time, const SessionSnapshot& snapshot, const std::vector<DeviceUpdate>& updates,
                     const std::vector<Session::Receiver>& receivers, const RoomStatus& room,
-                    const std::vector<DoormanRepeaterStatus>& doormanDongles = {});
+                    const std::vector<DoormanRepeaterStatus>& doormanDongles = {},
+                    const TelemetryExtra& extra = {});
   // The driver's settings as the overlay shows them: a JSON object, sent in every state.
   void SetSettings(std::string json);
 

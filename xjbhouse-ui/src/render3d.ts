@@ -1,4 +1,4 @@
-import type { TelemetryState } from './types';
+import type { TelemetryHmd, TelemetryState } from './types';
 
 export interface RoomRenderOptions {
   showCones: boolean;
@@ -10,6 +10,20 @@ export interface RoomRenderOptions {
 type V3 = [number, number, number];
 type Quat = [number, number, number, number]; // [w, x, y, z]
 type RGB = [number, number, number];
+
+interface LabelRect {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+type PlaceLabelFn = (
+  rawX: number,
+  rawBaselineY: number,
+  width: number,
+  preferDir?: -1 | 1,
+) => { x: number; y: number };
 
 interface CameraFrame {
   ex: number;
@@ -155,6 +169,8 @@ function floorElevationSpan(
 export class HolographicRoomRenderer {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
+  private onInvalidate?: () => void;
+  private ro: ResizeObserver | null = null;
 
   // Standard right-handed Y-up orbit camera (matches SteamVR & openhouse-viewer)
   private yaw = 0.58;
@@ -169,11 +185,25 @@ export class HolographicRoomRenderer {
   private lastState: TelemetryState | null = null;
   private trailMap = new Map<string, Array<V3>>();
 
-  constructor(canvas: HTMLCanvasElement) {
+  constructor(canvas: HTMLCanvasElement, onInvalidate?: () => void) {
     this.canvas = canvas;
+    this.onInvalidate = onInvalidate;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('2D context unavailable');
     this.ctx = ctx;
+
+    this.resize();
+    if (typeof ResizeObserver !== 'undefined') {
+      this.ro = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const cr = entry.contentRect;
+          if (this.resize(cr.width, cr.height)) {
+            this.onInvalidate?.();
+          }
+        }
+      });
+      this.ro.observe(canvas);
+    }
 
     canvas.addEventListener('pointerdown', this.onPointerDown);
     canvas.addEventListener('contextmenu', this.onContextMenu);
@@ -184,6 +214,8 @@ export class HolographicRoomRenderer {
   }
 
   public dispose(): void {
+    this.ro?.disconnect();
+    this.ro = null;
     this.canvas.removeEventListener('pointerdown', this.onPointerDown);
     this.canvas.removeEventListener('contextmenu', this.onContextMenu);
     this.canvas.removeEventListener('dblclick', this.onDoubleClick);
@@ -208,6 +240,7 @@ export class HolographicRoomRenderer {
     const dy = e.clientY - this.lastY;
     this.lastX = e.clientX;
     this.lastY = e.clientY;
+    if (dx === 0 && dy === 0) return;
 
     if (this.dragMode === 'orbit') {
       this.yaw -= dx * 0.008;
@@ -218,6 +251,7 @@ export class HolographicRoomRenderer {
       this.target[2] += Math.sin(this.yaw) * dx * k;
       this.target[1] += dy * k;
     }
+    this.onInvalidate?.();
   };
 
   private onPointerUp = (): void => {
@@ -228,6 +262,7 @@ export class HolographicRoomRenderer {
     e.preventDefault();
     const factor = e.deltaY > 0 ? 1.12 : 0.89;
     this.distance = Math.max(0.8, Math.min(45.0, this.distance * factor));
+    this.onInvalidate?.();
   };
 
   private onDoubleClick = (): void => {
@@ -237,6 +272,7 @@ export class HolographicRoomRenderer {
       this.distance = 6.2;
       this.target = [0, 0.9, 0];
     }
+    this.onInvalidate?.();
   };
 
   private autoFrame(s: TelemetryState | null): boolean {
@@ -252,6 +288,12 @@ export class HolographicRoomRenderer {
       n++;
     };
     for (const b of s.bases) if (b.placed) take(b.p);
+    if (s.hmd && s.hmd.connected && s.hmd.valid) take(s.hmd.p);
+    if (s.externalDevices) {
+      for (const ed of s.externalDevices) {
+        if (ed.connected && ed.valid) take(ed.p);
+      }
+    }
     for (const d of s.devices) if (d.valid && d.connected) take(d.p);
     if (n === 0) return false;
     this.target = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
@@ -260,17 +302,25 @@ export class HolographicRoomRenderer {
     return true;
   }
 
-  public resize(): void {
+  public resize(cssWidth?: number, cssHeight?: number): boolean {
     const dpr = window.devicePixelRatio || 1;
-    const rect = this.canvas.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0) {
-      const w = Math.round(rect.width * dpr);
-      const h = Math.round(rect.height * dpr);
+    let width = cssWidth;
+    let height = cssHeight;
+    if (width === undefined || height === undefined) {
+      const rect = this.canvas.getBoundingClientRect();
+      width = rect.width;
+      height = rect.height;
+    }
+    if (width > 0 && height > 0) {
+      const w = Math.round(width * dpr);
+      const h = Math.round(height * dpr);
       if (this.canvas.width !== w || this.canvas.height !== h) {
         this.canvas.width = w;
         this.canvas.height = h;
+        return true;
       }
     }
+    return false;
   }
 
   /**
@@ -567,6 +617,142 @@ export class HolographicRoomRenderer {
     this.drawPolyline3(rightArc, cam, false);
   }
 
+  /** Render 3D wireframe HMD visor (~17x9x9cm) + ~45cm forward (-Z) gaze cone & ray */
+  private drawHmdVisor(
+    hmd: TelemetryHmd,
+    floorY: number,
+    dark: boolean,
+    dpr: number,
+    cam: CameraFrame,
+    placeLabel: PlaceLabelFn,
+  ): void {
+    const ctx = this.ctx;
+    const pos: V3 = hmd.p;
+    const q = normalizeQuat(hmd.q);
+    const rgb: RGB = dark ? [56, 189, 248] : [2, 132, 199];
+
+    // 1. Height reference drop line to floor
+    ctx.lineWidth = 1.0 * dpr;
+    ctx.strokeStyle = rgba(rgb, dark ? 0.26 : 0.28);
+    ctx.setLineDash([3 * dpr, 3 * dpr]);
+    this.drawLine3(pos, [pos[0], floorY, pos[2]], cam);
+    ctx.setLineDash([]);
+
+    const floorPt = this.project([pos[0], floorY, pos[2]], cam);
+    if (floorPt) {
+      const fs = 3.6 * dpr;
+      ctx.fillStyle = rgba(rgb, dark ? 0.42 : 0.38);
+      ctx.fillRect(floorPt.sx - fs * 0.5, floorPt.sy - fs * 0.5, fs, fs);
+    }
+
+    // 2. Visor geometry: width 17cm (±0.085), height 9cm (±0.045), depth 9cm (-0.055..+0.035)
+    const hw = 0.085;
+    const hh = 0.045;
+    const bw = 0.078;
+    const bh = 0.041;
+    const zFront = -0.055;
+    const zBack = 0.035;
+
+    const frontOuter: V3[] = [
+      add3(pos, rotateByQuat(q, [-hw, -hh, zFront])),
+      add3(pos, rotateByQuat(q, [hw, -hh, zFront])),
+      add3(pos, rotateByQuat(q, [hw, hh, zFront])),
+      add3(pos, rotateByQuat(q, [-hw, hh, zFront])),
+    ];
+
+    // 7-point front visor faceplate with subtle nose-bridge arch along bottom edge
+    const frontVisorPoly: V3[] = [
+      frontOuter[3], // top-left
+      frontOuter[2], // top-right
+      frontOuter[1], // bottom-right
+      add3(pos, rotateByQuat(q, [0.02, -hh, zFront])),
+      add3(pos, rotateByQuat(q, [0, -hh + 0.015, zFront])),
+      add3(pos, rotateByQuat(q, [-0.02, -hh, zFront])),
+      frontOuter[0], // bottom-left
+    ];
+
+    const backCorners: V3[] = [
+      add3(pos, rotateByQuat(q, [-bw, -bh, zBack])),
+      add3(pos, rotateByQuat(q, [bw, -bh, zBack])),
+      add3(pos, rotateByQuat(q, [bw, bh, zBack])),
+      add3(pos, rotateByQuat(q, [-bw, bh, zBack])),
+    ];
+
+    // 3. Translucent forward (-Z) gaze frustum & ray (~45cm ahead)
+    const zGaze = -0.45;
+    const gw = 0.145;
+    const gh = 0.088;
+    const gazeCorners: V3[] = [
+      add3(pos, rotateByQuat(q, [-gw, -gh, zGaze])),
+      add3(pos, rotateByQuat(q, [gw, -gh, zGaze])),
+      add3(pos, rotateByQuat(q, [gw, gh, zGaze])),
+      add3(pos, rotateByQuat(q, [-gw, gh, zGaze])),
+    ];
+
+    ctx.fillStyle = rgba(rgb, dark ? 0.065 : 0.055);
+    for (let i = 0; i < 4; i++) {
+      const next = (i + 1) % 4;
+      this.fillPoly3([frontOuter[i], frontOuter[next], gazeCorners[next], gazeCorners[i]], cam);
+    }
+
+    ctx.lineWidth = 1.0 * dpr;
+    ctx.strokeStyle = rgba(rgb, dark ? 0.34 : 0.3);
+    for (let i = 0; i < 4; i++) {
+      this.drawLine3(frontOuter[i], gazeCorners[i], cam);
+    }
+    ctx.strokeStyle = rgba(rgb, dark ? 0.24 : 0.22);
+    this.drawPolyline3(gazeCorners, cam, true);
+
+    const visorCenter = add3(pos, rotateByQuat(q, [0, 0, zFront]));
+    const gazeTip = add3(pos, rotateByQuat(q, [0, 0, zGaze]));
+    ctx.lineWidth = 1.5 * dpr;
+    ctx.strokeStyle = rgba(rgb, dark ? 0.82 : 0.76);
+    this.drawLine3(visorCenter, gazeTip, cam);
+
+    const tipPt = this.project(gazeTip, cam);
+    if (tipPt) {
+      ctx.beginPath();
+      ctx.arc(tipPt.sx, tipPt.sy, 2.4 * dpr, 0, Math.PI * 2);
+      ctx.fillStyle = rgba(rgb, dark ? 0.88 : 0.82);
+      ctx.fill();
+    }
+
+    // 4. Visor rear housing + side struts + luminous front visor face
+    ctx.fillStyle = dark ? 'rgba(24, 24, 27, 0.56)' : 'rgba(228, 228, 231, 0.58)';
+    this.fillPoly3(backCorners, cam);
+
+    ctx.lineWidth = 1.2 * dpr;
+    ctx.strokeStyle = rgba(rgb, dark ? 0.62 : 0.58);
+    this.drawPolyline3(backCorners, cam, true);
+    for (let i = 0; i < 4; i++) {
+      this.drawLine3(backCorners[i], frontOuter[i], cam);
+    }
+
+    ctx.fillStyle = rgba(rgb, dark ? 0.24 : 0.19);
+    this.fillPoly3(frontVisorPoly, cam);
+    ctx.lineWidth = 1.65 * dpr;
+    ctx.strokeStyle = rgba(rgb, 0.96);
+    this.drawPolyline3(frontVisorPoly, cam, true);
+
+    // 5. Model label floated cleanly above visor crown (collision-aware)
+    const labelAnchor = this.project([pos[0], pos[1] + hh + 0.035, pos[2]], cam);
+    if (labelAnchor) {
+      const title = hmd.model || hmd.serial || '头显';
+      const dotR = 3.2 * dpr;
+      const prefixW = dotR * 2 + 4 * dpr;
+      const totalW = prefixW + ctx.measureText(title).width;
+      const placed = placeLabel(labelAnchor.sx + 8 * dpr, labelAnchor.sy - 4 * dpr, totalW, -1);
+
+      ctx.beginPath();
+      ctx.arc(placed.x + dotR, placed.y - 3.5 * dpr, dotR, 0, Math.PI * 2);
+      ctx.fillStyle = rgbCss(rgb);
+      ctx.fill();
+
+      ctx.fillStyle = dark ? '#f4f4f5' : '#09090b';
+      ctx.fillText(title, placed.x + prefixW, placed.y);
+    }
+  }
+
   public draw(
     _timeSec: number,
     liveState: TelemetryState | null,
@@ -605,6 +791,14 @@ export class HolographicRoomRenderer {
     let floorY = 0;
     if (liveState) {
       let minDevY = 1e9;
+      if (liveState.hmd && liveState.hmd.connected && liveState.hmd.valid) {
+        minDevY = Math.min(minDevY, liveState.hmd.p[1]);
+      }
+      if (liveState.externalDevices) {
+        for (const ed of liveState.externalDevices) {
+          if (ed.connected && ed.valid) minDevY = Math.min(minDevY, ed.p[1]);
+        }
+      }
       for (const d of liveState.devices) {
         if (d.valid && d.connected) minDevY = Math.min(minDevY, d.p[1]);
       }
@@ -673,7 +867,16 @@ export class HolographicRoomRenderer {
         ];
 
     const bases = liveState.bases.filter((b) => b.placed || b.seen);
-    const devices = liveState.devices.filter((d) => d.connected && d.valid);
+    const activeHmd =
+      liveState.hmd && liveState.hmd.connected && liveState.hmd.valid ? liveState.hmd : null;
+    const allValidDevices = liveState.devices.filter((d) => d.connected && d.valid);
+    const devices = activeHmd
+      ? allValidDevices.filter(
+          (d) =>
+            d.serial !== activeHmd.serial && !(activeHmd.nativeLighthouse && d.role === 'hmd'),
+        )
+      : allValidDevices;
+    const extDevices = (liveState.externalDevices ?? []).filter((ed) => ed.connected && ed.valid);
 
     // 1. Static Base Station Optical FOV Coverage Volumes (drawn underneath markers & rays)
     if (opts.showCones) {
@@ -685,28 +888,28 @@ export class HolographicRoomRenderer {
       });
     }
 
-    // 2. Optical Rays (Base -> Tracked Devices, tinted per base station)
+    // 2. Optical Rays (Base -> Lighthouse Tracked Devices, tinted per base station)
     if (opts.showRays) {
       ctx.lineWidth = 1.0 * dpr;
       bases.forEach((b, idx) => {
         if (!b.seen) return;
         const rgb = paletteRgb[idx % paletteRgb.length];
         ctx.strokeStyle = rgba(rgb, dark ? 0.24 : 0.22);
-        for (const d of devices) {
+        for (const d of allValidDevices) {
           this.drawLine3(b.p, d.p, cam);
         }
       });
     }
 
-    // 3. Device Pixel Motion Trails
+    // 3. Device Pixel Motion Trails (Lighthouse devices + HMD + external controllers)
     if (opts.showTrails) {
-      for (const d of devices) {
-        let hist = this.trailMap.get(d.serial);
+      const pushTrail = (key: string, pos: V3, rgbTone?: RGB) => {
+        let hist = this.trailMap.get(key);
         if (!hist) {
           hist = [];
-          this.trailMap.set(d.serial, hist);
+          this.trailMap.set(key, hist);
         }
-        hist.push([d.p[0], d.p[1], d.p[2]]);
+        hist.push([pos[0], pos[1], pos[2]]);
         if (hist.length > 28) hist.shift();
 
         for (let i = 0; i < hist.length; i++) {
@@ -714,16 +917,65 @@ export class HolographicRoomRenderer {
           if (!pt) continue;
           const alpha = ((i + 1) / hist.length) * 0.45;
           const sz = (1.8 + (i / hist.length) * 2.0) * dpr;
-          ctx.fillStyle = dark
-            ? `rgba(228, 228, 231, ${alpha})`
-            : `rgba(39, 39, 42, ${alpha})`;
+          ctx.fillStyle = rgbTone
+            ? rgba(rgbTone, alpha)
+            : dark
+              ? `rgba(228, 228, 231, ${alpha})`
+              : `rgba(39, 39, 42, ${alpha})`;
           ctx.fillRect(pt.sx - sz * 0.5, pt.sy - sz * 0.5, sz, sz);
         }
+      };
+
+      if (activeHmd) {
+        pushTrail(`hmd:${activeHmd.serial || '0'}`, activeHmd.p, dark ? [56, 189, 248] : [2, 132, 199]);
+      }
+      for (const ed of extDevices) {
+        pushTrail(`ext:${ed.serial}`, ed.p, dark ? [167, 139, 250] : [124, 58, 237]);
+      }
+      for (const d of devices) {
+        pushTrail(d.serial, d.p);
       }
     }
 
-    // 4. Base Stations: Front optical glass at z = 0 (tip = b.p), rear housing behind at z = +0.085
+    // Per-frame 2D screen-space label collision avoidance across bases, HMD, TKs & controllers
     ctx.font = `600 ${Math.round(11 * dpr)}px ui-monospace, SFMono-Regular, Consolas, monospace`;
+    const placedLabels: LabelRect[] = [];
+    const placeLabel: PlaceLabelFn = (rawX, rawBaselineY, width, preferDir = -1) => {
+      const clampedX = Math.max(6 * dpr, Math.min(Math.max(6 * dpr, w - width - 8 * dpr), rawX));
+      const minY = 14 * dpr;
+      const maxY = Math.max(minY, h - 6 * dpr);
+      const stepY = 16.5 * dpr;
+      const padX = 4 * dpr;
+
+      const makeRect = (x: number, by: number): LabelRect => ({
+        x0: x - padX,
+        y0: by - 12.5 * dpr,
+        x1: x + width + padX,
+        y1: by + 4.5 * dpr,
+      });
+
+      const overlapsAny = (r: LabelRect): boolean =>
+        placedLabels.some(
+          (o) => !(r.x1 <= o.x0 || r.x0 >= o.x1 || r.y1 <= o.y0 || r.y0 >= o.y1),
+        );
+
+      const slots = [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6];
+      let chosenY = Math.max(minY, Math.min(maxY, rawBaselineY));
+      for (const s of slots) {
+        const candY = rawBaselineY + s * preferDir * stepY;
+        if (candY < minY || candY > maxY) continue;
+        const rect = makeRect(clampedX, candY);
+        if (!overlapsAny(rect)) {
+          chosenY = candY;
+          placedLabels.push(rect);
+          return { x: clampedX, y: chosenY };
+        }
+      }
+      placedLabels.push(makeRect(clampedX, chosenY));
+      return { x: clampedX, y: chosenY };
+    };
+
+    // 4. Base Stations: Front optical glass at z = 0 (tip = b.p), rear housing behind at z = +0.085
     bases.forEach((b, idx) => {
       const rgb = paletteRgb[idx % paletteRgb.length];
       const col = rgbCss(rgb);
@@ -784,25 +1036,32 @@ export class HolographicRoomRenderer {
 
         // Colored legend dot + matched channel tag for instant base-to-FOV association
         const dotR = 3.2 * dpr;
-        const labelX = p.sx + 10 * dpr;
-        const labelY = p.sy - 6 * dpr;
+        const prefixW = dotR * 2 + 4 * dpr;
+        const serialPart = `${b.serial} · `;
+        const chPart = `Ch${b.channel || '?'}`;
+        const serialW = ctx.measureText(serialPart).width;
+        const chW = ctx.measureText(chPart).width;
+        const placed = placeLabel(p.sx + 10 * dpr, p.sy - 6 * dpr, prefixW + serialW + chW, -1);
+
         ctx.beginPath();
-        ctx.arc(labelX + dotR, labelY - 3.5 * dpr, dotR, 0, Math.PI * 2);
+        ctx.arc(placed.x + dotR, placed.y - 3.5 * dpr, dotR, 0, Math.PI * 2);
         ctx.fillStyle = rgba(rgb, dim);
         ctx.fill();
 
-        const serialPart = `${b.serial} · `;
-        const chPart = `Ch${b.channel || '?'}`;
-        const textX = labelX + dotR * 2 + 4 * dpr;
+        const textX = placed.x + prefixW;
         ctx.fillStyle = dark ? '#e4e4e7' : '#18181b';
-        ctx.fillText(serialPart, textX, labelY);
-        const serialW = ctx.measureText(serialPart).width;
+        ctx.fillText(serialPart, textX, placed.y);
         ctx.fillStyle = b.seen ? col : rgba(rgb, 0.7);
-        ctx.fillText(chPart, textX + serialW, labelY);
+        ctx.fillText(chPart, textX + serialW, placed.y);
       }
     });
 
-    // 5. Tracked Devices: Pixel Beacon + Real Quaternion Local Axes + Drop Line
+    // 5. 3D Wireframe HMD Visor + Forward Gaze Frustum (placed first among head-level labels)
+    if (activeHmd) {
+      this.drawHmdVisor(activeHmd, floorY, dark, dpr, cam, placeLabel);
+    }
+
+    // 6. Lighthouse Tracked Devices: Pixel Beacon + Real Quaternion Local Axes + Drop Line
     for (const d of devices) {
       const q = normalizeQuat(d.q);
 
@@ -829,9 +1088,84 @@ export class HolographicRoomRenderer {
         ctx.fillRect(p.sx - outer * 0.5, p.sy - outer * 0.5, outer, outer);
         ctx.fillStyle = dark ? '#ffffff' : '#18181b';
         ctx.fillRect(p.sx - inner * 0.5, p.sy - inner * 0.5, inner, inner);
+
+        const devTitle = d.model || d.serial;
+        const devW = ctx.measureText(devTitle).width;
+        const rawY = p.sy - 6 * dpr;
+        const placed = placeLabel(p.sx + 10 * dpr, rawY, devW, -1);
+        if (Math.abs(placed.y - rawY) >= 12 * dpr) {
+          ctx.lineWidth = 1 * dpr;
+          ctx.strokeStyle = dark ? 'rgba(244, 244, 245, 0.28)' : 'rgba(24, 24, 27, 0.26)';
+          ctx.beginPath();
+          ctx.moveTo(p.sx + 4 * dpr, p.sy);
+          ctx.lineTo(placed.x - 3 * dpr, placed.y - 3.5 * dpr);
+          ctx.stroke();
+        }
         ctx.fillStyle = dark ? '#f4f4f5' : '#09090b';
-        ctx.fillText(d.model || d.serial, p.sx + 10 * dpr, p.sy - 6 * dpr);
+        ctx.fillText(devTitle, placed.x, placed.y);
       }
+    }
+
+    // 7. External Streaming Controllers / Devices (Soft Violet Diamond Beacon + Local Axes)
+    const extRgb: RGB = dark ? [167, 139, 250] : [124, 58, 237];
+    for (const ed of extDevices) {
+      const q = normalizeQuat(ed.q);
+
+      ctx.lineWidth = 1 * dpr;
+      ctx.strokeStyle = rgba(extRgb, dark ? 0.22 : 0.24);
+      ctx.setLineDash([2 * dpr, 3 * dpr]);
+      this.drawLine3(ed.p, [ed.p[0], floorY, ed.p[2]], cam);
+      ctx.setLineDash([]);
+
+      // 11.5cm local orientation axes
+      ctx.lineWidth = 1.45 * dpr;
+      ctx.strokeStyle = '#d6666c';
+      this.drawLine3(ed.p, add3(ed.p, rotateByQuat(q, [0.115, 0, 0])), cam);
+      ctx.strokeStyle = '#68aea2';
+      this.drawLine3(ed.p, add3(ed.p, rotateByQuat(q, [0, 0.115, 0])), cam);
+      ctx.strokeStyle = '#7e9ec4';
+      this.drawLine3(ed.p, add3(ed.p, rotateByQuat(q, [0, 0, 0.115])), cam);
+
+      const p = this.project(ed.p, cam);
+      if (p) {
+        const outer = 9.5 * dpr;
+        const inner = 4.6 * dpr;
+        ctx.save();
+        ctx.translate(p.sx, p.sy);
+        ctx.rotate(Math.PI / 4);
+        ctx.fillStyle = rgba(extRgb, dark ? 0.28 : 0.24);
+        ctx.fillRect(-outer * 0.5, -outer * 0.5, outer, outer);
+        ctx.fillStyle = rgbCss(extRgb);
+        ctx.fillRect(-inner * 0.5, -inner * 0.5, inner, inner);
+        ctx.restore();
+
+        const extTitle =
+          ed.role === 'controller'
+            ? ed.hand === 'left'
+              ? '左手柄'
+              : ed.hand === 'right'
+                ? '右手柄'
+                : ed.model || '串流手柄'
+            : ed.model || '外部追踪器';
+        const extW = ctx.measureText(extTitle).width;
+        const rawY = p.sy + 13 * dpr;
+        const placed = placeLabel(p.sx + 10 * dpr, rawY, extW, 1);
+        if (Math.abs(placed.y - rawY) >= 12 * dpr) {
+          ctx.lineWidth = 1 * dpr;
+          ctx.strokeStyle = rgba(extRgb, dark ? 0.34 : 0.3);
+          ctx.beginPath();
+          ctx.moveTo(p.sx + 4 * dpr, p.sy);
+          ctx.lineTo(placed.x - 3 * dpr, placed.y - 3.5 * dpr);
+          ctx.stroke();
+        }
+        ctx.fillStyle = rgbCss(extRgb);
+        ctx.fillText(extTitle, placed.x, placed.y);
+      }
+    }
+
+    if (activeHmd) {
+      const hmdTag = activeHmd.model || activeHmd.serial || 'HMD';
+      return `${hmdTag}  [${activeHmd.p[0].toFixed(2)}, ${activeHmd.p[1].toFixed(2)}, ${activeHmd.p[2].toFixed(2)}] m`;
     }
 
     const hmd = liveState.devices.find((d) => d.role === 'hmd') ?? liveState.devices[0];

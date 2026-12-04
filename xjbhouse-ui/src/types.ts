@@ -23,7 +23,8 @@ export interface TelemetryDevice {
   connected: boolean;
   enabled: boolean;
   imuDisabled: boolean;
-  battery: number | null;
+  hidden?: boolean;
+  battery: number | null; // 0..100
   charging: boolean;
   state: string;
   valid: boolean;
@@ -32,6 +33,93 @@ export interface TelemetryDevice {
   v?: [number, number, number];
   basesSeen: number;
   result: string;
+}
+
+export interface TelemetryHmd {
+  connected: boolean;
+  serial: string;
+  model: string;
+  manufacturer: string;
+  trackingSystem: string;
+  nativeLighthouse: boolean;
+  battery: number | null; // 0..100
+  charging: boolean;
+  activity: 'wearing' | 'idle' | 'standby' | 'unknown';
+  standby: boolean;
+  ipdMm: number | null;
+  refreshHz: number | null;
+  renderWidth: number | null;
+  renderHeight: number | null;
+  valid: boolean;
+  result: string;
+  p: [number, number, number];
+  q: [number, number, number, number];
+  v?: [number, number, number];
+}
+
+export interface TelemetryExternalDevice {
+  id: number;
+  serial: string;
+  role: 'controller' | 'tracker';
+  hand: 'left' | 'right' | '';
+  model: string;
+  manufacturer: string;
+  trackingSystem: string;
+  connected: boolean;
+  battery: number | null; // 0..100
+  charging: boolean;
+  valid: boolean;
+  p: [number, number, number];
+  q: [number, number, number, number];
+}
+
+export interface SpaceCalibManual {
+  xCm: number;
+  yCm: number;
+  zCm: number;
+  yawDeg: number;
+  pitchDeg: number;
+  rollDeg: number;
+  scalePct: number;
+}
+
+export interface SpaceCalibState {
+  enabled: boolean;
+  active: boolean;
+  mode: 'static' | 'continuous';
+  state:
+    | 'idle'
+    | 'sampling'
+    | 'computing'
+    | 'learning_mount'
+    | 'aligned'
+    | 'frozen_coasting'
+    | 'error';
+  speed: 'fast' | 'normal' | 'slow';
+  refSerial: string;
+  targetSerial: string;
+  continuous: boolean;
+  contTrackerSerial: string;
+  hideHeadTracker: boolean;
+  mountLearned: boolean;
+  coastingFrozen: boolean;
+  progress: number;
+  samplesCollected: number;
+  samplesTarget: number;
+  rmsErrorMm: number;
+  liveOffsetMm: number | null;
+  roomId: string;
+  autoApply: boolean;
+  manual: SpaceCalibManual;
+  lastError: string;
+}
+
+export interface ExternalSpaceCalibStatus {
+  installed: boolean;
+  enabled: boolean;
+  processRunning: boolean;
+  driverPath: string;
+  disabledByXjb: boolean;
 }
 
 export interface TelemetryReceiver {
@@ -65,6 +153,9 @@ export interface TelemetryState {
   bases: TelemetryBase[];
   devices: TelemetryDevice[];
   receivers: TelemetryReceiver[];
+  hmd?: TelemetryHmd | null;
+  externalDevices?: TelemetryExternalDevice[];
+  spaceCalib?: SpaceCalibState;
   settings?: Record<string, unknown>;
 }
 

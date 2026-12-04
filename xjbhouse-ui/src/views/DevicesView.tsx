@@ -369,46 +369,76 @@ export function DevicesView({
     });
   }, [roleSig]);
 
+  const hasActiveSlots = Boolean(dongle && dongle.slots.some((s) => s.active));
   const drawRef = useRef({ dongle, isDark });
   drawRef.current = { dongle, isDark };
+  const requestTopoDrawRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
+    const cvs = topoCanvasRef.current;
+    if (!cvs) return;
     let raf = 0;
     let stopped = false;
 
-    const draw = (nowMs: number) => {
+    const drawOnce = (nowMs: number) => {
       raf = 0;
-      if (stopped || document.hidden) return;
-      if (topoCanvasRef.current) {
-        const { dongle: d, isDark: dark } = drawRef.current;
-        const hasRep = Boolean(d && (d.role === 'repeater' || d.satMask !== 0));
-        const slots = d
-          ? d.slots.map((s) => ({
-              slot: s.slot,
-              name: s.nickname || s.model || s.serial || s.pairId || 'Empty',
-              rssi: s.rssiDongle,
-              relayPerSec: s.relayPerSec,
-              active: s.active,
-              used: s.used,
-            }))
-          : [];
-        rfRenderer.drawTopology(
-          topoCanvasRef.current,
-          nowMs * 0.001,
-          d ? d.boardName : '无接收器',
-          hasRep,
-          slots,
-          dark,
-        );
-      }
-      raf = window.requestAnimationFrame(draw);
+      if (stopped || document.hidden || !topoCanvasRef.current) return;
+      const { dongle: d, isDark: dark } = drawRef.current;
+      const hasRep = Boolean(d && (d.role === 'repeater' || d.satMask !== 0));
+      const slots = d
+        ? d.slots.map((s) => ({
+            slot: s.slot,
+            name: s.nickname || s.model || s.serial || s.pairId || 'Empty',
+            rssi: s.rssiDongle,
+            relayPerSec: s.relayPerSec,
+            active: s.active,
+            used: s.used,
+          }))
+        : [];
+      rfRenderer.drawTopology(
+        topoCanvasRef.current,
+        nowMs * 0.001,
+        d ? d.boardName : '无接收器',
+        hasRep,
+        slots,
+        dark,
+      );
     };
 
-    const schedule = () => {
-      if (!stopped && !document.hidden && raf === 0) {
-        raf = window.requestAnimationFrame(draw);
-      }
+    const requestDraw = () => {
+      if (stopped || document.hidden || raf !== 0) return;
+      raf = window.requestAnimationFrame(drawOnce);
     };
+
+    requestTopoDrawRef.current = requestDraw;
+
+    const syncBackingSize = (wCss: number, hCss: number): boolean => {
+      const dpr = window.devicePixelRatio || 1;
+      if (wCss <= 0 || hCss <= 0) return false;
+      const tw = Math.round(wCss * dpr);
+      const th = Math.round(hCss * dpr);
+      if (cvs.width !== tw || cvs.height !== th) {
+        cvs.width = tw;
+        cvs.height = th;
+        return true;
+      }
+      return false;
+    };
+
+    const initRect = cvs.getBoundingClientRect();
+    syncBackingSize(initRect.width, initRect.height);
+
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver((entries) => {
+            for (const entry of entries) {
+              if (syncBackingSize(entry.contentRect.width, entry.contentRect.height)) {
+                requestDraw();
+              }
+            }
+          })
+        : null;
+    ro?.observe(cvs);
 
     const onVisibilityChange = () => {
       if (document.hidden) {
@@ -417,14 +447,17 @@ export function DevicesView({
           raf = 0;
         }
       } else {
-        schedule();
+        requestDraw();
       }
     };
 
     document.addEventListener('visibilitychange', onVisibilityChange);
-    schedule();
+    requestDraw();
+
     return () => {
       stopped = true;
+      requestTopoDrawRef.current = null;
+      ro?.disconnect();
       document.removeEventListener('visibilitychange', onVisibilityChange);
       if (raf !== 0) {
         window.cancelAnimationFrame(raf);
@@ -432,6 +465,18 @@ export function DevicesView({
       }
     };
   }, [rfRenderer]);
+
+  // Redraw 1 static frame on dongle/theme change; cap active link particle animation at ~12.5 FPS (80ms)
+  useEffect(() => {
+    requestTopoDrawRef.current?.();
+    if (!hasActiveSlots) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        requestTopoDrawRef.current?.();
+      }
+    }, 80);
+    return () => window.clearInterval(timer);
+  }, [dongle, isDark, hasActiveSlots]);
 
   const selectOptions = dongles.map((d) => ({
     value: d.serial,
@@ -973,10 +1018,14 @@ export function DevicesView({
               ) : (
                 <div className="space-y-2">
                   {liveState.devices.map((dv) => {
-                    const bat =
+                    const pct =
                       dv.battery !== null
-                        ? `${Math.round(dv.battery * 100)}%${dv.charging ? ' 充电中' : ''}`
-                        : '--';
+                        ? dv.battery <= 1 && !Number.isInteger(dv.battery)
+                          ? Math.round(dv.battery * 100)
+                          : Math.round(dv.battery)
+                        : null;
+                    const bat =
+                      pct !== null ? `${pct}%${dv.charging ? ' 充电中' : ''}` : '--';
                     const pos = dv.valid
                       ? `[${dv.p[0].toFixed(2)}, ${dv.p[1].toFixed(2)}, ${dv.p[2].toFixed(2)}] m`
                       : dv.state;
@@ -1016,6 +1065,11 @@ export function DevicesView({
                             <span className="font-mono text-zinc-600 dark:text-zinc-300">
                               {dv.serial}
                             </span>
+                            {dv.hidden && (
+                              <HBadge tone="amber" dot className="px-2 py-0.5 text-[11px]">
+                                游戏内已隐藏
+                              </HBadge>
+                            )}
                           </div>
                           <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                             <span className="font-mono text-[11px] tabular-nums text-zinc-500 dark:text-zinc-400">

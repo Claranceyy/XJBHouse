@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(liblighthouse VERSION 1.1.0 LANGUAGES CXX)
+project(liblighthouse VERSION 1.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -282,7 +282,7 @@ find_path(OPENVR_INCLUDE_DIR openvr_driver.h PATH_SUFFIXES openvr)
 if(LH_BUILD_OPENVR_DRIVER AND LH_BUILD_USB AND OPENVR_INCLUDE_DIR)
   # The driver's code, compiled once: the SteamVR driver below and lhsession (the same driver run
   # without SteamVR) are both built from it.
-  add_library(lh_driver_objs OBJECT src/openvr/driver_lighthouse.cpp src/openvr/hand_skeleton.cpp src/openvr/raw_alignment.cpp src/openvr/steam_rooms.cpp src/openvr/room_publisher.cpp src/openvr/host_frame.cpp src/openvr/stock_hmd.cpp src/openvr/pairing_mailbox.cpp src/openvr/telemetry_server.cpp src/openvr/watchdog.cpp)
+  add_library(lh_driver_objs OBJECT src/openvr/driver_lighthouse.cpp src/openvr/hand_skeleton.cpp src/openvr/raw_alignment.cpp src/openvr/steam_rooms.cpp src/openvr/room_publisher.cpp src/openvr/host_frame.cpp src/openvr/stock_hmd.cpp src/openvr/pairing_mailbox.cpp src/openvr/telemetry_server.cpp src/openvr/space_calibrator.cpp src/openvr/watchdog.cpp)
   set_target_properties(lh_driver_objs PROPERTIES CXX_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON)
   target_include_directories(lh_driver_objs PRIVATE include src ${OPENVR_INCLUDE_DIR})
   target_link_libraries(lh_driver_objs PRIVATE lh_report lh_tracking lh_usb Ceres::ceres Eigen3::Eigen nlohmann_json::nlohmann_json)
@@ -544,9 +544,15 @@ if(LH_BUILD_TESTS)
     add_test(NAME replay COMMAND lh_replay_tests)
   endif()
   add_test(NAME unit COMMAND lh_unit_tests)
+  add_executable(space_calibrator_test
+    tests/openvr/space_calibrator_test.cpp
+    src/openvr/space_calibrator.cpp)
+  target_include_directories(space_calibrator_test PRIVATE include src)
+  target_link_libraries(space_calibrator_test PRIVATE lh_common Eigen3::Eigen nlohmann_json::nlohmann_json GTest::gtest_main)
+  add_test(NAME space_calibrator COMMAND space_calibrator_test)
   if(TARGET driver_lighthouse)
     add_library(lh_test_ble SHARED tests/openvr/fake_lighthouse_ble.cpp)
-    add_executable(lh_openvr_component_tests tests/openvr/test_components.cpp tests/openvr/test_base_channels.cpp src/openvr/hand_skeleton.cpp src/openvr/raw_alignment.cpp src/openvr/steam_rooms.cpp src/openvr/room_publisher.cpp src/openvr/host_frame.cpp src/openvr/telemetry_server.cpp src/openvr/pairing_mailbox.cpp apps/openhouse-overlay/base_channels.cpp)
+    add_executable(lh_openvr_component_tests tests/openvr/test_components.cpp tests/openvr/test_base_channels.cpp src/openvr/hand_skeleton.cpp src/openvr/raw_alignment.cpp src/openvr/steam_rooms.cpp src/openvr/room_publisher.cpp src/openvr/host_frame.cpp src/openvr/telemetry_server.cpp src/openvr/space_calibrator.cpp src/openvr/pairing_mailbox.cpp apps/openhouse-overlay/base_channels.cpp)
     target_include_directories(lh_openvr_component_tests PRIVATE src tests apps/openhouse-overlay ${OPENVR_INCLUDE_DIR})
     target_include_directories(lh_test_ble PRIVATE apps/openhouse-overlay)
     if(LIGHTHOUSE_INCLUDE_DIR)

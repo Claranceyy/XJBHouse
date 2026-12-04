@@ -1,7 +1,9 @@
 #include "telemetry_server.hpp"
 
+#include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <nlohmann/json.hpp>
 
 #include "lh/telemetry.hpp"
@@ -58,6 +60,14 @@ std::string BaseName(uint32_t id) {
 }
 
 json Vec(const std::array<double, 3>& v) { return json::array({v[0], v[1], v[2]}); }
+
+bool IsNullClass(const std::string& cls) {
+  if (cls.size() != 4) return false;
+  return std::tolower(static_cast<unsigned char>(cls[0])) == 'n' &&
+         std::tolower(static_cast<unsigned char>(cls[1])) == 'u' &&
+         std::tolower(static_cast<unsigned char>(cls[2])) == 'l' &&
+         std::tolower(static_cast<unsigned char>(cls[3])) == 'l';
+}
 }  // namespace
 
 bool TelemetryServer::Start(int port, std::string host, std::string* error) {
@@ -102,7 +112,8 @@ void TelemetryServer::Log(double time, LogLevel level, const std::string& serial
 
 void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot, const std::vector<DeviceUpdate>& updates,
                                    const std::vector<Session::Receiver>& receivers, const RoomStatus& room,
-                                   const std::vector<DoormanRepeaterStatus>& doormanDongles) {
+                                   const std::vector<DoormanRepeaterStatus>& doormanDongles,
+                                   const TelemetryExtra& extra) {
   if (!thread_.joinable()) return;
   {
     std::lock_guard lock(mutex_);
@@ -138,9 +149,11 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
     json inFilter = json::array();
     for (uint32_t b : pose.bases) inFilter.push_back(BaseName(b));
     const auto battery = u ? u->batteryPercent : d.info.batteryPercent;
+    const bool hidden = IsNullClass(d.info.deviceClass) || extra.hiddenSerials.count(d.info.serial) > 0;
     devices.push_back({{"serial", d.info.serial}, {"role", RoleName(d.info.role)}, {"model", d.info.model},
                        {"hand", d.info.controllerRole}, {"connected", u ? u->connected : d.info.connected},
-                       {"enabled", d.info.enabled}, {"imuDisabled", d.info.imuDisabled}, {"battery", battery ? json(*battery) : json(nullptr)},
+                       {"enabled", d.info.enabled}, {"hidden", hidden}, {"imuDisabled", d.info.imuDisabled},
+                       {"battery", battery ? json(*battery) : json(nullptr)},
                        {"charging", u ? u->charging : d.info.charging}, {"state", StateName(pose.state)},
                        {"valid", pose.valid}, {"p", json::array({p[0], p[1], p[2]})},
                        {"q", json::array({q[0], q[1], q[2], q[3]})}, {"v", Vec(pose.velocity)},
@@ -186,11 +199,59 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
     }
     dongles.push_back(std::move(e));
   }
+  json hmdJson = nullptr;
+  if (extra.hmd.has_value()) {
+    const auto& h = *extra.hmd;
+    hmdJson = {
+        {"connected", h.connected},
+        {"serial", h.serial},
+        {"model", h.model},
+        {"manufacturer", h.manufacturer},
+        {"trackingSystem", h.trackingSystem},
+        {"nativeLighthouse", h.nativeLighthouse},
+        {"battery", h.battery ? json(*h.battery) : json(nullptr)},
+        {"charging", h.charging},
+        {"activity", h.activity},
+        {"standby", h.standby},
+        {"ipdMm", h.ipdMm ? json(*h.ipdMm) : json(nullptr)},
+        {"refreshHz", h.refreshHz ? json(*h.refreshHz) : json(nullptr)},
+        {"renderWidth", h.renderWidth ? json(*h.renderWidth) : json(nullptr)},
+        {"renderHeight", h.renderHeight ? json(*h.renderHeight) : json(nullptr)},
+        {"valid", h.valid},
+        {"result", h.result},
+        {"p", json::array({h.p[0], h.p[1], h.p[2]})},
+        {"q", json::array({h.q[0], h.q[1], h.q[2], h.q[3]})},
+        {"v", json::array({h.v[0], h.v[1], h.v[2]})},
+    };
+  }
+  json extDevices = json::array();
+  for (const auto& ed : extra.externalDevices) {
+    extDevices.push_back({
+        {"id", ed.id},
+        {"serial", ed.serial},
+        {"role", ed.role},
+        {"hand", ed.hand},
+        {"model", ed.model},
+        {"manufacturer", ed.manufacturer},
+        {"trackingSystem", ed.trackingSystem},
+        {"connected", ed.connected},
+        {"battery", ed.battery ? json(*ed.battery) : json(nullptr)},
+        {"charging", ed.charging},
+        {"valid", ed.valid},
+        {"p", json::array({ed.p[0], ed.p[1], ed.p[2]})},
+        {"q", json::array({ed.q[0], ed.q[1], ed.q[2], ed.q[3]})},
+    });
+  }
+  SpaceCalibTelemetry calibState = extra.spaceCalib;
+  if (calibState.roomId.empty() && !snapshot.roomId.empty()) calibState.roomId = snapshot.roomId;
+  const json spaceCalibJson = SpaceCalibrator::TelemetryToJson(calibState);
+
   const std::string line =
       json{{"type", "state"}, {"t", time},
            {"room", {{"id", snapshot.roomId}, {"settled", room.settled}, {"epoch", room.epoch}, {"settleSigma", room.settleSigma},
                      {"resets", room.resets}, {"learned", learned}, {"seen", seenBases}}},
-           {"bases", bases}, {"devices", devices}, {"receivers", rx}, {"dongles", dongles}}
+           {"bases", bases}, {"devices", devices}, {"receivers", rx}, {"dongles", dongles},
+           {"hmd", hmdJson}, {"externalDevices", extDevices}, {"spaceCalib", spaceCalibJson}}
           .dump(-1, ' ', false, json::error_handler_t::replace);
   std::lock_guard lock(mutex_);
   // The settings object goes in as it was set (the driver built it as JSON).

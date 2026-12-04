@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  AdjustmentsHorizontalIcon,
   ArrowDownTrayIcon,
   BookOpenIcon,
   CommandLineIcon,
@@ -54,11 +55,12 @@ import type {
 import { BasesView } from './views/BasesView';
 import { DevicesView } from './views/DevicesView';
 import { FirmwareView, type FwSubTab } from './views/FirmwareView';
+import { HmdCalibView } from './views/HmdCalibView';
 import { LogsView } from './views/LogsView';
 import { RfView } from './views/RfView';
 import { RoomView } from './views/RoomView';
 
-type TabId = 'room' | 'rf' | 'devices' | 'bases' | 'firmware' | 'logs';
+type TabId = 'room' | 'calib' | 'rf' | 'devices' | 'bases' | 'firmware' | 'logs';
 type ThemeMode = 'system' | 'light' | 'dark';
 
 interface ToastItem {
@@ -86,8 +88,10 @@ const NAV_ITEMS: Array<{
   id: TabId;
   label: string;
   icon: React.ComponentType<React.ComponentProps<'svg'>>;
+  beta?: boolean;
 }> = [
   { id: 'room', label: '房间定位', icon: CubeTransparentIcon },
+  { id: 'calib', label: '头显校准', icon: AdjustmentsHorizontalIcon, beta: true },
   { id: 'rf', label: '信道', icon: SignalIcon },
   { id: 'devices', label: '设备', icon: CpuChipIcon },
   { id: 'bases', label: '基站管理', icon: ViewfinderCircleIcon },
@@ -128,6 +132,33 @@ const STEAMVR_PROCS = new Set([
   'monado-service',
   'wivrn-server',
 ]);
+
+function hasDiscreteTelemetryChange(prev: TelemetryState | null, next: TelemetryState): boolean {
+  if (!prev) return true;
+  if (prev.room.settled !== next.room.settled || prev.room.id !== next.room.id) return true;
+  if (prev.devices.length !== next.devices.length || prev.bases.length !== next.bases.length) {
+    return true;
+  }
+  if ((prev.externalDevices?.length ?? 0) !== (next.externalDevices?.length ?? 0)) return true;
+  if (
+    Boolean(prev.hmd?.connected) !== Boolean(next.hmd?.connected) ||
+    prev.hmd?.activity !== next.hmd?.activity
+  ) {
+    return true;
+  }
+  const ps = prev.spaceCalib;
+  const ns = next.spaceCalib;
+  if (
+    ps?.state !== ns?.state ||
+    ps?.continuous !== ns?.continuous ||
+    ps?.enabled !== ns?.enabled ||
+    ps?.hideHeadTracker !== ns?.hideHeadTracker ||
+    ps?.lastError !== ns?.lastError
+  ) {
+    return true;
+  }
+  return false;
+}
 
 export function App() {
   const [activeTab, setActiveTab] = useState<TabId>('room');
@@ -215,7 +246,21 @@ export function App() {
   const prevTelemetryConnectedRef = useRef(false);
   const [steamvrRunning, setSteamvrRunning] = useState(false);
   const [liveState, setLiveState] = useState<TelemetryState | null>(null);
+  const latestLiveStateRef = useRef<TelemetryState | null>(null);
+  const lastCommittedStateRef = useRef<TelemetryState | null>(null);
+  const lastStateCommitAtRef = useRef<number>(0);
+  const stateThrottleTimerRef = useRef<number | null>(null);
+  const telemetryListenersRef = useRef<Set<() => void>>(new Set());
+  const subscribeTelemetry = useCallback((cb: () => void) => {
+    telemetryListenersRef.current.add(cb);
+    return () => {
+      telemetryListenersRef.current.delete(cb);
+    };
+  }, []);
+
   const [liveLogs, setLiveLogs] = useState<TelemetryLog[]>([]);
+  const pendingLogsRef = useRef<TelemetryLog[]>([]);
+  const logFlushTimerRef = useRef<number | null>(null);
 
   const [dongles, setDongles] = useState<BridgeDongle[]>([]);
   const [selectedDongleSerial, setSelectedDongleSerial] = useState('');
@@ -241,7 +286,6 @@ export function App() {
   // Per-call in-flight guards to prevent overlapping blocking bridge polls on the Tokio pool
   const donglePollInFlightRef = useRef<Promise<void> | null>(null);
   const installerPollInFlightRef = useRef<Promise<InstallerStatus | null> | null>(null);
-  const steamvrPollInFlightRef = useRef<Promise<void> | null>(null);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeq = useRef(1);
@@ -456,28 +500,6 @@ export function App() {
     [refreshInstallerStatus, refreshDongles],
   );
 
-  const refreshSteamvrStatus = useCallback(async (): Promise<void> => {
-    if (steamvrPollInFlightRef.current) {
-      return steamvrPollInFlightRef.current;
-    }
-    let task: Promise<void> | null = null;
-    task = (async () => {
-      try {
-        const res = await callBridge<{ running: string[] }>('runtimes.list');
-        const vrActive = (res.running ?? []).some((p) => STEAMVR_PROCS.has(p.toLowerCase()));
-        setSteamvrRunning(vrActive);
-      } catch {
-        // ignore
-      } finally {
-        if (steamvrPollInFlightRef.current === task) {
-          steamvrPollInFlightRef.current = null;
-        }
-      }
-    })();
-    steamvrPollInFlightRef.current = task;
-    return task;
-  }, []);
-
   const switchTab = useCallback(
     async (next: TabId) => {
       const prev = activeTabRef.current;
@@ -550,6 +572,9 @@ export function App() {
       const snap = await getTelemetrySnapshot();
       prevTelemetryConnectedRef.current = snap.connected;
       setTelemetryConnected(snap.connected);
+      latestLiveStateRef.current = snap.state;
+      lastCommittedStateRef.current = snap.state;
+      lastStateCommitAtRef.current = performance.now();
       setLiveState(snap.state);
       setLiveLogs(snap.logs ?? []);
 
@@ -559,9 +584,17 @@ export function App() {
           prevTelemetryConnectedRef.current = p.connected;
           setTelemetryConnected(p.connected);
           if (!p.connected) {
+            if (stateThrottleTimerRef.current !== null) {
+              window.clearTimeout(stateThrottleTimerRef.current);
+              stateThrottleTimerRef.current = null;
+            }
+            latestLiveStateRef.current = null;
+            lastCommittedStateRef.current = null;
             setLiveState(null);
+            telemetryListenersRef.current.forEach((cb) => cb());
             void refreshInstallerStatus();
           } else if (!wasConnected) {
+            setSteamvrRunning(true);
             const now = Date.now();
             if (
               !otaInfoRef.current?.hasUpdate &&
@@ -578,7 +611,6 @@ export function App() {
                 .catch(() => {});
             }
           }
-          void refreshSteamvrStatus();
         }),
       );
 
@@ -609,14 +641,64 @@ export function App() {
 
       unsubs.push(
         await onEvent<TelemetryState>('xjb://telemetry-state', (st) => {
-          setTelemetryConnected(true);
-          setLiveState(st);
+          latestLiveStateRef.current = st;
+          if (!prevTelemetryConnectedRef.current) {
+            prevTelemetryConnectedRef.current = true;
+            setTelemetryConnected(true);
+            setSteamvrRunning(true);
+          }
+
+          // Feed 20Hz direct canvas subscribers (RoomView 3D) with zero React tree re-render
+          telemetryListenersRef.current.forEach((cb) => cb());
+
+          if (document.hidden) return;
+
+          const now = performance.now();
+          const immediate = hasDiscreteTelemetryChange(lastCommittedStateRef.current, st);
+          const elapsed = now - lastStateCommitAtRef.current;
+
+          if (immediate || elapsed >= 200) {
+            if (stateThrottleTimerRef.current !== null) {
+              window.clearTimeout(stateThrottleTimerRef.current);
+              stateThrottleTimerRef.current = null;
+            }
+            lastStateCommitAtRef.current = now;
+            lastCommittedStateRef.current = st;
+            setLiveState(st);
+          } else if (stateThrottleTimerRef.current === null) {
+            stateThrottleTimerRef.current = window.setTimeout(() => {
+              stateThrottleTimerRef.current = null;
+              if (document.hidden) return;
+              const latest = latestLiveStateRef.current;
+              if (latest && latest !== lastCommittedStateRef.current) {
+                lastStateCommitAtRef.current = performance.now();
+                lastCommittedStateRef.current = latest;
+                setLiveState(latest);
+              }
+            }, 200 - elapsed);
+          }
         }),
       );
 
       unsubs.push(
         await onEvent<TelemetryLog>('xjb://telemetry-log', (lg) => {
-          setLiveLogs((prev) => [...prev.slice(-599), lg]);
+          const buf = pendingLogsRef.current;
+          buf.push(lg);
+          if (buf.length > 600) {
+            buf.splice(0, buf.length - 600);
+          }
+          if (document.hidden) return;
+          if (logFlushTimerRef.current === null) {
+            logFlushTimerRef.current = window.setTimeout(() => {
+              logFlushTimerRef.current = null;
+              if (pendingLogsRef.current.length === 0) return;
+              const batch = pendingLogsRef.current.splice(0);
+              setLiveLogs((prev) => {
+                const combined = [...prev, ...batch];
+                return combined.length > 600 ? combined.slice(-600) : combined;
+              });
+            }, 250);
+          }
         }),
       );
 
@@ -737,6 +819,8 @@ export function App() {
             }
           }, 1500);
         }
+      } else if (page === 'calib' || page === 'spacecalib' || page === 'hmd') {
+        await switchTab('calib');
       } else if (page === 'devices') {
         await switchTab('devices');
       } else if (page === 'bases' || page === 'logs') {
@@ -777,34 +861,59 @@ export function App() {
       } else if (tickCount % 6 === 0) {
         if (cur === 'rf' || cur === 'devices') {
           void refreshDongles();
-        } else if (cur === 'firmware') {
+        }
+      }
+      // When 36840 telemetry TCP is connected, vrserver & our driver are demonstrably live:
+      // skip Win32 process snapshot polling except when actively inspecting the Firmware tab.
+      if (tickCount % 22 === 0) {
+        if (!prevTelemetryConnectedRef.current || cur === 'firmware') {
           void refreshInstallerStatus();
         }
       }
-      if (tickCount % 10 === 0 && cur !== 'firmware') {
-        // Continuously detect whether SteamVR is running across every tab (~2s cadence)
-        void refreshSteamvrStatus();
-      }
-      if (tickCount % 25 === 0) {
-        // Continuously monitor SteamVR driver overwrite across all tabs (~5s cadence)
-        void refreshInstallerStatus();
-      }
     }, 200);
 
-    const onFocusOrVisible = () => {
-      if (document.hidden || guideOpenRef.current) return;
-      void refreshInstallerStatus();
+    const flushDeferredOnVisible = () => {
+      if (document.hidden) return;
+      const latest = latestLiveStateRef.current;
+      if (latest !== lastCommittedStateRef.current) {
+        lastStateCommitAtRef.current = performance.now();
+        lastCommittedStateRef.current = latest;
+        setLiveState(latest);
+      }
+      if (pendingLogsRef.current.length > 0) {
+        if (logFlushTimerRef.current !== null) {
+          window.clearTimeout(logFlushTimerRef.current);
+          logFlushTimerRef.current = null;
+        }
+        const batch = pendingLogsRef.current.splice(0);
+        setLiveLogs((prev) => {
+          const combined = [...prev, ...batch];
+          return combined.length > 600 ? combined.slice(-600) : combined;
+        });
+      }
+      if (!guideOpenRef.current && (!prevTelemetryConnectedRef.current || activeTabRef.current === 'firmware')) {
+        void refreshInstallerStatus();
+      }
     };
-    window.addEventListener('focus', onFocusOrVisible);
-    document.addEventListener('visibilitychange', onFocusOrVisible);
+
+    window.addEventListener('focus', flushDeferredOnVisible);
+    document.addEventListener('visibilitychange', flushDeferredOnVisible);
 
     return () => {
       window.clearInterval(pollId);
-      window.removeEventListener('focus', onFocusOrVisible);
-      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      if (stateThrottleTimerRef.current !== null) {
+        window.clearTimeout(stateThrottleTimerRef.current);
+        stateThrottleTimerRef.current = null;
+      }
+      if (logFlushTimerRef.current !== null) {
+        window.clearTimeout(logFlushTimerRef.current);
+        logFlushTimerRef.current = null;
+      }
+      window.removeEventListener('focus', flushDeferredOnVisible);
+      document.removeEventListener('visibilitychange', flushDeferredOnVisible);
       unsubs.forEach((fn) => fn());
     };
-  }, [refreshDongles, refreshInstallerStatus, refreshSteamvrStatus, switchTab, toast]);
+  }, [refreshDongles, refreshInstallerStatus, switchTab, toast]);
 
   const isDriverReplaced = Boolean(installerStatus?.replaced);
   const runningRuntimesCount = installerStatus?.runningRuntimes?.length ?? 0;
@@ -1285,14 +1394,14 @@ export function App() {
       {/* Restrained Floating Monochrome Header Dock */}
       <header className="relative z-20 mx-4 mt-3.5 flex shrink-0 items-center justify-between gap-3">
         {/* Left: Brand Mark + Clean Version + Optional Update Badge */}
-        <div className="glass-dock flex items-center gap-2.5 rounded-xl py-1.5 pr-3 pl-2">
+        <div className="glass-dock flex shrink-0 items-center gap-2.5 rounded-xl py-1.5 pr-3 pl-2 whitespace-nowrap">
           <PixelBrandMark className="size-7 shrink-0 drop-shadow-xs" />
           <div className="flex items-baseline gap-1.5 pr-0.5">
             <span className="text-sm font-semibold tracking-tight text-zinc-900 dark:text-white">
               XJBHouse
             </span>
             <span className="font-mono text-[11px] font-medium text-zinc-400 dark:text-zinc-500">
-              v{(appInfo?.version || '1.1.0').split('-')[0]}
+              v{(appInfo?.version || '1.2.0').split('-')[0]}
             </span>
           </div>
 
@@ -1318,7 +1427,7 @@ export function App() {
         </div>
 
         {/* Center: Clean Monochrome Navigation Bar */}
-        <nav aria-label="主功能导航" className="glass-dock rounded-xl p-1">
+        <nav aria-label="主功能导航" className="glass-dock shrink-0 rounded-xl p-1">
           <div
             ref={navListRef}
             role="tablist"
@@ -1347,7 +1456,7 @@ export function App() {
                   tabIndex={selected ? 0 : -1}
                   onClick={() => void switchTab(item.id)}
                   onKeyDown={(e) => handleNavKeyDown(e, idx)}
-                  className={`group relative z-1 flex cursor-pointer items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs transition-colors duration-150 ${
+                  className={`group relative z-1 flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs whitespace-nowrap transition-colors duration-150 xl:px-3 ${
                     selected
                       ? 'text-white dark:text-zinc-950'
                       : 'text-zinc-600 hover:bg-zinc-900/[0.05] hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/[0.07] dark:hover:text-white'
@@ -1373,6 +1482,17 @@ export function App() {
                       {item.label}
                     </span>
                   </span>
+                  {item.beta && (
+                    <span
+                      className={`rounded px-1 py-0.5 font-mono text-[9.5px] leading-none font-bold tracking-wide uppercase transition-colors ${
+                        selected
+                          ? 'bg-amber-400/22 text-amber-300 ring-1 ring-inset ring-amber-300/35 dark:bg-amber-500/20 dark:text-amber-800 dark:ring-amber-600/30'
+                          : 'bg-amber-500/12 text-amber-800 ring-1 ring-inset ring-amber-600/22 dark:bg-amber-400/14 dark:text-amber-300 dark:ring-amber-300/24'
+                      }`}
+                    >
+                      Beta
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -1380,7 +1500,7 @@ export function App() {
         </nav>
 
         {/* Right: System/Light/Dark Switcher + Setup Guide + VR Overlay */}
-        <div className="glass-dock flex items-center gap-2 rounded-xl px-2 py-1.5">
+        <div className="glass-dock flex shrink-0 items-center gap-2 rounded-xl px-2 py-1.5 whitespace-nowrap">
           <div
             ref={themeGroupRef}
             role="radiogroup"
@@ -1458,7 +1578,7 @@ export function App() {
       {isDriverReplaced && !replacedBannerDismissed && installerStatus && (
         <div
           role="alert"
-          className="relative z-20 mx-4 mt-2.5 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-amber-500/[0.11] px-3.5 py-2 text-xs ring-1 ring-inset ring-amber-600/25 backdrop-blur-xl dark:bg-amber-400/[0.10] dark:ring-amber-300/25"
+          className="relative z-20 mx-4 mt-2.5 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-amber-500/[0.13] px-3.5 py-2 text-xs ring-1 ring-inset ring-amber-600/25 dark:bg-amber-400/[0.12] dark:ring-amber-300/25"
         >
           <div className="flex min-w-0 items-center gap-2.5">
             <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-700 dark:text-amber-300" />
@@ -1510,7 +1630,7 @@ export function App() {
       {otaInfo?.hasUpdate && !updateBannerDismissed && (
         <div
           role="status"
-          className="relative z-20 mx-4 mt-2.5 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-sky-500/[0.10] px-3.5 py-2 text-xs ring-1 ring-inset ring-sky-600/25 backdrop-blur-xl dark:bg-sky-400/[0.10] dark:ring-sky-300/25"
+          className="relative z-20 mx-4 mt-2.5 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-sky-500/[0.12] px-3.5 py-2 text-xs ring-1 ring-inset ring-sky-600/25 dark:bg-sky-400/[0.12] dark:ring-sky-300/25"
         >
           <div className="flex min-w-0 items-center gap-2.5">
             <ArrowDownTrayIcon className="size-4 shrink-0 text-sky-700 dark:text-sky-300" />
@@ -1519,7 +1639,7 @@ export function App() {
                 发现 XJBHouse 新版本 {otaInfo.latestVersion}
               </span>
               <span className="text-[11px] text-sky-900/80 dark:text-sky-200/80">
-                当前 v{(appInfo?.version || '1.1.0').split('-')[0]} → {otaInfo.latestVersion}
+                当前 v{(appInfo?.version || '1.2.0').split('-')[0]} → {otaInfo.latestVersion}
                 {otaInfo.releaseName && otaInfo.releaseName !== otaInfo.latestVersion
                   ? ` · ${otaInfo.releaseName}`
                   : ''}
@@ -1563,6 +1683,17 @@ export function App() {
               telemetryConnected={telemetryConnected}
               steamvrRunning={isSteamvrActive}
               liveState={liveState}
+              liveStateRef={latestLiveStateRef}
+              subscribeTelemetry={subscribeTelemetry}
+              toast={toast}
+            />
+          )}
+          {activeTab === 'calib' && (
+            <HmdCalibView
+              telemetryConnected={telemetryConnected}
+              steamvrRunning={isSteamvrActive}
+              liveState={liveState}
+              dongles={dongles}
               toast={toast}
             />
           )}
@@ -1602,12 +1733,19 @@ export function App() {
               initialBoardId={fwInitialBoardId}
               otaInfo={otaInfo}
               onOtaInfoChange={setOtaInfo}
-              appVersion={appInfo?.version || '1.1.0'}
+              appVersion={appInfo?.version || '1.2.0'}
               onOpenGuide={openGuide}
             />
           )}
           {activeTab === 'logs' && (
-            <LogsView logs={liveLogs} onClearLogs={() => setLiveLogs([])} toast={toast} />
+            <LogsView
+              logs={liveLogs}
+              onClearLogs={() => {
+                pendingLogsRef.current = [];
+                setLiveLogs([]);
+              }}
+              toast={toast}
+            />
           )}
         </div>
       </main>
@@ -1643,12 +1781,12 @@ export function App() {
             role={t.err ? 'alert' : 'status'}
             title="点击关闭"
             onClick={() => dismissToast(t.id)}
-            className={`max-w-sm rounded-xl px-4 py-2.5 text-xs font-semibold backdrop-blur-2xl ring-1 shadow-xl select-none ${
+            className={`max-w-sm rounded-xl px-4 py-2.5 text-xs font-semibold ring-1 shadow-xl select-none ${
               t.leaving ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer'
             } ${
               t.err
-                ? 'bg-rose-600/90 text-white ring-rose-400/50'
-                : 'bg-white/92 text-zinc-900 ring-zinc-900/10 dark:bg-zinc-900/92 dark:text-white dark:ring-white/15'
+                ? 'bg-rose-600/95 text-white ring-rose-400/50'
+                : 'bg-white/96 text-zinc-900 ring-zinc-900/10 dark:bg-zinc-900/96 dark:text-white dark:ring-white/15'
             }`}
           >
             {t.msg}

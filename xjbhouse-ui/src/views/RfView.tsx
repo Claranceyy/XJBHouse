@@ -6,6 +6,7 @@ import {
   SparklesIcon,
   StopIcon,
   TrashIcon,
+  XMarkIcon,
 } from '@heroicons/react/20/solid';
 import { callBridge } from '../backend';
 import {
@@ -113,54 +114,90 @@ export function RfView({
 
   const drawRef = useRef({ dongle, isDark, hoveredHop });
   drawRef.current = { dongle, isDark, hoveredHop };
+  const requestDrawRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
+    const cvs = canvasRef.current;
+    if (!cvs) return;
     let raf = 0;
     let disposed = false;
 
-    const draw = () => {
+    const drawOnce = () => {
       raf = 0;
-      if (disposed || document.hidden) return;
-      if (canvasRef.current) {
-        rfRenderer.drawSpectrumWaterfall(
-          canvasRef.current,
-          drawRef.current.dongle,
-          drawRef.current.isDark,
-          drawRef.current.hoveredHop,
-        );
-      }
-      raf = window.requestAnimationFrame(draw);
+      if (disposed || document.hidden || !canvasRef.current) return;
+      rfRenderer.drawSpectrumWaterfall(
+        canvasRef.current,
+        drawRef.current.dongle,
+        drawRef.current.isDark,
+        drawRef.current.hoveredHop,
+      );
     };
 
-    const start = () => {
+    const requestDraw = () => {
       if (disposed || document.hidden || raf !== 0) return;
-      raf = window.requestAnimationFrame(draw);
+      raf = window.requestAnimationFrame(drawOnce);
     };
 
-    const stop = () => {
+    requestDrawRef.current = requestDraw;
+
+    const syncBackingSize = (wCss: number, hCss: number): boolean => {
+      const dpr = window.devicePixelRatio || 1;
+      if (wCss <= 0 || hCss <= 0) return false;
+      const tw = Math.round(wCss * dpr);
+      const th = Math.round(hCss * dpr);
+      if (cvs.width !== tw || cvs.height !== th) {
+        cvs.width = tw;
+        cvs.height = th;
+        return true;
+      }
+      return false;
+    };
+
+    const initRect = cvs.getBoundingClientRect();
+    syncBackingSize(initRect.width, initRect.height);
+
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver((entries) => {
+            for (const entry of entries) {
+              if (syncBackingSize(entry.contentRect.width, entry.contentRect.height)) {
+                requestDraw();
+              }
+            }
+          })
+        : null;
+    ro?.observe(cvs);
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        if (raf !== 0) {
+          window.cancelAnimationFrame(raf);
+          raf = 0;
+        }
+      } else {
+        requestDraw();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    requestDraw();
+
+    return () => {
+      disposed = true;
+      requestDrawRef.current = null;
+      ro?.disconnect();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       if (raf !== 0) {
         window.cancelAnimationFrame(raf);
         raf = 0;
       }
     };
-
-    const onVisibilityChange = () => {
-      if (document.hidden) {
-        stop();
-      } else {
-        start();
-      }
-    };
-
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    start();
-
-    return () => {
-      disposed = true;
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      stop();
-    };
   }, [rfRenderer]);
+
+  // Redraw single frame only when dongle telemetry, theme, or hovered lane changes (0 FPS idle)
+  useEffect(() => {
+    requestDrawRef.current?.();
+  }, [dongle, isDark, hoveredHop]);
 
   // Item #9: Sliding single-frame hover highlight over the 16-channel dock (pure transform/opacity)
   useLayoutEffect(() => {
@@ -364,6 +401,9 @@ export function RfView({
 
   const hoveredInfo =
     dongle && hoveredHop !== null ? dongle.hopChannels[hoveredHop] ?? null : null;
+  const hoveredDisabled = Boolean(
+    dongle && hoveredInfo && ((dongle.homeMask >> hoveredInfo.index) & 1) === 0,
+  );
 
   // Compute firmware RF sweep summary directly from dongle cmd 0x22 + cmd 0x27 telemetry
   const rfSummary = (() => {
@@ -543,17 +583,20 @@ export function RfView({
               {hoveredInfo && dongle && (
                 <HBadge
                   tone={
-                    hoveredInfo.rfValid
-                      ? hoveredInfo.rfGrade >= 3
-                        ? 'rose'
-                        : hoveredInfo.rfGrade >= 2
-                          ? 'amber'
-                          : 'sky'
-                      : 'zinc'
+                    hoveredDisabled
+                      ? 'rose'
+                      : hoveredInfo.rfValid
+                        ? hoveredInfo.rfGrade >= 3
+                          ? 'rose'
+                          : hoveredInfo.rfGrade >= 2
+                            ? 'amber'
+                            : 'sky'
+                        : 'zinc'
                   }
                   className="max-w-full font-mono tabular-nums"
                 >
                   <span className="truncate">
+                    {hoveredDisabled ? '✕ 已手动禁用 · ' : ''}
                     Ch{hoveredInfo.index} · {hoveredInfo.freqMHz}MHz
                     {hoveredInfo.wifiHint ? ` (${hoveredInfo.wifiHint})` : ''}
                     {hoveredInfo.rfValid
@@ -693,7 +736,7 @@ export function RfView({
                     Boolean(dongle.currentChannel) && dongle.currentChannel === hopRf && activeOn;
 
                   const bgCls = !homeOn
-                    ? 'bg-zinc-900/[0.03] dark:bg-black/30'
+                    ? 'bg-rose-500/[0.14] ring-1 ring-inset ring-rose-500/35 hover:bg-rose-500/[0.20] dark:bg-rose-500/[0.16] dark:ring-rose-400/35 dark:hover:bg-rose-500/[0.22]'
                     : dropped
                       ? 'bg-amber-500/[0.08] dark:bg-amber-400/[0.08]'
                       : isCurrent
@@ -703,7 +746,7 @@ export function RfView({
                           : 'bg-white/30 dark:bg-white/[0.015]';
 
                   const barCls = !homeOn
-                    ? 'bg-zinc-300 dark:bg-zinc-800'
+                    ? 'bg-rose-600 dark:bg-rose-500'
                     : dropped
                       ? 'bg-amber-500/80 dark:bg-amber-400/75'
                       : isCurrent
@@ -749,29 +792,49 @@ export function RfView({
                       {/* Channel Label */}
                       <span
                         className={`text-[11px] font-semibold leading-none ${
-                          isCurrent
-                            ? 'text-zinc-950 dark:text-white'
-                            : homeOn
-                              ? 'text-zinc-800 dark:text-zinc-200'
-                              : 'text-zinc-400 dark:text-zinc-600'
+                          !homeOn
+                            ? 'font-bold text-rose-700 dark:text-rose-300'
+                            : isCurrent
+                              ? 'text-zinc-950 dark:text-white'
+                              : 'text-zinc-800 dark:text-zinc-200'
                         }`}
                       >
                         C{hc.index}
                       </span>
 
                       {/* Center Frequency MHz */}
-                      <span className="mt-1 text-[9.5px] leading-none tabular-nums text-zinc-500 dark:text-zinc-500">
+                      <span
+                        className={`mt-1 text-[9.5px] leading-none tabular-nums ${
+                          !homeOn
+                            ? 'text-rose-700/75 dark:text-rose-300/75'
+                            : 'text-zinc-500 dark:text-zinc-500'
+                        }`}
+                      >
                         {hc.freqMHz}
                       </span>
 
-                      {/* Congestion Busy % or Packet Loss % */}
-                      <span className={`mt-1.5 text-[10.5px] font-semibold leading-none tabular-nums ${busyTone}`}>
-                        {hc.rfValid ? `${hc.rfBusyPct}%` : `${hc.lossAvg.toFixed(0)}%`}
-                      </span>
-
-                      {/* Avg dBm */}
-                      <span className="mt-1 text-[9.5px] leading-none tabular-nums text-zinc-500 dark:text-zinc-500">
-                        {hc.rfValid ? `${hc.rfAvgDbm}` : '--'}
+                      {/* Zero-jitter stacked status slot: metrics when enabled, bold red X badge when disabled */}
+                      <span className="mt-1.5 grid place-items-center">
+                        <span
+                          aria-hidden={!homeOn}
+                          className={`col-start-1 row-start-1 flex flex-col items-center ${
+                            homeOn ? '' : 'invisible pointer-events-none'
+                          }`}
+                        >
+                          <span
+                            className={`text-[10.5px] font-semibold leading-none tabular-nums ${busyTone}`}
+                          >
+                            {hc.rfValid ? `${hc.rfBusyPct}%` : `${hc.lossAvg.toFixed(0)}%`}
+                          </span>
+                          <span className="mt-1 text-[9.5px] leading-none tabular-nums text-zinc-500 dark:text-zinc-500">
+                            {hc.rfValid ? `${hc.rfAvgDbm}` : '--'}
+                          </span>
+                        </span>
+                        {!homeOn && (
+                          <span className="col-start-1 row-start-1 flex size-5 items-center justify-center rounded-md bg-rose-600 text-white shadow-xs dark:bg-rose-500">
+                            <XMarkIcon className="size-3.5 stroke-2" />
+                          </span>
+                        )}
                       </span>
                     </button>
                   );
