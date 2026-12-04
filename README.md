@@ -26,7 +26,7 @@
 </p>
 
 <details>
-<summary>点击展开浅色陶瓷主题预览（Ceramic Alabaster）</summary>
+  
 <br>
 <p align="center">
   <img src="images/preview-room-light.png" alt="XJBHouse 浅色陶瓷主题" width="100%">
