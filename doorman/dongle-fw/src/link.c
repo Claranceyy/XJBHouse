@@ -37,7 +37,11 @@ extern volatile uint32_t ms_ticks;
 #define GRP_M __attribute__((section(".bss.link_m")))    /* repeaters, main side; timing mode 3 */
 #define GRP_R __attribute__((section(".bss.link_r")))    /* repeater side */
 #define GRP_D __attribute__((section(".data.link")))     /* either, with an initial value */
+#ifdef DOORMAN_HOST_STUB
+static uint32_t us_now(void) { NRF_TIMER3->TASKS_CAPTURE[0] = 1; return NRF_TIMER3->CC[0] += 100; }
+#else
 static uint32_t us_now(void) { NRF_TIMER3->TASKS_CAPTURE[0] = 1; return NRF_TIMER3->CC[0]; }
+#endif
 /* us_now() out of line: half the bytes a use, ~0.1 us slower. For where that is fine. */
 static __attribute__((noinline)) uint32_t us_time(void) { return us_now(); }
 
@@ -66,10 +70,22 @@ typedef struct {
   uint8_t rsv;                         /* unused */
   uint32_t main_base;                  /* repeater: the network base of the main it serves */
 } role_store_t;
+#define HOP_MAGIC   0x5048484Fu        /* "OHHP" */
+typedef struct {
+  uint32_t hmagic;                     /* HOP_MAGIC: fields below valid */
+  uint16_t home;                       /* cmd 0x36: >= HOME_MIN_SIZE bits */
+  uint8_t bad;                         /* cmd 0x30: 2..25 */
+  uint8_t min_on;                      /* cmd 0x30: 0 or HOME_MIN..DML_NHOP */
+  uint8_t everywhere;                  /* cmd 0x30: 10..50 */
+  uint8_t flags;                       /* cmd 0x30: 0..3 */
+  uint16_t rsv;
+} hop_store_t;
+_Static_assert(sizeof(hop_store_t) == 12, "hop_store_t size");
 typedef struct {
   uint32_t magic, used; uint8_t id[DML_SLOTS][8]; uint32_t names_magic; char name[DML_SLOTS][64];
   uint32_t radios_magic; uint32_t radio[DML_SLOTS];
   role_store_t r;
+  hop_store_t hop;
 } pair_store_t;
 static pair_store_t pairs;
 /* The repeater ids the main uses (cmd 0x3C). A change applies in RAM at once. It's written to flash
@@ -90,10 +106,15 @@ typedef struct { uint32_t asks, sreps, acc, last_ms; uint16_t quiet; } satst_t;
 static GRP_M satst_t sats[DML_SAT_MAX];
 static GRP_M uint32_t sat_rbase[2], sat_seen_ms[2];
 
+#ifdef DOORMAN_HOST_STUB
+static void nvmc_wait(void) { stub_nvmc_step(NRF_NVMC); }
+#else
 static void nvmc_wait(void) { while (!NRF_NVMC->READY) {} }
+#endif
 /* the 8-slot page; repeater firmware 0x0028 kept its settings right after it */
 typedef struct { uint32_t magic, used; uint8_t id[8][8]; uint32_t names_magic; char name[8][64]; role_store_t r; } pair_store8_t;
 static void pairs_save(void);
+static void hop_load(void);
 static void pairs_load(void)
 {
   const pair_store8_t *old = (const pair_store8_t *)PAIR_PAGE;
@@ -115,13 +136,16 @@ static void pairs_load(void)
     r->rmagic = ROLE_MAGIC; r->role = 0; r->sat_id = 0; r->sat_mask = 0; r->rsv = 0; r->main_base = 0;
   }
   r->sat_mask &= (1u << DML_SAT_MAX) - 1;
+  hop_load();
   /* a repeater without a main (main_base 0) picks one itself */
   if (convert) pairs_save();
 }
 static void pairs_save(void)
 {
+#ifndef DOORMAN_HOST_STUB
   extern uint32_t __etext;                                  /* never erase our own code */
   if ((uint32_t)&__etext > PAIR_PAGE) return;
+#endif
   NRF_NVMC->CONFIG = 2; nvmc_wait();
   NRF_NVMC->ERASEPAGE = PAIR_PAGE; nvmc_wait();
   NRF_NVMC->CONFIG = 1; nvmc_wait();
@@ -935,6 +959,33 @@ static void join_beacon(void)
 #define CH_F_LOCK     0x02u   /* pause adaptive dropping: keep every channel of `home` on */
 static GRP_D struct { uint8_t bad, min_on, everywhere, flags; } ch_cfg = { CH_BAD_PCT, 0, CH_EVERYWHERE_PCT, 0 };
 static int popc(uint32_t v) { int n = 0; for (; v; v &= v - 1) n++; return n; }
+static int hop_store_valid(const hop_store_t *hp)
+{
+  return hp->hmagic == HOP_MAGIC && popc(hp->home) >= HOME_MIN_SIZE &&
+         hp->bad >= 2 && hp->bad <= 25 &&
+         (hp->min_on == 0 || (hp->min_on >= HOME_MIN && hp->min_on <= DML_NHOP)) &&
+         hp->everywhere >= 10 && hp->everywhere <= 50 &&
+         (hp->flags & ~0x03u) == 0;
+}
+static void hop_load(void)
+{
+  memset(chs, 0, sizeof chs);
+  if (hop_store_valid(&pairs.hop)) {
+    home = pairs.hop.home; mask = next_mask = home; home_set = 1;
+    ch_cfg.bad = pairs.hop.bad; ch_cfg.min_on = pairs.hop.min_on;
+    ch_cfg.everywhere = pairs.hop.everywhere; ch_cfg.flags = pairs.hop.flags;
+  } else {
+    pairs.hop = (hop_store_t){ HOP_MAGIC, 0xFFFFu, CH_BAD_PCT, 0, CH_EVERYWHERE_PCT, 0, 0 };
+    home = mask = next_mask = 0xFFFFu; home_set = 0;
+    ch_cfg.bad = CH_BAD_PCT; ch_cfg.min_on = 0;
+    ch_cfg.everywhere = CH_EVERYWHERE_PCT; ch_cfg.flags = 0;
+  }
+}
+static void hop_save_now(void)
+{
+  const hop_store_t want = { HOP_MAGIC, home, ch_cfg.bad, ch_cfg.min_on, ch_cfg.everywhere, ch_cfg.flags, 0 };
+  if (memcmp(&pairs.hop, &want, sizeof want) != 0) { pairs.hop = want; pairs_save(); }
+}
 static void home_floors(int *keep, int *least)
 {
   if (ch_cfg.min_on) {
@@ -2180,9 +2231,10 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x2F, 0x32.
     while (n < DML_NAME_MAX && name[n]) n++;
     d[0] = n; memcpy(d + 1, name, n); return 1;
   }
-  case 0x30: {                                              /* hop tuning (fw 0x0034+): [bad_pct][min_on][everywhere_pct][flags] */
+  case 0x30: {                                              /* hop tuning (fw 0x0034+): [bad_pct][min_on][everywhere_pct][flags][save] */
     /* 0 = keep; 0xFF = reset to default. flags uses bit 7 (0x80) as write-enable so an all-zero call is read-only. */
-    const uint8_t b = in[2], mn = in[3], ev = in[4], fl = in[5];
+    const uint8_t b = in[2], mn = in[3], ev = in[4], fl = in[5], save = in[6];
+    if (save > 1) { *st = 2; return 1; }
     if (b && b != 0xFF && (b < 2 || b > 25)) { *st = 2; return 1; }
     if (mn && mn != 0xFF && (mn < HOME_MIN || mn > DML_NHOP)) { *st = 2; return 1; }
     if (ev && ev != 0xFF && (ev < 10 || ev > 50)) { *st = 2; return 1; }
@@ -2193,18 +2245,25 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x2F, 0x32.
     if (ev == 0xFF) ch_cfg.everywhere = CH_EVERYWHERE_PCT; else if (ev) ch_cfg.everywhere = ev;
     if (fl == 0xFF) ch_cfg.flags = 0; else if (fl & 0x80u) ch_cfg.flags = (uint8_t)(fl & 0x03u);
     if ((ch_cfg.flags & CH_F_LOCK) && !(prev_flags & CH_F_LOCK)) home_set = 1;  /* restore all channels in home on next cycle */
+    if (save) hop_save_now();
     d[0] = ch_cfg.bad; d[1] = ch_cfg.min_on; d[2] = ch_cfg.everywhere; d[3] = ch_cfg.flags;
-    d[4] = CH_BAD_PCT; d[5] = CH_MIN_ON; d[6] = CH_EVERYWHERE_PCT; return 1;
+    d[4] = CH_BAD_PCT; d[5] = CH_MIN_ON; d[6] = CH_EVERYWHERE_PCT;
+    d[7] = (pairs.hop.bad == ch_cfg.bad && pairs.hop.min_on == ch_cfg.min_on &&
+            pairs.hop.everywhere == ch_cfg.everywhere && pairs.hop.flags == ch_cfg.flags) ? 1 : 0;
+    d[8] = pairs.hop.bad; d[9] = pairs.hop.min_on; d[10] = pairs.hop.everywhere; d[11] = pairs.hop.flags;
+    return 1;
   }
-  case 0x36: {                                              /* home: [lo][hi], 0 only reads; 0xFFFF = all 16 */
+  case 0x36: {                                              /* home: [lo][hi][save], 0 only reads; 0xFFFF = all 16 */
     const uint16_t h = (uint16_t)(in[2] | in[3] << 8);
-    int hn = 0;
-    for (int k = 0; k < DML_NHOP; k++) hn += (h >> k) & 1;
-    if (h && hn < HOME_MIN_SIZE) { *st = 2; return 1; }     /* fewer than 5 channels: refused, nothing changed */
+    const uint8_t save = in[4];
+    if (save > 1 || (h && popc(h) < HOME_MIN_SIZE)) { *st = 2; return 1; }   /* fewer than 5 channels or bad save: refused */
     if (h && h != home) { home = h; home_set = 1; }         /* taken at the next cycle start; the same home again: nothing */
+    if (save) hop_save_now();
     int keep, least; home_floors(&keep, &least);
     d[0] = (uint8_t)home; d[1] = (uint8_t)(home >> 8); d[2] = (uint8_t)mask; d[3] = (uint8_t)(mask >> 8);
-    d[4] = (uint8_t)keep; d[5] = (uint8_t)least; return 1;
+    d[4] = (uint8_t)keep; d[5] = (uint8_t)least;
+    d[6] = (uint8_t)pairs.hop.home; d[7] = (uint8_t)(pairs.hop.home >> 8); d[8] = 1;
+    return 1;
   }
   case 0x27:                                                /* channels: mask, loss % per hop channel */
     d[0] = (uint8_t)mask; d[1] = (uint8_t)(mask >> 8);

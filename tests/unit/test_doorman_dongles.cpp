@@ -346,6 +346,7 @@ class Doorman : public testing::Test {
     lh::usb::g_doormanNoOpenThread = false;
     fake::Reset();
     configs = fs::temp_directory_path() / ("lh-doorman-dongles-test-" + std::to_string(uint64_t(Now() * 1e6)));
+    lh::usb::g_doormanSerialMapPath = (configs / "doorman_serial_map.json").string();
     for (uint32_t id : {kA1, kA2, kB1}) {   // the fake Steam config cache: no config is read over the radio
       std::string lower = Serial(id);
       std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return char(std::tolower(c)); });
@@ -361,6 +362,7 @@ class Doorman : public testing::Test {
   void TearDown() override {
     if (transport) transport->Stop();   // null if SetUp failed
     transport.reset();
+    lh::usb::g_doormanSerialMapPath.clear();
     std::error_code ec;
     fs::remove_all(configs, ec);
     fake::Reset();
@@ -1812,4 +1814,337 @@ TEST_F(Doorman, SingleDongleLogs30sChannelSummaryAlongsideLinkStats) {
   Access::Pump(*transport, t);
   EXPECT_EQ(sink.CountContaining("link (30 s): slot 0: loss 2.0%, 5.0 kB/s, drops 0.0/s"), 1u);
   EXPECT_EQ(sink.CountContaining("channels (30 s): home FFFF, mask FFFC (14/16 on), avg loss%: 2404=off 2409=off 2414=4"), 1u);
+}
+
+namespace {
+lh::usb::DoormanCarriers::PairId MakePairId(uint64_t id64) {
+  lh::usb::DoormanCarriers::PairId out{};
+  for (int i = 0; i < 8; ++i) out[size_t(i)] = uint8_t((id64 >> (8 * i)) & 0xFFu);
+  return out;
+}
+
+std::vector<uint8_t> SlotsReply(uint8_t seq, int first, const std::map<int, uint64_t>& paired, uint16_t activeMask = 0) {
+  std::vector<uint8_t> r(63, 0);
+  r[0] = 0x25;
+  r[1] = seq;
+  r[2] = 0;
+  for (int i = first; i < first + 6 && i < 10; ++i) {
+    auto it = paired.find(i);
+    if (it == paired.end()) continue;
+    uint8_t* e = r.data() + 3 + (i - first) * 10;
+    e[0] = 1;
+    e[1] = uint8_t((activeMask >> i) & 1u);
+    const auto pid = MakePairId(it->second);
+    std::memcpy(e + 2, pid.data(), 8);
+  }
+  return r;
+}
+}  // namespace
+
+TEST(DoormanCarriers, PersistsPowerOnOrderIndependentSerialsAnd4CharCollisionFallback) {
+  const fs::path dir = fs::temp_directory_path() / ("lh-carriers-map-" + std::to_string(uint64_t(Now() * 1e6)));
+  const fs::path mapFile = dir / "doorman_serial_map.json";
+  const auto pairA = MakePairId(0x658906E1DAB41A2BULL);
+  const auto pairB = MakePairId(0x658906E100014A9FULL);
+  const auto pairC = MakePairId(0x658906E1DAB44A9FULL);  // shares 4-char suffix 4A9F with pairB
+
+  {
+    lh::usb::DoormanCarriers c(mapFile.string());
+    EXPECT_EQ(lh::usb::DoormanCarriers::FormatPairId(pairB), "658906E100014A9F");
+
+    const std::string sA = c.ResolveSerial("LHR-60372DDD", &pairA, "OHDG-1", 0);
+    EXPECT_EQ(sA, "LHR-60372DDD");
+    EXPECT_FALSE(fs::exists(mapFile)) << "single tracker with no duplicate should not write map file";
+    EXPECT_FALSE(c.Take(sA, "OHDG-1", 0, &pairA).has_value());
+
+    const std::string sB = c.ResolveSerial("LHR-60372DDD", &pairB, "OHDG-1", 2);
+    EXPECT_EQ(sB, "LHR-60372DDD-4A9F");
+    EXPECT_TRUE(fs::exists(mapFile));
+    EXPECT_FALSE(c.Take(sB, "OHDG-1", 2, &pairB).has_value());
+
+    const std::string sC = c.ResolveSerial("LHR-60372DDD", &pairC, "OHDG-1", 4);
+    EXPECT_EQ(sC, "LHR-60372DDD-DAB44A9F");
+    EXPECT_FALSE(c.Take(sC, "OHDG-1", 4, &pairC).has_value());
+  }
+
+  // Subsequent session: Tracker B and C power on BEFORE primary Tracker A; none swap roles.
+  {
+    lh::usb::DoormanCarriers c2(mapFile.string());
+    EXPECT_EQ(c2.ResolveSerial("LHR-60372DDD", &pairB, "OHDG-1", 2), "LHR-60372DDD-4A9F");
+    EXPECT_FALSE(c2.Take("LHR-60372DDD-4A9F", "OHDG-1", 2, &pairB).has_value());
+
+    // Roaming Tracker B onto a second dongle keeps its disambiguated serial and waits while OHDG-1 holds it.
+    EXPECT_EQ(c2.ResolveSerial("LHR-60372DDD", &pairB, "OHDG-2", 5), "LHR-60372DDD-4A9F");
+    const auto held = c2.Take("LHR-60372DDD-4A9F", "OHDG-2", 5, &pairB);
+    ASSERT_TRUE(held.has_value());
+    EXPECT_EQ(held->dongle, "OHDG-1");
+    EXPECT_EQ(held->slot, 2);
+
+    EXPECT_EQ(c2.ResolveSerial("LHR-60372DDD", &pairC, "OHDG-1", 4), "LHR-60372DDD-DAB44A9F");
+    EXPECT_EQ(c2.ResolveSerial("LHR-60372DDD", &pairA, "OHDG-1", 0), "LHR-60372DDD");
+    EXPECT_FALSE(c2.Take("LHR-60372DDD", "OHDG-1", 0, &pairA).has_value());
+  }
+
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+TEST_F(Doorman, ClonedConfigSerialTrackersOnSameDongleAttachSimultaneouslyAndKeepOrderAcrossSessions) {
+  const std::map<int, uint64_t> pairings = {
+      {0, 0x658906E1DAB41111ULL},
+      {2, 0x658906E1DAB44A9FULL},
+  };
+  fake::onWrite = [&](fake::Handle& h, const std::vector<uint8_t>& w) {
+    if (h.path == "A0" && w.size() > 3 && w[1] == 0x25) {
+      h.input.push_back(SlotsReply(w[2], w[3], pairings, 0b101));
+    }
+  };
+
+  Plug("A", L"TESTA");
+  Step();
+  Connect("A", 0, kA1, 0b001);
+  Connect("A", 2, kA1, 0b101);
+
+  const std::string primary = Serial(kA1);
+  const std::string secondary = primary + "-4A9F";
+  EXPECT_EQ(sink.attached, (std::vector<std::string>{primary, secondary}));
+  EXPECT_EQ(EndpointsOf(primary), 3u);
+  EXPECT_EQ(EndpointsOf(secondary), 3u);
+  EXPECT_EQ(ImuConfigOf(primary), "{\"device_serial_number\":\"" + primary + "\"}");
+  EXPECT_EQ(ImuConfigOf(secondary), "{\"device_serial_number\":\"" + secondary + "\"}");
+  EXPECT_EQ(sink.Count(primary + ": duplicate config serial on Doorman Dongle OHDG-TESTA slot 2 "
+                       "(pair_id 658906E1DAB44A9F); disambiguated as " + secondary),
+            1u);
+
+  auto slots = Slots();
+  EXPECT_EQ(slots.at("OHDG-TESTA/0"), primary);
+  EXPECT_EQ(slots.at("OHDG-TESTA/2"), secondary);
+
+  // Per-device commands and DeviceGone address each disambiguated tracker independently.
+  transport->Haptic(secondary, 160, 1.0, 0.01);
+  Access::Pass(*transport);
+  EXPECT_EQ(Downlinks("A0", 0), 0u);
+  EXPECT_EQ(Downlinks("A0", 2), 1u);
+
+  transport->PowerOff(primary);
+  Access::Pass(*transport);
+  EXPECT_EQ(Downlinks("A0", 0), 1u);
+  EXPECT_EQ(Downlinks("A0", 2), 1u);
+
+  transport->OnDeviceGone(secondary);
+  slots = Slots();
+  EXPECT_EQ(slots.at("OHDG-TESTA/0"), primary);
+  EXPECT_EQ(slots.at("OHDG-TESTA/2"), "");
+
+  // Restart session with persisted doorman_serial_map.json: power on slot 2 FIRST while slot 0 is OFF.
+  transport->Stop();
+  transport.reset();
+  sink.attached.clear();
+  sink.detached.clear();
+  sink.logs.clear();
+  fake::Reset();
+  fake::onWrite = [&](fake::Handle& h, const std::vector<uint8_t>& w) {
+    if (h.path == "A0" && w.size() > 3 && w[1] == 0x25) {
+      h.input.push_back(SlotsReply(w[2], w[3], pairings, 0b100));
+    }
+  };
+
+  lh::usb::UsbTransportOptions options;
+  options.steamLighthouseConfigDir = configs.string();
+  transport = std::make_unique<lh::usb::UsbTransport>(&sink, options);
+  sink.transport = transport.get();
+
+  Plug("A", L"TESTA");
+  Step();
+  Connect("A", 2, kA1, 0b100);  // slot 2 powers on alone first!
+  EXPECT_EQ(sink.attached, (std::vector<std::string>{secondary}));
+  EXPECT_EQ(ImuConfigOf(secondary), "{\"device_serial_number\":\"" + secondary + "\"}");
+  EXPECT_EQ(Slots().at("OHDG-TESTA/2"), secondary);
+
+  Connect("A", 0, kA1, 0b101);  // primary slot 0 powers on afterwards and still gets `primary`
+  EXPECT_EQ(sink.attached, (std::vector<std::string>{secondary, primary}));
+  EXPECT_EQ(Slots().at("OHDG-TESTA/0"), primary);
+  EXPECT_EQ(Slots().at("OHDG-TESTA/2"), secondary);
+}
+
+TEST_F(Doorman, RoamingSamePairIdAcrossDonglesWaitsWhileDistinctPairIdAttaches) {
+  const std::map<int, uint64_t> pairA = {{0, 0x1122334455661111ULL}};
+  const std::map<int, uint64_t> pairB = {
+      {1, 0x1122334455661111ULL},  // same physical tracker roaming to dongle B slot 1
+      {3, 0x112233445566BEEFULL},  // distinct cloned-serial tracker on dongle B slot 3
+  };
+  fake::onWrite = [&](fake::Handle& h, const std::vector<uint8_t>& w) {
+    if (w.size() > 3 && w[1] == 0x25) {
+      if (h.path == "A0") h.input.push_back(SlotsReply(w[2], w[3], pairA, 0b1));
+      if (h.path == "B0") h.input.push_back(SlotsReply(w[2], w[3], pairB, 0b1010));
+    }
+  };
+
+  Plug("A", L"TESTA");
+  Plug("B", L"TESTB");
+  Step();
+  Connect("A", 0, kA1, 0b1);
+  Connect("B", 1, kA1, 0b0010);
+  Connect("B", 3, kA1, 0b1010);
+
+  const std::string primary = Serial(kA1);
+  const std::string secondary = primary + "-BEEF";
+  EXPECT_EQ(sink.attached, (std::vector<std::string>{primary, secondary}));
+  EXPECT_EQ(sink.Count(primary + ": also on Doorman Dongle OHDG-TESTB slot 1; kept on Doorman Dongle OHDG-TESTA slot 0"), 1u);
+  EXPECT_EQ(Slots().at("OHDG-TESTA/0"), primary);
+  EXPECT_EQ(Slots().at("OHDG-TESTB/1"), "");
+  EXPECT_EQ(Slots().at("OHDG-TESTB/3"), secondary);
+
+  // Primary roams off Dongle A: Dongle B slot 1 takes it over while slot 3 stays attached as secondary.
+  Queue("A0", Live(0));
+  Step();
+  Step();
+  Step();
+  EXPECT_EQ(Slots().at("OHDG-TESTA/0"), "");
+  EXPECT_EQ(Slots().at("OHDG-TESTB/1"), primary);
+  EXPECT_EQ(Slots().at("OHDG-TESTB/3"), secondary);
+  EXPECT_EQ(EndpointsOf(primary), 3u);
+  EXPECT_EQ(EndpointsOf(secondary), 3u);
+}
+
+TEST_F(Doorman, SameDongleCollisionWithoutPairIdDisambiguatesBySlotAndUpgradesOnLateSlotsReply) {
+  Plug("A", L"TESTA");
+  Step();
+  // No 0x25 reply yet (as on very old firmware): two slots on one dongle still attach simultaneously.
+  Connect("A", 0, kA1, 0b001);
+  Connect("A", 2, kA1, 0b101);
+  const std::string primary = Serial(kA1);
+  const std::string fallback = primary + "-S2";
+  EXPECT_EQ(sink.attached, (std::vector<std::string>{primary, fallback}));
+  EXPECT_EQ(Slots().at("OHDG-TESTA/0"), primary);
+  EXPECT_EQ(Slots().at("OHDG-TESTA/2"), fallback);
+
+  // Late 0x25 reply arrives with hardware pairIds: slot 2 cleanly upgrades to its hardware-derived serial.
+  const std::map<int, uint64_t> pairings = {
+      {0, 0xAABBCCDDEEFF0001ULL},
+      {2, 0xAABBCCDDEEFF7788ULL},
+  };
+  fake::onWrite = [&](fake::Handle& h, const std::vector<uint8_t>& w) {
+    if (h.path == "A0" && w.size() > 3 && w[1] == 0x25) {
+      h.input.push_back(SlotsReply(w[2], w[3], pairings, 0b101));
+    }
+  };
+  Step();
+  Step();
+  Step();
+  Step();
+  const std::string upgraded = primary + "-7788";
+  EXPECT_EQ(EndpointsOf(fallback), 0u);
+  EXPECT_EQ(EndpointsOf(upgraded), 3u);
+  EXPECT_EQ(ImuConfigOf(upgraded), "{\"device_serial_number\":\"" + upgraded + "\"}");
+  EXPECT_EQ(Slots().at("OHDG-TESTA/0"), primary);
+  EXPECT_EQ(Slots().at("OHDG-TESTA/2"), upgraded);
+}
+
+namespace {
+std::vector<uint8_t> StoredZlib(const std::string& raw) {
+  const uint16_t len = uint16_t(raw.size());
+  const uint16_t nlen = uint16_t(~len);
+  uint32_t s1 = 1, s2 = 0;
+  for (unsigned char c : raw) {
+    s1 = (s1 + c) % 65521u;
+    s2 = (s2 + s1) % 65521u;
+  }
+  const uint32_t adler = (s2 << 16) | s1;
+  std::vector<uint8_t> z = {0x78, 0x01, 0x01, uint8_t(len), uint8_t(len >> 8), uint8_t(nlen), uint8_t(nlen >> 8)};
+  z.insert(z.end(), raw.begin(), raw.end());
+  z.push_back(uint8_t(adler >> 24));
+  z.push_back(uint8_t(adler >> 16));
+  z.push_back(uint8_t(adler >> 8));
+  z.push_back(uint8_t(adler));
+  return z;
+}
+}  // namespace
+
+TEST_F(Doorman, WirelessConfigFetchDisambiguatesClonedTrackersKeepingEachCalibrationIntact) {
+  const std::map<int, uint64_t> pairings = {
+      {0, 0x658906E1DAB4BA9FULL},
+      {2, 0x658906E1DAB4C3D4ULL},
+  };
+  const std::map<int, std::vector<uint8_t>> zConfigs = {
+      {0, StoredZlib("{\"device_serial_number\":\"LHR-60372DDD\",\"imu_bias\":101}")},
+      {2, StoredZlib("{\"device_serial_number\":\"LHR-60372DDD\",\"imu_bias\":202}")},
+  };
+  std::map<int, size_t> readPos;
+  uint8_t liveActive = 0b001;
+
+  fake::onWrite = [&](fake::Handle& h, const std::vector<uint8_t>& w) {
+    if (h.path != "A0" || w.size() < 4) return;
+    const uint8_t cmd = w[1], seq = w[2];
+    if (cmd == 0x29 && w[3] == 0) {
+      auto r = Live(liveActive, 0b101);
+      r[1] = seq;
+      h.input.push_back(r);
+    } else if (cmd == 0x25) {
+      h.input.push_back(SlotsReply(seq, w[3], pairings, liveActive));
+    } else if (cmd == 0x2A) {
+      // Stock/Vive/Tundra firmware sends no 'H': d[0] == 0 triggers immediate config read over radio.
+      std::vector<uint8_t> r(64, 0);
+      r[0] = 0x2A;
+      r[1] = seq;
+      h.input.push_back(r);
+    } else if (cmd == 0x21 && w.size() >= 8 && w[4] == 3 && w[5] == 0xC5) {
+      const int slot = w[3];
+      const uint8_t tag = w[6], feat = w[7];
+      auto it = zConfigs.find(slot);
+      if (it == zConfigs.end()) return;
+      std::vector<uint8_t> frame = {0xC4, tag};
+      if (feat == 0x10) {
+        readPos[slot] = 0;
+        const size_t n = it->second.size();
+        frame.push_back(uint8_t(n >> 8));
+        frame.push_back(uint8_t(n & 0xFF));
+      } else if (feat == 0x11) {
+        const auto& buf = it->second;
+        const size_t pos = readPos[slot];
+        const size_t chunk = std::min<size_t>(48, buf.size() - pos);
+        frame.push_back(uint8_t(chunk));
+        frame.insert(frame.end(), buf.begin() + long(pos), buf.begin() + long(pos + chunk));
+        readPos[slot] = pos + chunk;
+      } else if (feat == 0x01) {
+        frame.push_back(2);  // gyro range
+        frame.push_back(1);  // accel range
+      } else if (feat == 0x05) {
+        frame.resize(2 + 44, 0);
+        frame[2 + 0] = 1;    // non-zero build
+        frame[2 + 40] = 4;   // hw sensor_type = 4
+      }
+      if (fake::Handle* stream = fake::Open("A" + std::to_string(slot % 4))) {
+        stream->input.push_back(Stream(slot, frame));
+      }
+    }
+  };
+
+  Plug("A", L"658906E1DAB4BA9F");
+  Step();
+  ASSERT_TRUE(WaitFor([&] {
+    t += 0.05;
+    Access::Pump(*transport, t);
+    return sink.attached.size() == 1;
+  }));
+  liveActive = 0b101;
+  t += 0.3;
+  Access::Pump(*transport, t);
+  ASSERT_TRUE(WaitFor([&] {
+    t += 0.05;
+    Access::Pump(*transport, t);
+    return sink.attached.size() == 2;
+  }));
+  Step();
+  Step();
+
+  EXPECT_EQ(sink.attached, (std::vector<std::string>{"LHR-60372DDD", "LHR-60372DDD-C3D4"}));
+  const std::string cfg0 = ImuConfigOf("LHR-60372DDD");
+  const std::string cfg2 = ImuConfigOf("LHR-60372DDD-C3D4");
+  EXPECT_NE(cfg0.find("\"device_serial_number\":\"LHR-60372DDD\""), std::string::npos) << cfg0;
+  EXPECT_NE(cfg0.find("\"imu_bias\":101"), std::string::npos) << cfg0;
+  EXPECT_NE(cfg2.find("\"device_serial_number\":\"LHR-60372DDD-C3D4\""), std::string::npos) << cfg2;
+  EXPECT_NE(cfg2.find("\"imu_bias\":202"), std::string::npos) << cfg2;
+  EXPECT_EQ(Slots().at("OHDG-658906E1DAB4BA9F/0"), "LHR-60372DDD");
+  EXPECT_EQ(Slots().at("OHDG-658906E1DAB4BA9F/2"), "LHR-60372DDD-C3D4");
 }

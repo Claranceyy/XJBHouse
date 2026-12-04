@@ -117,9 +117,13 @@ struct DongleState {
   uint16_t channelMask = 0;
   uint16_t homeMask = 0xFFFF;
   bool haveHome = false;
+  uint16_t savedHomeMask = 0xFFFF;
+  bool haveSavedHome = false;
   // firmware adaptive-hopping tuning (cmd 0x30, fw 0x0034+)
   bool haveHopTuning = false;
+  bool hopTuningSaved = true;
   lh::DoormanChannelPolicy::HopTuning hopTuning;
+  lh::DoormanChannelPolicy::HopTuning savedHopTuning;
   std::array<uint8_t, kHops> hopChannel{}, hopLoss{};
   // Rolling ~60 s per-channel loss statistics (only counted while active & channel on).
   std::array<float, kHops> hopLossAvg{};
@@ -226,10 +230,14 @@ class Dongle {
   void StartChannelDiag(DiagMode mode);
   void StopChannelDiag();
   void ClearChannelDiag();
-  // Allowed hop channel mask (cmd 0x36, fw 0x002F+; at least 5 channels on fw 0x0030+).
-  void SetHome(uint16_t mask, Done done);
-  // Firmware adaptive-hopping thresholds (cmd 0x30, fw 0x0034+, RAM only).
-  void SetHopTuning(const lh::DoormanChannelPolicy::HopTuning& tuning, Done done);
+  // Allowed hop channel mask (cmd 0x36, fw 0x002F+; at least 5 channels on fw 0x0030+; save: fw 0x0035+ flash).
+  void SetHome(uint16_t mask, Done done = {}, bool save = false);
+  // Firmware adaptive-hopping thresholds (cmd 0x30, fw 0x0034+; save: fw 0x0035+ flash).
+  void SetHopTuning(const lh::DoormanChannelPolicy::HopTuning& tuning, Done done = {}, bool save = false);
+  // Atomically syncs `tuning` + `mask` and commits both to hardware flash (single page erase on fw 0x0035+).
+  void CommitRfToFlash(uint16_t mask, const lh::DoormanChannelPolicy::HopTuning& tuning, Done done = {});
+  // Atomically restores `tuning` + `mask` in RAM without touching flash.
+  void RevertRfToRam(uint16_t mask, const lh::DoormanChannelPolicy::HopTuning& tuning, Done done = {});
   void ResetChannelStats();
   void Reset(Done done);
   void EnterBootloader(Done done);              // UF2 drive (firmware update)
@@ -271,7 +279,12 @@ class Dongle {
   void FinishDiag(double now);
   void PollStats(int slot, double now);
   bool FeatureRead(int slot, uint8_t* data, size_t size);
-  void Queue(std::function<void()> action);
+  struct QueuedAction {
+    std::function<void()> run;
+    Done done;
+  };
+  void Queue(std::function<void()> action, Done done = {});
+  void DrainActions(const char* reason);
   void Ident(int slot);
   void PollTiming(double now);
   void PollRepeater(double now);
@@ -293,9 +306,11 @@ class Dongle {
 
  private:
 
-  mutable std::mutex mutex_;  // state_, actions_, known_
+  mutable std::mutex mutex_;  // state_, known_
   DongleState state_;
-  std::deque<std::function<void()>> actions_;
+  std::mutex actionMutex_;
+  std::deque<QueuedAction> actions_;
+  bool queueClosed_ = false;
   std::vector<std::pair<std::string, Identity>> known_;
 
   // worker-thread only
@@ -328,6 +343,9 @@ class Dongle {
   bool wasRepeater_ = false;                  // was in the repeater role: re-apply when back to normal
   int applyTries_ = 0;
   uint32_t lastUptime_ = 0;
+  uint32_t lastUptimeMs_ = 0;
+  bool appliedSettingsBoot_ = false;
+  int legacyApplyTries_ = 0;
   bool probed_ = false;                       // extras asked (again after a reset)
   void ProbeFeatures();
   // repeater counters (0x3D / 0x3E totals), for the rates

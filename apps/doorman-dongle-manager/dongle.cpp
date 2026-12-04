@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include "common/dongle_bank.hpp"
+#include "common/doorman_channel_settings.hpp"
 #include "device_config.hpp"
 #include "doorman_dongle.hpp"
 
@@ -50,6 +51,58 @@ std::string ModelName(const nlohmann::json& j) {
   const std::string cls = j.value("device_class", std::string());
   return cls.empty() ? "Lighthouse device" : cls;
 }
+
+uint16_t PolicyMaskForSerial(const lh::DoormanChannelPolicy& policy, const std::string& serial) {
+  const auto it = policy.dongles.find(serial);
+  if (it != policy.dongles.end()) {
+    if (it->second.mode == lh::DoormanChannelPolicy::Mode::Whitelist &&
+        lh::doorman_channels::Popcount16(it->second.mask) >= lh::doorman_channels::kMinHomeChannels) {
+      return it->second.mask;
+    }
+    if (it->second.mode == lh::DoormanChannelPolicy::Mode::Blacklist) {
+      const uint16_t m = uint16_t(0xFFFFu & ~it->second.mask);
+      if (lh::doorman_channels::Popcount16(m) >= lh::doorman_channels::kMinHomeChannels) {
+        return m;
+      }
+    }
+  }
+  const uint16_t g = uint16_t(0xFFFFu & ~policy.globalBlacklist);
+  return lh::doorman_channels::Popcount16(g) >= lh::doorman_channels::kMinHomeChannels ? g : uint16_t(0xFFFF);
+}
+
+std::array<uint8_t, 4> EncodeHopTuningArgs(const lh::DoormanChannelPolicy::HopTuning& tuning) {
+  const uint8_t flags = uint8_t(0x80u | (tuning.lowerQuartile ? 1u : 0u) | (tuning.lockManual ? 2u : 0u));
+  return {
+      uint8_t(std::clamp<int>(tuning.badPct, 2, 25)),
+      tuning.minOn == 0 ? uint8_t(0xFF) : uint8_t(std::clamp<int>(tuning.minOn, 3, kHops)),
+      uint8_t(std::clamp<int>(tuning.everywherePct, 10, 50)),
+      flags,
+  };
+}
+
+void ParseHopTuningReply(DongleState& st, const uint8_t* d, int fw) {
+  st.hopTuning.badPct = d[0];
+  st.hopTuning.minOn = d[1];
+  st.hopTuning.everywherePct = d[2];
+  st.hopTuning.lowerQuartile = (d[3] & 1u) != 0;
+  st.hopTuning.lockManual = (d[3] & 2u) != 0;
+  st.haveHopTuning = true;
+  if (fw >= 0x0035) {
+    st.hopTuningSaved = (d[7] != 0);
+    if (d[8] >= 2 && d[8] <= 25 && d[10] >= 10 && d[10] <= 50) {
+      st.savedHopTuning.badPct = d[8];
+      st.savedHopTuning.minOn = d[9];
+      st.savedHopTuning.everywherePct = d[10];
+      st.savedHopTuning.lowerQuartile = (d[11] & 1u) != 0;
+      st.savedHopTuning.lockManual = (d[11] & 2u) != 0;
+    } else {
+      st.savedHopTuning = st.hopTuning;
+    }
+  } else {
+    st.hopTuningSaved = true;
+    st.savedHopTuning = st.hopTuning;
+  }
+}
 }  // namespace
 
 double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -66,6 +119,7 @@ Dongle::Dongle(std::array<std::string, kInterfaces> paths, std::string serial)
 Dongle::~Dongle() {
   stop_ = true;
   if (thread_.joinable()) thread_.join();
+  DrainActions("接收器后台会话已停止");
 }
 
 DongleState Dongle::Snapshot() const {
@@ -73,9 +127,27 @@ DongleState Dongle::Snapshot() const {
   return state_;
 }
 
-void Dongle::Queue(std::function<void()> action) {
-  std::lock_guard lock(mutex_);
-  actions_.push_back(std::move(action));
+void Dongle::Queue(std::function<void()> action, Done done) {
+  {
+    std::lock_guard lock(actionMutex_);
+    if (!queueClosed_ && !stop_.load() && alive_.load()) {
+      actions_.push_back(QueuedAction{std::move(action), std::move(done)});
+      return;
+    }
+  }
+  if (done) done(false, "接收器未处于活动状态");
+}
+
+void Dongle::DrainActions(const char* reason) {
+  std::deque<QueuedAction> pending;
+  {
+    std::lock_guard lock(actionMutex_);
+    queueClosed_ = true;
+    pending.swap(actions_);
+  }
+  for (auto& item : pending) {
+    if (item.done) item.done(false, reason);
+  }
 }
 
 void Dongle::SetNickname(int slot, const std::string& name) {
@@ -97,7 +169,7 @@ void Dongle::SetName(int slot, std::string name, Done done) {
     const bool ok = Command(kSetName, a, 2 + name.size(), &r) && r.status == 0;
     if (ok) { std::lock_guard lock(mutex_); state_.slots[slot].nickname = name; }
     if (done) done(ok, ok ? "Name saved on the dongle" : "the dongle didn't take the name");
-  });
+  }, done);
 }
 
 void Dongle::SetKnown(const std::string& pairId, const Identity& id) {
@@ -131,7 +203,7 @@ void Dongle::Close() {
 
 // One command and its reply; stream reports read meanwhile are handled as they come.
 bool Dongle::Command(uint8_t cmd, const uint8_t* args, size_t n, Reply* reply, int timeoutMs) {
-  if (!dev0_) return false;
+  if (!dev0_ || stop_) return false;
   seq_ = uint8_t(0x80 | (seq_ + 1));   // 128..255: the driver uses 1..127 (it sees our replies too)
   const uint8_t seq = seq_;
   uint8_t out[65] = {0, cmd, seq};
@@ -311,6 +383,11 @@ void Dongle::Poll(double now) {
       state_.uptimeMs = Rd32(d + 16);
       // Uptime went back: it restarted under our handle (a reset normally re-enumerates it, and the
       // manager makes a new Dongle): its timing mode is back to the default, so restore the pinned one.
+      if (lastUptimeMs_ > 0 && state_.uptimeMs < lastUptimeMs_) {
+        appliedSettingsBoot_ = false;
+        legacyApplyTries_ = 0;
+      }
+      lastUptimeMs_ = state_.uptimeMs;
       if (lastUptime_ > 2000 && state_.uptimeMs < lastUptime_ - 2000) {   // no u32 wrap near 49 days
         applyPending_ = true;
         applyTries_ = 0;
@@ -318,6 +395,8 @@ void Dongle::Poll(double now) {
         rep_.have = false;   // its counters restarted too
         state_.haveTiming = false;
         probed_ = false;
+        appliedSettingsBoot_ = false;
+        legacyApplyTries_ = 0;
       }
       lastUptime_ = state_.uptimeMs;
       state_.crashCount = Rd32(d + 28);
@@ -344,12 +423,42 @@ void Dongle::Poll(double now) {
     }
     int fwNow = 0;
     { std::lock_guard lock(mutex_); fwNow = state_.firmware; }
+    // Legacy (< 0x0035) firmware lacks hardware flash persistence for home/hopTuning: re-apply locally
+    // saved policy once on connect or soft reset so channel masks survive dongle replug/restart.
+    if (fwNow > 0 && fwNow < 0x0035 && !appliedSettingsBoot_) {
+      const auto policy = lh::doorman_channels::LoadPolicyFromSettings();
+      const uint16_t wantMask = PolicyMaskForSerial(policy, serial_);
+      const auto& wantTuning = policy.tuning;
+      bool allOk = true;
+      if (wantMask != 0xFFFF && fwNow >= 0x002F &&
+          (fwNow >= 0x0030 || lh::doorman_channels::Popcount16(wantMask) >= 8)) {
+        const uint8_t a[2] = {uint8_t(wantMask), uint8_t(wantMask >> 8)};
+        if (!Command(kHome, a, 2, &r) || r.status != 0) allOk = false;
+      }
+      if (wantTuning != lh::DoormanChannelPolicy::HopTuning{} && fwNow >= 0x0034) {
+        const auto a = EncodeHopTuningArgs(wantTuning);
+        if (!Command(kHopTuning, a.data(), a.size(), &r) || r.status != 0) allOk = false;
+      }
+      if (allOk || ++legacyApplyTries_ >= 3) {
+        appliedSettingsBoot_ = true;
+      }
+    }
     if (fwNow >= 0x002F) {
       const uint8_t rd[2] = {0, 0};
       if (Command(kHome, rd, 2, &r) && r.status == 0) {
         std::lock_guard lock(mutex_);
-        state_.homeMask = uint16_t(r.data[0] | r.data[1] << 8);
+        state_.homeMask = uint16_t(r.data[0] | (r.data[1] << 8));
         state_.haveHome = true;
+        if (fwNow >= 0x0035 || r.data[8] == 1) {
+          const uint16_t saved = uint16_t(r.data[6] | (r.data[7] << 8));
+          state_.savedHomeMask = lh::doorman_channels::Popcount16(saved) >= lh::doorman_channels::kMinHomeChannels
+              ? saved
+              : uint16_t(0xFFFF);
+          state_.haveSavedHome = true;
+        } else {
+          state_.haveSavedHome = false;
+          state_.savedHomeMask = state_.homeMask;
+        }
       }
     }
     if (Command(kChannels, nullptr, 0, &r)) {
@@ -431,12 +540,7 @@ void Dongle::Poll(double now) {
       const uint8_t rd[4] = {0, 0, 0, 0};
       if (Command(kHopTuning, rd, 4, &r) && r.status == 0) {
         std::lock_guard lock(mutex_);
-        state_.hopTuning.badPct = r.data[0];
-        state_.hopTuning.minOn = r.data[1];
-        state_.hopTuning.everywherePct = r.data[2];
-        state_.hopTuning.lowerQuartile = (r.data[3] & 1u) != 0;
-        state_.hopTuning.lockManual = (r.data[3] & 2u) != 0;
-        state_.haveHopTuning = true;
+        ParseHopTuningReply(state_, r.data.data(), fwNow);
       }
     }
     if (!probed_) ProbeFeatures();
@@ -764,7 +868,7 @@ void Dongle::SetRole(int role, int satId, uint32_t mainBase, Done done) {
     rep_.have = false;
     nextRepeater_ = 0;
     if (done) done(true, role ? "Now a repeater (id " + std::to_string(satId) + ")" : "Back to a normal dongle");
-  });
+  }, done);
 }
 
 void Dongle::SetRepeaters(uint8_t mask, bool save, Done done) {
@@ -775,24 +879,31 @@ void Dongle::SetRepeaters(uint8_t mask, bool save, Done done) {
     { std::lock_guard lock(mutex_); state_.satMask = r.data[0]; }
     nextRepeater_ = 0;
     if (done) done(true, mask ? "Repeater use on" : "Repeater use off");
-  });
+  }, done);
 }
 
 void Dongle::Run() {
   if (!OpenControl()) {
-    std::lock_guard lock(mutex_);
-    state_.error = "can't open it (in use, or no permission: see the udev rule in the README)";
+    {
+      std::lock_guard lock(mutex_);
+      state_.error = "can't open it (in use, or no permission: see the udev rule in the README)";
+    }
     alive_ = false;
+    DrainActions("接收器后台会话已停止");
     return;
   }
   { std::lock_guard lock(mutex_); state_.open = true; }
   while (!stop_ && alive_) {
-    std::function<void()> action;
+    QueuedAction action;
     {
-      std::lock_guard lock(mutex_);
-      if (!actions_.empty()) { action = std::move(actions_.front()); actions_.pop_front(); }
+      std::lock_guard lock(actionMutex_);
+      if (!actions_.empty()) {
+        action = std::move(actions_.front());
+        actions_.pop_front();
+      }
     }
-    if (action) action();
+    if (action.run) action.run();
+    if (stop_ || !alive_) break;
     const double now = Now();
     Poll(now);
     PollDiag(now);
@@ -801,8 +912,11 @@ void Dongle::Run() {
   }
   if (diagActive_) FinishDiag(Now());
   Close();
-  std::lock_guard lock(mutex_);
-  state_.open = false;
+  {
+    std::lock_guard lock(mutex_);
+    state_.open = false;
+  }
+  DrainActions("接收器后台会话已停止");
 }
 
 // ---- actions ----
@@ -823,7 +937,7 @@ void Dongle::Pair(int seconds, int slot, Done done) {
       else if (slot >= 0 && state_.firmware < 4) done(true, "Pairing (this dongle firmware pairs into the first free slot: update it to choose)");
       else done(true, slot >= 0 ? "Pairing into slot " + std::to_string(slot) : "Pairing into the first free slot");
     }
-  });
+  }, done);
 }
 
 void Dongle::StopPairing(Done done) {
@@ -832,7 +946,7 @@ void Dongle::StopPairing(Done done) {
     const bool ok = Command(kPair, a, 2, nullptr);
     if (ok) { std::lock_guard lock(mutex_); state_.pairing = false; state_.pairUntil = 0; }
     if (done) done(ok, ok ? "Pairing stopped" : "the dongle didn't answer");
-  });
+  }, done);
 }
 
 void Dongle::Forget(int slot, Done done) {
@@ -840,7 +954,7 @@ void Dongle::Forget(int slot, Done done) {
     const uint8_t a = slot < 0 ? 0xFF : uint8_t(slot);
     const bool ok = Command(kForget, &a, 1, nullptr);
     if (done) done(ok, ok ? (slot < 0 ? "Every slot unpaired" : "Slot " + std::to_string(slot) + " unpaired") : "the dongle didn't answer");
-  });
+  }, done);
 }
 
 void Dongle::PowerOff(int slot, Done done) {
@@ -848,7 +962,7 @@ void Dongle::PowerOff(int slot, Done done) {
     const uint8_t a[2 + 7] = {uint8_t(slot), 7, 'P', 0x9f, 4, 'o', 'f', 'f', '!'};
     const bool ok = Command(kDown, a, sizeof a, nullptr);
     if (done) done(ok, ok ? "Power off sent to slot " + std::to_string(slot) : "the dongle didn't answer");
-  });
+  }, done);
 }
 
 void Dongle::Identify(int slot, Done done) {
@@ -870,7 +984,7 @@ void Dongle::Identify(int slot, Done done) {
       if (!id.serial.empty()) s.id = id;
     }
     if (done) done(!id.serial.empty(), id.serial.empty() ? "the config has no serial" : "Slot " + std::to_string(slot) + ": " + id.serial + " (" + id.model + ")");
-  });
+  }, done);
 }
 
 bool Dongle::RunOneScanSweep(std::vector<uint8_t>* sweep) {
@@ -1082,54 +1196,207 @@ void Dongle::Scan(Done done, int passes) {
       }
       done(ok && completed > 0, (ok && completed > 0) ? msg : "the dongle didn't answer the scan");
     }
-  });
+  }, done);
 }
 
-void Dongle::SetHome(uint16_t mask, Done done) {
+void Dongle::SetHome(uint16_t mask, Done done, bool save) {
   Queue([=, this] {
-    const uint8_t a[2] = {uint8_t(mask), uint8_t(mask >> 8)};
+    int fw = 0;
+    { std::lock_guard lock(mutex_); fw = state_.firmware; }
     Reply r;
-    const bool ok = Command(kHome, a, 2, &r);
+    bool ok = false;
+    if (fw >= 0x0035) {
+      const uint8_t a[3] = {uint8_t(mask), uint8_t(mask >> 8), uint8_t(save ? 1 : 0)};
+      ok = Command(kHome, a, 3, &r, save ? 1000 : 300);
+    } else {
+      const uint8_t a[2] = {uint8_t(mask), uint8_t(mask >> 8)};
+      ok = Command(kHome, a, 2, &r);
+    }
     if (ok && r.status == 0) {
       std::lock_guard lock(mutex_);
-      state_.homeMask = uint16_t(r.data[0] | r.data[1] << 8);
-      state_.channelMask = uint16_t(r.data[2] | r.data[3] << 8);
+      state_.homeMask = uint16_t(r.data[0] | (r.data[1] << 8));
+      state_.channelMask = uint16_t(r.data[2] | (r.data[3] << 8));
       state_.haveHome = true;
-      if (done) done(true, "Channel mask applied");
+      if (fw >= 0x0035 || r.data[8] == 1) {
+        const uint16_t saved = uint16_t(r.data[6] | (r.data[7] << 8));
+        state_.savedHomeMask = lh::doorman_channels::Popcount16(saved) >= lh::doorman_channels::kMinHomeChannels
+            ? saved
+            : uint16_t(0xFFFF);
+        state_.haveSavedHome = true;
+        if (save) {
+          state_.hopTuningSaved = true;
+          state_.savedHopTuning = state_.hopTuning;
+        }
+      } else {
+        state_.haveSavedHome = false;
+        state_.savedHomeMask = state_.homeMask;
+      }
+      if (done) done(true, save && fw >= 0x0035 ? "Channel mask saved to dongle flash" : "Channel mask applied");
     } else if (done) {
       done(false, !ok ? "the dongle didn't answer"
                       : r.status == 2 ? "home needs at least 5 channels (8 before fw 0x0030)"
                                       : "this dongle firmware doesn't support home channels");
     }
-  });
+  }, done);
 }
 
-void Dongle::SetHopTuning(const lh::DoormanChannelPolicy::HopTuning& tuning, Done done) {
+void Dongle::SetHopTuning(const lh::DoormanChannelPolicy::HopTuning& tuning, Done done, bool save) {
   Queue([=, this] {
-    const uint8_t flags = uint8_t(0x80u | (tuning.lowerQuartile ? 1u : 0u) | (tuning.lockManual ? 2u : 0u));
-    const uint8_t a[4] = {
-        uint8_t(std::clamp<int>(tuning.badPct, 2, 25)),
-        tuning.minOn == 0 ? uint8_t(0xFF) : uint8_t(std::clamp<int>(tuning.minOn, 3, kHops)),
-        uint8_t(std::clamp<int>(tuning.everywherePct, 10, 50)),
-        flags,
-    };
+    int fw = 0;
+    { std::lock_guard lock(mutex_); fw = state_.firmware; }
+    const auto base = EncodeHopTuningArgs(tuning);
     Reply r;
-    const bool ok = Command(kHopTuning, a, 4, &r);
+    bool ok = false;
+    if (fw >= 0x0035) {
+      const uint8_t a[5] = {base[0], base[1], base[2], base[3], uint8_t(save ? 1 : 0)};
+      ok = Command(kHopTuning, a, 5, &r, save ? 1000 : 300);
+    } else {
+      ok = Command(kHopTuning, base.data(), base.size(), &r);
+    }
     if (ok && r.status == 0) {
       std::lock_guard lock(mutex_);
-      state_.hopTuning.badPct = r.data[0];
-      state_.hopTuning.minOn = r.data[1];
-      state_.hopTuning.everywherePct = r.data[2];
-      state_.hopTuning.lowerQuartile = (r.data[3] & 1u) != 0;
-      state_.hopTuning.lockManual = (r.data[3] & 2u) != 0;
-      state_.haveHopTuning = true;
-      if (done) done(true, "Hop thresholds applied");
+      ParseHopTuningReply(state_, r.data.data(), fw);
+      if (save && fw >= 0x0035) {
+        state_.savedHomeMask = state_.homeMask;
+        state_.haveSavedHome = true;
+      }
+      if (done) done(true, save && fw >= 0x0035 ? "Hop thresholds saved to dongle flash" : "Hop thresholds applied");
     } else if (done) {
       done(false, !ok ? "the dongle didn't answer"
                       : r.status == 2 ? "invalid hop threshold value"
                                       : "custom hop thresholds need firmware 0x0034+");
     }
-  });
+  }, done);
+}
+
+void Dongle::CommitRfToFlash(uint16_t mask, const lh::DoormanChannelPolicy::HopTuning& tuning, Done done) {
+  Queue([=, this] {
+    int fw = 0;
+    { std::lock_guard lock(mutex_); fw = state_.firmware; }
+    if (fw >= 0x0034) {
+      const auto tArgs = EncodeHopTuningArgs(tuning);
+      Reply tr;
+      const bool tOk = Command(kHopTuning, tArgs.data(), tArgs.size(), &tr);
+      if (!tOk || tr.status != 0) {
+        if (done) {
+          done(false, !tOk ? "the dongle didn't answer"
+                           : tr.status == 2 ? "invalid hop threshold value"
+                                            : "custom hop thresholds need firmware 0x0034+");
+        }
+        return;
+      }
+      std::lock_guard lock(mutex_);
+      ParseHopTuningReply(state_, tr.data.data(), fw);
+    }
+    if (fw >= 0x0035) {
+      const uint8_t hArgs[3] = {uint8_t(mask), uint8_t(mask >> 8), 1};
+      Reply hr;
+      const bool hOk = Command(kHome, hArgs, 3, &hr, 1000);
+      if (!hOk || hr.status != 0) {
+        if (done) {
+          done(false, !hOk ? "the dongle didn't answer"
+                           : hr.status == 2 ? "home needs at least 5 channels"
+                                            : "failed to commit home channels to flash");
+        }
+        return;
+      }
+      {
+        std::lock_guard lock(mutex_);
+        state_.homeMask = uint16_t(hr.data[0] | (hr.data[1] << 8));
+        state_.channelMask = uint16_t(hr.data[2] | (hr.data[3] << 8));
+        state_.haveHome = true;
+        const uint16_t saved = uint16_t(hr.data[6] | (hr.data[7] << 8));
+        state_.savedHomeMask = lh::doorman_channels::Popcount16(saved) >= lh::doorman_channels::kMinHomeChannels
+            ? saved
+            : state_.homeMask;
+        state_.haveSavedHome = true;
+      }
+      const uint8_t rd[4] = {0, 0, 0, 0};
+      Reply tr2;
+      if (Command(kHopTuning, rd, 4, &tr2) && tr2.status == 0) {
+        std::lock_guard lock(mutex_);
+        ParseHopTuningReply(state_, tr2.data.data(), fw);
+      } else {
+        std::lock_guard lock(mutex_);
+        state_.hopTuningSaved = true;
+        state_.savedHopTuning = state_.hopTuning;
+      }
+      if (done) done(true, "RF channels and hop tuning committed to dongle flash");
+      return;
+    }
+    if (fw >= 0x002F) {
+      const uint8_t hArgs[2] = {uint8_t(mask), uint8_t(mask >> 8)};
+      Reply hr;
+      const bool hOk = Command(kHome, hArgs, 2, &hr);
+      if (!hOk || hr.status != 0) {
+        if (done) {
+          done(false, !hOk ? "the dongle didn't answer"
+                           : hr.status == 2 ? "home needs at least 5 channels (8 before fw 0x0030)"
+                                            : "this dongle firmware doesn't support home channels");
+        }
+        return;
+      }
+      {
+        std::lock_guard lock(mutex_);
+        state_.homeMask = uint16_t(hr.data[0] | (hr.data[1] << 8));
+        state_.channelMask = uint16_t(hr.data[2] | (hr.data[3] << 8));
+        state_.haveHome = true;
+        state_.haveSavedHome = false;
+        state_.savedHomeMask = state_.homeMask;
+      }
+      if (done) done(true, "Channel configuration saved locally");
+      return;
+    }
+    if (done) done(false, "this dongle firmware doesn't support home channels");
+  }, done);
+}
+
+void Dongle::RevertRfToRam(uint16_t mask, const lh::DoormanChannelPolicy::HopTuning& tuning, Done done) {
+  Queue([=, this] {
+    int fw = 0;
+    { std::lock_guard lock(mutex_); fw = state_.firmware; }
+    if (fw >= 0x0034) {
+      const auto tArgs = EncodeHopTuningArgs(tuning);
+      Reply tr;
+      const bool tOk = Command(kHopTuning, tArgs.data(), tArgs.size(), &tr);
+      if (!tOk || tr.status != 0) {
+        if (done) done(false, !tOk ? "the dongle didn't answer" : "failed to restore hop thresholds");
+        return;
+      }
+      std::lock_guard lock(mutex_);
+      ParseHopTuningReply(state_, tr.data.data(), fw);
+    }
+    if (fw >= 0x002F) {
+      Reply hr;
+      bool hOk = false;
+      if (fw >= 0x0035) {
+        const uint8_t hArgs[3] = {uint8_t(mask), uint8_t(mask >> 8), 0};
+        hOk = Command(kHome, hArgs, 3, &hr);
+      } else {
+        const uint8_t hArgs[2] = {uint8_t(mask), uint8_t(mask >> 8)};
+        hOk = Command(kHome, hArgs, 2, &hr);
+      }
+      if (!hOk || hr.status != 0) {
+        if (done) done(false, !hOk ? "the dongle didn't answer" : "failed to restore channel mask");
+        return;
+      }
+      std::lock_guard lock(mutex_);
+      state_.homeMask = uint16_t(hr.data[0] | (hr.data[1] << 8));
+      state_.channelMask = uint16_t(hr.data[2] | (hr.data[3] << 8));
+      state_.haveHome = true;
+      if (fw >= 0x0035 || hr.data[8] == 1) {
+        const uint16_t saved = uint16_t(hr.data[6] | (hr.data[7] << 8));
+        state_.savedHomeMask = lh::doorman_channels::Popcount16(saved) >= lh::doorman_channels::kMinHomeChannels
+            ? saved
+            : uint16_t(0xFFFF);
+        state_.haveSavedHome = true;
+      } else {
+        state_.haveSavedHome = false;
+        state_.savedHomeMask = state_.homeMask;
+      }
+    }
+    if (done) done(true, "RF configuration restored");
+  }, done);
 }
 
 void Dongle::ResetChannelStats() {
@@ -1151,14 +1418,14 @@ void Dongle::Reset(Done done) {
   Queue([=, this] {
     const bool ok = Command(kReset, nullptr, 0, nullptr);
     if (done) done(ok, ok ? "Dongle restarting" : "the dongle didn't answer");
-  });
+  }, done);
 }
 
 void Dongle::EnterBootloader(Done done) {
   Queue([=, this] {
     const bool ok = Command(kBootloader, nullptr, 0, nullptr);
     if (done) done(ok, ok ? "Dongle in update mode" : "the dongle didn't answer");
-  });
+  }, done);
 }
 
 void Dongle::BankUpdate(std::vector<uint8_t> image, std::function<void(float)> progress, Done done) {
@@ -1178,7 +1445,7 @@ void Dongle::BankUpdate(std::vector<uint8_t> image, std::function<void(float)> p
     }
     if (!Command(lh::dongle_bank::kCommit, nullptr, 0, &r, 2000) || r.status) { if (done) done(false, "the new firmware didn't check out"); return; }
     if (done) done(true, "Done: the dongle restarts with the new firmware");
-  });
+  }, done);
 }
 
 void Dongle::SetTimingMode(int mode, Done done) {
@@ -1195,14 +1462,14 @@ void Dongle::SetTimingMode(int mode, Done done) {
     confirmUntil_ = now + 10;
     nextTiming_ = now + 0.5;
     if (done) done(true, "Mode " + std::to_string(mode) + " set");
-  });
+  }, done);
 }
 
 void Dongle::ClearCrash(Done done) {
   Queue([=, this] {
     const bool ok = Command(kClearCrash, nullptr, 0, nullptr);
     if (done) done(ok, ok ? "Crash record cleared" : "the dongle didn't answer");
-  });
+  }, done);
 }
 
 // ---------------------------------------------------------------------------------------------

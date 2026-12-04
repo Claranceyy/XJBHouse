@@ -4,12 +4,16 @@
 #include <hidapi/hidapi.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <future>
+#include <sstream>
 #include <system_error>
 #include <utility>
 
@@ -41,15 +45,179 @@ std::string Narrow(const wchar_t* w) {
   return s;
 }
 
+bool FindConfigSerialSpan(const std::string& json, size_t* valStart, size_t* valLen) {
+  size_t pos = 0;
+  while ((pos = json.find("\"device_serial_number\"", pos)) != std::string::npos) {
+    size_t k = pos + 22;
+    while (k < json.size() && (json[k] == ' ' || json[k] == '\t' || json[k] == '\r' || json[k] == '\n')) ++k;
+    if (k >= json.size() || json[k] != ':') { pos = k; continue; }
+    ++k;
+    while (k < json.size() && (json[k] == ' ' || json[k] == '\t' || json[k] == '\r' || json[k] == '\n')) ++k;
+    if (k >= json.size() || json[k] != '"') { pos = k; continue; }
+    const size_t a = k + 1;
+    size_t b = a;
+    while (b < json.size() && json[b] != '"') {
+      if (json[b] == '\\' && b + 1 < json.size()) ++b;
+      ++b;
+    }
+    if (b >= json.size() || b - a > 64) return false;
+    *valStart = a;
+    *valLen = b - a;
+    return true;
+  }
+  return false;
+}
+
 // "device_serial_number" from a device config JSON, "" if absent.
 std::string ConfigSerial(const std::string& json) {
-  size_t k = json.find("\"device_serial_number\"");
-  if (k == std::string::npos) return "";
-  k = json.find(':', k);
-  if (k == std::string::npos) return "";
-  const size_t a = json.find('"', k), b = a == std::string::npos ? a : json.find('"', a + 1);
-  if (b == std::string::npos || b - a > 40) return "";
-  return json.substr(a + 1, b - a - 1);
+  size_t start = 0, len = 0;
+  if (!FindConfigSerialSpan(json, &start, &len)) return "";
+  std::string out;
+  out.reserve(len);
+  for (size_t i = start; i < start + len; ++i) {
+    if (json[i] == '\\' && i + 1 < start + len) ++i;
+    out += json[i];
+  }
+  return out;
+}
+
+void SetConfigSerial(std::string* json, const std::string& serial) {
+  size_t start = 0, len = 0;
+  if (!FindConfigSerialSpan(*json, &start, &len)) return;
+  std::string escaped;
+  escaped.reserve(serial.size());
+  for (char c : serial) {
+    if (c == '"' || c == '\\') escaped += '\\';
+    escaped += c;
+  }
+  json->replace(start, len, escaped);
+}
+
+std::string JsonEscape(const std::string& s) {
+  static const char* kHex = "0123456789ABCDEF";
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          out += "\\u00";
+          out += kHex[c >> 4];
+          out += kHex[c & 15];
+        } else {
+          out += char(c);
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+void SkipWs(const std::string& s, size_t& i) {
+  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
+}
+
+bool ParseJsonString(const std::string& s, size_t& i, std::string* out) {
+  SkipWs(s, i);
+  if (i >= s.size() || s[i] != '"') return false;
+  ++i;
+  out->clear();
+  while (i < s.size()) {
+    const char c = s[i++];
+    if (c == '"') return true;
+    if (c == '\\') {
+      if (i >= s.size()) return false;
+      const char esc = s[i++];
+      switch (esc) {
+        case '"': case '\\': case '/': *out += esc; break;
+        case 'b': *out += '\b'; break;
+        case 'f': *out += '\f'; break;
+        case 'n': *out += '\n'; break;
+        case 'r': *out += '\r'; break;
+        case 't': *out += '\t'; break;
+        case 'u': {
+          if (i + 4 > s.size()) return false;
+          unsigned v = 0;
+          for (int k = 0; k < 4; ++k) {
+            const char hc = s[i++];
+            v <<= 4;
+            if (hc >= '0' && hc <= '9') v |= unsigned(hc - '0');
+            else if (hc >= 'a' && hc <= 'f') v |= unsigned(hc - 'a' + 10);
+            else if (hc >= 'A' && hc <= 'F') v |= unsigned(hc - 'A' + 10);
+            else return false;
+          }
+          if (v < 0x80) *out += char(v);
+          break;
+        }
+        default: return false;
+      }
+    } else {
+      *out += c;
+    }
+  }
+  return false;
+}
+
+bool SkipJsonValue(const std::string& s, size_t& i, int depth = 0) {
+  if (depth > 32) return false;
+  SkipWs(s, i);
+  if (i >= s.size()) return false;
+  if (s[i] == '"') {
+    std::string dummy;
+    return ParseJsonString(s, i, &dummy);
+  }
+  if (s[i] == '{') {
+    ++i;
+    SkipWs(s, i);
+    if (i < s.size() && s[i] == '}') { ++i; return true; }
+    for (;;) {
+      std::string key;
+      if (!ParseJsonString(s, i, &key)) return false;
+      SkipWs(s, i);
+      if (i >= s.size() || s[i] != ':') return false;
+      ++i;
+      if (!SkipJsonValue(s, i, depth + 1)) return false;
+      SkipWs(s, i);
+      if (i < s.size() && s[i] == ',') { ++i; continue; }
+      if (i < s.size() && s[i] == '}') { ++i; return true; }
+      return false;
+    }
+  }
+  if (s[i] == '[') {
+    ++i;
+    SkipWs(s, i);
+    if (i < s.size() && s[i] == ']') { ++i; return true; }
+    for (;;) {
+      if (!SkipJsonValue(s, i, depth + 1)) return false;
+      SkipWs(s, i);
+      if (i < s.size() && s[i] == ',') { ++i; continue; }
+      if (i < s.size() && s[i] == ']') { ++i; return true; }
+      return false;
+    }
+  }
+  const size_t start = i;
+  while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' &&
+         s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n') {
+    ++i;
+  }
+  return i > start;
+}
+
+std::string NormalizeHexUpper(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) {
+    if (!std::isxdigit(c)) return {};
+    out += char(std::toupper(c));
+  }
+  return out;
 }
 
 void AddSensorType(std::string* json, int type) {
@@ -135,10 +303,298 @@ std::vector<DoormanDongleFound> ScanDoormanDongles(std::map<std::string, int>* s
   return found;
 }
 
-std::optional<DoormanCarriers::Carrier> DoormanCarriers::Take(const DeviceId& device, const std::string& dongle, int slot) {
-  if (Wired(device)) return Carrier{"USB", -1};
-  const auto [it, fresh] = carriers_.try_emplace(device, Carrier{dongle, slot});
-  if (fresh || (it->second.dongle == dongle && it->second.slot == slot)) return std::nullopt;
+std::string g_doormanSerialMapPath;
+
+DoormanCarriers::DoormanCarriers(std::string mapPath) : mapPath_(std::move(mapPath)) {}
+
+std::string DoormanCarriers::FormatPairId(const PairId& id) {
+  static const char* kHex = "0123456789ABCDEF";
+  std::string s;
+  s.reserve(16);
+  // nRF52 FICR->DEVICEID is copied little-endian into jreq[2..9]; format MSB..LSB to match dongle USB serial & UI.
+  for (int i = int(id.size()) - 1; i >= 0; --i) {
+    s += kHex[id[size_t(i)] >> 4];
+    s += kHex[id[size_t(i)] & 15];
+  }
+  return s;
+}
+
+void DoormanCarriers::EnsureLoaded() {
+  if (loaded_) return;
+  loaded_ = true;
+  if (mapPath_.empty()) {
+    mapPath_ = !g_doormanSerialMapPath.empty() ? g_doormanSerialMapPath
+                                               : platform::ConfigDirectory() + "/doorman_serial_map.json";
+  }
+  LoadMap();
+}
+
+void DoormanCarriers::LoadMap() {
+  if (mapPath_.empty()) return;
+  std::ifstream in(platform::FsPath(mapPath_), std::ios::binary);
+  if (!in) return;
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  const std::string text = ss.str();
+
+  size_t i = 0;
+  SkipWs(text, i);
+  if (i >= text.size() || text[i] != '{') return;
+  ++i;
+  SkipWs(text, i);
+  if (i < text.size() && text[i] == '}') return;
+
+  std::map<DeviceId, SerialGroup> parsed;
+  for (;;) {
+    std::string topKey;
+    if (!ParseJsonString(text, i, &topKey)) return;
+    SkipWs(text, i);
+    if (i >= text.size() || text[i] != ':') return;
+    ++i;
+    SkipWs(text, i);
+    if (topKey == "devices") {
+      if (i >= text.size() || text[i] != '{') return;
+      ++i;
+      SkipWs(text, i);
+      if (i < text.size() && text[i] == '}') {
+        ++i;
+      } else {
+        for (;;) {
+          std::string baseSerial;
+          if (!ParseJsonString(text, i, &baseSerial)) return;
+          SkipWs(text, i);
+          if (i >= text.size() || text[i] != ':') return;
+          ++i;
+          SkipWs(text, i);
+          if (i >= text.size() || text[i] != '{') return;
+          ++i;
+          SerialGroup grp;
+          grp.persisted = true;
+          SkipWs(text, i);
+          if (i < text.size() && text[i] == '}') {
+            ++i;
+          } else {
+            for (;;) {
+              std::string field;
+              if (!ParseJsonString(text, i, &field)) return;
+              SkipWs(text, i);
+              if (i >= text.size() || text[i] != ':') return;
+              ++i;
+              SkipWs(text, i);
+              if (field == "primary") {
+                std::string p;
+                if (!ParseJsonString(text, i, &p)) return;
+                grp.primaryPairId = NormalizeHexUpper(p);
+              } else if (field == "overrides") {
+                if (i >= text.size() || text[i] != '{') return;
+                ++i;
+                SkipWs(text, i);
+                if (i < text.size() && text[i] == '}') {
+                  ++i;
+                } else {
+                  for (;;) {
+                    std::string pHex, assigned;
+                    if (!ParseJsonString(text, i, &pHex)) return;
+                    SkipWs(text, i);
+                    if (i >= text.size() || text[i] != ':') return;
+                    ++i;
+                    if (!ParseJsonString(text, i, &assigned)) return;
+                    const std::string norm = NormalizeHexUpper(pHex);
+                    if (!norm.empty() && !assigned.empty()) grp.overrides[norm] = assigned;
+                    SkipWs(text, i);
+                    if (i < text.size() && text[i] == ',') { ++i; continue; }
+                    if (i < text.size() && text[i] == '}') { ++i; break; }
+                    return;
+                  }
+                }
+              } else {
+                if (!SkipJsonValue(text, i)) return;
+              }
+              SkipWs(text, i);
+              if (i < text.size() && text[i] == ',') { ++i; continue; }
+              if (i < text.size() && text[i] == '}') { ++i; break; }
+              return;
+            }
+          }
+          if (!baseSerial.empty() && (!grp.primaryPairId.empty() || !grp.overrides.empty())) {
+            parsed[baseSerial] = std::move(grp);
+          }
+          SkipWs(text, i);
+          if (i < text.size() && text[i] == ',') { ++i; continue; }
+          if (i < text.size() && text[i] == '}') { ++i; break; }
+          return;
+        }
+      }
+    } else {
+      if (!SkipJsonValue(text, i)) return;
+    }
+    SkipWs(text, i);
+    if (i < text.size() && text[i] == ',') { ++i; continue; }
+    if (i < text.size() && text[i] == '}') { ++i; break; }
+    return;
+  }
+
+  for (auto& [k, v] : parsed) serialMap_[k] = std::move(v);
+}
+
+void DoormanCarriers::SaveMap() const {
+  if (mapPath_.empty()) return;
+  bool anyPersisted = false;
+  for (const auto& [base, grp] : serialMap_) {
+    if (grp.persisted && (!grp.primaryPairId.empty() || !grp.overrides.empty())) {
+      anyPersisted = true;
+      break;
+    }
+  }
+  if (!anyPersisted) return;
+
+  std::ostringstream json;
+  json << "{\n  \"version\": 1,\n  \"devices\": {\n";
+  bool firstDev = true;
+  for (const auto& [base, grp] : serialMap_) {
+    if (!grp.persisted || (grp.primaryPairId.empty() && grp.overrides.empty())) continue;
+    if (!firstDev) json << ",\n";
+    firstDev = false;
+    json << "    \"" << JsonEscape(base) << "\": {\n";
+    json << "      \"primary\": \"" << JsonEscape(grp.primaryPairId) << "\",\n";
+    json << "      \"overrides\": {";
+    bool firstOv = true;
+    for (const auto& [pHex, assigned] : grp.overrides) {
+      json << (firstOv ? "\n" : ",\n");
+      firstOv = false;
+      json << "        \"" << JsonEscape(pHex) << "\": \"" << JsonEscape(assigned) << "\"";
+    }
+    if (!firstOv) json << "\n      ";
+    json << "}\n    }";
+  }
+  json << "\n  }\n}\n";
+
+  std::error_code ec;
+  const auto target = platform::FsPath(mapPath_);
+  if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path(), ec);
+  const auto temp = platform::FsPath(mapPath_ + ".tmp." + std::to_string(platform::ProcessId()));
+  {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    if (!out) return;
+    const std::string content = json.str();
+    out.write(content.data(), std::streamsize(content.size()));
+    out.flush();
+    if (!out.good()) {
+      out.close();
+      std::filesystem::remove(temp, ec);
+      return;
+    }
+  }
+  try {
+    platform::ReplaceFile(temp, target);
+  } catch (const std::exception&) {
+    std::filesystem::remove(temp, ec);
+  }
+}
+
+bool DoormanCarriers::SerialInUse(const DeviceId& candidate, const std::string& forPairHex) const {
+  if (serialMap_.count(candidate) || carriers_.count(candidate) || wired_.count(candidate)) return true;
+  for (const auto& [base, grp] : serialMap_) {
+    for (const auto& [pHex, assigned] : grp.overrides) {
+      if (assigned == candidate && pHex != forPairHex) return true;
+    }
+  }
+  return false;
+}
+
+DeviceId DoormanCarriers::MakeOverrideSerial(const DeviceId& baseSerial, const std::string& pairHex) const {
+  if (pairHex.size() >= 4) {
+    const DeviceId cand4 = baseSerial + "-" + pairHex.substr(pairHex.size() - 4);
+    if (!SerialInUse(cand4, pairHex)) return cand4;
+  }
+  if (pairHex.size() >= 8) {
+    const DeviceId cand8 = baseSerial + "-" + pairHex.substr(pairHex.size() - 8);
+    if (!SerialInUse(cand8, pairHex)) return cand8;
+  }
+  if (!pairHex.empty()) {
+    const DeviceId candFull = baseSerial + "-" + pairHex;
+    if (!SerialInUse(candFull, pairHex)) return candFull;
+  }
+  const std::string stem = pairHex.size() >= 4 ? pairHex.substr(pairHex.size() - 4) : std::string("DUP");
+  for (int n = 2;; ++n) {
+    const DeviceId cand = baseSerial + "-" + stem + "-" + std::to_string(n);
+    if (!SerialInUse(cand, pairHex)) return cand;
+  }
+}
+
+DeviceId DoormanCarriers::ResolveSerial(const DeviceId& baseSerial, const PairId* pairId,
+                                        const std::string& dongle, int slot) {
+  if (baseSerial.empty()) return baseSerial;
+  EnsureLoaded();
+
+  if (pairId) {
+    const std::string pairHex = FormatPairId(*pairId);
+    auto& group = serialMap_[baseSerial];
+
+    if (const auto ov = group.overrides.find(pairHex); ov != group.overrides.end()) {
+      return ov->second;
+    }
+
+    if (group.primaryPairId.empty()) {
+      const auto activeIt = carriers_.find(baseSerial);
+      if (activeIt != carriers_.end() &&
+          activeIt->second.dongle == dongle && activeIt->second.slot != slot &&
+          !activeIt->second.havePairId) {
+        const DeviceId assigned = MakeOverrideSerial(baseSerial, pairHex);
+        group.overrides[pairHex] = assigned;
+        return assigned;
+      }
+      group.primaryPairId = pairHex;
+      if (!group.overrides.empty()) {
+        group.persisted = true;
+        SaveMap();
+      }
+      return baseSerial;
+    }
+
+    if (group.primaryPairId == pairHex) {
+      return baseSerial;
+    }
+
+    const DeviceId assigned = MakeOverrideSerial(baseSerial, pairHex);
+    group.overrides[pairHex] = assigned;
+    group.persisted = true;
+    SaveMap();
+    return assigned;
+  }
+
+  // Fallback when `!pairId` (e.g. very old dongle firmware without cmd 0x25):
+  // two different slots on the same dongle cannot be the same physical radio chip.
+  const auto it = carriers_.find(baseSerial);
+  if (it != carriers_.end() && it->second.dongle == dongle && it->second.slot != slot) {
+    DeviceId cand = baseSerial + "-S" + std::to_string(slot);
+    const auto cIt = carriers_.find(cand);
+    if (cIt != carriers_.end() && !(cIt->second.dongle == dongle && cIt->second.slot == slot)) {
+      std::string dSuffix = dongle;
+      if (dSuffix.rfind("OHDG-", 0) == 0) dSuffix.erase(0, 5);
+      if (dSuffix.size() > 4) dSuffix = dSuffix.substr(dSuffix.size() - 4);
+      if (!dSuffix.empty()) cand = baseSerial + "-" + dSuffix + "-S" + std::to_string(slot);
+    }
+    return cand;
+  }
+
+  return baseSerial;
+}
+
+std::optional<DoormanCarriers::Carrier> DoormanCarriers::Take(const DeviceId& device, const std::string& dongle, int slot,
+                                                              const PairId* pairId) {
+  EnsureLoaded();
+  if (Wired(device)) return Carrier{"USB", -1, {}, false};
+  Carrier self{dongle, slot, pairId ? *pairId : PairId{}, pairId != nullptr};
+  const auto [it, fresh] = carriers_.try_emplace(device, self);
+  if (fresh) return std::nullopt;
+  if (it->second.dongle == dongle && it->second.slot == slot) {
+    if (pairId) {
+      it->second.pairId = *pairId;
+      it->second.havePairId = true;
+    }
+    return std::nullopt;
+  }
   return it->second;
 }
 
@@ -269,7 +725,13 @@ bool DoormanDongle::TakeOpened() {
     opened_ = true;
   }
   for (auto& s : slots_) {
+    if (s.worker.joinable()) s.worker.join();
+    s.workerDone = false;
+    s.fetchedConfig.clear();
+    s.fetchedSerial.clear();
     s.used = s.active = s.noIdent = false; s.identSeq = -1; s.identTries = 0;
+    s.havePairId = false; s.pairId = {};
+    s.disambiguatedLogged = false;
     s.relayedPs = s.takenPs = -1;
     s.haveStats = s.logHave = false;   // a reopened dongle may have restarted: its link stats start over
   }
@@ -279,8 +741,13 @@ bool DoormanDongle::TakeOpened() {
   slotCount_ = 8;
   sentHome_ = -1;               // it may still have a home from before (until it's unplugged): told again
   haveSentTuning_ = false;
+  haveFlashHome_ = false;
+  haveFlashTuning_ = false;
+  nextFlashRead_ = 0;
   chLogLastMask_ = 0; chLogSamples_ = 0; chLogLossSum_ = {}; chLogOnCount_ = {};
   Send(kCmdInfo, nullptr, 0);   // how many slots it has
+  idsSeq_[0] = idsSeq_[1] = -1;
+  nextIds_ = nextMissingIds_ = 0;
   nextLive_ = 0;
   repFw_ = -1; roleTries_ = 0; roleSeq_ = -1; repSeq_ = {-1, -1, -1, -1}; readRole_ = true; nextRep_ = 0;
   rep_ = {};
@@ -334,6 +801,11 @@ void DoormanDongle::Drop() {
     Slot& s = slots_[i];
     if (s.attached) Detach(i);
     s.serial.clear();
+    s.rawSerial.clear();
+    s.attachedConfig.clear();
+    s.havePairId = false;
+    s.pairId = {};
+    s.disambiguatedLogged = false;
     s.noIdent = false;
     s.identTries = 0;
     s.identSeq = -1;
@@ -406,9 +878,10 @@ bool DoormanDongle::TakesHome(int channels) const {
   return fw >= 0x0030 || (fw >= 0x002F && channels >= 8);
 }
 
-void DoormanDongle::SetHopTuning(const DoormanChannelPolicy::HopTuning& tuning) {
+void DoormanDongle::SetHopTuning(const DoormanChannelPolicy::HopTuning& tuning, bool explicitRule) {
   std::lock_guard lock(mutex_);
   wantTuning_ = tuning;
+  tuningExplicit_ = explicitRule;
 }
 
 void DoormanDongle::Pump(double now) {
@@ -418,52 +891,81 @@ void DoormanDongle::Pump(double now) {
     nextChannels_ = now + 2.0;   // the dongle's own round
     Send(kCmdChannels, nullptr, 0);
   }
-  if (firmware_ >= 0x002F && int(wantHome_) != sentHome_) {
-    uint16_t home = wantHome_;
-    int channels = 0;
-    for (int k = 0; k < 16; ++k) channels += (home >> k) & 1;
-    if (!TakesHome(channels)) home = 0xFFFF;   // an older dongle: the transport warns about it
-    const uint8_t args[2] = {uint8_t(home), uint8_t(home >> 8)};
-    Send(kCmdHome, args, 2);
-    sentHome_ = wantHome_;
-    char b[96];
-    std::snprintf(b, sizeof b, ": home channels %04X", unsigned(home));
-    log_(LogLevel::Info, "Doorman Dongle " + serial_ + b);
+  if (firmware_ >= 0x0035 && (!haveFlashHome_ || !haveFlashTuning_) && now >= nextFlashRead_) {
+    nextFlashRead_ = now + 1.0;
+    if (!haveFlashHome_) {
+      const uint8_t rdHome[2] = {0, 0};
+      Send(kCmdHome, rdHome, 2);
+    }
+    if (!haveFlashTuning_) {
+      const uint8_t rdTuning[4] = {0, 0, 0, 0};
+      Send(kCmdHopTuning, rdTuning, 4);
+    }
+  }
+  if (firmware_ >= 0x002F) {
+    const bool explicitHome = homeExplicit_.load();
+    const bool waitFlashHome = (firmware_ >= 0x0035 && !explicitHome && !haveFlashHome_);
+    if (!waitFlashHome) {
+      const uint16_t targetHome = (firmware_ >= 0x0035 && !explicitHome) ? flashHome_ : wantHome_.load();
+      if (int(targetHome) != sentHome_) {
+        uint16_t home = targetHome;
+        int channels = 0;
+        for (int k = 0; k < 16; ++k) channels += (home >> k) & 1;
+        if (!TakesHome(channels)) home = 0xFFFF;   // an older dongle: the transport warns about it
+        const uint8_t args[2] = {uint8_t(home), uint8_t(home >> 8)};
+        Send(kCmdHome, args, 2);
+        sentHome_ = targetHome;
+        char b[96];
+        std::snprintf(b, sizeof b, ": home channels %04X", unsigned(home));
+        log_(LogLevel::Info, "Doorman Dongle " + serial_ + b);
+      }
+    }
   }
   if (firmware_ > 0) {
     DoormanChannelPolicy::HopTuning want;
-    { std::lock_guard lock(mutex_); want = wantTuning_; }
-    const DoormanChannelPolicy::HopTuning def{};
-    if (!haveSentTuning_ || want != sentTuning_) {
-      if (firmware_ >= 0x0034) {
-        const uint8_t flags = uint8_t(0x80u | (want.lowerQuartile ? 1u : 0u) | (want.lockManual ? 2u : 0u));
-        const uint8_t args[4] = {
-            uint8_t(std::clamp<int>(want.badPct, 2, 25)),
-            want.minOn == 0 ? uint8_t(0xFF) : uint8_t(std::clamp<int>(want.minOn, 3, kDoormanChannels)),
-            uint8_t(std::clamp<int>(want.everywherePct, 10, 50)),
-            flags,
-        };
-        Send(kCmdHopTuning, args, 4);
-        if (haveSentTuning_ || want != def) {
-          char minBuf[16];
-          if (want.minOn == 0) std::snprintf(minBuf, sizeof minBuf, "auto");
-          else std::snprintf(minBuf, sizeof minBuf, "%u", unsigned(args[1]));
-          char b[160];
-          std::snprintf(b, sizeof b, ": hop tuning bad=+%u%%, min=%s, everywhere=%u%%%s%s", unsigned(args[0]),
-                        minBuf, unsigned(args[2]), want.lowerQuartile ? ", clean-baseline" : "",
-                        want.lockManual ? ", locked" : "");
-          log_(LogLevel::Info, "Doorman Dongle " + serial_ + b);
+    bool explicitTuning = false;
+    {
+      std::lock_guard lock(mutex_);
+      want = wantTuning_;
+      explicitTuning = tuningExplicit_;
+    }
+    const bool waitFlashTuning = (firmware_ >= 0x0035 && !explicitTuning && !haveFlashTuning_);
+    if (!waitFlashTuning) {
+      if (firmware_ >= 0x0035 && !explicitTuning) {
+        want = flashTuning_;
+      }
+      const DoormanChannelPolicy::HopTuning def{};
+      if (!haveSentTuning_ || want != sentTuning_) {
+        if (firmware_ >= 0x0034) {
+          const uint8_t flags = uint8_t(0x80u | (want.lowerQuartile ? 1u : 0u) | (want.lockManual ? 2u : 0u));
+          const uint8_t args[4] = {
+              uint8_t(std::clamp<int>(want.badPct, 2, 25)),
+              want.minOn == 0 ? uint8_t(0xFF) : uint8_t(std::clamp<int>(want.minOn, 3, kDoormanChannels)),
+              uint8_t(std::clamp<int>(want.everywherePct, 10, 50)),
+              flags,
+          };
+          Send(kCmdHopTuning, args, 4);
+          if (haveSentTuning_ || want != def) {
+            char minBuf[16];
+            if (want.minOn == 0) std::snprintf(minBuf, sizeof minBuf, "auto");
+            else std::snprintf(minBuf, sizeof minBuf, "%u", unsigned(args[1]));
+            char b[160];
+            std::snprintf(b, sizeof b, ": hop tuning bad=+%u%%, min=%s, everywhere=%u%%%s%s", unsigned(args[0]),
+                          minBuf, unsigned(args[2]), want.lowerQuartile ? ", clean-baseline" : "",
+                          want.lockManual ? ", locked" : "");
+            log_(LogLevel::Info, "Doorman Dongle " + serial_ + b);
+          }
+          sentTuning_ = want;
+          haveSentTuning_ = true;
+        } else {
+          if (want != def && !warnedOldTuning_) {
+            warnedOldTuning_ = true;
+            log_(LogLevel::Warn, "Doorman Dongle " + serial_ +
+                                     ": custom hop thresholds need firmware 0x0034+; update it in the openhouse installer");
+          }
+          sentTuning_ = want;
+          haveSentTuning_ = true;
         }
-        sentTuning_ = want;
-        haveSentTuning_ = true;
-      } else {
-        if (want != def && !warnedOldTuning_) {
-          warnedOldTuning_ = true;
-          log_(LogLevel::Warn, "Doorman Dongle " + serial_ +
-                                   ": custom hop thresholds need firmware 0x0034+; update it in the openhouse installer");
-        }
-        sentTuning_ = want;
-        haveSentTuning_ = true;
       }
     }
   }
@@ -475,14 +977,18 @@ void DoormanDongle::Pump(double now) {
       liveSeq_[page] = seq_;
     }
   }
-  if (now >= nextIds_) {               // which device each slot is paired to: a re-pair can swap it with no gap
-    nextIds_ = now + 1.0;
-    for (int page = 0; page < 2; ++page) {
+  for (int page = 0; page < 2; ++page) {
+    bool pageMissing = false;
+    for (int i = page * 6; i < slotCount_ && i < page * 6 + 6; ++i)
+      if ((slots_[i].active || slots_[i].used) && !slots_[i].havePairId) pageMissing = true;
+    if (now >= nextIds_ || (pageMissing && idsSeq_[page] < 0 && now >= nextMissingIds_)) {
       const uint8_t first = uint8_t(page * 6);
       Send(kCmdSlots, &first, 1);
       idsSeq_[page] = seq_;
     }
   }
+  if (now >= nextIds_) nextIds_ = now + 1.0;
+  if (now >= nextMissingIds_) nextMissingIds_ = now + 0.1;
   if (now >= nextStats_) {             // one paired slot's counters every 1/kSlots s: each slot once a second
     nextStats_ = now + 1.0 / kSlots;
     for (int k = 0; k < kSlots; ++k) {
@@ -593,6 +1099,7 @@ void DoormanDongle::Pump(double now) {
     // [secs][slot + 1] (0: the first free slot; older dongle firmware ignores it)
     const uint8_t args[2] = {uint8_t(std::clamp((*pair + 999) / 1000, 0, 255)), uint8_t(pairSlot + 1)};
     Send(kCmdPair, args, 2);
+    nextMissingIds_ = 0;
   }
   for (auto& [slot, frame] : downs) {
     Downlink(slot, frame.data(), frame.size());
@@ -609,20 +1116,28 @@ void DoormanDongle::Pump(double now) {
     if (s.workerDone) {
       s.worker.join();
       s.workerDone = false;
-      if (s.serial.empty() && !s.fetchedSerial.empty()) {
+      if (s.rawSerial.empty() && !s.fetchedSerial.empty()) {
+        s.rawSerial = s.fetchedSerial;
         s.serial = s.fetchedSerial;
         s.gyro = s.fetchedGyro;
         s.accel = s.fetchedAccel;
       }
       if (s.sensorType < 0) s.sensorType = s.fetchedSensorType;
-      if (s.active && !s.serial.empty() && !s.attached) {
+      if (s.active && !s.rawSerial.empty() && !s.attached) {
         std::string config = s.fetchedConfig;
-        if (config.empty()) config = UsbTransport::LoadSteamConfig(steamConfigDir_, s.serial);
+        if (config.empty()) {
+          if (carriers_)
+            s.serial = carriers_->ResolveSerial(s.rawSerial, s.havePairId ? &s.pairId : nullptr, serial_, i);
+          config = UsbTransport::LoadSteamConfig(steamConfigDir_, s.serial);
+          if (config.empty() && s.serial != s.rawSerial)
+            config = UsbTransport::LoadSteamConfig(steamConfigDir_, s.rawSerial);
+        }
         Attach(i, config);
       }
     }
     if (s.attached && carriers_ && carriers_->Wired(s.serial)) {   // plugged in by USB: the cable carries it
       std::string config = s.fetchedConfig;
+      if (config.empty()) config = s.attachedConfig;
       if (config.empty()) config = UsbTransport::LoadSteamConfig(steamConfigDir_, s.serial);
       Detach(i, /*handedOver=*/true);
       Attach(i, config);   // waits (Take says USB) until it's unplugged
@@ -718,6 +1233,7 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
   const int livePage = r[1] == liveSeq_[0] ? 0 : r[1] == liveSeq_[1] ? 1 : -1;
   if (r[0] == kCmdLive && r[2] == 0 && n >= 63 && livePage >= 0) {
     liveSeq_[livePage] = -1;
+    bool askSlots = false;
     for (int i = livePage * 6; i < kSlots && i < livePage * 6 + 6; ++i) {
       const uint8_t* e = d + (i - livePage * 6) * 10;
       Slot& s = slots_[i];
@@ -725,6 +1241,13 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
       const bool active = (e[0] & 2) != 0;
       if (s.active && !active) ResetSlot(i);
       s.active = active;
+      if ((s.used || s.active) && !s.havePairId) askSlots = true;
+    }
+    if (askSlots && idsSeq_[livePage] < 0 && t >= nextMissingIds_) {
+      nextMissingIds_ = t + 0.1;
+      const uint8_t first = uint8_t(livePage * 6);
+      Send(kCmdSlots, &first, 1);
+      idsSeq_[livePage] = seq_;
     }
   } else if (r[0] == kCmdSlots && r[2] == 0 && n >= 63 && (r[1] == idsSeq_[0] || r[1] == idsSeq_[1])) {
     const int page = r[1] == idsSeq_[0] ? 0 : 1;
@@ -732,7 +1255,7 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
     for (int i = page * 6; i < kSlots && i < page * 6 + 6; ++i) {
       const uint8_t* e = d + (i - page * 6) * 10;
       Slot& s = slots_[i];
-      if (!e[0]) { s.havePairId = false; continue; }   // not paired
+      if (!e[0]) { s.havePairId = false; s.pairId = {}; continue; }   // not paired
       std::array<uint8_t, 8> id;
       std::memcpy(id.data(), e + 2, 8);
       if (s.havePairId && id != s.pairId) {
@@ -740,8 +1263,20 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
                                  (s.serial.empty() ? std::string() : " (was " + s.serial + ")"));
         ResetSlot(i);
       }
+      const bool firstPairId = !s.havePairId;
       s.pairId = id;
       s.havePairId = true;
+      if (firstPairId && carriers_ && !s.rawSerial.empty()) {
+        const DeviceId resolved = carriers_->ResolveSerial(s.rawSerial, &s.pairId, serial_, i);
+        if (s.attached && resolved != s.serial) {
+          const std::string cfg = s.attachedConfig;
+          Detach(i);
+          s.disambiguatedLogged = false;
+          Attach(i, cfg);
+        } else if (s.attached) {
+          carriers_->Take(s.serial, serial_, i, &s.pairId);
+        }
+      }
     }
   } else if (r[0] == kCmdStats && r[2] == 0 && n >= 63 && statsSeq_ >= 0 && r[1] == (statsSeq_ & 0xff)) {
     Slot& s = slots_[statsSeq_ >> 8];
@@ -807,11 +1342,24 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
     if (firmware != firmware_) {
       firmware_ = firmware;
       haveSentTuning_ = false;
+      haveFlashHome_ = false;
+      haveFlashTuning_ = false;
       char b[160];
       std::snprintf(b, sizeof b, ": firmware 0x%04X%s", firmware,
                     DongleOutdated(firmware) ? " (older than this driver's; update it in the openhouse installer)" : "");
       log_(DongleOutdated(firmware) ? LogLevel::Warn : LogLevel::Info, "Doorman Dongle " + serial_ + b);
       if (firmware >= 0x002C) Send(kCmdRadios, nullptr, 0);   // the radios it remembers, devices off too
+    }
+    if (firmware >= 0x0035 && (!haveFlashHome_ || !haveFlashTuning_)) {
+      nextFlashRead_ = t + 1.0;
+      if (!haveFlashHome_) {
+        const uint8_t rdHome[2] = {0, 0};
+        Send(kCmdHome, rdHome, 2);
+      }
+      if (!haveFlashTuning_) {
+        const uint8_t rdTuning[4] = {0, 0, 0, 0};
+        Send(kCmdHopTuning, rdTuning, 4);
+      }
     }
   } else if (r[0] == kCmdChannels && r[2] == 0 && n >= 37) {
     ChannelReport c;
@@ -827,10 +1375,59 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
     }
     std::lock_guard lock(channelsMutex_);
     channels_ = c;
-  } else if (r[0] == kCmdHome && r[2] != 0) {
-    log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": home channels refused (status " + std::to_string(r[2]) + ")");
-  } else if (r[0] == kCmdHopTuning && r[2] != 0) {
-    log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": hop tuning refused (status " + std::to_string(r[2]) + ")");
+  } else if (r[0] == kCmdHome) {
+    if (r[2] != 0) {
+      if (r[1] < 0x80) {
+        log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": home channels refused (status " + std::to_string(r[2]) + ")");
+      }
+    } else if (n >= 11 && firmware_ >= 0x0035) {
+      const uint16_t curHome = uint16_t(d[0] | (d[1] << 8));
+      const uint16_t saved = uint16_t(d[6] | (d[7] << 8));
+      flashHome_ = DoormanPopcount(saved) >= kDoormanMinHomeChannels ? saved : uint16_t(0xFFFF);
+      if (!haveFlashHome_ && sentHome_ < 0 && !homeExplicit_.load() && curHome == flashHome_) {
+        sentHome_ = int(flashHome_);
+        if (flashHome_ != 0xFFFF) {
+          char b[96];
+          std::snprintf(b, sizeof b, ": home channels %04X (from dongle flash)", unsigned(flashHome_));
+          log_(LogLevel::Info, "Doorman Dongle " + serial_ + b);
+        }
+      }
+      haveFlashHome_ = true;
+    }
+  } else if (r[0] == kCmdHopTuning) {
+    if (r[2] != 0) {
+      if (r[1] < 0x80) {
+        log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": hop tuning refused (status " + std::to_string(r[2]) + ")");
+      }
+    } else if (n >= 15 && firmware_ >= 0x0035) {
+      DoormanChannelPolicy::HopTuning cur{};
+      cur.badPct = d[0];
+      cur.minOn = d[1];
+      cur.everywherePct = d[2];
+      cur.lowerQuartile = (d[3] & 1u) != 0;
+      cur.lockManual = (d[3] & 2u) != 0;
+
+      if (d[8] >= 2 && d[8] <= 25 && d[10] >= 10 && d[10] <= 50) {
+        flashTuning_.badPct = d[8];
+        flashTuning_.minOn = d[9];
+        flashTuning_.everywherePct = d[10];
+        flashTuning_.lowerQuartile = (d[11] & 1u) != 0;
+        flashTuning_.lockManual = (d[11] & 2u) != 0;
+      } else {
+        flashTuning_ = DoormanChannelPolicy::HopTuning{};
+      }
+
+      bool explicitTuning = false;
+      {
+        std::lock_guard lock(mutex_);
+        explicitTuning = tuningExplicit_;
+      }
+      if (!haveFlashTuning_ && !haveSentTuning_ && !explicitTuning && cur == flashTuning_) {
+        sentTuning_ = flashTuning_;
+        haveSentTuning_ = true;
+      }
+      haveFlashTuning_ = true;
+    }
   } else if (r[0] == kCmdRadios && r[2] == 0) {
     const int count = std::min<int>(d[0], kSlots);
     for (int i = 0; i < count; ++i) {
@@ -1069,18 +1666,25 @@ void DoormanDongle::OnFrame(int slot, double t, const uint8_t* f, int n, bool la
 void DoormanDongle::OnIdent(int slot, const uint8_t* f, int n) {
   if (n < 16 || f[1] != 1) return;
   Slot& s = slots_[slot];
-  char serial[16];
-  std::snprintf(serial, sizeof serial, "LHR-%08X", unsigned(Rd32(f + 2)));
-  if (s.serial == serial && (s.attached || s.waiting)) return;   // waiting: on another dongle for now
+  char raw[16];
+  std::snprintf(raw, sizeof raw, "LHR-%08X", unsigned(Rd32(f + 2)));
+  if (s.rawSerial == raw && (s.attached || s.waiting)) return;   // waiting: on another dongle for now
   if (s.attached) Detach(slot);
   s.waiting = false;
   s.waitConfig.clear();
-  s.serial = serial;
+  s.disambiguatedLogged = false;
+  s.rawSerial = raw;
+  s.serial = raw;
   s.gyro = int8_t(f[6]);
   s.accel = int8_t(f[7]);
   const uint32_t hw = Rd32(f + 8);
   s.sensorType = (hw & 0xff) <= 11 && hw ? int(hw & 0xff) : -1;
+  if (carriers_) {
+    s.serial = carriers_->ResolveSerial(s.rawSerial, s.havePairId ? &s.pairId : nullptr, serial_, slot);
+  }
   std::string config = UsbTransport::LoadSteamConfig(steamConfigDir_, s.serial);
+  if (config.empty() && s.serial != s.rawSerial)
+    config = UsbTransport::LoadSteamConfig(steamConfigDir_, s.rawSerial);
   if (!config.empty()) Attach(slot, config);
   else if (!s.worker.joinable()) StartConfigFetch(slot);
 }
@@ -1090,10 +1694,10 @@ void DoormanDongle::StartConfigFetch(int slot) {
   s.fetchedConfig.clear();
   s.workerDone = false;
   s.fetchedSerial.clear();
-  const std::string serial = s.serial;
-  const std::string who = serial.empty() ? serial_ + " slot " + std::to_string(slot) : serial;
+  const std::string rawSerial = s.rawSerial;
+  const std::string who = s.serial.empty() ? serial_ + " slot " + std::to_string(slot) : s.serial;
   log_(LogLevel::Info, who + ": reading device config over the radio");
-  s.worker = std::thread([this, slot, serial, who] {
+  s.worker = std::thread([this, slot, rawSerial, who] {
     Slot& w = slots_[slot];
     std::string json, error;
     const auto t0 = std::chrono::steady_clock::now();
@@ -1104,7 +1708,7 @@ void DoormanDongle::StartConfigFetch(int slot) {
     // (ImuEmitter::Emit) and the device stayed "not tracked" for good.
     const bool ok = ReadDeviceConfig(read, &json, &error, true);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (serial.empty()) {          // unidentified device: IMU ranges from feature 0x01 (as wired)
+    if (rawSerial.empty()) {       // unidentified device: IMU ranges from feature 0x01 (as wired)
       w.fetchedGyro = w.fetchedAccel = -1;
       for (int a = 0; a < 10 && w.fetchedGyro < 0; ++a) {
         if (a) std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1128,7 +1732,7 @@ void DoormanDongle::StartConfigFetch(int slot) {
     }
     if (ok) {
       w.fetchedConfig = json;
-      if (serial.empty()) {
+      if (rawSerial.empty()) {
         if (w.fetchedGyro < 0 || w.fetchedAccel < 0) {
           // without the ranges its IMU can't be used: don't attach it yet, read again in 5 s
           log_(LogLevel::Warn, who + ": IMU ranges unavailable (feature 0x01): reading again in 5 s");
@@ -1138,10 +1742,10 @@ void DoormanDongle::StartConfigFetch(int slot) {
       }
       log_(LogLevel::Info, who + ": read device config (" + std::to_string(json.size()) + " bytes) in " +
                                std::to_string(int(ms)) + " ms" +
-                               (serial.empty() ? ", serial " + (!w.fetchedSerial.empty() ? w.fetchedSerial : w.fetchedGyro < 0 || w.fetchedAccel < 0 ? "not yet" : "missing") +
-                                                     ", IMU ranges gyro " + std::to_string(w.fetchedGyro) + " accel " +
-                                                     std::to_string(w.fetchedAccel)
-                                               : ""));
+                               (rawSerial.empty() ? ", serial " + (!w.fetchedSerial.empty() ? w.fetchedSerial : w.fetchedGyro < 0 || w.fetchedAccel < 0 ? "not yet" : "missing") +
+                                                         ", IMU ranges gyro " + std::to_string(w.fetchedGyro) + " accel " +
+                                                         std::to_string(w.fetchedAccel)
+                                                   : ""));
     } else {
       log_(LogLevel::Warn, who + ": device config unavailable (" + error + ")");
     }
@@ -1166,8 +1770,19 @@ int DoormanDongle::FeatureRead(int slot, uint8_t* data, size_t size) {
 
 void DoormanDongle::Attach(int slot, const std::string& configIn) {
   Slot& s = slots_[slot];
+  if (s.rawSerial.empty()) s.rawSerial = s.serial;
   if (carriers_) {
-    if (const auto other = carriers_->Take(s.serial, serial_, slot)) {
+    const DeviceId resolved =
+        carriers_->ResolveSerial(s.rawSerial, s.havePairId ? &s.pairId : nullptr, serial_, slot);
+    if (resolved != s.rawSerial && !s.disambiguatedLogged) {
+      s.disambiguatedLogged = true;
+      const std::string pairInfo =
+          s.havePairId ? " (pair_id " + DoormanCarriers::FormatPairId(s.pairId) + ")" : std::string();
+      log_(LogLevel::Warn, s.rawSerial + ": duplicate config serial on Doorman Dongle " + serial_ + " slot " +
+                               std::to_string(slot) + pairInfo + "; disambiguated as " + resolved);
+    }
+    s.serial = resolved;
+    if (const auto other = carriers_->Take(s.serial, serial_, slot, s.havePairId ? &s.pairId : nullptr)) {
       if (!s.waiting) {  // once per episode: it waits until the other lets go or this slot goes quiet
         if (other->slot < 0)
           log_(LogLevel::Info, s.serial + ": plugged in by USB; Doorman Dongle " + serial_ + " slot " +
@@ -1184,6 +1799,10 @@ void DoormanDongle::Attach(int slot, const std::string& configIn) {
   std::string config = configIn;   // before the clear below: configIn may be s.waitConfig
   s.waiting = false;
   s.waitConfig.clear();
+  s.attachedConfig = config;
+  if (!config.empty() && s.serial != s.rawSerial && ConfigSerial(config) != s.serial) {
+    SetConfigSerial(&config, s.serial);
+  }
   if (s.sensorType >= 0 && !config.empty()) AddSensorType(&config, s.sensorType);
   if (config.empty()) log_(LogLevel::Warn, s.serial + ": no config (plug it in by USB once, or check the radio link)");
   EndpointInfo imu;
@@ -1339,6 +1958,9 @@ void DoormanDongle::ResetSlot(int slot) {
   s.silentStage = 0;
   if (s.attached) Detach(slot);
   s.serial.clear();
+  s.rawSerial.clear();
+  s.attachedConfig.clear();
+  s.disambiguatedLogged = false;
   s.noIdent = false;
   s.identTries = 0;
   s.identAskT = 0;

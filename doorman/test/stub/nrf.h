@@ -28,7 +28,7 @@ typedef struct {
   NRF_PPI_FORK_Type FORK[32];
 } NRF_PPI_Type;
 typedef struct { volatile uint32_t DEVICEID[2]; } NRF_FICR_Type;
-typedef struct { volatile uint32_t READY, CONFIG, ERASEPAGE; } NRF_NVMC_Type;
+typedef struct { volatile uint32_t READY, CONFIG, armed; volatile uintptr_t ERASEPAGE; } NRF_NVMC_Type;
 
 extern NRF_RADIO_Type stub_radio;
 extern NRF_TIMER_Type stub_timer1, stub_timer2, stub_timer3;
@@ -44,6 +44,25 @@ extern NRF_NVMC_Type stub_nvmc;
 #define NRF_CLOCK  (&stub_clock)
 #define NRF_FICR   (&stub_ficr)
 #define NRF_NVMC   (&stub_nvmc)
+
+#define DOORMAN_HOST_STUB 1
+extern uint32_t stub_pair_page[1024];
+extern unsigned nvmc_erases;
+#undef BOARD_PAIR_PAGE
+#define BOARD_PAIR_PAGE ((uintptr_t)stub_pair_page)
+
+static inline void stub_nvmc_step(NRF_NVMC_Type *n)
+{
+  if (n->CONFIG != 2) n->armed = 0;
+  else if (!n->armed) { n->armed = 1; n->ERASEPAGE = ~(uintptr_t)0; }
+  else if (n->ERASEPAGE != ~(uintptr_t)0) {
+    if (n->ERASEPAGE == BOARD_PAIR_PAGE)
+      for (int i = 0; i < 1024; i++) stub_pair_page[i] = 0xFFFFFFFFu;
+    n->ERASEPAGE = ~(uintptr_t)0;
+    nvmc_erases++;
+  }
+  n->READY = 1;
+}
 
 #define RADIO_SHORTS_READY_START_Msk       (1u << 0)
 #define RADIO_SHORTS_END_DISABLE_Msk       (1u << 1)

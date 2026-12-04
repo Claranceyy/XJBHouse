@@ -776,13 +776,19 @@ void UsbTransport::PlanDoormanHomes(const std::vector<std::shared_ptr<DoormanDon
     const uint16_t g = uint16_t(0xFFFFu & ~policy.globalBlacklist);
     return DoormanPopcount(g) >= kDoormanMinHomeChannels ? g : uint16_t(0xFFFF);
   };
+  const bool tuningExplicit = (policy.tuning != DoormanChannelPolicy::HopTuning{});
+  auto hasExplicitDonglePolicy = [&](const std::string& serial) -> bool {
+    if (policy.globalBlacklist != 0) return true;
+    const auto it = policy.dongles.find(serial);
+    return it != policy.dongles.end() && it->second.mode != DoormanChannelPolicy::Mode::Auto;
+  };
   std::vector<DoormanDongle*> open;   // in serial order (doorman_ is kept sorted): the same split every time
   std::vector<std::string> serials;
   for (const auto& d : dongles) {
     if (!d->IsOpen()) continue;
-    if (d->Repeater().role != 1) d->SetHopTuning(policy.tuning);
+    if (d->Repeater().role != 1) d->SetHopTuning(policy.tuning, tuningExplicit);
     if (d->Connected().empty()) {
-      d->SetHome(idleHomeFor(d->Serial()));
+      d->SetHome(idleHomeFor(d->Serial()), hasExplicitDonglePolicy(d->Serial()));
       d->WatchChannels(false);
       continue;
     }
@@ -797,7 +803,10 @@ void UsbTransport::PlanDoormanHomes(const std::vector<std::shared_ptr<DoormanDon
   }
   const std::vector<uint16_t> homes = homePlanner_.Homes(serials, now);
   if (!homePlanner_.Change().empty()) Log(LogLevel::Info, "Doorman channels: %s\n", homePlanner_.Change().c_str());
-  for (size_t i = 0; i < open.size(); ++i) open[i]->SetHome(homes[i]);
+  const bool multiActive = open.size() >= 2;
+  for (size_t i = 0; i < open.size(); ++i) {
+    open[i]->SetHome(homes[i], multiActive || hasExplicitDonglePolicy(open[i]->Serial()));
+  }
   if (int(open.size()) != homesPlannedFor_) {
     homesPlannedFor_ = int(open.size());
     if (open.size() > size_t(kDoormanHomesMax))

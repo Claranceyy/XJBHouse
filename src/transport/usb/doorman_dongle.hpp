@@ -51,6 +51,8 @@ extern bool g_doormanInlineIo;
 extern bool g_doormanHidapiScan;
 // Tests: no thread can be started for a dongle's hid_open_path (as when std::async throws).
 extern bool g_doormanNoOpenThread;
+// Tests: override persisted duplicate-serial disambiguation map path (empty = ConfigDirectory()/doorman_serial_map.json).
+extern std::string g_doormanSerialMapPath;
 
 // The dongle's USB data interfaces: interface 0 carries commands and replies, slot s streams on
 // interface s % (its count) (dongle-fw usb_descriptors.c): five from firmware 0x002B, four before.
@@ -81,13 +83,30 @@ std::vector<DoormanDongleFound> ScanDoormanDongles(std::map<std::string, int>* s
 
 // Which dongle carries each device. A device paired to several dongles can show up on two at
 // once (it moves between them): the first keeps it, the others wait until it lets go, so a
-// device is never set up twice. Reader thread only (and Stop, after the reader has ended).
+// device is never set up twice. Distinct physical trackers that share a cloned config serial
+// (different 8-byte radio pairIds, or different slots on one dongle) are disambiguated with
+// deterministic, persisted serials so both track simultaneously without power-on-order role swaps.
+// Reader thread only (and Stop, after the reader has ended).
 class DoormanCarriers {
  public:
-  struct Carrier { std::string dongle; int slot = -1; };
-  // Takes `device` for dongle/slot; if another dongle or slot has it, that one (nothing taken).
-  std::optional<Carrier> Take(const DeviceId& device, const std::string& dongle, int slot);
+  using PairId = std::array<uint8_t, 8>;
+  struct Carrier {
+    std::string dongle;
+    int slot = -1;
+    PairId pairId{};
+    bool havePairId = false;
+  };
+
+  explicit DoormanCarriers(std::string mapPath = {});
+
+  // Resolves the effective serial for a slot reporting `baseSerial` and optional hardware `pairId`.
+  DeviceId ResolveSerial(const DeviceId& baseSerial, const PairId* pairId,
+                         const std::string& dongle, int slot);
+  // Takes `device` for dongle/slot; if another dongle or slot has the same physical device, returns that one.
+  std::optional<Carrier> Take(const DeviceId& device, const std::string& dongle, int slot,
+                              const PairId* pairId = nullptr);
   void Release(const DeviceId& device, const std::string& dongle, int slot);
+  static std::string FormatPairId(const PairId& id);
   // A device plugged in by USB: it's carried by its cable, and a dongle slot it's also linked on lets
   // go of it (both feeding one device doubled its light and mixed two IMU paths). Counted per open
   // interface: a device can be opened more than once.
@@ -99,6 +118,21 @@ class DoormanCarriers {
   bool Wired(const DeviceId& device) const { return wired_.count(device) != 0; }
 
  private:
+  struct SerialGroup {
+    std::string primaryPairId;
+    std::map<std::string, DeviceId> overrides;
+    bool persisted = false;
+  };
+
+  void EnsureLoaded();
+  void LoadMap();
+  void SaveMap() const;
+  DeviceId MakeOverrideSerial(const DeviceId& baseSerial, const std::string& pairHex) const;
+  bool SerialInUse(const DeviceId& candidate, const std::string& forPairHex) const;
+
+  std::string mapPath_;
+  bool loaded_ = false;
+  std::map<DeviceId, SerialGroup> serialMap_;
   std::map<DeviceId, Carrier> carriers_;
   std::map<DeviceId, int> wired_;
 };
@@ -131,14 +165,18 @@ class DoormanDongle {
   bool SetName(int slot, const std::string& name);
   // The channels this dongle may hop on (cmd 0x36, bit k: hop channel k), set by the transport so
   // dongles side by side don't share a channel: 0xFFFF all 16. Sent once its firmware is known,
-  // and again on every open (a dongle keeps it until it's unplugged). Any thread.
-  void SetHome(uint16_t mask) { wantHome_ = mask; }
+  // and again on every open (a dongle keeps it until it's unplugged). When `explicitRule` is false
+  // on firmware 0x0035+, hardware flash-saved channels are preserved instead of overwritten. Any thread.
+  void SetHome(uint16_t mask, bool explicitRule = false) {
+    wantHome_ = mask;
+    homeExplicit_ = explicitRule;
+  }
   // Its firmware takes a home of `channels` (0x002F+; fewer than 8 needs 0x0030+). False until it
   // says its firmware. Any thread.
   bool TakesHome(int channels) const;
   // Adaptive-hopping thresholds (cmd 0x30, firmware 0x0034+, RAM only). Sent once firmware is known
-  // and re-sent on every open. Any thread.
-  void SetHopTuning(const DoormanChannelPolicy::HopTuning& tuning);
+  // and re-sent on every open (preserving flash-saved thresholds on 0x0035+ when `!explicitRule`). Any thread.
+  void SetHopTuning(const DoormanChannelPolicy::HopTuning& tuning, bool explicitRule = false);
   bool TakesHopTuning() const { return firmware_ >= 0x0034; }
   int Firmware() const { return firmware_; }   // any thread; 0 until it says
   // Its channel report (cmd 0x27), asked every 2 s while `on` (the transport plans homes with it).
@@ -180,6 +218,9 @@ class DoormanDongle {
     // lets go, with this config.
     bool waiting = false;
     std::string waitConfig;
+    std::string attachedConfig;
+    bool disambiguatedLogged = false;
+    DeviceId rawSerial;
     DeviceId serial;
     int8_t gyro = -1, accel = -1;
     int sensorType = -1;
@@ -273,7 +314,7 @@ class DoormanDongle {
   double nextOpen_ = 0, nextLive_ = 0, nextStats_ = 0, nextLinkLog_ = 0;
   int statsSlot_ = 0, statsSeq_ = -1;
   int idsSeq_[2] = {-1, -1};    // the slots (0x25) requests in flight
-  double nextIds_ = 0;
+  double nextIds_ = 0, nextMissingIds_ = 0;
   void ResetSlot(int slot);     // its device left or was replaced: identify what comes next afresh
   int liveSeq_[2] = {-1, -1};   // the live (0x29) requests in flight: slots 0-5 and 6-7
   uint8_t seq_ = 0;
@@ -282,8 +323,15 @@ class DoormanDongle {
   int packSeq_[kSlots]{};
   std::atomic<int> firmware_{0};        // the dongle's firmware version (info), 0 until it says
   std::atomic<uint16_t> wantHome_{0xFFFF};
+  std::atomic<bool> homeExplicit_{false};
   int sentHome_ = -1;                   // what it was told since it opened (-1: nothing yet)
+  uint16_t flashHome_ = 0xFFFF;         // reader thread: flash-saved home mask on fw 0x0035+
+  bool haveFlashHome_ = false;          // reader thread
   DoormanChannelPolicy::HopTuning wantTuning_;   // under mutex_
+  bool tuningExplicit_ = false;                  // under mutex_
+  DoormanChannelPolicy::HopTuning flashTuning_;  // reader thread: flash-saved hop tuning on fw 0x0035+
+  bool haveFlashTuning_ = false;                 // reader thread
+  double nextFlashRead_ = 0;                     // reader thread
   DoormanChannelPolicy::HopTuning sentTuning_;   // reader thread
   bool haveSentTuning_ = false;
   bool warnedOldTuning_ = false;
