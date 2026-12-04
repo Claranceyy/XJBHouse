@@ -32,12 +32,14 @@ import {
   getMotionDuration,
   playFlipTranslations,
 } from '../lib/motion';
-import type {
-  BridgeDongle,
-  InstallerStatus,
-  OtaChannelMode,
-  OtaCheckResult,
-  OtaProgressEvent,
+import {
+  formatVersionTag,
+  isInstalledDriverOutdated,
+  type BridgeDongle,
+  type InstallerStatus,
+  type OtaChannelMode,
+  type OtaCheckResult,
+  type OtaProgressEvent,
 } from '../types';
 
 export type FwSubTab = 'existing' | 'first' | 'radio' | 'basestation' | 'devicetype';
@@ -81,11 +83,6 @@ function normalizeOtaPercent(ev: OtaProgressEvent | null): number {
 
 function fmtFwHex(v: number): string {
   return v ? `0x${v.toString(16).toUpperCase().padStart(4, '0')}` : '--';
-}
-
-function formatVersionTag(ver: string | undefined): string {
-  const clean = (ver || '1.2.0').split('-')[0].replace(/^v/i, '');
-  return `v${clean}`;
 }
 
 function formatPublishedDate(raw: string | undefined): string {
@@ -157,9 +154,15 @@ export function FirmwareView({
 
   const runInstallerMutation = async (method: 'installer.install' | 'installer.uninstall') => {
     if (!installerStatus) return;
+    const upgrading =
+      method === 'installer.install' && isInstalledDriverOutdated(installerStatus, appVersion);
     setInstallerBusy(true);
     setInstallerLogs([
-      method === 'installer.install' ? '正在注入 XJBHouse 驱动...' : '正在卸载驱动并恢复原厂备份...',
+      method === 'installer.install'
+        ? upgrading
+          ? '正在同步升级 XJBHouse 驱动...'
+          : '正在注入 XJBHouse 驱动...'
+        : '正在卸载驱动并恢复原厂备份...',
     ]);
     try {
       const res = await callBridge<{ logs: string[]; status: InstallerStatus }>(method, {
@@ -168,7 +171,13 @@ export function FirmwareView({
       const lines = res.logs?.length ? res.logs : ['执行完成'];
       setInstallerLogs(lines);
       pushLocalLog('info', lines.join(' | '));
-      toast(method === 'installer.install' ? 'SteamVR 驱动注入成功' : '已还原 SteamVR 原厂驱动');
+      toast(
+        method === 'installer.install'
+          ? upgrading
+            ? 'SteamVR 驱动已同步升级至新版'
+            : 'SteamVR 驱动注入成功'
+          : '已还原 SteamVR 原厂驱动',
+      );
       await refreshInstallerStatus();
     } catch (e) {
       const msg = String(e);
@@ -185,6 +194,7 @@ export function FirmwareView({
   const hasRunning = Boolean(st && st.runningRuntimes.length > 0);
   const runningRuntimesKey = st?.runningRuntimes.join('|') ?? '';
   const cleanVersion = (appVersion || st?.version || '1.2.0').split('-')[0].replace(/^v/i, '');
+  const outdated = isInstalledDriverOutdated(st, appVersion);
   const otaPct = normalizeOtaPercent(otaProgress);
 
   const handleChannelChange = (next: OtaChannelMode) => {
@@ -424,9 +434,17 @@ export function FirmwareView({
                   无效目录
                 </HBadge>
               ) : st.installed ? (
-                <HBadge tone="emerald" dot>
-                  已注入 {formatVersionTag(st.installedVersion || st.version)}
-                </HBadge>
+                outdated ? (
+                  <HBadge tone="amber" dot>
+                    {st.installedVersion.trim()
+                      ? `待升级 ${formatVersionTag(st.installedVersion)} → v${cleanVersion}`
+                      : `待升级 → v${cleanVersion}`}
+                  </HBadge>
+                ) : (
+                  <HBadge tone="emerald" dot>
+                    已注入 {formatVersionTag(st.installedVersion || st.version)}
+                  </HBadge>
+                )
               ) : st.replaced ? (
                 <HBadge tone="amber" dot>
                   被更新覆盖
@@ -585,7 +603,13 @@ export function FirmwareView({
               onClick={() => void runInstallerMutation('installer.install')}
             >
               <BoltIcon className="size-3.5" />
-              {st?.installed ? '重新注入' : st?.replaced ? '修复驱动' : '注入驱动'}
+              {st?.installed
+                ? outdated
+                  ? '同步升级驱动'
+                  : '重新注入'
+                : st?.replaced
+                  ? '修复驱动'
+                  : '注入驱动'}
             </HButton>
 
             <HButton

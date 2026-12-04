@@ -814,6 +814,7 @@ function HSelectInner<T extends string | number>({
         <ListboxOptions
           ref={setOptionsEl}
           static
+          modal={false}
           anchor="bottom start"
           className={`z-50 [--anchor-gap:6px] max-h-64 w-(--button-width) min-w-[230px] overflow-auto rounded-xl bg-white p-1 text-xs ring-1 ring-zinc-900/12 shadow-xl focus:outline-none will-change-transform dark:bg-zinc-900 dark:ring-white/14 dark:shadow-[0_20px_48px_rgba(0,0,0,0.85)] ${
             open ? '' : 'pointer-events-none'
@@ -1490,7 +1491,9 @@ export function HConfirmDialog({
     <Dialog open={rendered} onClose={handleRequestClose} className="fixed inset-0 z-50">
       <DialogBackdrop
         ref={backdropRef}
-        className="fixed inset-0 bg-zinc-950/45 backdrop-blur-sm dark:bg-black/65"
+        className={`fixed inset-0 bg-zinc-950/45 backdrop-blur-sm data-closed:pointer-events-none dark:bg-black/65 ${
+          open ? '' : 'pointer-events-none'
+        }`}
       />
       <div
         className={`fixed inset-0 z-50 flex items-center justify-center p-4 ${

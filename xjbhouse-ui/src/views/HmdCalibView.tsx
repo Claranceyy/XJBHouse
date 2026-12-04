@@ -17,6 +17,7 @@ import {
   HCard,
   HSelect,
   HSlider,
+  HSwitch,
   HSwitchRow,
   type BadgeTone,
   type SelectOption,
@@ -24,6 +25,7 @@ import {
 import type {
   BridgeDongle,
   ExternalSpaceCalibStatus,
+  SavedSpaceCalibConfig,
   SpaceCalibManual,
   SpaceCalibState,
   TelemetryDevice,
@@ -44,6 +46,17 @@ const DEFAULT_MANUAL: SpaceCalibManual = {
   pitchDeg: 0,
   rollDeg: 0,
   scalePct: 100,
+};
+
+const DEFAULT_SAVED_CONFIG: SavedSpaceCalibConfig = {
+  enabled: true,
+  autoApply: true,
+  speed: 'normal',
+  refSerial: 'hmd',
+  targetSerial: '',
+  continuous: false,
+  contTrackerSerial: '',
+  hideHeadTracker: true,
 };
 
 const SPEED_OPTIONS: SelectOption<CalibSpeed>[] = [
@@ -88,20 +101,24 @@ function lhRoleLabel(role: TelemetryDevice['role'], hand?: string): string {
   return '追踪器';
 }
 
-function calibStateMeta(sc: SpaceCalibState | undefined): {
+function calibStateMeta(
+  sc: SpaceCalibState | undefined,
+  effectiveEnabled: boolean,
+  telemetryConnected: boolean,
+): {
   label: string;
   tone: BadgeTone;
   dot: boolean;
 } {
-  if (!sc) return { label: '等待遥测', tone: 'zinc', dot: false };
-  if (!sc.enabled) return { label: '已停用', tone: 'zinc', dot: false };
+  if (!effectiveEnabled) return { label: '纯净直通', tone: 'zinc', dot: false };
+  if (!telemetryConnected || !sc) return { label: '离线预设', tone: 'sky', dot: false };
   switch (sc.state) {
     case 'sampling':
       return { label: '采样中', tone: 'amber', dot: true };
     case 'computing':
       return { label: '解算中', tone: 'sky', dot: true };
     case 'learning_mount':
-      return { label: '标定支架中', tone: 'amber', dot: true };
+      return { label: '校准中', tone: 'amber', dot: true };
     case 'aligned':
       return { label: '空间已对齐', tone: 'emerald', dot: true };
     case 'frozen_coasting':
@@ -229,22 +246,39 @@ export function HmdCalibView({
     };
   }, []);
 
-  // 1. External OpenVR-SpaceCalibrator conflict status
+  // 1. External SpaceCalibrator status & offline persisted spaceCalibration config
   const [extStatus, setExtStatus] = useState<ExternalSpaceCalibStatus | null>(null);
+  const [savedConfig, setSavedConfig] = useState<SavedSpaceCalibConfig>(DEFAULT_SAVED_CONFIG);
+  const [savedConfigLoaded, setSavedConfigLoaded] = useState(false);
   const [togglingExt, setTogglingExt] = useState(false);
   const extPollInFlightRef = useRef<Promise<void> | null>(null);
 
-  const refreshExternalStatus = useCallback(async () => {
+  const refreshBridgeConfigs = useCallback(async () => {
     if (extPollInFlightRef.current) return extPollInFlightRef.current;
     let task: Promise<void> | null = null;
     task = (async () => {
       try {
-        const res = await callBridge<ExternalSpaceCalibStatus>('spacecalib.external_status');
-        if (res && typeof res.installed === 'boolean') {
-          setExtStatus(res);
+        const [extRes, cfgRes] = await Promise.allSettled([
+          callBridge<ExternalSpaceCalibStatus>('spacecalib.external_status'),
+          callBridge<SavedSpaceCalibConfig>('spacecalib.get_saved_config'),
+        ]);
+        if (
+          extRes.status === 'fulfilled' &&
+          extRes.value &&
+          typeof extRes.value.installed === 'boolean'
+        ) {
+          setExtStatus(extRes.value);
+        }
+        if (
+          cfgRes.status === 'fulfilled' &&
+          cfgRes.value &&
+          typeof cfgRes.value.enabled === 'boolean'
+        ) {
+          setSavedConfig(cfgRes.value);
+          setSavedConfigLoaded(true);
         }
       } catch {
-        // Ignore in browser preview or before bridge is loaded
+        // Ignore before bridge is ready
       } finally {
         if (extPollInFlightRef.current === task) {
           extPollInFlightRef.current = null;
@@ -256,19 +290,34 @@ export function HmdCalibView({
   }, []);
 
   useEffect(() => {
-    void refreshExternalStatus();
+    void refreshBridgeConfigs();
     const id = window.setInterval(() => {
-      if (!document.hidden) void refreshExternalStatus();
+      if (!document.hidden) void refreshBridgeConfigs();
     }, 15000);
     const onFocus = () => {
-      if (!document.hidden) void refreshExternalStatus();
+      if (!document.hidden) void refreshBridgeConfigs();
     };
     window.addEventListener('focus', onFocus);
     return () => {
       window.clearInterval(id);
       window.removeEventListener('focus', onFocus);
     };
-  }, [refreshExternalStatus]);
+  }, [refreshBridgeConfigs]);
+
+  const persistSavedConfigPatch = useCallback(async (patch: Partial<SavedSpaceCalibConfig>) => {
+    setSavedConfig((prev) => ({ ...prev, ...patch }));
+    try {
+      const updated = await callBridge<SavedSpaceCalibConfig>(
+        'spacecalib.update_saved_config',
+        patch as Record<string, unknown>,
+      );
+      if (updated && typeof updated.enabled === 'boolean') {
+        setSavedConfig(updated);
+      }
+    } catch {
+      // Ignore if older bridge binary does not expose offline save yet
+    }
+  }, []);
 
   const handleSetExternalEnabled = async (enable: boolean) => {
     if (togglingExt) return;
@@ -279,7 +328,7 @@ export function HmdCalibView({
         disabledByXjb?: boolean;
         needsRestart?: boolean;
       }>('spacecalib.set_external_enabled', { enabled: enable });
-      await refreshExternalStatus();
+      await refreshBridgeConfigs();
       if (!enable) {
         toast(
           res?.needsRestart
@@ -393,6 +442,15 @@ export function HmdCalibView({
   const [hideHeadTrackerDraft, setHideHeadTrackerDraft] = useState<boolean>(true);
   const hideSyncInitializedRef = useRef(false);
 
+  useEffect(() => {
+    if (!savedConfigLoaded || spaceCalib) return;
+    setSpeed(savedConfig.speed || 'normal');
+    if (!hideSyncInitializedRef.current) {
+      setHideHeadTrackerDraft(savedConfig.hideHeadTracker);
+      hideSyncInitializedRef.current = true;
+    }
+  }, [savedConfigLoaded, savedConfig, spaceCalib]);
+
   // Optimistic switches (enabled, autoApply, continuous)
   const [optSwitches, setOptSwitches] = useState<{
     enabled?: boolean;
@@ -469,14 +527,16 @@ export function HmdCalibView({
     };
   }, []);
 
-  const spaceEnabled = optSwitches.enabled ?? spaceCalib?.enabled ?? true;
-  const autoApply = optSwitches.autoApply ?? spaceCalib?.autoApply ?? true;
-  const isContinuousOn = optSwitches.continuous ?? Boolean(spaceCalib?.continuous);
+  const spaceEnabled = optSwitches.enabled ?? spaceCalib?.enabled ?? savedConfig.enabled;
+  const autoApply = optSwitches.autoApply ?? spaceCalib?.autoApply ?? savedConfig.autoApply;
+  const isContinuousOn =
+    optSwitches.continuous ??
+    (spaceCalib ? Boolean(spaceCalib.continuous) : savedConfig.continuous);
   const hideHeadTracker = isContinuousOn
     ? Boolean(spaceCalib?.hideHeadTracker ?? hideHeadTrackerDraft)
     : hideHeadTrackerDraft;
 
-  // Build Reference Device options (no sublabels; locked to HMD when continuous calibration is on)
+  // Build Reference Device options
   const refOptions = useMemo<SelectOption<string>[]>(() => {
     const opts: SelectOption<string>[] = [];
     if (resolvedHmd) {
@@ -485,7 +545,7 @@ export function HmdCalibView({
         value: ser,
         label: `头显 · ${resolvedHmd.model || ser}`,
       });
-    } else if (isContinuousOn) {
+    } else {
       opts.push({ value: 'hmd', label: '当前头显' });
     }
     if (!isContinuousOn) {
@@ -501,9 +561,11 @@ export function HmdCalibView({
     return opts;
   }, [resolvedHmd, externalDevices, isContinuousOn]);
 
-  // Unified Target Device options (shared by static 8-figure target & continuous head tracker; no sublabels)
+  // Unified Target Device options (online telemetry devices + paired dongle slots + saved contTrackerSerial)
   const deviceOptions = useMemo<SelectOption<string>[]>(() => {
     const opts: SelectOption<string>[] = [];
+    const seen = new Set<string>();
+
     if (telemetryConnected && liveState) {
       const sorted = [...liveState.devices]
         .filter((d) => d.connected && d.role !== 'base')
@@ -513,6 +575,7 @@ export function HmdCalibView({
           return rank(a.role) - rank(b.role);
         });
       for (const d of sorted) {
+        seen.add(d.serial);
         const remark = trackerNames[d.serial];
         const roleTxt = lhRoleLabel(d.role, d.hand);
         opts.push({
@@ -523,8 +586,24 @@ export function HmdCalibView({
         });
       }
     }
-    const savedCont = spaceCalib?.contTrackerSerial;
-    if (savedCont && !opts.some((o) => o.value === savedCont)) {
+
+    // Include paired Doorman dongle slots when SteamVR is offline so user can pre-bind head tracker
+    for (const dg of dongles) {
+      for (const sl of dg.slots) {
+        if (!sl.used || !sl.serial || seen.has(sl.serial)) continue;
+        seen.add(sl.serial);
+        const remark = trackerNames[sl.serial];
+        opts.push({
+          value: sl.serial,
+          label: remark
+            ? `${remark} · ${sl.model || sl.serial}`
+            : `${sl.model || '追踪器'} · ${sl.serial}`,
+        });
+      }
+    }
+
+    const savedCont = spaceCalib?.contTrackerSerial || savedConfig.contTrackerSerial;
+    if (savedCont && !seen.has(savedCont)) {
       const remark = trackerNames[savedCont];
       opts.unshift({
         value: savedCont,
@@ -532,38 +611,41 @@ export function HmdCalibView({
       });
     }
     return opts;
-  }, [telemetryConnected, liveState, trackerNames, spaceCalib?.contTrackerSerial]);
+  }, [
+    telemetryConnected,
+    liveState,
+    dongles,
+    trackerNames,
+    spaceCalib?.contTrackerSerial,
+    savedConfig.contTrackerSerial,
+  ]);
 
   const effectiveRefSerial = useMemo(() => {
     if (isContinuousOn) {
       return resolvedHmd ? resolvedHmd.serial || 'hmd' : 'hmd';
     }
     if (refOptions.some((o) => o.value === refSerial)) return refSerial;
-    if (spaceCalib?.refSerial && refOptions.some((o) => o.value === spaceCalib.refSerial)) {
-      return spaceCalib.refSerial;
+    const savedRef = spaceCalib?.refSerial || savedConfig.refSerial;
+    if (savedRef && refOptions.some((o) => o.value === savedRef)) {
+      return savedRef;
     }
-    return refOptions[0]?.value ?? '';
-  }, [isContinuousOn, resolvedHmd, refOptions, refSerial, spaceCalib?.refSerial]);
+    return refOptions[0]?.value ?? 'hmd';
+  }, [isContinuousOn, resolvedHmd, refOptions, refSerial, spaceCalib?.refSerial, savedConfig.refSerial]);
 
   const effectiveDeviceSerial = useMemo(() => {
     const nonSelf = deviceOptions.filter((o) => o.value !== effectiveRefSerial);
     const pool = nonSelf.length > 0 ? nonSelf : deviceOptions;
     if (pool.some((o) => o.value === selectedDeviceSerial)) return selectedDeviceSerial;
-    if (
-      isContinuousOn &&
-      spaceCalib?.contTrackerSerial &&
-      pool.some((o) => o.value === spaceCalib.contTrackerSerial)
-    ) {
-      return spaceCalib.contTrackerSerial;
+    const savedCont = spaceCalib?.contTrackerSerial || savedConfig.contTrackerSerial;
+    const savedTarget = spaceCalib?.targetSerial || savedConfig.targetSerial;
+    if (isContinuousOn && savedCont && pool.some((o) => o.value === savedCont)) {
+      return savedCont;
     }
-    if (spaceCalib?.targetSerial && pool.some((o) => o.value === spaceCalib.targetSerial)) {
-      return spaceCalib.targetSerial;
+    if (savedTarget && pool.some((o) => o.value === savedTarget)) {
+      return savedTarget;
     }
-    if (
-      spaceCalib?.contTrackerSerial &&
-      pool.some((o) => o.value === spaceCalib.contTrackerSerial)
-    ) {
-      return spaceCalib.contTrackerSerial;
+    if (savedCont && pool.some((o) => o.value === savedCont)) {
+      return savedCont;
     }
     return pool[0]?.value ?? '';
   }, [
@@ -573,11 +655,14 @@ export function HmdCalibView({
     isContinuousOn,
     spaceCalib?.contTrackerSerial,
     spaceCalib?.targetSerial,
+    savedConfig.contTrackerSerial,
+    savedConfig.targetSerial,
   ]);
 
   const sendStartStatic = useCallback(
     async (rSer: string, tSer: string, spd: CalibSpeed) => {
       try {
+        void persistSavedConfigPatch({ refSerial: rSer, targetSerial: tSer, speed: spd });
         await sendTelemetryCmd({
           cmd: 'spaceCalib',
           action: 'startStatic',
@@ -589,7 +674,7 @@ export function HmdCalibView({
         toast(`启动校准失败: ${String(e)}`, true);
       }
     },
-    [toast],
+    [persistSavedConfigPatch, toast],
   );
 
   const pendingStartParamsRef = useRef<{
@@ -633,17 +718,13 @@ export function HmdCalibView({
       if (soundEnabledRef.current) {
         soundRef.current?.play('aligned');
       }
-      const rms =
-        typeof spaceCalib?.rmsErrorMm === 'number' && spaceCalib.rmsErrorMm > 0
-          ? ` · 残差 ${spaceCalib.rmsErrorMm.toFixed(2)} mm`
-          : '';
-      toast(`8 字空间校准完成${rms}`);
+      toast('空间校准完成');
     } else if ((prevState === 'sampling' || prevState === 'computing') && curState === 'error') {
       if (spaceCalib?.lastError) {
         toast(`校准未通过: ${spaceCalib.lastError}`, true);
       }
     }
-  }, [spaceCalib?.state, spaceCalib?.rmsErrorMm, spaceCalib?.lastError, toast]);
+  }, [spaceCalib?.state, spaceCalib?.lastError, toast]);
 
   const scheduleOptReset = () => {
     if (optSwitchTimerRef.current !== null) {
@@ -655,20 +736,26 @@ export function HmdCalibView({
   };
 
   const handleSetEnabled = async (nextEnabled: boolean, nextAutoApply: boolean) => {
-    if (!telemetryConnected) {
-      toast('SteamVR 定位驱动未连接', true);
-      return;
+    if (!nextEnabled && prepCountdown > 0) {
+      setPrepCountdown(0);
+      pendingStartParamsRef.current = null;
     }
     setOptSwitches((prev) => ({ ...prev, enabled: nextEnabled, autoApply: nextAutoApply }));
     scheduleOptReset();
 
     try {
-      await sendTelemetryCmd({
-        cmd: 'spaceCalib',
-        action: 'setEnabled',
-        enabled: nextEnabled,
-        autoApply: nextAutoApply,
-      });
+      await persistSavedConfigPatch({ enabled: nextEnabled, autoApply: nextAutoApply });
+      if (telemetryConnected) {
+        await sendTelemetryCmd({
+          cmd: 'spaceCalib',
+          action: 'setEnabled',
+          enabled: nextEnabled,
+          autoApply: nextAutoApply,
+        });
+      }
+      if (nextEnabled !== spaceEnabled) {
+        toast(nextEnabled ? '已开启内置空间校准' : '已关闭内置空间校准');
+      }
     } catch (e) {
       setOptSwitches({});
       toast(`更新设置失败: ${String(e)}`, true);
@@ -676,10 +763,6 @@ export function HmdCalibView({
   };
 
   const handleSetContinuous = async (nextOn: boolean) => {
-    if (!telemetryConnected) {
-      toast('SteamVR 定位驱动未连接', true);
-      return;
-    }
     if (nextOn && !effectiveDeviceSerial) {
       toast('请先选择目标设备', true);
       return;
@@ -692,15 +775,22 @@ export function HmdCalibView({
     scheduleOptReset();
 
     try {
-      await sendTelemetryCmd({
-        cmd: 'spaceCalib',
-        action: 'setContinuous',
-        enabled: nextOn,
-        trackerSerial: effectiveDeviceSerial,
-        hideTracker: hideHeadTracker,
+      await persistSavedConfigPatch({
+        continuous: nextOn,
+        contTrackerSerial: effectiveDeviceSerial || savedConfig.contTrackerSerial,
         hideHeadTracker,
       });
-      toast(nextOn ? '已开启绑头连续校准' : '已关闭绑头连续校准');
+      if (telemetryConnected) {
+        await sendTelemetryCmd({
+          cmd: 'spaceCalib',
+          action: 'setContinuous',
+          enabled: nextOn,
+          trackerSerial: effectiveDeviceSerial,
+          hideTracker: hideHeadTracker,
+          hideHeadTracker,
+        });
+      }
+      toast(nextOn ? '连续校准开启' : '连续校准关闭');
     } catch (e) {
       setOptSwitches({});
       toast(`切换连续校准失败: ${String(e)}`, true);
@@ -709,24 +799,30 @@ export function HmdCalibView({
 
   const handleChangeDeviceSerial = async (nextSerial: string) => {
     setSelectedDeviceSerial(nextSerial);
-    if (telemetryConnected && isContinuousOn && nextSerial) {
-      try {
-        await sendTelemetryCmd({
-          cmd: 'spaceCalib',
-          action: 'setContinuous',
-          enabled: true,
-          trackerSerial: nextSerial,
-          hideTracker: hideHeadTracker,
-          hideHeadTracker,
-        });
-      } catch (e) {
-        toast(String(e), true);
+    if (isContinuousOn && nextSerial) {
+      await persistSavedConfigPatch({ contTrackerSerial: nextSerial });
+      if (telemetryConnected) {
+        try {
+          await sendTelemetryCmd({
+            cmd: 'spaceCalib',
+            action: 'setContinuous',
+            enabled: true,
+            trackerSerial: nextSerial,
+            hideTracker: hideHeadTracker,
+            hideHeadTracker,
+          });
+        } catch (e) {
+          toast(String(e), true);
+        }
       }
+    } else if (nextSerial) {
+      void persistSavedConfigPatch({ targetSerial: nextSerial });
     }
   };
 
   const handleToggleHideTracker = async (nextHide: boolean) => {
     setHideHeadTrackerDraft(nextHide);
+    await persistSavedConfigPatch({ hideHeadTracker: nextHide });
     if (telemetryConnected && isContinuousOn && effectiveDeviceSerial) {
       try {
         await sendTelemetryCmd({
@@ -747,7 +843,7 @@ export function HmdCalibView({
     if (!telemetryConnected) return;
     try {
       await sendTelemetryCmd({ cmd: 'spaceCalib', action: 'resetMount' });
-      toast('已重置支架位置，请自然转头重新标定');
+      toast('已触发重新校准');
     } catch (e) {
       toast(String(e), true);
     }
@@ -884,19 +980,24 @@ export function HmdCalibView({
     ),
   );
 
-  const diagMeta = calibStateMeta(spaceCalib);
+  const diagMeta = calibStateMeta(spaceCalib, spaceEnabled, telemetryConnected);
   const extConflictActive = Boolean(
-    extStatus && (extStatus.enabled || (extStatus.processRunning && !extStatus.disabledByXjb)),
+    spaceEnabled &&
+      extStatus &&
+      (extStatus.enabled || (extStatus.processRunning && !extStatus.disabledByXjb)),
   );
-  const extRestorable = Boolean(extStatus && !extStatus.enabled && extStatus.disabledByXjb);
+  const extDisabledInstalled = Boolean(extStatus?.installed && !extStatus.enabled);
+  const extRestorableWhenEnabled = Boolean(
+    spaceEnabled && extDisabledInstalled && extStatus?.disabledByXjb,
+  );
 
   return (
     <div className="flex flex-col gap-3">
-      {/* 1. External SpaceCalibrator Single-Line Banner */}
+      {/* 1. External SpaceCalibrator Conflict / Restorable Banner (when Built-in Calibration is ON) */}
       {extConflictActive && (
         <div
           role="alert"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-amber-500/[0.13] px-3.5 py-2 text-xs ring-1 ring-inset ring-amber-600/25 dark:bg-amber-400/[0.12] dark:ring-amber-300/25"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-amber-500/[0.14] px-3.5 py-2 text-xs ring-1 ring-inset ring-amber-600/30 dark:bg-amber-400/[0.13] dark:ring-amber-300/30"
         >
           <div className="flex min-w-0 items-center gap-2.5">
             <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-700 dark:text-amber-300" />
@@ -911,12 +1012,12 @@ export function HmdCalibView({
             disabled={togglingExt}
             onClick={() => void handleSetExternalEnabled(false)}
           >
-            {togglingExt ? '停用中...' : '一键停用'}
+            {togglingExt ? '停用中...' : '一键停用外部 SpaceCalibrator'}
           </HButton>
         </div>
       )}
 
-      {extRestorable && (
+      {extRestorableWhenEnabled && (
         <div
           role="status"
           className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-white/88 px-3.5 py-2 text-xs ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/88 dark:ring-white/10"
@@ -1060,8 +1161,54 @@ export function HmdCalibView({
         </HCard>
       )}
 
-      {/* 3. Bottom 12-Column Dual-Pane Workspace */}
-      <div className="grid grid-cols-12 items-start gap-3">
+      {/* 3. Prominent Master Switch & One-Click External Fallback Bar */}
+      <HCard className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+          <span className="text-sm font-bold text-zinc-900 dark:text-white">
+            XJBHouse 内置空间校准总开关
+          </span>
+          <HBetaBadge />
+          {spaceEnabled ? (
+            <HBadge tone="emerald" dot>
+              内置校准已开启
+            </HBadge>
+          ) : (
+            <HBadge tone="amber" dot>
+              内置校准已关闭
+            </HBadge>
+          )}
+        </div>
+
+        <div className="flex shrink-0 flex-wrap items-center gap-3">
+          {!spaceEnabled && extDisabledInstalled && (
+            <HButton
+              variant="amber"
+              size="sm"
+              disabled={togglingExt}
+              onClick={() => void handleSetExternalEnabled(true)}
+            >
+              {togglingExt ? '正在恢复...' : '一键恢复启用外部 SpaceCalibrator'}
+            </HButton>
+          )}
+
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">
+              {spaceEnabled ? '已启用' : '已关闭'}
+            </span>
+            <HSwitch
+              checked={spaceEnabled}
+              onChange={(v) => void handleSetEnabled(v, autoApply)}
+            />
+          </div>
+        </div>
+      </HCard>
+
+      {/* 4. Bottom 12-Column Dual-Pane Workspace (Folded/Dimmed in Pure Passthrough Mode) */}
+      <div
+        className={`grid grid-cols-12 items-start gap-3 transition-opacity ${
+          !spaceEnabled ? 'pointer-events-none opacity-45 select-none' : ''
+        }`}
+      >
         {/* Left Column (7 Cols): Unified Spatial Calibration Card */}
         <HCard className="col-span-12 space-y-3.5 p-4 lg:col-span-7">
           <div className="flex items-center justify-between border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
@@ -1083,10 +1230,13 @@ export function HmdCalibView({
               <HSelect
                 value={effectiveRefSerial}
                 options={refOptions}
-                onChange={setRefSerial}
+                onChange={(v) => {
+                  setRefSerial(v);
+                  void persistSavedConfigPatch({ refSerial: v });
+                }}
                 placeholder="暂无参考设备"
                 disabled={
-                  !telemetryConnected || isContinuousOn || isSamplingOrComputing || prepCountdown > 0
+                  !spaceEnabled || isContinuousOn || isSamplingOrComputing || prepCountdown > 0
                 }
               />
             </div>
@@ -1100,7 +1250,7 @@ export function HmdCalibView({
                 options={deviceOptions}
                 onChange={(v) => void handleChangeDeviceSerial(v)}
                 placeholder="暂无目标设备"
-                disabled={!telemetryConnected || isSamplingOrComputing || prepCountdown > 0}
+                disabled={!spaceEnabled || isSamplingOrComputing || prepCountdown > 0}
               />
             </div>
 
@@ -1111,9 +1261,12 @@ export function HmdCalibView({
               <HSelect
                 value={speed}
                 options={SPEED_OPTIONS}
-                onChange={setSpeed}
+                onChange={(v) => {
+                  setSpeed(v);
+                  void persistSavedConfigPatch({ speed: v });
+                }}
                 disabled={
-                  !telemetryConnected || isContinuousOn || isSamplingOrComputing || prepCountdown > 0
+                  !spaceEnabled || isContinuousOn || isSamplingOrComputing || prepCountdown > 0
                 }
               />
             </div>
@@ -1127,29 +1280,24 @@ export function HmdCalibView({
                 options={COUNTDOWN_OPTIONS}
                 onChange={setCountdownSec}
                 disabled={
-                  !telemetryConnected || isContinuousOn || isSamplingOrComputing || prepCountdown > 0
+                  !spaceEnabled || isContinuousOn || isSamplingOrComputing || prepCountdown > 0
                 }
               />
             </div>
           </div>
 
-          {/* Switches Section (RoomView HSwitchRow style) */}
+          {/* Switches Section (Offline-capable via savedConfig) */}
           <div className="space-y-1.5 border-t border-zinc-900/[0.08] pt-2.5 dark:border-white/10">
-            <HSwitchRow
-              label="启用空间对齐"
-              checked={spaceEnabled}
-              disabled={!telemetryConnected}
-              onChange={(v) => void handleSetEnabled(v, autoApply)}
-            />
             <HSwitchRow
               label="自动应用上次校准"
               checked={autoApply}
-              disabled={!telemetryConnected}
+              disabled={!spaceEnabled}
               onChange={(v) => void handleSetEnabled(spaceEnabled, v)}
             />
             <HSwitchRow
               label="校准提示音"
               checked={soundEnabled}
+              disabled={!spaceEnabled}
               onChange={toggleSoundEnabled}
             />
           </div>
@@ -1157,60 +1305,57 @@ export function HmdCalibView({
           {/* Continuous Head-Tracker Calibration Switch + Compact Glass-Well */}
           <div className="space-y-2 border-t border-zinc-900/[0.08] pt-2.5 dark:border-white/10">
             <HSwitchRow
-              label="绑头连续校准"
+              label="连续校准"
               accent
               checked={isContinuousOn}
-              disabled={!telemetryConnected}
+              disabled={!spaceEnabled}
               onChange={(v) => void handleSetContinuous(v)}
             />
             <div
               className={`glass-well space-y-2 rounded-xl p-3 transition-opacity ${
-                !telemetryConnected || !isContinuousOn ? 'opacity-50' : ''
+                !spaceEnabled || !isContinuousOn ? 'opacity-50' : ''
               }`}
             >
               <HSwitchRow
                 label="游戏中隐藏该追踪器"
                 checked={hideHeadTracker}
-                disabled={!telemetryConnected || !isContinuousOn}
+                disabled={!spaceEnabled || !isContinuousOn}
                 onChange={(v) => void handleToggleHideTracker(v)}
               />
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-900/[0.06] pt-2 dark:border-white/8">
                 <div className="flex flex-wrap items-center gap-1.5">
                   {isContinuousOn && spaceCalib?.state === 'learning_mount' ? (
                     <HBadge tone="amber" dot>
-                      标定支架中
+                      校准中
                     </HBadge>
                   ) : isContinuousOn &&
                     (spaceCalib?.state === 'frozen_coasting' || spaceCalib?.coastingFrozen) ? (
                     <HBadge tone="amber" dot>
                       遮挡锁定
                     </HBadge>
-                  ) : spaceCalib?.mountLearned ? (
+                  ) : isContinuousOn ? (
                     <HBadge tone="emerald" dot>
-                      支架已记忆
+                      连续校准开启
                     </HBadge>
+                  ) : spaceCalib?.mountLearned ? (
+                    <HBadge tone="zinc">连续校准关闭</HBadge>
                   ) : (
-                    <HBadge tone="zinc">支架未标定</HBadge>
+                    <HBadge tone="zinc">
+                      {telemetryConnected ? '连续校准关闭' : '未连接'}
+                    </HBadge>
                   )}
-
-                  {isContinuousOn &&
-                    spaceCalib?.liveOffsetMm !== null &&
-                    spaceCalib?.liveOffsetMm !== undefined &&
-                    Number.isFinite(spaceCalib.liveOffsetMm) && (
-                      <HBadge tone="sky" className="font-mono tabular-nums">
-                        偏差 {spaceCalib.liveOffsetMm.toFixed(1)} mm
-                      </HBadge>
-                    )}
                 </div>
 
                 <HButton
                   variant="secondary"
                   size="xs"
-                  disabled={!telemetryConnected || (!isContinuousOn && !spaceCalib?.mountLearned)}
+                  disabled={
+                    !telemetryConnected || !spaceEnabled || (!isContinuousOn && !spaceCalib?.mountLearned)
+                  }
                   onClick={() => void handleResetMount()}
                 >
                   <ArrowPathIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
-                  重标支架
+                  重新校准
                 </HButton>
               </div>
             </div>
@@ -1237,7 +1382,7 @@ export function HmdCalibView({
               <div className="flex items-center gap-2.5">
                 <div className="glass-well flex min-w-0 flex-1 items-center gap-3 rounded-xl px-3.5 py-2 text-xs">
                   <span className="shrink-0 font-semibold text-zinc-900 dark:text-white">
-                    {isComputing ? '解算矩阵中' : '画 8 字采样中'}
+                    {isComputing ? '解算矩阵中' : '采样中'}
                   </span>
                   <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-zinc-900/12 dark:bg-white/10">
                     <div
@@ -1262,6 +1407,7 @@ export function HmdCalibView({
                   size="md"
                   disabled={
                     !telemetryConnected ||
+                    !spaceEnabled ||
                     isContinuousOn ||
                     !effectiveRefSerial ||
                     !effectiveDeviceSerial
@@ -1269,7 +1415,7 @@ export function HmdCalibView({
                   onClick={handleStartStaticClick}
                 >
                   <PlayIcon className="size-4" />
-                  开始 8 字校准
+                  {spaceCalib?.active ? '重新校准' : '开始校准'}
                 </HButton>
               </div>
             )}
@@ -1301,7 +1447,7 @@ export function HmdCalibView({
               <HButton
                 variant="danger"
                 size="xs"
-                disabled={!telemetryConnected}
+                disabled={!telemetryConnected || !spaceEnabled}
                 onClick={() => void handleClearCalib()}
               >
                 <TrashIcon className="size-3.5" />
@@ -1332,11 +1478,17 @@ export function HmdCalibView({
               <div className="glass-well min-w-0 rounded-xl px-3 py-2">
                 <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">当前模式</div>
                 <div className="mt-0.5 truncate text-sm font-bold text-zinc-900 dark:text-white">
-                  {!spaceCalib?.active
-                    ? '未激活'
-                    : spaceCalib.continuous || spaceCalib.mode === 'continuous'
-                      ? '连续校准'
-                      : '单次校准'}
+                  {!spaceEnabled
+                    ? '纯净直通'
+                    : !spaceCalib
+                      ? isContinuousOn
+                        ? '连续预设'
+                        : '单次预设'
+                      : !spaceCalib.active
+                        ? '未激活'
+                        : spaceCalib.continuous || spaceCalib.mode === 'continuous'
+                          ? '连续校准'
+                          : '单次校准'}
                 </div>
               </div>
             </div>
@@ -1349,7 +1501,7 @@ export function HmdCalibView({
               <HButton
                 variant="secondary"
                 size="xs"
-                disabled={!telemetryConnected}
+                disabled={!telemetryConnected || !spaceEnabled}
                 onClick={() => void handleResetManual()}
               >
                 <ArrowPathIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
@@ -1370,7 +1522,7 @@ export function HmdCalibView({
                   max={100}
                   step={0.5}
                   unit=" cm"
-                  disabled={!telemetryConnected}
+                  disabled={!telemetryConnected || !spaceEnabled}
                   onChange={(v) => {
                     const next = roundStep(v, 0.5);
                     setManualDraft((m) => ({ ...m, xCm: next }));
@@ -1388,7 +1540,7 @@ export function HmdCalibView({
                   max={100}
                   step={0.5}
                   unit=" cm"
-                  disabled={!telemetryConnected}
+                  disabled={!telemetryConnected || !spaceEnabled}
                   onChange={(v) => {
                     const next = roundStep(v, 0.5);
                     setManualDraft((m) => ({ ...m, yCm: next }));
@@ -1406,7 +1558,7 @@ export function HmdCalibView({
                   max={100}
                   step={0.5}
                   unit=" cm"
-                  disabled={!telemetryConnected}
+                  disabled={!telemetryConnected || !spaceEnabled}
                   onChange={(v) => {
                     const next = roundStep(v, 0.5);
                     setManualDraft((m) => ({ ...m, zCm: next }));
@@ -1427,7 +1579,7 @@ export function HmdCalibView({
                   max={180}
                   step={0.5}
                   unit="°"
-                  disabled={!telemetryConnected}
+                  disabled={!telemetryConnected || !spaceEnabled}
                   onChange={(v) => {
                     const next = roundStep(v, 0.5);
                     setManualDraft((m) => ({ ...m, yawDeg: next }));
@@ -1445,7 +1597,7 @@ export function HmdCalibView({
                   max={180}
                   step={0.5}
                   unit="°"
-                  disabled={!telemetryConnected}
+                  disabled={!telemetryConnected || !spaceEnabled}
                   onChange={(v) => {
                     const next = roundStep(v, 0.5);
                     setManualDraft((m) => ({ ...m, pitchDeg: next }));
@@ -1463,7 +1615,7 @@ export function HmdCalibView({
                   max={180}
                   step={0.5}
                   unit="°"
-                  disabled={!telemetryConnected}
+                  disabled={!telemetryConnected || !spaceEnabled}
                   onChange={(v) => {
                     const next = roundStep(v, 0.5);
                     setManualDraft((m) => ({ ...m, rollDeg: next }));
@@ -1484,7 +1636,7 @@ export function HmdCalibView({
                   max={110}
                   step={0.1}
                   unit="%"
-                  disabled={!telemetryConnected}
+                  disabled={!telemetryConnected || !spaceEnabled}
                   onChange={(v) => {
                     const next = roundStep(v, 0.1);
                     setManualDraft((m) => ({ ...m, scalePct: next }));

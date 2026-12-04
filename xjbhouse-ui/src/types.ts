@@ -31,6 +31,10 @@ export interface TelemetryDevice {
   p: [number, number, number];
   q: [number, number, number, number];
   v?: [number, number, number];
+  primary?: string;
+  bases?: string[];
+  seeing?: string[];
+  coverage?: Array<{ base: string; frames: number; sensors: number }>;
   basesSeen: number;
   result: string;
 }
@@ -122,6 +126,18 @@ export interface ExternalSpaceCalibStatus {
   disabledByXjb: boolean;
 }
 
+export interface SavedSpaceCalibConfig {
+  enabled: boolean;
+  autoApply: boolean;
+  speed: 'fast' | 'normal' | 'slow';
+  refSerial: string;
+  targetSerial: string;
+  continuous: boolean;
+  contTrackerSerial: string;
+  hideHeadTracker: boolean;
+  manual?: Partial<SpaceCalibManual>;
+}
+
 export interface TelemetryReceiver {
   serial: string;
   connected: boolean;
@@ -176,6 +192,7 @@ export interface InstallerStatus {
   driverFound: boolean;
   installed: boolean;
   installedVersion: string;
+  driverOutdated?: boolean;
   buildTime: number;
   hasStockBackup: boolean;
   replaced: boolean;
@@ -183,6 +200,45 @@ export interface InstallerStatus {
   deviceAccessInstalled: boolean;
   runningRuntimes: string[];
   dataDir: string;
+}
+
+export function formatVersionTag(ver: string | undefined): string {
+  const clean = (ver || '1.2.0').split('-')[0].replace(/^v/i, '');
+  return `v${clean}`;
+}
+
+function parseSemverTuple(ver?: string): [number, number, number] | null {
+  const base = (ver ?? '').trim().replace(/^v/i, '').split(/[-+]/)[0];
+  if (!base) return null;
+  const parts = base.split('.');
+  const major = Number.parseInt(parts[0] ?? '', 10);
+  if (!Number.isFinite(major)) return null;
+  const minor = parts.length > 1 ? Number.parseInt(parts[1] ?? '0', 10) : 0;
+  const patch = parts.length > 2 ? Number.parseInt(parts[2] ?? '0', 10) : 0;
+  if (!Number.isFinite(minor) || !Number.isFinite(patch)) return null;
+  return [major, minor, patch];
+}
+
+export function isSemverOlder(installedVer?: string, targetVer?: string): boolean {
+  const instRaw = (installedVer ?? '').trim();
+  if (!instRaw) return true;
+  const inst = parseSemverTuple(instRaw);
+  const target = parseSemverTuple(targetVer);
+  if (!inst || !target) return false;
+  for (let i = 0; i < 3; i += 1) {
+    if (inst[i] < target[i]) return true;
+    if (inst[i] > target[i]) return false;
+  }
+  return false;
+}
+
+export function isInstalledDriverOutdated(
+  st: InstallerStatus | null,
+  appVer?: string,
+): boolean {
+  if (!st?.installed) return false;
+  if (st.driverOutdated) return true;
+  return isSemverOlder(st.installedVersion, appVer || st.version);
 }
 
 export interface JobStatus {
@@ -260,10 +316,20 @@ export interface BridgeDongle {
   channelMask: number;
   homeMask: number;
   haveHome: boolean;
+  savedHomeMask?: number;
+  haveSavedHome?: boolean;
   haveHopTuning: boolean;
+  hopTuningSaved?: boolean;
   hopAutoDropNow: number;
   hopAutoDropTotal: number;
   hopTuning: {
+    badPct: number;
+    minOn: number;
+    everywherePct: number;
+    lowerQuartile: boolean;
+    lockManual: boolean;
+  };
+  savedHopTuning?: {
     badPct: number;
     minOn: number;
     everywherePct: number;
@@ -324,9 +390,18 @@ export interface BridgeDongle {
 export interface DeviceTypeEntry {
   serial: string;
   pid: number;
+  hwid?: number;
   modelName: string;
   kind: string;
   error: string;
+}
+
+export interface DeviceMismatchError {
+  message: string;
+  target: string;
+  expectedModel: string;
+  actualModel: string;
+  reason: string;
 }
 
 export interface DeviceTypeScan {
@@ -388,6 +463,7 @@ export interface FirmwareScanAll {
     hwid: number;
     modelName: string;
     known: boolean;
+    family?: string;
     radioVersion: number;
     isDoormanRadio: boolean;
     needsUpdate: boolean;
@@ -423,6 +499,7 @@ export interface AppInfo {
     initial_page: string | null;
     initial_theme?: string | null;
     open_tab?: string | null;
+    post_ota?: boolean;
   };
 }
 

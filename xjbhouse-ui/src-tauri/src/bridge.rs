@@ -37,6 +37,47 @@ enum UsbLockMode {
     Exclusive,
 }
 
+pub const DEVICE_MISMATCH_PREFIX: &str = "XJB_DEVICE_MISMATCH::";
+
+fn parse_bridge_reply(text: &str) -> Result<Value, BridgeError> {
+    let parsed: Value = serde_json::from_str(text).map_err(|e| BridgeError {
+        message: e.to_string(),
+        access_denied: false,
+    })?;
+    if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
+        return Ok(parsed.get("data").cloned().unwrap_or_else(|| json!({})));
+    }
+    let msg = parsed
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("底层操作失败")
+        .to_string();
+    if parsed.get("errorCode").and_then(Value::as_str) == Some("DEVICE_MODEL_MISMATCH") {
+        if let Some(mismatch) = parsed.get("mismatch").and_then(Value::as_object) {
+            let payload = json!({
+                "message": msg,
+                "target": mismatch.get("target").and_then(Value::as_str).unwrap_or(""),
+                "expectedModel": mismatch.get("expectedModel").and_then(Value::as_str).unwrap_or(""),
+                "actualModel": mismatch.get("actualModel").and_then(Value::as_str).unwrap_or(""),
+                "reason": mismatch.get("reason").and_then(Value::as_str).unwrap_or(""),
+            });
+            return Err(BridgeError {
+                message: format!("{}{}", DEVICE_MISMATCH_PREFIX, payload),
+                access_denied: false,
+            });
+        }
+    }
+    let denied = parsed
+        .get("accessDenied")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || msg.to_ascii_lowercase().contains("access denied");
+    Err(BridgeError {
+        message: msg,
+        access_denied: denied,
+    })
+}
+
 fn usb_lock_mode(method: &str) -> UsbLockMode {
     if method.starts_with("firmware.") || method.starts_with("devicetype.") {
         UsbLockMode::Exclusive
@@ -228,28 +269,7 @@ impl NativeBridge {
             text
         };
 
-        let parsed: Value = serde_json::from_str(&text).map_err(|e| BridgeError {
-            message: e.to_string(),
-            access_denied: false,
-        })?;
-        if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
-            Ok(parsed.get("data").cloned().unwrap_or_else(|| json!({})))
-        } else {
-            let msg = parsed
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("底层操作失败")
-                .to_string();
-            let denied = parsed
-                .get("accessDenied")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || msg.to_ascii_lowercase().contains("access denied");
-            Err(BridgeError {
-                message: msg,
-                access_denied: denied,
-            })
-        }
+        parse_bridge_reply(&text)
     }
 
     pub fn call(&self, method: &str, params: &Value) -> Result<Value, String> {
@@ -352,5 +372,39 @@ mod tests {
         assert_eq!(usb_lock_mode("job.status"), UsbLockMode::None);
         assert_eq!(usb_lock_mode("installer.status"), UsbLockMode::None);
         assert_eq!(usb_lock_mode("runtimes.list"), UsbLockMode::None);
+    }
+
+    #[test]
+    fn parse_bridge_reply_preserves_device_mismatch_payload() {
+        let raw = json!({
+            "ok": false,
+            "error": "设备型号校验未通过，已拒绝写入：板型不匹配。请刷新设备列表后重试。",
+            "errorCode": "DEVICE_MODEL_MISMATCH",
+            "mismatch": {
+                "target": "E:\\",
+                "expectedModel": "Holyiot 21017 (nrf52840 · Nordic DFU)",
+                "actualModel": "ProMicro nRF52840 (UF2)",
+                "reason": "当前选中的接收器型号使用 Nordic DFU 方式，与实际接入的 UF2 刷机盘不匹配。"
+            },
+            "accessDenied": false
+        })
+        .to_string();
+        let err = parse_bridge_reply(&raw).unwrap_err();
+        assert!(!err.access_denied);
+        assert!(err.message.starts_with(DEVICE_MISMATCH_PREFIX));
+        let payload: Value =
+            serde_json::from_str(&err.message[DEVICE_MISMATCH_PREFIX.len()..]).unwrap();
+        assert_eq!(payload["target"], "E:\\");
+        assert_eq!(payload["expectedModel"], "Holyiot 21017 (nrf52840 · Nordic DFU)");
+        assert_eq!(payload["actualModel"], "ProMicro nRF52840 (UF2)");
+
+        // Standard ok & accessDenied replies remain unchanged
+        let ok_data = parse_bridge_reply(&json!({"ok": true, "data": {"v": 1}}).to_string()).unwrap();
+        assert_eq!(ok_data["v"], 1);
+        let denied = parse_bridge_reply(
+            &json!({"ok": false, "error": "拒绝访问", "accessDenied": true}).to_string(),
+        )
+        .unwrap_err();
+        assert!(denied.access_denied);
     }
 }

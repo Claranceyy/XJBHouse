@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowPathIcon,
   BoltIcon,
+  ExclamationTriangleIcon,
   PlayIcon,
   SparklesIcon,
   StopIcon,
@@ -70,6 +71,7 @@ export function RfView({
   refreshDongles,
   rfRenderer,
   toast,
+  onOpenDongleFirmware,
 }: {
   isDark: boolean;
   dongles: BridgeDongle[];
@@ -78,6 +80,7 @@ export function RfView({
   refreshDongles: () => Promise<void>;
   rfRenderer: RfAndTopologyRenderer;
   toast: (msg: string, err?: boolean) => void;
+  onOpenDongleFirmware?: () => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const dockRef = useRef<HTMLDivElement | null>(null);
@@ -98,6 +101,19 @@ export function RfView({
   const [lowerQuartile, setLowerQuartile] = useState(false);
   const [lockManual, setLockManual] = useState(false);
   const [syncedKey, setSyncedKey] = useState('');
+  const [committing, setCommitting] = useState(false);
+  const [reverting, setReverting] = useState(false);
+  const [legacyDirtyMap, setLegacyDirtyMap] = useState<Record<string, boolean>>({});
+
+  const markLegacyDirty = (ser: string, dirty: boolean) => {
+    setLegacyDirtyMap((prev) => {
+      if (Boolean(prev[ser]) === dirty) return prev;
+      const next = { ...prev };
+      if (dirty) next[ser] = true;
+      else delete next[ser];
+      return next;
+    });
+  };
 
   useEffect(() => {
     if (!dongle || !dongle.open) return;
@@ -376,6 +392,30 @@ export function RfView({
     sublabel: `FW ${fmtFwHex(d.firmware)} · ${d.role === 'repeater' ? '中继' : '主收'}`,
   }));
 
+  const supportsHardwareFlash = Boolean(
+    dongle && (dongle.haveSavedHome || dongle.firmware >= 0x0035),
+  );
+  const isLegacyFw = Boolean(
+    dongle && !supportsHardwareFlash && dongle.firmware > 0 && dongle.firmware < 0x0035,
+  );
+  const savedMask = dongle ? (dongle.savedHomeMask ?? 0xffff) : 0xffff;
+  const homeUnsaved = Boolean(dongle && supportsHardwareFlash && dongle.homeMask !== savedMask);
+  const tuningUiDirty = Boolean(
+    dongle &&
+      dongle.haveHopTuning &&
+      (badPct !== dongle.hopTuning.badPct ||
+        everywherePct !== dongle.hopTuning.everywherePct ||
+        minOn !== dongle.hopTuning.minOn ||
+        lowerQuartile !== dongle.hopTuning.lowerQuartile ||
+        lockManual !== dongle.hopTuning.lockManual),
+  );
+  const tuningRamUnsaved = Boolean(
+    dongle && supportsHardwareFlash && dongle.hopTuningSaved === false,
+  );
+  const hasUnsaved = supportsHardwareFlash
+    ? homeUnsaved || tuningUiDirty || tuningRamUnsaved
+    : Boolean(dongle && isLegacyFw && (legacyDirtyMap[dongle.serial] || tuningUiDirty));
+
   const toggleHopBit = async (idx: number) => {
     if (!dongle) return;
     const nextMask = (dongle.homeMask ^ (1 << idx)) & 0xffff;
@@ -385,9 +425,56 @@ export function RfView({
     }
     try {
       await callBridge('dongles.set_home_mask', { serial: dongle.serial, mask: nextMask });
+      if (isLegacyFw) markLegacyDirty(dongle.serial, true);
       await refreshDongles();
     } catch (e) {
       toast(String(e), true);
+    }
+  };
+
+  const handleCommitFlash = async () => {
+    if (!dongle || committing || reverting) return;
+    setCommitting(true);
+    try {
+      await callBridge('dongles.commit_rf_flash', {
+        serial: dongle.serial,
+        mask: dongle.homeMask,
+        badPct,
+        everywherePct,
+        minOn,
+        lowerQuartile,
+        lockManual,
+      });
+      markLegacyDirty(dongle.serial, false);
+      setSyncedKey('');
+      await refreshDongles();
+      toast(supportsHardwareFlash ? '已永久固化至接收器固件' : '已保存至本机');
+    } catch (e) {
+      toast(String(e), true);
+    } finally {
+      setCommitting(false);
+    }
+  };
+
+  const handleRevertFlash = async () => {
+    if (!dongle || committing || reverting) return;
+    setReverting(true);
+    try {
+      const fallbackTuning = dongle.savedHopTuning ?? dongle.hopTuning;
+      await callBridge('dongles.revert_rf_flash', { serial: dongle.serial });
+      markLegacyDirty(dongle.serial, false);
+      setBadPct(fallbackTuning.badPct);
+      setEverywherePct(fallbackTuning.everywherePct);
+      setMinOn(fallbackTuning.minOn);
+      setLowerQuartile(fallbackTuning.lowerQuartile);
+      setLockManual(fallbackTuning.lockManual);
+      setSyncedKey('');
+      await refreshDongles();
+      toast('已还原至已保存配置');
+    } catch (e) {
+      toast(String(e), true);
+    } finally {
+      setReverting(false);
     }
   };
 
@@ -525,8 +612,13 @@ export function RfView({
               if (!dongle) return;
               try {
                 await callBridge('dongles.auto_clean_mask', { serial: dongle.serial });
+                if (isLegacyFw) markLegacyDirty(dongle.serial, true);
                 await refreshDongles();
-                toast('已应用低噪跳频掩码');
+                toast(
+                  supportsHardwareFlash
+                    ? '已预览低噪掩码，点击「写入固件固化」可永久保存'
+                    : '已应用低噪跳频掩码',
+                );
               } catch (e) {
                 toast(String(e), true);
               }
@@ -534,6 +626,27 @@ export function RfView({
           >
             <SparklesIcon className="size-3.5" />
             自动优选信道
+          </HButton>
+
+          <HButton
+            variant="secondary"
+            size="sm"
+            disabled={!dongle || dongle.homeMask === 0xffff}
+            onClick={async () => {
+              if (!dongle) return;
+              try {
+                await callBridge('dongles.set_home_mask', {
+                  serial: dongle.serial,
+                  mask: 0xffff,
+                });
+                if (isLegacyFw) markLegacyDirty(dongle.serial, true);
+                await refreshDongles();
+              } catch (e) {
+                toast(String(e), true);
+              }
+            }}
+          >
+            全开信道
           </HButton>
 
           <HButton
@@ -573,6 +686,80 @@ export function RfView({
           </HButton>
         </div>
       </HCard>
+
+      {/* Unsaved RAM Preview -> Hardware Flash Commit Banner */}
+      {dongle && hasUnsaved && (
+        <div
+          role="alert"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-amber-500/[0.15] px-3.5 py-2.5 text-xs ring-1 ring-inset ring-amber-500/40 dark:bg-amber-400/[0.14] dark:ring-amber-400/35"
+        >
+          <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+            <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-700 dark:text-amber-300" />
+            {supportsHardwareFlash ? (
+              <>
+                <span className="font-bold text-amber-950 dark:text-amber-100">
+                  信道配置未固化至固件
+                </span>
+                <HBadge tone="amber" className="font-mono tabular-nums">
+                  {homeUnsaved
+                    ? `已禁用 ${16 - popcount16(dongle.homeMask)} 路 · 0x${dongle.homeMask
+                        .toString(16)
+                        .toUpperCase()
+                        .padStart(4, '0')}`
+                    : '跳频策略待固化'}
+                </HBadge>
+              </>
+            ) : (
+              <span className="font-bold text-amber-950 dark:text-amber-100">
+                配置未保存 · 升级 0x0035 固件可固化进硬件
+              </span>
+            )}
+          </div>
+
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <HButton
+              variant="secondary"
+              size="sm"
+              disabled={committing || reverting}
+              onClick={() => void handleRevertFlash()}
+            >
+              {reverting ? '还原中...' : '还原'}
+            </HButton>
+
+            {isLegacyFw ? (
+              <>
+                {onOpenDongleFirmware && (
+                  <HButton
+                    variant="secondary"
+                    size="sm"
+                    disabled={committing || reverting}
+                    onClick={onOpenDongleFirmware}
+                  >
+                    升级 0x0035 固件
+                  </HButton>
+                )}
+                <HButton
+                  variant="amber"
+                  size="sm"
+                  disabled={committing || reverting}
+                  onClick={() => void handleCommitFlash()}
+                >
+                  {committing ? '保存中...' : '保存至本机'}
+                </HButton>
+              </>
+            ) : (
+              <HButton
+                variant="amber"
+                size="sm"
+                disabled={committing || reverting}
+                onClick={() => void handleCommitFlash()}
+              >
+                {committing ? '正在固化...' : '写入固件固化'}
+              </HButton>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Main Split */}
       <div className="grid min-h-0 flex-1 grid-cols-12 gap-3.5">
@@ -614,6 +801,23 @@ export function RfView({
                   <HBadge tone="sky">
                     Home 0x{dongle.homeMask.toString(16).toUpperCase().padStart(4, '0')} ({popcount16(dongle.homeMask)}/16)
                   </HBadge>
+                  {hasUnsaved ? (
+                    <HBadge tone="amber" dot>
+                      待固化
+                    </HBadge>
+                  ) : (
+                    supportsHardwareFlash &&
+                    (dongle.homeMask !== 0xffff ||
+                      badPct !== 8 ||
+                      everywherePct !== 20 ||
+                      minOn !== 0 ||
+                      lowerQuartile ||
+                      lockManual) && (
+                      <HBadge tone="emerald" dot>
+                        已固化 Flash
+                      </HBadge>
+                    )
+                  )}
                   <HBadge tone="zinc">{dongle.kBytesPerSec.toFixed(1)} KB/s</HBadge>
                   <HBadge tone={dongle.hopAutoDropNow > 0 || dongle.hopAutoDropTotal > 0 ? 'amber' : 'zinc'}>
                     避让 {dongle.hopAutoDropNow}/{dongle.hopAutoDropTotal}
@@ -903,14 +1107,19 @@ export function RfView({
                     lowerQuartile,
                     lockManual,
                   });
-                  toast('跳频策略已写入硬件并保存');
+                  if (isLegacyFw) markLegacyDirty(dongle.serial, true);
+                  toast(
+                    supportsHardwareFlash
+                      ? '已在内存生效，点击上方「写入固件固化」可永久保存'
+                      : '已在内存生效，点击上方「保存至本机」可持久化',
+                  );
                   await refreshDongles();
                 } catch (e) {
                   toast(String(e), true);
                 }
               }}
             >
-              写入跳频策略
+              应用跳频策略 (内存)
             </HButton>
 
             {dongle && dongle.firmware > 0 && dongle.firmware < 0x0034 && (

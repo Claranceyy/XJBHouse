@@ -145,6 +145,17 @@ pub fn notify_desktop_blocking(
     show_desktop_notification_sync(None, true, title, body, target_tab)
 }
 
+pub const NOTIFY_HOST_CLASS_NAME: &str = "XJBHouseNotifyWnd";
+pub const NOTIFY_HOST_WINDOW_TITLE: &str = "XJBHouseNotifyHost";
+
+#[cfg(target_os = "windows")]
+pub(crate) fn is_notify_click_event(evt: u32) -> bool {
+    use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
+    use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDBLCLK, WM_LBUTTONUP};
+
+    evt == NIN_BALLOONUSERCLICK || evt == WM_LBUTTONUP || evt == WM_LBUTTONDBLCLK
+}
+
 #[cfg(target_os = "windows")]
 fn show_desktop_notification_sync(
     app: Option<&AppHandle>,
@@ -163,18 +174,17 @@ fn show_desktop_notification_sync(
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Shell::{
         ExtractIconExW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
-        NIIF_INFO, NIIF_LARGE_ICON, NIIF_USER, NIM_ADD, NIM_DELETE, NIN_BALLOONHIDE,
-        NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
+        NIIF_INFO, NIIF_LARGE_ICON, NIIF_USER, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW,
         GetMessageW, KillTimer, LoadIconW, PostQuitMessage, RegisterClassW, SetTimer,
-        TranslateMessage, HICON, HMENU, IDI_APPLICATION, MSG, WM_DESTROY, WM_LBUTTONUP, WM_TIMER,
-        WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+        TranslateMessage, HICON, HMENU, IDI_APPLICATION, MSG, WM_DESTROY, WM_TIMER, WM_USER,
+        WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     const WM_TRAY_CALLBACK: u32 = WM_USER + 0x55;
-    const NOTIFY_TIMEOUT_MS: u32 = 18_000;
+    const NOTIFY_TIMEOUT_MS: u32 = 25_000;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000;
 
     static REGISTER_CLASS: Once = Once::new();
@@ -197,15 +207,13 @@ fn show_desktop_notification_sync(
         match msg {
             m if m == WM_TRAY_CALLBACK => {
                 let evt = (lparam.0 as u32) & 0xFFFF;
-                if evt == NIN_BALLOONUSERCLICK || evt == WM_LBUTTONUP {
+                if is_notify_click_event(evt) {
                     NOTIFY_CLICKED.with(|c| c.set(true));
                     PostQuitMessage(0);
-                    return LRESULT(0);
                 }
-                if evt == NIN_BALLOONTIMEOUT || evt == NIN_BALLOONHIDE {
-                    PostQuitMessage(0);
-                    return LRESULT(0);
-                }
+                // Keep callback window alive across NIN_BALLOONTIMEOUT / NIN_BALLOONHIDE until
+                // NOTIFY_TIMEOUT_MS expires so clicking a toast in Action Center still wakes app.
+                return LRESULT(0);
             }
             WM_TIMER | WM_DESTROY => {
                 PostQuitMessage(0);
@@ -216,8 +224,8 @@ fn show_desktop_notification_sync(
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    let class_name: Vec<u16> = "XJBHouseNotifyWnd\0".encode_utf16().collect();
-    let title_w: Vec<u16> = "XJBHouse\0".encode_utf16().collect();
+    let class_name: Vec<u16> = format!("{}\0", NOTIFY_HOST_CLASS_NAME).encode_utf16().collect();
+    let title_w: Vec<u16> = format!("{}\0", NOTIFY_HOST_WINDOW_TITLE).encode_utf16().collect();
 
     let hinst = unsafe { HINSTANCE(GetModuleHandleW(core::ptr::null())) };
 
@@ -404,5 +412,26 @@ mod tests {
         assert_eq!(emoji_buf[0], b'A' as u16);
         assert_eq!(emoji_buf[1], 0); // high surrogate stripped cleanly
         assert_eq!(emoji_buf[2], 0);
+    }
+
+    #[test]
+    fn notify_host_title_avoids_main_window_collision() {
+        assert_eq!(NOTIFY_HOST_WINDOW_TITLE, "XJBHouseNotifyHost");
+        assert_ne!(NOTIFY_HOST_WINDOW_TITLE, "XJBHouse");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn notify_click_events_include_dblclk_and_ignore_hide_timeout() {
+        use windows::Win32::UI::Shell::{
+            NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDBLCLK, WM_LBUTTONUP};
+
+        assert!(is_notify_click_event(NIN_BALLOONUSERCLICK));
+        assert!(is_notify_click_event(WM_LBUTTONUP));
+        assert!(is_notify_click_event(WM_LBUTTONDBLCLK));
+        assert!(!is_notify_click_event(NIN_BALLOONTIMEOUT));
+        assert!(!is_notify_click_event(NIN_BALLOONHIDE));
     }
 }

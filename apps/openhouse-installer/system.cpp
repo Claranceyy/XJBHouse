@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 
@@ -81,6 +82,20 @@ fs::path ExeDirectory() {
 #endif
 }
 
+void CleanLegacyOpenhouseDataDir(const fs::path& legacyDir) {
+  std::error_code ec;
+  if (!fs::is_directory(legacyDir, ec)) return;
+  for (const char* name : {
+           "openhouse-overlay", "openhouse-overlay.exe", "openhouse-overlay.vrmanifest",
+           "doorman-dongle-manager", "doorman-dongle-manager.exe",
+           "openhouse-installer", "openhouse-installer.exe",
+           "update-checker", "update-checker.exe", "update-checker.vrmanifest",
+           "openhouse-check", "openhouse-check.exe", "openhouse-check.vrmanifest"}) {
+    RemoveFile(legacyDir / name);
+  }
+  fs::remove_all(legacyDir / "package", ec);
+}
+
 fs::path DataDirectory() {
 #ifdef _WIN32
   const fs::path base = EnvPath(L"LOCALAPPDATA");
@@ -99,6 +114,8 @@ fs::path DataDirectory() {
       }
     }
   }
+  static std::once_flag legacyCleaned;
+  std::call_once(legacyCleaned, [&src] { CleanLegacyOpenhouseDataDir(src); });
   return dst;
 }
 
@@ -196,6 +213,12 @@ void CopyOver(const fs::path& from, const fs::path& to) {
 }
 
 void RemoveFile(const fs::path& p) {
+#ifdef _WIN32
+  const DWORD attrs = GetFileAttributesW(p.c_str());
+  if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY)) {
+    SetFileAttributesW(p.c_str(), attrs & ~DWORD(FILE_ATTRIBUTE_READONLY));
+  }
+#endif
   std::error_code ec;
   fs::remove(p, ec);
 }
@@ -241,6 +264,21 @@ std::vector<std::pair<DWORD, std::string>> Hosts() {
   CloseHandle(snap);
   return found;
 }
+std::vector<DWORD> ExternalXjbProcesses() {
+  std::vector<DWORD> pids;
+  const DWORD selfPid = GetCurrentProcessId();
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE) return pids;
+  PROCESSENTRY32W e{};
+  e.dwSize = sizeof e;
+  for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e)) {
+    if (e.th32ProcessID != selfPid && _wcsicmp(e.szExeFile, L"xjbhouse.exe") == 0) {
+      pids.push_back(e.th32ProcessID);
+    }
+  }
+  CloseHandle(snap);
+  return pids;
+}
 #else
 const char* kHosts[] = {"vrserver", "vrmonitor", "vrcompositor", "vrdashboard", "vrwebhelper", "vrstartup", "monado-service", "wivrn-server"};
 std::vector<std::pair<int, std::string>> Hosts() {
@@ -262,6 +300,20 @@ std::vector<std::pair<int, std::string>> Hosts() {
 #endif
 }  // namespace
 
+void StopExternalOverlayProcess() {
+#ifdef _WIN32
+  if (HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\XJBHouseVrOverlayStop")) {
+    SetEvent(ev);
+    CloseHandle(ev);
+  }
+  if (ExternalXjbProcesses().empty()) return;
+  for (int i = 0; i < 12; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (ExternalXjbProcesses().empty()) return;
+  }
+#endif
+}
+
 std::vector<std::string> RunningRuntimes() {
   std::vector<std::string> names;
   for (const auto& [pid, name] : Hosts())
@@ -270,6 +322,7 @@ std::vector<std::string> RunningRuntimes() {
 }
 
 bool CloseRuntimes() {
+  StopExternalOverlayProcess();
   for (const auto& [pid, name] : Hosts()) {
 #ifdef _WIN32
     if (HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid)) {
@@ -281,7 +334,14 @@ bool CloseRuntimes() {
 #endif
   }
   for (int i = 0; i < 50 && !Hosts().empty(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(200));
-#ifndef _WIN32
+#ifdef _WIN32
+  for (DWORD pid : ExternalXjbProcesses()) {
+    if (HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid)) {
+      TerminateProcess(h, 0);
+      CloseHandle(h);
+    }
+  }
+#else
   for (const auto& [pid, name] : Hosts()) kill(pid, SIGKILL);
   for (int i = 0; i < 10 && !Hosts().empty(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(200));
 #endif
@@ -390,16 +450,21 @@ bool HaveProgram(const char* name) {
 
 std::string PickFolder(const std::string& title) {
 #ifdef _WIN32
-  CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   const std::wstring wtitle = Wide(title);
   BROWSEINFOW bi{};
+  bi.hwndOwner = GetForegroundWindow();
   bi.lpszTitle = wtitle.c_str();
   bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
   PIDLIST_ABSOLUTE item = SHBrowseForFolderW(&bi);
-  if (!item) return {};
+  if (!item) {
+    if (SUCCEEDED(co)) CoUninitialize();
+    return {};
+  }
   wchar_t path[MAX_PATH * 2]{};
   const bool ok = SHGetPathFromIDListW(item, path);
   CoTaskMemFree(item);
+  if (SUCCEEDED(co)) CoUninitialize();
   return ok ? Utf8(fs::path(path)) : std::string();
 #else
   std::string chosen;

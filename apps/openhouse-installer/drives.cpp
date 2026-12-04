@@ -31,7 +31,7 @@ std::vector<Drive> AllDrives() {
     if (!(mask & (1u << i))) continue;
     wchar_t root[] = {wchar_t(L'A' + i), L':', L'\\', 0};
     const UINT type = GetDriveTypeW(root);
-    if (type != DRIVE_REMOVABLE && type != DRIVE_FIXED) continue;
+    if (type != DRIVE_REMOVABLE) continue;
     Drive d;
     d.mount = root;
     d.name = std::string(1, char('A' + i)) + ":";

@@ -10,7 +10,32 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 pub const DEFAULT_TELEMETRY_PORT: u16 = 36840;
+pub const MAX_CONNECT_LOG_REPLAY: usize = 80;
 const MAX_LOG_BACKLOG: usize = 240;
+
+pub fn select_replay_logs(logs: &VecDeque<Value>, max_entries: usize) -> Vec<Value> {
+    logs.iter().rev().take(max_entries).rev().cloned().collect()
+}
+
+fn flush_replay_logs(
+    cache: &Arc<Mutex<TelemetryCache>>,
+    app: &Option<AppHandle>,
+    replay_pending: &mut bool,
+) {
+    if !*replay_pending {
+        return;
+    }
+    *replay_pending = false;
+    if let Some(h) = app {
+        let to_emit = cache
+            .lock()
+            .map(|c| select_replay_logs(&c.logs, MAX_CONNECT_LOG_REPLAY))
+            .unwrap_or_default();
+        for entry in to_emit {
+            let _ = h.emit("xjb://telemetry-log", &entry);
+        }
+    }
+}
 
 pub fn resolve_telemetry_port() -> u16 {
     if let Ok(raw) = std::env::var("LH_TELEMETRY_PORT") {
@@ -100,6 +125,7 @@ impl TelemetryHub {
                         }
                         if let Ok(mut c) = cache.lock() {
                             c.connected = true;
+                            c.logs.clear();
                         }
                         if let Some(h) = &app {
                             let _ = h.emit("xjb://telemetry-status", json!({"connected": true, "port": port}));
@@ -114,7 +140,26 @@ impl TelemetryHub {
                         });
 
                         let mut lines = BufReader::new(read_half).lines();
-                        while let Ok(Some(line)) = lines.next_line().await {
+                        let mut replay_pending = true;
+                        loop {
+                            let next_line = if replay_pending {
+                                tokio::select! {
+                                    res = lines.next_line() => Some(res),
+                                    _ = tokio::time::sleep(Duration::from_millis(80)) => None,
+                                }
+                            } else {
+                                Some(lines.next_line().await)
+                            };
+
+                            let line = match next_line {
+                                None => {
+                                    flush_replay_logs(&cache, &app, &mut replay_pending);
+                                    continue;
+                                }
+                                Some(Ok(Some(l))) => l,
+                                Some(_) => break,
+                            };
+
                             if line.trim().is_empty() {
                                 continue;
                             }
@@ -137,6 +182,7 @@ impl TelemetryHub {
                                     }
                                 }
                                 "state" => {
+                                    flush_replay_logs(&cache, &app, &mut replay_pending);
                                     if let Ok(mut c) = cache.lock() {
                                         c.state = Some(frame.clone());
                                     }
@@ -151,11 +197,14 @@ impl TelemetryHub {
                                             c.logs.pop_front();
                                         }
                                     }
-                                    if let Some(h) = &app {
-                                        let _ = h.emit("xjb://telemetry-log", &frame);
+                                    if !replay_pending {
+                                        if let Some(h) = &app {
+                                            let _ = h.emit("xjb://telemetry-log", &frame);
+                                        }
                                     }
                                 }
                                 "reply" => {
+                                    flush_replay_logs(&cache, &app, &mut replay_pending);
                                     if let Ok(mut c) = cache.lock() {
                                         c.last_reply = Some(frame.clone());
                                     }
@@ -167,6 +216,7 @@ impl TelemetryHub {
                             }
                         }
 
+                        flush_replay_logs(&cache, &app, &mut replay_pending);
                         writer_task.abort();
                         if let Ok(mut slot) = cmd_slot.lock() {
                             *slot = None;
@@ -241,5 +291,26 @@ mod tests {
         let id = hub.send_command(json!({"cmd": "resetRoom"})).unwrap();
         assert_eq!(id, 1);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn select_replay_logs_caps_at_last_80_in_chronological_order() {
+        let mut logs = VecDeque::new();
+        for i in 0..250 {
+            logs.push_back(json!({"type": "log", "seq": i}));
+        }
+        let capped = select_replay_logs(&logs, MAX_CONNECT_LOG_REPLAY);
+        assert_eq!(capped.len(), 80);
+        assert_eq!(capped.first().unwrap()["seq"], 170);
+        assert_eq!(capped.last().unwrap()["seq"], 249);
+
+        let mut short = VecDeque::new();
+        for i in 0..12 {
+            short.push_back(json!({"type": "log", "seq": i}));
+        }
+        let short_capped = select_replay_logs(&short, MAX_CONNECT_LOG_REPLAY);
+        assert_eq!(short_capped.len(), 12);
+        assert_eq!(short_capped.first().unwrap()["seq"], 0);
+        assert_eq!(short_capped.last().unwrap()["seq"], 11);
     }
 }

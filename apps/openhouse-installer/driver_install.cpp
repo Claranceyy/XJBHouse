@@ -20,6 +20,10 @@
 #endif
 
 namespace openhouse::installer {
+
+void StopExternalOverlayProcess();
+void CleanLegacyOpenhouseDataDir(const fs::path& legacyDir);
+
 namespace {
 #ifdef _WIN32
 constexpr const char* kBleLibrary = "lighthouse.dll";
@@ -258,12 +262,17 @@ void RemoveMonadoCheck() {
 // only the renamed one starts.
 void RemoveOldUpdateCheck(const Paths& p, const std::function<void(const std::string&)>& log) {
   std::error_code ec;
+  const fs::path legacyData = p.data.parent_path() / "openhouse";
   const fs::path manifest = p.data / "openhouse-check.vrmanifest";
-  if (fs::exists(manifest, ec)) SetRegistration(p, manifest, "openhouse.check", false, log);
+  if (fs::exists(manifest, ec) || fs::exists(legacyData / "openhouse-check.vrmanifest", ec) ||
+      fs::exists(p.config / "vrappconfig" / "openhouse.check.vrappconfig", ec))
+    SetRegistration(p, manifest, "openhouse.check", false, log);
   for (const char* name : {"openhouse-check", "openhouse-check.exe", "openhouse-check.vrmanifest"}) RemoveFile(p.data / name);
   // 1.0.4 moved the check into openhouse-overlay: the separate update-checker goes.
   const fs::path checker = p.data / "update-checker.vrmanifest";
-  if (fs::exists(checker, ec)) SetRegistration(p, checker, kCheckKey, false, log);
+  if (fs::exists(checker, ec) || fs::exists(legacyData / "update-checker.vrmanifest", ec) ||
+      fs::exists(p.config / "vrappconfig" / (std::string(kCheckKey) + ".vrappconfig"), ec))
+    SetRegistration(p, checker, kCheckKey, false, log);
   for (const char* name : {"update-checker", "update-checker.exe", "update-checker.vrmanifest"}) RemoveFile(p.data / name);
 #ifndef _WIN32
   const fs::path unit = MonadoUnit().parent_path() / "openhouse-check.service";
@@ -274,11 +283,24 @@ void RemoveOldUpdateCheck(const Paths& p, const std::function<void(const std::st
   }
 #endif
 }
+
+void RemoveMovedAsideInDir(const fs::path& dir) {
+  std::error_code ec;
+  if (!fs::is_directory(dir, ec)) return;
+  for (const auto& e : fs::directory_iterator(dir, ec)) {
+    const std::string name = Utf8(e.path().filename());
+    if (name.find(".old-") != std::string::npos ||
+        (name.size() > 4 && name.compare(name.size() - 4, 4, ".old") == 0)) {
+      RemoveFile(e.path());
+    }
+  }
+}
+
 // Old copies CopyOver moved aside because a program still had them loaded (Windows).
 void RemoveMovedAside(const Paths& p) {
-  std::error_code ec;
-  for (const auto& e : fs::directory_iterator(p.directory, ec))
-    if (Utf8(e.path().filename()).find(".old-") != std::string::npos) RemoveFile(e.path());
+  RemoveMovedAsideInDir(p.directory);
+  RemoveMovedAsideInDir(p.data);
+  RemoveMovedAsideInDir(p.data / "package");
 }
 
 // A step after the driver itself: its failure is logged, it doesn't undo or stop the rest.
@@ -407,9 +429,13 @@ fs::path PackageRoot() {
 
 void CopyOverIfDifferent(const fs::path& from, const fs::path& to) {
   std::error_code ec;
-  if (fs::exists(from, ec) && fs::exists(to, ec) &&
-      fs::weakly_canonical(from, ec) == fs::weakly_canonical(to, ec)) {
-    return;
+  if (fs::exists(from, ec) && fs::exists(to, ec)) {
+    if (fs::weakly_canonical(from, ec) == fs::weakly_canonical(to, ec)) return;
+    std::string a, b;
+    if (fs::file_size(from, ec) == fs::file_size(to, ec) && !ec &&
+        ReadFile(from, &a) && ReadFile(to, &b) && a == b) {
+      return;
+    }
   }
   CopyOver(from, to);
 }
@@ -507,6 +533,7 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
   std::error_code ec;
   if (!fs::exists(ours, ec)) throw std::runtime_error("The package's driver is missing (" + Utf8(ours) + "). Extract the whole package and run the installer from there.");
   if (!fs::exists(p.target, ec)) throw std::runtime_error("SteamVR's lighthouse driver isn't at " + Utf8(p.target) + ". Check the SteamVR folder.");
+  StopExternalOverlayProcess();
   RemoveMovedAside(p);
   const bool isOurs = Contents(p.target).find(kMarker) != std::string::npos;
   if (!isOurs) {
@@ -582,6 +609,11 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
   RemoveFile(p.data / (std::string("openhouse-installer") + kExe));
   SetRegistration(p, p.data.parent_path() / "openhouse" / "openhouse-overlay.vrmanifest", kLegacyOverlayKey, false, log);
   SetRegistration(p, p.data / "openhouse-overlay.vrmanifest", kLegacyOverlayKey, false, log);
+  CleanLegacyOpenhouseDataDir(p.data.parent_path() / "openhouse");
+
+  StopExternalOverlayProcess();
+  RemoveMovedAsideInDir(p.data);
+  RemoveMovedAsideInDir(saved);
 
   fs::path xjbApp = here / xjbExeName;
   if (!fs::exists(xjbApp, ec)) xjbApp = exeDir / xjbExeName;
@@ -651,8 +683,8 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
     else envisionHadWindow = EnvisionPluginTicked(OldShortcutFile("openhouse"));
   }
 #endif
-  // SteamVR's firmware Update button on a device opens openhouse://update-dongles: the saved installer.
-  if (!InstallUrlHandler(saved / (std::string("openhouse-installer") + kExe))) log("SteamVR's Update button won't open the updater");
+  // SteamVR's firmware Update button on a device opens openhouse://update-dongles in XJBHouse.
+  if (!InstallUrlHandler(p.data / xjbExeName)) log("SteamVR's Update button won't open the updater");
   if (const std::string failed = InstallShortcuts(shortcuts); !failed.empty()) log("Menu entries not added: " + failed);
   else if (!shortcuts.empty()) log("Added the apps to the menu");
 #ifndef _WIN32
@@ -682,6 +714,7 @@ void UninstallDriver(const fs::path& steamvr, const std::function<void(const std
   std::error_code ec;
   // The driver first: if anything after it fails, SteamVR still has its own driver back. (Steam's
   // appconfig.json held by Steam or a virus scanner used to stop uninstall before the driver.)
+  StopExternalOverlayProcess();
   RemoveMovedAside(p);
   if (!fs::exists(p.target, ec)) throw std::runtime_error("SteamVR's lighthouse driver isn't at " + Utf8(p.target) + ".");
   if (Contents(p.target).find(kMarker) == std::string::npos) {

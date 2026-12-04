@@ -2,16 +2,21 @@
 #include "lh/xjbhouse_bridge.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -57,6 +62,97 @@ char* Ok(json data = json::object()) {
 
 char* Err(const std::string& message, bool accessDenied = false) {
   return AllocJson(json{{"ok", false}, {"error", message}, {"accessDenied", accessDenied}});
+}
+
+struct DeviceMismatchInfo {
+  std::string target;
+  std::string expectedModel;
+  std::string actualModel;
+  std::string reason;
+};
+
+char* ErrDeviceMismatch(const DeviceMismatchInfo& info) {
+  const std::string summary =
+      "设备型号校验未通过，已拒绝写入：" + info.reason + " 请刷新设备列表后重试。";
+  return AllocJson(json{
+    {"ok", false},
+    {"error", summary},
+    {"errorCode", "DEVICE_MODEL_MISMATCH"},
+    {"mismatch", {
+      {"target", info.target},
+      {"expectedModel", info.expectedModel},
+      {"actualModel", info.actualModel},
+      {"reason", info.reason}
+    }},
+    {"accessDenied", false}
+  });
+}
+
+std::string FormatHex32(uint32_t v) {
+  char buf[16]{};
+  std::snprintf(buf, sizeof buf, "0x%08X", unsigned(v));
+  return buf;
+}
+
+std::string FormatHex16(uint16_t v) {
+  char buf[12]{};
+  std::snprintf(buf, sizeof buf, "0x%04X", unsigned(v));
+  return buf;
+}
+
+std::string RadioFamilyName(openhouse::installer::RadioFamily family) {
+  if (family == openhouse::installer::RadioFamily::Newer) return "newer";
+  if (family == openhouse::installer::RadioFamily::Tracker10) return "tracker10";
+  return "unsupported";
+}
+
+std::string BootloaderDisplay(const char* bootloader) {
+  if (!bootloader) return "未知";
+  if (std::strcmp(bootloader, "uf2") == 0) return "UF2";
+  if (std::strcmp(bootloader, "nordic_dfu") == 0) return "Nordic DFU";
+  if (std::strcmp(bootloader, "valve_serial") == 0) return "Valve Serial DFU";
+  return bootloader;
+}
+
+std::string FormatBoardLabel(const lh::doorman_boards::Board* b, int fallbackId = -1) {
+  if (!b) return "未知板型 (ID " + std::to_string(fallbackId) + ")";
+  return std::string(b->display) + " (" + b->soc + " · " + BootloaderDisplay(b->bootloader) + ")";
+}
+
+std::string FormatUf2Label(const openhouse::installer::Uf2Drive& d) {
+  std::string text;
+  if (!d.model.empty()) text = d.model;
+  if (!d.board.empty()) {
+    if (!text.empty()) text += " / ";
+    text += d.board;
+  }
+  if (text.empty()) text = d.name.empty() ? "UF2 刷机盘" : d.name;
+  text += d.softDevice ? " (UF2 · 含 SoftDevice)" : " (UF2)";
+  return text;
+}
+
+std::string InferUf2SocHint(const openhouse::installer::Uf2Drive& d) {
+  std::string combined = d.board + " " + d.model;
+  for (char& c : combined) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  if (combined.find("nrf52840") != std::string::npos || combined.find("52840") != std::string::npos) return "nrf52840";
+  if (combined.find("nrf52833") != std::string::npos || combined.find("52833") != std::string::npos) return "nrf52833";
+  if (combined.find("nrf52832") != std::string::npos || combined.find("52832") != std::string::npos) return "nrf52832";
+  if (combined.find("nrf51") != std::string::npos) return "nrf51";
+  if (combined.find("rp2040") != std::string::npos) return "rp2040";
+  if (combined.find("rp2350") != std::string::npos) return "rp2350";
+  if (combined.find("esp32") != std::string::npos) return "esp32";
+  if (combined.find("samd") != std::string::npos) return "samd";
+  if (combined.find("stm32") != std::string::npos) return "stm32";
+  return {};
+}
+
+std::string UpperAscii(std::string s) {
+  for (char& c : s) {
+    if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+  }
+  return s;
 }
 
 bool ContainsAccessDenied(const std::string& msg) {
@@ -434,7 +530,10 @@ json SerializeDongleState(const openhouse::dongle::DongleState& s) {
     {"channelMask", s.channelMask},
     {"homeMask", s.homeMask},
     {"haveHome", s.haveHome},
+    {"savedHomeMask", s.savedHomeMask},
+    {"haveSavedHome", s.haveSavedHome},
     {"haveHopTuning", s.haveHopTuning},
+    {"hopTuningSaved", s.hopTuningSaved},
     {"hopAutoDropNow", s.hopAutoDropNow},
     {"hopAutoDropTotal", s.hopAutoDropTotalEvents},
     {"hopTuning", {
@@ -443,6 +542,13 @@ json SerializeDongleState(const openhouse::dongle::DongleState& s) {
       {"everywherePct", s.hopTuning.everywherePct},
       {"lowerQuartile", s.hopTuning.lowerQuartile},
       {"lockManual", s.hopTuning.lockManual}
+    }},
+    {"savedHopTuning", {
+      {"badPct", s.savedHopTuning.badPct},
+      {"minOn", s.savedHopTuning.minOn},
+      {"everywherePct", s.savedHopTuning.everywherePct},
+      {"lowerQuartile", s.savedHopTuning.lowerQuartile},
+      {"lockManual", s.savedHopTuning.lockManual}
     }},
     {"hopChannels", hopChannels},
     {"diag", {
@@ -510,6 +616,74 @@ char* RunDongleAction(const std::string& serial, Fn&& queueFn, int timeoutSec = 
   return ok ? Ok(json{{"message", msg}}) : Err(msg.empty() ? "接收器拒绝了该指令" : msg);
 }
 
+std::optional<int> ParsePrefixedInt(const std::string& token, const char* prefix) {
+  const size_t pLen = std::strlen(prefix);
+  if (token.size() <= pLen || token.compare(0, pLen, prefix) != 0) return std::nullopt;
+  size_t idx = pLen;
+  if (idx < token.size() && token[idx] == '.') ++idx;
+  if (idx >= token.size()) return std::nullopt;
+  long long val = 0;
+  for (; idx < token.size(); ++idx) {
+    const char c = token[idx];
+    if (c < '0' || c > '9') return std::nullopt;
+    val = val * 10 + (c - '0');
+    if (val > INT_MAX) return std::nullopt;
+  }
+  return static_cast<int>(val);
+}
+
+// Matches updater.rs::parse_version: [major, minor, patch, rc, rev]
+std::optional<std::array<int, 5>> ParseSemver(const std::string& raw) {
+  size_t start = 0;
+  size_t end = raw.size();
+  while (start < end && std::isspace(static_cast<unsigned char>(raw[start]))) ++start;
+  while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) --end;
+  if (start < end && (raw[start] == 'v' || raw[start] == 'V')) ++start;
+  if (start >= end || raw[start] < '0' || raw[start] > '9') return std::nullopt;
+
+  std::array<int, 5> out{0, 0, 0, INT_MAX, 0};
+  size_t i = start;
+  for (int part = 0; part < 4; ++part) {
+    if (i >= end || raw[i] < '0' || raw[i] > '9') break;
+    long long val = 0;
+    while (i < end && raw[i] >= '0' && raw[i] <= '9') {
+      val = val * 10 + (raw[i] - '0');
+      if (val > INT_MAX) return std::nullopt;
+      ++i;
+    }
+    if (part < 3) out[size_t(part)] = static_cast<int>(val);
+    else out[4] = static_cast<int>(val);
+    if (i < end && raw[i] == '.') ++i;
+    else break;
+  }
+
+  if (i < end) {
+    std::string rest = raw.substr(i, end - i);
+    for (char& c : rest) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    size_t pos = 0;
+    while (pos <= rest.size()) {
+      const size_t dash = rest.find('-', pos);
+      const std::string token = rest.substr(pos, dash == std::string::npos ? std::string::npos : dash - pos);
+      if (!token.empty()) {
+        if (const auto rc = ParsePrefixedInt(token, "rc")) {
+          out[3] = *rc;
+        } else if (const auto zh = ParsePrefixedInt(token, "zh")) {
+          out[4] = *zh;
+        } else if (const auto cn = ParsePrefixedInt(token, "cn")) {
+          out[4] = *cn;
+        } else if (const auto r = ParsePrefixedInt(token, "r")) {
+          out[4] = *r;
+        }
+      }
+      if (dash == std::string::npos) break;
+      pos = dash + 1;
+    }
+  }
+  return out;
+}
+
 json BuildInstallerStatusJson(const std::string& customRoot = {}) {
   openhouse::installer::SteamVR svr = customRoot.empty()
       ? openhouse::installer::FindSteamVR()
@@ -522,6 +696,10 @@ json BuildInstallerStatusJson(const std::string& customRoot = {}) {
   const fs::path dataDir = openhouse::installer::DataDirectory();
   const bool replaced = !st.openhouse && st.driverFound &&
                         (st.backup || fs::exists(dataDir / "package", ec) || fs::exists(dataDir / "xjbhouse.vrmanifest", ec));
+  const auto pkgVer = ParseSemver(lh::kVersion);
+  const auto instVer = ParseSemver(st.version);
+  const bool driverOutdated = st.openhouse &&
+      (st.version.empty() || (pkgVer.has_value() && (!instVer.has_value() || *instVer < *pkgVer)));
   return json{
     {"product", lh::kProductDisplayName},
     {"version", lh::kVersion},
@@ -531,6 +709,7 @@ json BuildInstallerStatusJson(const std::string& customRoot = {}) {
     {"driverFound", st.driverFound},
     {"installed", st.openhouse},
     {"installedVersion", st.version},
+    {"driverOutdated", driverOutdated},
     {"buildTime", st.buildTime},
     {"hasStockBackup", st.backup},
     {"replaced", replaced},
@@ -733,6 +912,42 @@ fs::path ExternalSpaceCalibMarkerFile() {
   return openhouse::installer::DataDirectory() / "external_spacecalib.json";
 }
 
+uint16_t PolicyMaskForDongle(const lh::DoormanChannelPolicy& policy, const std::string& serial) {
+  const auto it = policy.dongles.find(serial);
+  if (it != policy.dongles.end()) {
+    if (it->second.mode == lh::DoormanChannelPolicy::Mode::Whitelist &&
+        lh::doorman_channels::Popcount16(it->second.mask) >= lh::doorman_channels::kMinHomeChannels) {
+      return it->second.mask;
+    }
+    if (it->second.mode == lh::DoormanChannelPolicy::Mode::Blacklist) {
+      const uint16_t m = uint16_t(0xFFFFu & ~it->second.mask);
+      if (lh::doorman_channels::Popcount16(m) >= lh::doorman_channels::kMinHomeChannels) {
+        return m;
+      }
+    }
+  }
+  const uint16_t g = uint16_t(0xFFFFu & ~policy.globalBlacklist);
+  return lh::doorman_channels::Popcount16(g) >= lh::doorman_channels::kMinHomeChannels ? g : uint16_t(0xFFFF);
+}
+
+json NormalizeSpaceCalibSavedJson(json sc) {
+  if (!sc.is_object()) sc = json::object();
+  if (!sc.contains("enabled") || !sc["enabled"].is_boolean()) sc["enabled"] = true;
+  if (!sc.contains("autoApply") || !sc["autoApply"].is_boolean()) sc["autoApply"] = true;
+  if (!sc.contains("speed") || !sc["speed"].is_string()) {
+    sc["speed"] = "normal";
+  } else {
+    const std::string spd = sc["speed"].get<std::string>();
+    if (spd != "fast" && spd != "normal" && spd != "slow") sc["speed"] = "normal";
+  }
+  if (!sc.contains("refSerial") || !sc["refSerial"].is_string()) sc["refSerial"] = "hmd";
+  if (!sc.contains("targetSerial") || !sc["targetSerial"].is_string()) sc["targetSerial"] = "";
+  if (!sc.contains("continuous") || !sc["continuous"].is_boolean()) sc["continuous"] = false;
+  if (!sc.contains("contTrackerSerial") || !sc["contTrackerSerial"].is_string()) sc["contTrackerSerial"] = "";
+  if (!sc.contains("hideHeadTracker") || !sc["hideHeadTracker"].is_boolean()) sc["hideHeadTracker"] = false;
+  return sc;
+}
+
 }  // namespace
 
 extern "C" {
@@ -813,20 +1028,17 @@ XJB_BRIDGE_API char* xjb_vr_overlay_poll(void) {
   json events = json::array();
   if (ov) {
     while (ov->PollNextOverlayEvent(g_vrMain, &ev, sizeof ev)) {
-#ifdef _WIN32
-      const float my = ev.data.mouse.y;
-#else
-      const float my = float(g_vrHeight) - ev.data.mouse.y;
-#endif
+      const float mx = std::clamp(ev.data.mouse.x, 0.0f, float(std::max(1, g_vrWidth)) - 0.01f);
+      const float my = std::clamp(float(g_vrHeight) - ev.data.mouse.y, 0.0f, float(std::max(1, g_vrHeight)) - 0.01f);
       switch (ev.eventType) {
         case vr::VREvent_MouseMove:
-          events.push_back({{"kind", "move"}, {"x", ev.data.mouse.x}, {"y", my}});
+          events.push_back({{"kind", "move"}, {"x", mx}, {"y", my}});
           break;
         case vr::VREvent_MouseButtonDown:
         case vr::VREvent_MouseButtonUp:
           events.push_back({
             {"kind", ev.eventType == vr::VREvent_MouseButtonDown ? "down" : "up"},
-            {"x", ev.data.mouse.x},
+            {"x", mx},
             {"y", my},
             {"button", ev.data.mouse.button == vr::VRMouseButton_Right ? 2 : (ev.data.mouse.button == vr::VRMouseButton_Middle ? 1 : 0)}
           });
@@ -1121,26 +1333,29 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
     if (method == "dongles.set_home_mask") {
       const std::string serial = params.value("serial", std::string{});
       const uint16_t mask = static_cast<uint16_t>(params.value("mask", 0xFFFF));
+      const bool save = params.value("save", false);
       if (lh::doorman_channels::Popcount16(mask) < lh::doorman_channels::kMinHomeChannels) {
         return Err("至少需要保留 5 个可用跳频信道");
       }
-      // Persist to settings.json for driver_lighthouse hot-reload as well
-      auto policy = lh::doorman_channels::LoadPolicyFromSettings();
-      if (!serial.empty()) {
-        if (mask == 0xFFFF) {
-          policy.dongles.erase(serial);
+      if (save) {
+        auto policy = lh::doorman_channels::LoadPolicyFromSettings();
+        if (!serial.empty()) {
+          if (mask == 0xFFFF) {
+            policy.dongles.erase(serial);
+          } else {
+            policy.dongles[serial] = {lh::DoormanChannelPolicy::Mode::Whitelist, mask};
+          }
         } else {
-          policy.dongles[serial] = {lh::DoormanChannelPolicy::Mode::Whitelist, mask};
+          policy.globalBlacklist = static_cast<uint16_t>(~mask);
         }
-      } else {
-        policy.globalBlacklist = static_cast<uint16_t>(~mask);
+        lh::doorman_channels::SavePolicyToSettings(policy);
       }
-      lh::doorman_channels::SavePolicyToSettings(policy);
-      return RunDongleAction(serial, [=](auto d, auto done) { d->SetHome(mask, std::move(done)); });
+      return RunDongleAction(serial, [=](auto d, auto done) { d->SetHome(mask, std::move(done), save); });
     }
 
     if (method == "dongles.auto_clean_mask") {
       const std::string serial = params.value("serial", std::string{});
+      const bool save = params.value("save", false);
       std::shared_ptr<openhouse::dongle::Dongle> d;
       {
         std::lock_guard lock(g_dongleMutex);
@@ -1154,25 +1369,126 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
         rf[size_t(k)] = lh::doorman_channels::EvaluateHopRf(k, snap.scan, snap.scanAvg, snap.scanBusyPct);
       }
       const uint16_t cleanMask = lh::doorman_channels::PickCleanChannelsFromRf(rf, 8);
-      auto policy = lh::doorman_channels::LoadPolicyFromSettings();
-      policy.dongles[snap.serial] = {lh::DoormanChannelPolicy::Mode::Whitelist, cleanMask};
-      lh::doorman_channels::SavePolicyToSettings(policy);
-      return RunDongleAction(snap.serial, [=](auto dg, auto done) { dg->SetHome(cleanMask, std::move(done)); });
+      if (save) {
+        auto policy = lh::doorman_channels::LoadPolicyFromSettings();
+        if (cleanMask == 0xFFFF) {
+          policy.dongles.erase(snap.serial);
+        } else {
+          policy.dongles[snap.serial] = {lh::DoormanChannelPolicy::Mode::Whitelist, cleanMask};
+        }
+        lh::doorman_channels::SavePolicyToSettings(policy);
+      }
+      return RunDongleAction(snap.serial, [=](auto dg, auto done) { dg->SetHome(cleanMask, std::move(done), save); });
     }
 
     if (method == "dongles.set_hop_tuning") {
       const std::string serial = params.value("serial", std::string{});
+      const bool save = params.value("save", false);
       lh::DoormanChannelPolicy::HopTuning tuning;
       tuning.badPct = static_cast<uint8_t>(std::clamp(params.value("badPct", 8), 2, 25));
-      tuning.minOn = static_cast<uint8_t>(params.value("minOn", 0));
+      const int rawMinOn = params.value("minOn", 0);
+      tuning.minOn = rawMinOn <= 0 ? 0 : static_cast<uint8_t>(std::clamp(rawMinOn, 3, lh::doorman_channels::kHopCount));
       tuning.everywherePct = static_cast<uint8_t>(std::clamp(params.value("everywherePct", 20), 10, 50));
       tuning.lowerQuartile = params.value("lowerQuartile", false);
       tuning.lockManual = params.value("lockManual", false);
 
+      if (save) {
+        auto policy = lh::doorman_channels::LoadPolicyFromSettings();
+        policy.tuning = tuning;
+        lh::doorman_channels::SavePolicyToSettings(policy);
+      }
+      return RunDongleAction(serial, [=](auto d, auto done) { d->SetHopTuning(tuning, std::move(done), save); });
+    }
+
+    if (method == "dongles.commit_rf_flash") {
+      const std::string serial = params.value("serial", std::string{});
+      std::shared_ptr<openhouse::dongle::Dongle> d;
+      {
+        std::lock_guard lock(g_dongleMutex);
+        EnsureDongleManager().SetPaused(false);
+        d = FindDongleBySerial(serial);
+      }
+      if (!d) return Err("未检测到目标 Doorman 接收器");
+      const auto snap = d->Snapshot();
+
+      const uint16_t mask = params.contains("mask") && params["mask"].is_number_integer()
+          ? static_cast<uint16_t>(params["mask"].get<int>())
+          : snap.homeMask;
+      if (lh::doorman_channels::Popcount16(mask) < lh::doorman_channels::kMinHomeChannels) {
+        return Err("至少需要保留 5 个可用跳频信道");
+      }
+
+      lh::DoormanChannelPolicy::HopTuning tuning = snap.hopTuning;
+      if (params.contains("badPct") && params["badPct"].is_number_integer()) {
+        tuning.badPct = static_cast<uint8_t>(std::clamp(params["badPct"].get<int>(), 2, 25));
+      }
+      if (params.contains("minOn") && params["minOn"].is_number_integer()) {
+        const int mn = params["minOn"].get<int>();
+        tuning.minOn = mn <= 0 ? 0 : static_cast<uint8_t>(std::clamp(mn, 3, lh::doorman_channels::kHopCount));
+      }
+      if (params.contains("everywherePct") && params["everywherePct"].is_number_integer()) {
+        tuning.everywherePct = static_cast<uint8_t>(std::clamp(params["everywherePct"].get<int>(), 10, 50));
+      }
+      if (params.contains("lowerQuartile") && params["lowerQuartile"].is_boolean()) {
+        tuning.lowerQuartile = params["lowerQuartile"].get<bool>();
+      }
+      if (params.contains("lockManual") && params["lockManual"].is_boolean()) {
+        tuning.lockManual = params["lockManual"].get<bool>();
+      }
+
       auto policy = lh::doorman_channels::LoadPolicyFromSettings();
+      if (!snap.serial.empty()) {
+        if (mask == 0xFFFF) {
+          policy.dongles.erase(snap.serial);
+        } else {
+          policy.dongles[snap.serial] = {lh::DoormanChannelPolicy::Mode::Whitelist, mask};
+        }
+      }
       policy.tuning = tuning;
       lh::doorman_channels::SavePolicyToSettings(policy);
-      return RunDongleAction(serial, [=](auto d, auto done) { d->SetHopTuning(tuning, std::move(done)); });
+
+      return RunDongleAction(snap.serial, [=](auto dg, auto done) {
+        dg->CommitRfToFlash(mask, tuning, std::move(done));
+      });
+    }
+
+    if (method == "dongles.revert_rf_flash") {
+      const std::string serial = params.value("serial", std::string{});
+      std::shared_ptr<openhouse::dongle::Dongle> d;
+      {
+        std::lock_guard lock(g_dongleMutex);
+        EnsureDongleManager().SetPaused(false);
+        d = FindDongleBySerial(serial);
+      }
+      if (!d) return Err("未检测到目标 Doorman 接收器");
+      const auto snap = d->Snapshot();
+
+      uint16_t targetMask = 0xFFFF;
+      lh::DoormanChannelPolicy::HopTuning targetTuning{};
+      if (snap.haveSavedHome) {
+        targetMask = lh::doorman_channels::Popcount16(snap.savedHomeMask) >= lh::doorman_channels::kMinHomeChannels
+            ? snap.savedHomeMask
+            : uint16_t(0xFFFF);
+        targetTuning = snap.savedHopTuning;
+        auto policy = lh::doorman_channels::LoadPolicyFromSettings();
+        if (!snap.serial.empty()) {
+          if (targetMask == 0xFFFF) {
+            policy.dongles.erase(snap.serial);
+          } else {
+            policy.dongles[snap.serial] = {lh::DoormanChannelPolicy::Mode::Whitelist, targetMask};
+          }
+        }
+        policy.tuning = targetTuning;
+        lh::doorman_channels::SavePolicyToSettings(policy);
+      } else {
+        const auto policy = lh::doorman_channels::LoadPolicyFromSettings();
+        targetMask = PolicyMaskForDongle(policy, snap.serial);
+        targetTuning = policy.tuning;
+      }
+
+      return RunDongleAction(snap.serial, [=](auto dg, auto done) {
+        dg->RevertRfToRam(targetMask, targetTuning, std::move(done));
+      });
     }
 
     if (method == "dongles.set_timing_mode") {
@@ -1342,6 +1658,7 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
             {"hwid", d.model.hwid},
             {"modelName", d.model.name},
             {"known", d.model.known},
+            {"family", RadioFamilyName(d.model.family)},
             {"radioVersion", d.radioVersion},
             {"isDoormanRadio", isDm},
             {"needsUpdate", isDm && targetVer != 0 && d.radioVersion < targetVer},
@@ -1383,8 +1700,10 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
     }
 
     if (method == "firmware.flash_basestation") {
+      if (g_job.Running()) return Err("当前已有另一个硬件刷写任务正在运行");
       const bool restore = params.value("restore", false);
       const std::string mount = params.value("driveMount", std::string{});
+      const std::string expectedName = params.value("expectedName", std::string{});
       const fs::path steamvr = ResolveSteamVR(params);
       const fs::path imgPath = restore ? StockBaseStationImage(steamvr) : OurBaseStationImage();
       if (imgPath.empty()) return Err(restore ? "未在 SteamVR 目录中找到原厂 1.0 基站固件" : "未在 firmwares/basestation 中找到 lhbs 固件");
@@ -1394,11 +1713,45 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
       const std::string checkErr = openhouse::installer::CheckBaseStationImage(imgBytes);
       if (!checkErr.empty()) return Err("基站固件校验不通过: " + checkErr);
 
-      const auto drives = openhouse::installer::FindBaseStations();
-      if (drives.empty()) return Err("未检测到处于 CRP DISABLD 刷机模式的 1.0 基站驱动器");
-      openhouse::installer::Drive target = drives.front();
-      for (const auto& d : drives) {
-        if (!mount.empty() && openhouse::installer::Utf8(d.mount) == mount) target = d;
+      openhouse::installer::Drive target;
+      {
+        std::lock_guard scanLock(g_scanMutex);
+        PauseAllUsbForJob();
+        const auto drives = openhouse::installer::FindBaseStations();
+        if (drives.empty()) {
+          return ErrDeviceMismatch({
+            mount.empty() ? "1.0 基站 (CRP DISABLD)" : mount,
+            expectedName.empty() ? "1.0 基站 (CRP DISABLD · 128 KiB)" : expectedName + " (CRP DISABLD)",
+            "未检测到 CRP DISABLD 刷机盘",
+            "写入前校验未检测到处于 CRP DISABLD 刷机模式的 1.0 基站，设备可能已断开或退出刷机模式。"
+          });
+        }
+        bool matched = false;
+        if (mount.empty()) {
+          target = drives.front();
+          matched = true;
+        } else {
+          for (const auto& d : drives) {
+            if (openhouse::installer::Utf8(d.mount) == mount) {
+              target = d;
+              matched = true;
+              break;
+            }
+          }
+        }
+        if (!matched) {
+          std::string liveList;
+          for (size_t i = 0; i < drives.size(); ++i) {
+            if (i) liveList += ", ";
+            liveList += drives[i].name + " (" + openhouse::installer::Utf8(drives[i].mount) + ")";
+          }
+          return ErrDeviceMismatch({
+            mount,
+            expectedName.empty() ? "1.0 基站 (" + mount + ")" : expectedName + " (" + mount + ")",
+            liveList.empty() ? "未检测到目标盘符" : "当前仅检测到: " + liveList,
+            "目标基站盘符 " + mount + " 已不存在或已发生变化，已拒绝自动改写其他盘符。"
+          });
+        }
       }
 
       if (!g_job.Start([target, imgBytes, restore](BackgroundJob& job) {
@@ -1426,14 +1779,94 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
     }
 
     if (method == "firmware.flash_dongle_uf2") {
+      if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
       const int board = params.value("board", 0);
       const std::string mount = params.value("driveMount", std::string{});
-      const auto drives = openhouse::installer::FindUf2Drives();
-      if (drives.empty()) return Err("未检测到 UF2 Bootloader 盘 (INFO_UF2.TXT)");
-      openhouse::installer::Uf2Drive target = drives.front();
-      for (const auto& d : drives) {
-        if (!mount.empty() && openhouse::installer::Utf8(d.mount) == mount) target = d;
+      const std::string expectedBoard = params.value("expectedBoard", std::string{});
+      const std::string expectedModel = params.value("expectedModel", std::string{});
+      const bool hasExpectedSd = params.contains("expectedSoftDevice") && params["expectedSoftDevice"].is_boolean();
+      const bool expectedSd = hasExpectedSd ? params["expectedSoftDevice"].get<bool>() : false;
+
+      openhouse::installer::Uf2Drive target;
+      {
+        std::lock_guard scanLock(g_scanMutex);
+        PauseAllUsbForJob();
+        const auto drives = openhouse::installer::FindUf2Drives();
+        const auto* selectedMeta = lh::doorman_boards::Find(board, false);
+        if (drives.empty()) {
+          return ErrDeviceMismatch({
+            mount.empty() ? "UF2 Bootloader 盘" : mount,
+            FormatBoardLabel(selectedMeta, board),
+            "未检测到 UF2 Bootloader 盘 (INFO_UF2.TXT)",
+            "写入前未检测到目标 UF2 刷机盘，设备可能已拔出或重启。"
+          });
+        }
+        bool matched = false;
+        if (mount.empty()) {
+          target = drives.front();
+          matched = true;
+        } else {
+          for (const auto& d : drives) {
+            if (openhouse::installer::Utf8(d.mount) == mount) {
+              target = d;
+              matched = true;
+              break;
+            }
+          }
+        }
+        if (!matched) {
+          std::string liveList;
+          for (size_t i = 0; i < drives.size(); ++i) {
+            if (i) liveList += ", ";
+            liveList += FormatUf2Label(drives[i]) + " [" + openhouse::installer::Utf8(drives[i].mount) + "]";
+          }
+          return ErrDeviceMismatch({
+            mount,
+            FormatBoardLabel(selectedMeta, board),
+            liveList.empty() ? "未检测到目标 UF2 盘" : liveList,
+            "目标 UF2 刷机盘 " + mount + " 已不存在或盘符已变更，已拒绝写入其他盘符。"
+          });
+        }
+
+        const auto* selectedBoard = lh::doorman_boards::Find(board, target.softDevice);
+        if (!selectedBoard || std::strcmp(selectedBoard->bootloader, "uf2") != 0) {
+          return ErrDeviceMismatch({
+            openhouse::installer::Utf8(target.mount),
+            FormatBoardLabel(selectedBoard, board),
+            FormatUf2Label(target),
+            "当前选中的接收器型号使用 " + BootloaderDisplay(selectedBoard ? selectedBoard->bootloader : nullptr) +
+                " 方式，与实际接入的 UF2 刷机盘不匹配。"
+          });
+        }
+
+        if ((!expectedBoard.empty() && target.board != expectedBoard) ||
+            (!expectedModel.empty() && target.model != expectedModel) ||
+            (hasExpectedSd && target.softDevice != expectedSd)) {
+          std::string expectedDesc = expectedModel;
+          if (!expectedBoard.empty()) {
+            if (!expectedDesc.empty()) expectedDesc += " / ";
+            expectedDesc += expectedBoard;
+          }
+          if (expectedDesc.empty()) expectedDesc = FormatBoardLabel(selectedBoard, board);
+          return ErrDeviceMismatch({
+            openhouse::installer::Utf8(target.mount),
+            expectedDesc,
+            FormatUf2Label(target),
+            "写入前复检发现盘符 " + openhouse::installer::Utf8(target.mount) + " 的 INFO_UF2.TXT 设备标识与上次扫描结果不一致（可能已更换设备）。"
+          });
+        }
+
+        const std::string liveSoc = InferUf2SocHint(target);
+        if (!liveSoc.empty() && liveSoc != selectedBoard->soc) {
+          return ErrDeviceMismatch({
+            openhouse::installer::Utf8(target.mount),
+            FormatBoardLabel(selectedBoard, board),
+            FormatUf2Label(target) + " [识别芯片: " + liveSoc + "]",
+            "UF2 刷机盘实际芯片为 " + liveSoc + "，与所选板型所需芯片 " + std::string(selectedBoard->soc) + " 不一致。"
+          });
+        }
       }
+
       if (!g_job.Start([target, board](BackgroundJob& job) { return DoFlashUf2(job, target, board); })) {
         return Err("当前已有另一个刷写任务正在运行");
       }
@@ -1441,11 +1874,49 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
     }
 
     if (method == "firmware.flash_dongle_dfu") {
+      if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
       const int board = params.value("board", 1);
       std::string port = params.value("port", std::string{});
-      const auto ports = lh::dfu::FindBootloaderPorts();
-      if (port.empty() && !ports.empty()) port = ports.front();
-      if (port.empty()) return Err("未检测到 Nordic DFU Bootloader 串口设备");
+      const auto* selectedBoard = lh::doorman_boards::Find(board, false);
+      if (!selectedBoard || std::strcmp(selectedBoard->bootloader, "nordic_dfu") != 0) {
+        return ErrDeviceMismatch({
+          port.empty() ? "Nordic DFU 串口" : port,
+          FormatBoardLabel(selectedBoard, board),
+          port.empty() ? "Nordic DFU Bootloader 串口" : "Nordic DFU 串口 (" + port + ")",
+          "当前选中的接收器型号使用 " + BootloaderDisplay(selectedBoard ? selectedBoard->bootloader : nullptr) +
+              " 方式，与 Nordic DFU 串口设备不匹配。"
+        });
+      }
+
+      {
+        std::lock_guard scanLock(g_scanMutex);
+        PauseAllUsbForJob();
+        const auto ports = lh::dfu::FindBootloaderPorts();
+        if (ports.empty()) {
+          return ErrDeviceMismatch({
+            port.empty() ? "Nordic DFU 串口" : port,
+            FormatBoardLabel(selectedBoard, board),
+            "未检测到 Nordic DFU Bootloader 串口",
+            "写入前未检测到处于 Nordic DFU 模式的接收器串口，设备可能已断开或退出 DFU 模式。"
+          });
+        }
+        if (port.empty()) {
+          port = ports.front();
+        } else if (std::find(ports.begin(), ports.end(), port) == ports.end()) {
+          std::string livePorts;
+          for (size_t i = 0; i < ports.size(); ++i) {
+            if (i) livePorts += ", ";
+            livePorts += ports[i];
+          }
+          return ErrDeviceMismatch({
+            port,
+            FormatBoardLabel(selectedBoard, board) + " (" + port + ")",
+            "当前仅检测到端口: " + livePorts,
+            "目标 DFU 串口 " + port + " 已断开或端口号发生变化，已拒绝向其他端口写入。"
+          });
+        }
+      }
+
       if (!g_job.Start([port, board](BackgroundJob& job) { return DoFlashNordicDfu(job, port, board); })) {
         return Err("当前已有另一个刷写任务正在运行");
       }
@@ -1453,13 +1924,38 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
     }
 
     if (method == "firmware.flash_dongle_existing") {
+      if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
       const std::string serial = params.value("serial", std::string{});
       const bool updateRadios = params.value("updateRadios", true);
+      const int expectedBoardId = params.value("expectedBoardId", -1);
+      const std::string expectedBoardName = params.value("expectedBoardName", std::string{});
       const fs::path steamvr = ResolveSteamVR(params);
-      const auto dongles = openhouse::installer::FindDoormanDongles();
-      auto it = std::find_if(dongles.begin(), dongles.end(), [&](const auto& d) { return serial.empty() || d.serial == serial; });
-      if (it == dongles.end()) return Err("未找到目标 Doorman 接收器");
-      const auto targetDongle = *it;
+
+      openhouse::installer::DoormanDongleInfo targetDongle;
+      {
+        std::lock_guard scanLock(g_scanMutex);
+        PauseAllUsbForJob();
+        const auto dongles = openhouse::installer::FindDoormanDongles();
+        auto it = std::find_if(dongles.begin(), dongles.end(), [&](const auto& d) { return serial.empty() || d.serial == serial; });
+        if (it == dongles.end()) {
+          return ErrDeviceMismatch({
+            serial.empty() ? "Doorman 接收器" : serial,
+            expectedBoardName.empty() ? "Doorman 接收器" : expectedBoardName,
+            "未检测到该 Doorman 接收器（可能已拔出或进入刷机模式）",
+            "写入前未检测到目标接收器 " + (serial.empty() ? std::string{} : serial) + "，请确认连接后刷新列表。"
+          });
+        }
+        targetDongle = *it;
+        if (expectedBoardId >= 0 && targetDongle.board != expectedBoardId) {
+          const auto* expB = lh::doorman_boards::Find(expectedBoardId, false);
+          return ErrDeviceMismatch({
+            targetDongle.serial,
+            expectedBoardName.empty() ? FormatBoardLabel(expB, expectedBoardId) : expectedBoardName,
+            FormatBoardLabel(targetDongle.Board(), targetDongle.board),
+            "写入前复检发现接收器板型与上次扫描结果不一致，已中止升级写入。"
+          });
+        }
+      }
 
       if (!g_job.Start([targetDongle, updateRadios, steamvr](BackgroundJob& job) {
         const uint16_t packagedFw = lh::dongle_firmware::PackageVersion(DongleFwFolder());
@@ -1563,6 +2059,7 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
     }
 
     if (method == "firmware.flash_index_radio") {
+      if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
       const std::string serial = params.value("serial", std::string{});
       const bool restore = params.value("restore", false);
       const bool fromBootloader = params.value("fromBootloader", false);
@@ -1572,6 +2069,36 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
       const fs::path img = IndexImageFile();
       if (pkg.empty()) return Err("未找到 SteamVR Index 无线电基准固件包");
       if (!restore && img.empty()) return Err("未找到内置 Index Doorman 固件包");
+
+      {
+        std::lock_guard scanLock(g_scanMutex);
+        PauseAllUsbForJob();
+        if (fromBootloader) {
+          const auto boots = lh::dfu::FindValveBootloaders();
+          const bool found = std::any_of(boots.begin(), boots.end(), [&](const auto& p) {
+            return serial.empty() || UpperAscii(p.serial) == UpperAscii(serial);
+          });
+          if (!found) {
+            return ErrDeviceMismatch({
+              serial.empty() ? "Valve Index Bootloader" : serial,
+              "Valve Index Radio Bootloader (" + serial + ")",
+              boots.empty() ? "未检测到 Valve Index Bootloader" : "当前仅检测到: " + boots.front().serial,
+              "写入前未检测到目标 Valve Index Bootloader，设备可能已重启或断开。"
+            });
+          }
+        } else {
+          const auto radios = openhouse::installer::FindIndexRadios();
+          const std::string livePicked = openhouse::installer::PickIndexRadio(radios);
+          if (livePicked.empty() || (!serial.empty() && UpperAscii(livePicked) != UpperAscii(serial))) {
+            return ErrDeviceMismatch({
+              serial.empty() ? "Valve Index 头显无线电" : serial,
+              "Valve Index 头显无线电 (" + (serial.empty() ? std::string("自动识别") : serial) + ")",
+              livePicked.empty() ? "未检测到成对的 Valve Index 头显无线电" : "当前检测到: " + livePicked,
+              "写入前校验发现当前接入的无线电与扫描到的 Valve Index 目标不一致，为防止误刷普通接收器已中止写入。"
+            });
+          }
+        }
+      }
 
       if (!g_job.Start([serial, restore, fromBootloader, pkg, img](BackgroundJob& job) {
         std::string err;
@@ -1595,16 +2122,115 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
     }
 
     if (method == "firmware.flash_wired") {
+      if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
       const bool restore = params.value("restore", false);
       const fs::path steamvr = ResolveSteamVR(params);
       if (steamvr.empty()) return Err("有线刷写需要使用 SteamVR 工具链，请先确认 SteamVR 目录");
-      std::set<std::string> wanted;
-      if (params.contains("serials") && params["serials"].is_array()) {
-        for (const auto& v : params["serials"]) if (v.is_string()) wanted.insert(v.get<std::string>());
+
+      struct ExpectedWired {
+        std::string serial;
+        uint16_t pid = 0;
+        uint32_t hwid = 0;
+        std::string modelName;
+        std::string family;
+      };
+      std::vector<ExpectedWired> expected;
+      if (params.contains("expectedDevices") && params["expectedDevices"].is_array()) {
+        for (const auto& item : params["expectedDevices"]) {
+          if (!item.is_object()) continue;
+          ExpectedWired e;
+          e.serial = item.value("serial", std::string{});
+          e.pid = static_cast<uint16_t>(item.value("pid", 0));
+          e.hwid = item.value("hwid", uint32_t{0});
+          e.modelName = item.value("modelName", std::string{});
+          e.family = item.value("family", std::string{});
+          if (!e.serial.empty()) expected.push_back(std::move(e));
+        }
+      } else if (params.contains("serials") && params["serials"].is_array()) {
+        for (const auto& v : params["serials"]) {
+          if (v.is_string() && !v.get<std::string>().empty()) {
+            ExpectedWired e;
+            e.serial = v.get<std::string>();
+            expected.push_back(std::move(e));
+          }
+        }
       }
+
       std::vector<openhouse::installer::WiredDevice> chosen;
-      for (const auto& d : openhouse::installer::FindWiredDevices()) {
-        if (d.model.known && (wanted.empty() || wanted.count(d.serial))) chosen.push_back(d);
+      {
+        std::lock_guard scanLock(g_scanMutex);
+        PauseAllUsbForJob();
+        const auto liveDevices = openhouse::installer::FindWiredDevices();
+        auto isWandPid = [](uint16_t p) { return p == 0x2011 || p == 0x2012; };
+        auto pidsCollide = [&](uint16_t a, uint16_t b) {
+          return a == b || (isWandPid(a) && isWandPid(b));
+        };
+        auto checkTracker10Collision = [&](const openhouse::installer::WiredDevice& live, const std::string& expDesc) -> char* {
+          if (live.model.family != openhouse::installer::RadioFamily::Tracker10) return nullptr;
+          int samePidCount = 0;
+          for (const auto& other : liveDevices) {
+            if (pidsCollide(other.pid, live.pid)) ++samePidCount;
+          }
+          if (samePidCount > 1) {
+            const std::string pidLabel = isWandPid(live.pid) ? "0x2011/0x2012" : FormatHex16(live.pid);
+            return ErrDeviceMismatch({
+              live.serial,
+              expDesc + "（仅允许单台接入）",
+              "检测到 " + std::to_string(samePidCount) + " 台同系 PID (" + pidLabel + ") 设备同时接入",
+              "该型号有线刷写工具按 USB VID/PID 选定设备而忽略序列号，同时接入多台会导致误刷，请仅保留 1 台后刷新重试。"
+            });
+          }
+          return nullptr;
+        };
+
+        if (expected.empty()) {
+          for (const auto& d : liveDevices) {
+            if (!d.model.known) continue;
+            if (char* collisionErr = checkTracker10Collision(d, d.model.name + " (" + FormatHex32(d.model.hwid) + ")")) {
+              return collisionErr;
+            }
+            chosen.push_back(d);
+          }
+        } else {
+          for (const auto& exp : expected) {
+            auto it = std::find_if(liveDevices.begin(), liveDevices.end(), [&](const auto& d) { return d.serial == exp.serial; });
+            const std::string expDesc =
+                (exp.modelName.empty() ? std::string("已选有线设备") : exp.modelName) +
+                (exp.hwid ? " (" + FormatHex32(exp.hwid) + ")" : "");
+            if (it == liveDevices.end()) {
+              std::string liveSummary;
+              for (size_t i = 0; i < liveDevices.size(); ++i) {
+                if (i) liveSummary += "；";
+                liveSummary += liveDevices[i].model.name + " · " + liveDevices[i].serial;
+              }
+              return ErrDeviceMismatch({
+                exp.serial,
+                expDesc,
+                liveSummary.empty() ? "未检测到该有线设备（已断开）" : "当前连接: " + liveSummary,
+                "写入前未检测到原选中的有线设备 " + exp.serial + "，设备可能已拔出或更换为其他型号。"
+              });
+            }
+            const auto& live = *it;
+            const std::string liveFamily = RadioFamilyName(live.model.family);
+            const std::string liveDesc = live.model.name + " (" + FormatHex32(live.model.hwid) + ")";
+            if (!live.model.known ||
+                (exp.hwid != 0 && live.model.hwid != exp.hwid) ||
+                (exp.pid != 0 && live.pid != exp.pid) ||
+                (!exp.family.empty() && liveFamily != exp.family) ||
+                (!exp.modelName.empty() && live.model.name != exp.modelName)) {
+              return ErrDeviceMismatch({
+                exp.serial,
+                expDesc,
+                liveDesc,
+                "写入前复检发现该 USB 设备的硬件型号与界面上次扫描记录不一致，已拒绝刷入固件。"
+              });
+            }
+            if (char* collisionErr = checkTracker10Collision(live, expDesc)) {
+              return collisionErr;
+            }
+            chosen.push_back(live);
+          }
+        }
       }
       if (chosen.empty()) return Err("未检测到可刷写的有线连接设备");
 
@@ -1643,32 +2269,120 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
     }
 
     if (method == "firmware.flash_wireless") {
+      if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
       const bool restore = params.value("restore", false);
       const fs::path steamvr = ResolveSteamVR(params);
       if (restore && steamvr.empty()) return Err("还原原厂无线电固件需要指定 SteamVR 目录");
       const int stockIdx = params.value("stockModelIndex", -1);
-      std::set<std::string> wantedKeys;
-      if (params.contains("keys") && params["keys"].is_array()) {
-        for (const auto& k : params["keys"]) if (k.is_string()) wantedKeys.insert(k.get<std::string>());
+
+      struct ExpectedWireless {
+        std::string key;
+        std::string route;
+        std::string dongle;
+        int slot = -1;
+        std::string serial;
+        uint32_t hwid = 0;
+        std::string modelName;
+        std::string family;
+      };
+      std::vector<ExpectedWireless> expected;
+      if (params.contains("expectedDevices") && params["expectedDevices"].is_array()) {
+        for (const auto& item : params["expectedDevices"]) {
+          if (!item.is_object()) continue;
+          ExpectedWireless e;
+          e.key = item.value("key", std::string{});
+          e.route = item.value("route", std::string{});
+          e.dongle = item.value("dongle", std::string{});
+          e.slot = item.value("slot", -1);
+          e.serial = item.value("serial", std::string{});
+          e.hwid = item.value("hwid", uint32_t{0});
+          e.modelName = item.value("modelName", std::string{});
+          e.family = item.value("family", std::string{});
+          if (!e.key.empty()) expected.push_back(std::move(e));
+        }
+      } else if (params.contains("keys") && params["keys"].is_array()) {
+        for (const auto& k : params["keys"]) {
+          if (k.is_string() && !k.get<std::string>().empty()) {
+            ExpectedWireless e;
+            e.key = k.get<std::string>();
+            expected.push_back(std::move(e));
+          }
+        }
       }
-      const auto allWireless = openhouse::installer::FindWirelessDevices();
-      const auto stockModels = steamvr.empty() ? std::vector<openhouse::installer::StockModel>{} : openhouse::installer::StockModels(steamvr);
 
       std::vector<std::pair<openhouse::installer::WirelessDevice, fs::path>> chosen;
-      for (const auto& d : allWireless) {
-        if (!d.model.known) continue;
-        if (!wantedKeys.empty() && !wantedKeys.count(d.Key())) continue;
-        fs::path img;
-        if (!restore) {
-          img = openhouse::installer::OurRadioImage(d.model.family);
-        } else if (d.route == openhouse::installer::Route::Watchman || !openhouse::installer::IsDoormanRadio(d.model.hwid)) {
-          img = openhouse::installer::StockRadioImage(steamvr, d.model.hwid);
-        } else if (stockIdx >= 0 && size_t(stockIdx) < stockModels.size()) {
-          img = stockModels[size_t(stockIdx)].image;
+      {
+        std::lock_guard scanLock(g_scanMutex);
+        PauseAllUsbForJob();
+        const auto allWireless = openhouse::installer::FindWirelessDevices();
+        const auto stockModels = steamvr.empty() ? std::vector<openhouse::installer::StockModel>{} : openhouse::installer::StockModels(steamvr);
+
+        auto pickImage = [&](const openhouse::installer::WirelessDevice& d) -> fs::path {
+          if (!restore) return openhouse::installer::OurRadioImage(d.model.family);
+          if (d.route == openhouse::installer::Route::Watchman || !openhouse::installer::IsDoormanRadio(d.model.hwid)) {
+            return openhouse::installer::StockRadioImage(steamvr, d.model.hwid);
+          }
+          if (stockIdx >= 0 && size_t(stockIdx) < stockModels.size()) {
+            return stockModels[size_t(stockIdx)].image;
+          }
+          return openhouse::installer::StockRadioImage(steamvr, d.model.hwid);
+        };
+
+        if (expected.empty()) {
+          for (const auto& d : allWireless) {
+            if (!d.model.known) continue;
+            const fs::path img = pickImage(d);
+            if (!img.empty()) chosen.emplace_back(d, img);
+          }
         } else {
-          img = openhouse::installer::StockRadioImage(steamvr, d.model.hwid);
+          for (const auto& exp : expected) {
+            auto it = std::find_if(allWireless.begin(), allWireless.end(), [&](const auto& d) { return d.Key() == exp.key; });
+            const std::string targetLabel = !exp.dongle.empty() && exp.slot >= 0
+                ? exp.dongle + " · 槽位 " + std::to_string(exp.slot + 1)
+                : (!exp.serial.empty() ? exp.serial : exp.key);
+            const std::string expDesc =
+                (exp.modelName.empty() ? std::string("已选无线设备") : exp.modelName) +
+                (exp.hwid ? " (" + FormatHex32(exp.hwid) + ")" : "");
+            if (it == allWireless.end()) {
+              std::string actualDesc = "目标无线设备当前不在线或已断开";
+              if (!exp.dongle.empty() && exp.slot >= 0) {
+                auto sameSlot = std::find_if(allWireless.begin(), allWireless.end(), [&](const auto& d) {
+                  return d.dongle == exp.dongle && d.slot == exp.slot;
+                });
+                if (sameSlot != allWireless.end()) {
+                  actualDesc = sameSlot->model.name + " · " + sameSlot->serial + " (" + FormatHex32(sameSlot->model.hwid) + ")";
+                }
+              }
+              return ErrDeviceMismatch({
+                targetLabel,
+                expDesc,
+                actualDesc,
+                "写入前未在原链路检测到目标无线设备（可能已关机、离线或该槽位设备已变更）。"
+              });
+            }
+            const auto& live = *it;
+            const std::string liveRoute = live.route == openhouse::installer::Route::Doorman ? "doorman" : "watchman";
+            const std::string liveFamily = RadioFamilyName(live.model.family);
+            const std::string liveDesc = live.model.name + " (" + FormatHex32(live.model.hwid) + ")";
+            if (!live.model.known ||
+                (!exp.route.empty() && liveRoute != exp.route) ||
+                (exp.hwid != 0 && live.model.hwid != exp.hwid) ||
+                (!exp.family.empty() && liveFamily != exp.family) ||
+                (!exp.modelName.empty() && live.model.name != exp.modelName)) {
+              return ErrDeviceMismatch({
+                targetLabel,
+                expDesc,
+                liveDesc,
+                "写入前复检发现该无线槽位实际在线的设备型号与界面上次扫描不一致，已拒绝空中写入。"
+              });
+            }
+            const fs::path img = pickImage(live);
+            if (img.empty()) {
+              return Err("未找到与设备型号 " + live.model.name + " 匹配的无线电固件镜像");
+            }
+            chosen.emplace_back(live, img);
+          }
         }
-        if (!img.empty()) chosen.emplace_back(d, img);
       }
       if (chosen.empty()) return Err("未找到匹配的在线无线设备或对应原厂固件");
 
@@ -1700,6 +2414,8 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
 
     // ---- Device Type Converter (Controller <-> Tracker) ----
     if (method == "devicetype.scan") {
+      if (g_job.Running()) return Err("当前已有另一个硬件任务正在运行");
+      std::lock_guard scanLock(g_scanMutex);
       PauseAllUsbForJob();
       const fs::path steamvr = ResolveSteamVR(params);
       if (steamvr.empty()) return Err("未找到有效的 SteamVR 目录");
@@ -1713,6 +2429,7 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
         list.push_back({
           {"serial", d.serial},
           {"pid", d.pid},
+          {"hwid", d.model.hwid},
           {"modelName", d.model.name},
           {"kind", kind},
           {"error", err}
@@ -1725,14 +2442,47 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
     }
 
     if (method == "devicetype.convert") {
+      if (g_job.Running()) return Err("当前已有另一个硬件任务正在运行");
       const fs::path steamvr = ResolveSteamVR(params);
       if (steamvr.empty()) return Err("未找到有效的 SteamVR 目录");
       const std::string serial = params.value("serial", std::string{});
       const uint16_t pid = static_cast<uint16_t>(params.value("pid", 0));
+      const uint32_t expectedHwid = params.value("expectedHwid", uint32_t{0});
+      const std::string expectedModelName = params.value("expectedModelName", std::string{});
       const std::string toStr = params.value("to", std::string{"tracker"});
       const auto toKind = toStr == "controller"
           ? openhouse::installer::DeviceKind::Controller
           : openhouse::installer::DeviceKind::Tracker;
+
+      {
+        std::lock_guard scanLock(g_scanMutex);
+        PauseAllUsbForJob();
+        const auto liveDevices = openhouse::installer::FindWiredDevices();
+        auto it = std::find_if(liveDevices.begin(), liveDevices.end(), [&](const auto& d) { return d.serial == serial; });
+        const std::string expDesc =
+            (expectedModelName.empty() ? std::string("目标 USB 设备") : expectedModelName) +
+            (pid ? " (PID " + FormatHex16(pid) + ")" : "");
+        if (it == liveDevices.end()) {
+          return ErrDeviceMismatch({
+            serial,
+            expDesc,
+            "未检测到该 USB 设备（可能已拔出或更换）",
+            "写入设备配置前未检测到原设备 " + serial + "，请确认连接并刷新设备列表。"
+          });
+        }
+        const auto& live = *it;
+        const std::string liveDesc = live.model.name + " (PID " + FormatHex16(live.pid) + ", " + FormatHex32(live.model.hwid) + ")";
+        if ((pid != 0 && live.pid != pid) ||
+            (expectedHwid != 0 && live.model.hwid != expectedHwid) ||
+            (!expectedModelName.empty() && live.model.name != expectedModelName)) {
+          return ErrDeviceMismatch({
+            serial,
+            expDesc,
+            liveDesc,
+            "写入配置前复检发现当前接入的硬件型号与列表记录不一致，已拒绝修改设备配置。"
+          });
+        }
+      }
 
       if (!g_job.Start([steamvr, serial, pid, toKind](BackgroundJob& job) {
         std::string err;
@@ -1940,6 +2690,93 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
         {"disabledByXjb", !enabled},
         {"needsRestart", vrserverRunning}
       });
+    }
+
+    // ---- Offline SpaceCalibrator Persisted Settings (settings.json["spaceCalibration"]) ----
+    if (method == "spacecalib.get_saved_config") {
+      const fs::path settingsPath = lh::doorman_channels::DriverSettingsPath();
+      std::string text;
+      json root = json::object();
+      if (openhouse::installer::ReadFile(settingsPath, &text)) {
+        json parsed = json::parse(text, nullptr, false);
+        if (parsed.is_object()) root = std::move(parsed);
+      }
+      const auto it = root.find("spaceCalibration");
+      const json rawSc = (it != root.end() && it->is_object()) ? *it : json::object();
+      return Ok(NormalizeSpaceCalibSavedJson(rawSc));
+    }
+
+    if (method == "spacecalib.update_saved_config") {
+      const fs::path settingsPath = lh::doorman_channels::DriverSettingsPath();
+      std::error_code ec;
+      json root = json::object();
+      if (fs::exists(settingsPath, ec)) {
+        std::string text;
+        if (!openhouse::installer::ReadFile(settingsPath, &text)) {
+          return Err("无法读取驱动配置文件: " + openhouse::installer::Utf8(settingsPath));
+        }
+        if (!text.empty()) {
+          root = json::parse(text, nullptr, false);
+          if (!root.is_object()) {
+            return Err("驱动配置文件 settings.json 解析失败，已中止修改以保护原配置");
+          }
+        }
+      }
+
+      json sc = (root.contains("spaceCalibration") && root["spaceCalibration"].is_object())
+          ? root["spaceCalibration"]
+          : json::object();
+      sc = NormalizeSpaceCalibSavedJson(std::move(sc));
+
+      for (const char* bKey : {"enabled", "autoApply", "continuous", "hideHeadTracker"}) {
+        if (params.contains(bKey) && params[bKey].is_boolean()) {
+          sc[bKey] = params[bKey].get<bool>();
+        }
+      }
+      for (const char* sKey : {"refSerial", "targetSerial", "contTrackerSerial"}) {
+        if (params.contains(sKey) && params[sKey].is_string()) {
+          sc[sKey] = params[sKey].get<std::string>();
+        }
+      }
+      if (params.contains("speed") && params["speed"].is_string()) {
+        const std::string spd = params["speed"].get<std::string>();
+        if (spd == "fast" || spd == "normal" || spd == "slow") {
+          sc["speed"] = spd;
+        }
+      }
+
+      root["spaceCalibration"] = sc;
+
+      fs::create_directories(settingsPath.parent_path(), ec);
+      fs::path tempPath = settingsPath;
+      tempPath += ".tmp";
+      const std::string serialized = root.dump(2, ' ', false, json::error_handler_t::replace) + "\n";
+      {
+        std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
+        out << serialized;
+        out.close();
+        if (!out) {
+          return Err("无法写入临时配置文件: " + openhouse::installer::Utf8(tempPath));
+        }
+      }
+      bool replaced = false;
+      std::string lastErr;
+      for (int attempt = 0; attempt < 10; ++attempt) {
+        try {
+          lh::platform::ReplaceFile(tempPath, settingsPath);
+          replaced = true;
+          break;
+        } catch (const std::exception& ex) {
+          lastErr = ex.what();
+          std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        }
+      }
+      if (!replaced) {
+        fs::remove(tempPath, ec);
+        return Err("无法原子替换 settings.json: " + lastErr);
+      }
+
+      return Ok(sc);
     }
 
     return Err("Unknown bridge method: " + method);

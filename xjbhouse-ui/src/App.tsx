@@ -44,13 +44,15 @@ import {
   snapSlidingPill,
 } from './lib/motion';
 import { RfAndTopologyRenderer } from './render_rf';
-import type {
-  AppInfo,
-  BridgeDongle,
-  InstallerStatus,
-  OtaCheckResult,
-  TelemetryLog,
-  TelemetryState,
+import {
+  formatVersionTag,
+  isInstalledDriverOutdated,
+  type AppInfo,
+  type BridgeDongle,
+  type InstallerStatus,
+  type OtaCheckResult,
+  type TelemetryLog,
+  type TelemetryState,
 } from './types';
 import { BasesView } from './views/BasesView';
 import { DevicesView } from './views/DevicesView';
@@ -59,6 +61,7 @@ import { HmdCalibView } from './views/HmdCalibView';
 import { LogsView } from './views/LogsView';
 import { RfView } from './views/RfView';
 import { RoomView } from './views/RoomView';
+import { VrOverlayView } from './views/VrOverlayView';
 
 type TabId = 'room' | 'calib' | 'rf' | 'devices' | 'bases' | 'firmware' | 'logs';
 type ThemeMode = 'system' | 'light' | 'dark';
@@ -161,6 +164,12 @@ function hasDiscreteTelemetryChange(prev: TelemetryState | null, next: Telemetry
 }
 
 export function App() {
+  const isUrlOverlayMode = useMemo(
+    () =>
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('overlay') === '1',
+    [],
+  );
   const [activeTab, setActiveTab] = useState<TabId>('room');
   const activeTabRef = useRef<TabId>('room');
   activeTabRef.current = activeTab;
@@ -236,6 +245,9 @@ export function App() {
   }, [isDark, themeMode]);
 
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const isOverlayMode = isUrlOverlayMode || Boolean(appInfo?.launch?.overlay_mode);
+  const isOverlayModeRef = useRef(isOverlayMode);
+  isOverlayModeRef.current = isOverlayMode;
   const [otaInfo, setOtaInfo] = useState<OtaCheckResult | null>(null);
   const otaInfoRef = useRef<OtaCheckResult | null>(null);
   otaInfoRef.current = otaInfo;
@@ -269,7 +281,10 @@ export function App() {
 
   const [installerStatus, setInstallerStatus] = useState<InstallerStatus | null>(null);
   const prevReplacedRef = useRef(false);
+  const prevOutdatedRef = useRef(false);
+  const postOtaHandledRef = useRef(false);
   const [replacedBannerDismissed, setReplacedBannerDismissed] = useState(false);
+  const [outdatedBannerDismissed, setOutdatedBannerDismissed] = useState(false);
   const [repairingDriver, setRepairingDriver] = useState(false);
   const [fwInitialSubTab, setFwInitialSubTab] = useState<FwSubTab | undefined>(undefined);
   const [fwInitialBoardId, setFwInitialBoardId] = useState<number | undefined>(undefined);
@@ -556,6 +571,7 @@ export function App() {
 
     void (async () => {
       const info = await getAppInfo();
+      postOtaHandledRef.current = Boolean(info.launch.post_ota);
       setAppInfo(info);
       setVrOverlayActive(info.vr_overlay_running);
       setVrOverlayVisible(info.vr_overlay_visible);
@@ -577,6 +593,7 @@ export function App() {
       lastStateCommitAtRef.current = performance.now();
       setLiveState(snap.state);
       setLiveLogs(snap.logs ?? []);
+      telemetryListenersRef.current.forEach((cb) => cb());
 
       unsubs.push(
         await onEvent<{ connected: boolean }>('xjb://telemetry-status', (p) => {
@@ -595,8 +612,10 @@ export function App() {
             void refreshInstallerStatus();
           } else if (!wasConnected) {
             setSteamvrRunning(true);
+            void refreshInstallerStatus();
             const now = Date.now();
             if (
+              !isOverlayModeRef.current &&
               !otaInfoRef.current?.hasUpdate &&
               (lastOtaCheckAtRef.current === 0 || now - lastOtaCheckAtRef.current > 600_000)
             ) {
@@ -704,6 +723,7 @@ export function App() {
 
       unsubs.push(
         await onEvent<{ ok?: boolean; error?: string }>('xjb://telemetry-reply', (rep) => {
+          if (isOverlayModeRef.current) return;
           if (rep && rep.ok === false && rep.error) {
             toast(`驱动拒绝指令: ${rep.error}`, true);
           }
@@ -717,68 +737,123 @@ export function App() {
       );
 
       unsubs.push(
-        await onEvent<VrInputEvent>('xjb://vr-input', (ev) => {
+        await onEvent<VrInputEvent | VrInputEvent[]>('xjb://vr-input', (payload) => {
+          if (isOverlayModeRef.current) return;
           const cursor = vrCursorRef.current;
-          if (!cursor) return;
-          const sx = window.innerWidth / 1440;
-          const sy = window.innerHeight / 900;
-          if (typeof ev.x === 'number' && typeof ev.y === 'number') {
-            vrPosRef.current = { x: ev.x * sx, y: ev.y * sy };
-          }
-          const { x, y } = vrPosRef.current;
+          if (!cursor || !payload) return;
+          const batch = Array.isArray(payload) ? payload : [payload];
+          const sx = window.innerWidth / 1280;
+          const sy = window.innerHeight / 800;
 
-          if (ev.kind === 'leave') {
-            cursor.classList.add('hidden');
-            return;
-          }
-
-          if (ev.kind === 'key_done' && activeVrInputRef.current && typeof ev.text === 'string') {
-            const inp = activeVrInputRef.current;
-            const nativeSetter = Object.getOwnPropertyDescriptor(
-              window.HTMLInputElement.prototype,
-              'value',
-            )?.set;
-            nativeSetter?.call(inp, ev.text);
-            inp.dispatchEvent(new Event('input', { bubbles: true }));
-            inp.dispatchEvent(new Event('change', { bubbles: true }));
-            activeVrInputRef.current = null;
-            return;
-          }
-
-          cursor.classList.remove('hidden');
-          cursor.style.left = `${x}px`;
-          cursor.style.top = `${y}px`;
-
-          const target = document.elementFromPoint(x, y) as HTMLElement | null;
-          if (!target) return;
-
-          if (ev.kind === 'move') {
-            target.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: x, clientY: y }));
-          } else if (ev.kind === 'down') {
-            cursor.style.transform = 'scale(0.82)';
-            target.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: x, clientY: y }));
-          } else if (ev.kind === 'up') {
-            cursor.style.transform = 'scale(1)';
-            target.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: x, clientY: y }));
-            if (target instanceof HTMLInputElement && (target.type === 'text' || target.type === 'number')) {
-              activeVrInputRef.current = target;
-              void showVrKeyboard(target.placeholder || '输入内容', target.value, 1);
-            } else {
-              target.click();
+          for (const ev of batch) {
+            if (!ev || typeof ev.kind !== 'string') continue;
+            if (typeof ev.x === 'number' && typeof ev.y === 'number') {
+              vrPosRef.current = { x: ev.x * sx, y: ev.y * sy };
             }
-          } else if (ev.kind === 'scroll') {
-            target.dispatchEvent(
-              new WheelEvent('wheel', {
-                bubbles: true,
-                deltaX: (ev.dx ?? 0) * -120,
-                deltaY: (ev.dy ?? 0) * -120,
-              }),
-            );
+            const { x, y } = vrPosRef.current;
+
+            if (ev.kind === 'leave') {
+              cursor.classList.add('hidden');
+              continue;
+            }
+
+            if (ev.kind === 'key_done' && activeVrInputRef.current && typeof ev.text === 'string') {
+              const inp = activeVrInputRef.current;
+              const nativeSetter = Object.getOwnPropertyDescriptor(
+                window.HTMLInputElement.prototype,
+                'value',
+              )?.set;
+              nativeSetter?.call(inp, ev.text);
+              inp.dispatchEvent(new Event('input', { bubbles: true }));
+              inp.dispatchEvent(new Event('change', { bubbles: true }));
+              activeVrInputRef.current = null;
+              continue;
+            }
+
+            cursor.classList.remove('hidden');
+            cursor.style.left = `${x}px`;
+            cursor.style.top = `${y}px`;
+
+            const target = document.elementFromPoint(x, y) as HTMLElement | null;
+            if (!target) continue;
+
+            if (ev.kind === 'move') {
+              target.dispatchEvent(
+                new PointerEvent('pointermove', { bubbles: true, clientX: x, clientY: y }),
+              );
+            } else if (ev.kind === 'down') {
+              cursor.style.transform = 'scale(0.82)';
+              target.dispatchEvent(
+                new PointerEvent('pointerdown', { bubbles: true, clientX: x, clientY: y }),
+              );
+            } else if (ev.kind === 'up') {
+              cursor.style.transform = 'scale(1)';
+              target.dispatchEvent(
+                new PointerEvent('pointerup', { bubbles: true, clientX: x, clientY: y }),
+              );
+              if (
+                target instanceof HTMLInputElement &&
+                (target.type === 'text' || target.type === 'number')
+              ) {
+                activeVrInputRef.current = target;
+                void showVrKeyboard(target.placeholder || '输入内容', target.value, 1);
+              } else {
+                target.click();
+              }
+            } else if (ev.kind === 'scroll') {
+              target.dispatchEvent(
+                new WheelEvent('wheel', {
+                  bubbles: true,
+                  deltaX: (ev.dx ?? 0) * -120,
+                  deltaY: (ev.dy ?? 0) * -120,
+                }),
+              );
+            }
           }
         }),
       );
 
-      const st = await refreshInstallerStatus();
+      if (info.launch.overlay_mode || isUrlOverlayMode) {
+        return;
+      }
+
+      let st = await refreshInstallerStatus();
+
+      if (info.launch.post_ota) {
+        if (st && !st.replaced && isInstalledDriverOutdated(st, info.version)) {
+          if ((st.runningRuntimes?.length ?? 0) === 0) {
+            setRepairingDriver(true);
+            try {
+              await callBridge('installer.install', { steamvr: st.steamvrRoot });
+              st = await refreshInstallerStatus();
+              toast('已完成软件与 SteamVR 驱动自动同步更新');
+              pushLocalLog('info', 'OTA 重启后已自动将 SteamVR 定位驱动同步升级至最新版本');
+            } catch (e) {
+              st = await refreshInstallerStatus();
+              toast(
+                `软件已更新，SteamVR 驱动自动同步未完成（${String(e)}），请点击上方横幅一键升级`,
+                true,
+              );
+              pushLocalLog('warn', `OTA 后自动同步 SteamVR 驱动失败: ${String(e)}`);
+            } finally {
+              setRepairingDriver(false);
+            }
+          } else {
+            setOutdatedBannerDismissed(false);
+            toast('软件已更新！SteamVR 正在运行，请点击上方横幅一键重启并同步升级驱动');
+            pushLocalLog(
+              'warn',
+              '软件已完成 OTA 更新，SteamVR 正在运行，请点击上方横幅一键重启并同步升级驱动',
+            );
+          }
+        } else if (st?.installed && !st.replaced) {
+          toast('已完成软件与 SteamVR 驱动自动同步更新');
+          pushLocalLog('info', '已完成软件与 SteamVR 驱动自动同步更新');
+        }
+        window.setTimeout(() => {
+          postOtaHandledRef.current = false;
+        }, 0);
+      }
 
       const page = (info.launch.initial_page || info.launch.open_tab || '').toLowerCase();
       if (page === 'guide' || page.startsWith('guide:')) {
@@ -852,8 +927,8 @@ export function App() {
     let tickCount = 0;
     const pollId = window.setInterval(() => {
       tickCount += 1;
-      // Pause background polling while onboarding wizard is open or window is minimized/hidden
-      if (guideOpenRef.current || document.hidden) return;
+      // Pause background polling in VR overlay mode, while onboarding wizard is open, or when hidden
+      if (isOverlayModeRef.current || guideOpenRef.current || document.hidden) return;
       const cur = activeTabRef.current;
       if (cur === 'rf' && fastRfPollRef.current) {
         // High-frequency ~5 Hz live RF spectrum + continuous waterfall polling
@@ -891,7 +966,11 @@ export function App() {
           return combined.length > 600 ? combined.slice(-600) : combined;
         });
       }
-      if (!guideOpenRef.current && (!prevTelemetryConnectedRef.current || activeTabRef.current === 'firmware')) {
+      if (
+        !isOverlayModeRef.current &&
+        !guideOpenRef.current &&
+        (!prevTelemetryConnectedRef.current || activeTabRef.current === 'firmware')
+      ) {
         void refreshInstallerStatus();
       }
     };
@@ -913,10 +992,13 @@ export function App() {
       document.removeEventListener('visibilitychange', flushDeferredOnVisible);
       unsubs.forEach((fn) => fn());
     };
-  }, [refreshDongles, refreshInstallerStatus, switchTab, toast]);
+  }, [isUrlOverlayMode, refreshDongles, refreshInstallerStatus, switchTab, toast]);
 
   const isDriverReplaced = Boolean(installerStatus?.replaced);
+  const isDriverOutdated =
+    !isDriverReplaced && isInstalledDriverOutdated(installerStatus, appInfo?.version);
   const runningRuntimesCount = installerStatus?.runningRuntimes?.length ?? 0;
+  const cleanAppVersion = (appInfo?.version || '1.2.0').split('-')[0].replace(/^v/i, '');
 
   // Immediate alert toast, log & native desktop/VR notification on false -> true driver-overwrite transition
   useEffect(() => {
@@ -942,6 +1024,45 @@ export function App() {
     }
   }, [isDriverReplaced, pushLocalLog, toast]);
 
+  // Alert toast, log & notification when SteamVR still holds an older XJBHouse driver after OTA update
+  useEffect(() => {
+    const prev = prevOutdatedRef.current;
+    prevOutdatedRef.current = isDriverOutdated;
+    if (!prev && isDriverOutdated) {
+      setOutdatedBannerDismissed(false);
+      if (postOtaHandledRef.current) {
+        postOtaHandledRef.current = false;
+        return;
+      }
+      const fromTag = installerStatus?.installedVersion?.trim()
+        ? formatVersionTag(installerStatus.installedVersion)
+        : '旧版';
+      toast(
+        `检测到 SteamVR 内的定位驱动版本较旧（${fromTag} → v${cleanAppVersion}），请点击上方一键升级`,
+      );
+      pushLocalLog(
+        'warn',
+        `检测到 SteamVR 内的定位驱动版本较旧（${fromTag} → v${cleanAppVersion}），重新注入后新版定位与校准修复方可生效`,
+      );
+      void notifyUser({
+        title: 'XJBHouse · 驱动待同步升级',
+        body: `检测到 SteamVR 内的定位驱动版本较旧（${fromTag} → v${cleanAppVersion}），点击前往一键同步升级。`,
+        vrText: 'XJBHouse 桌面端已更新，请在桌面端一键同步升级 SteamVR 驱动',
+        persistent: false,
+        dedupeKey: `driver-outdated:${cleanAppVersion}`,
+        targetTab: 'firmware',
+      }).catch(() => {});
+    } else if (prev && !isDriverOutdated) {
+      setOutdatedBannerDismissed(false);
+    }
+  }, [
+    cleanAppVersion,
+    installerStatus?.installedVersion,
+    isDriverOutdated,
+    pushLocalLog,
+    toast,
+  ]);
+
   // Unified alert toast, log & native desktop/VR notification whenever a new OTA version is discovered
   useEffect(() => {
     if (otaInfo && !otaInfo.error) {
@@ -964,37 +1085,61 @@ export function App() {
     }).catch(() => {});
   }, [otaInfo, pushLocalLog, toast]);
 
-  const handleRepairReplacedDriver = useCallback(async () => {
-    if (repairingDriver || !installerStatus) return;
-    const hadRunning = (installerStatus.runningRuntimes?.length ?? 0) > 0;
-    setRepairingDriver(true);
-    try {
-      if (hadRunning) {
-        await callBridge('runtimes.close');
+  const handleQuickSyncDriver = useCallback(
+    async (mode: 'repair' | 'upgrade') => {
+      if (repairingDriver || !installerStatus) return;
+      const hadRunning =
+        (installerStatus.runningRuntimes?.length ?? 0) > 0 || telemetryConnected || steamvrRunning;
+      setRepairingDriver(true);
+      try {
+        if (hadRunning) {
+          await callBridge('runtimes.close');
+        }
+        await callBridge('installer.install', { steamvr: installerStatus.steamvrRoot });
+        await refreshInstallerStatus();
+        if (mode === 'upgrade') {
+          toast(
+            hadRunning
+              ? '已同步升级 XJBHouse 驱动，重新启动 SteamVR 即可生效'
+              : '已同步升级 XJBHouse 驱动',
+          );
+          pushLocalLog('info', '已通过一键同步升级注入新版 XJBHouse SteamVR 驱动');
+        } else {
+          toast(
+            hadRunning
+              ? '已重新注入 XJBHouse 驱动，重新启动 SteamVR 即可生效'
+              : '已重新注入 XJBHouse 驱动',
+          );
+          pushLocalLog('info', '已通过一键修复重新注入 XJBHouse SteamVR 驱动');
+        }
+      } catch (e) {
+        const msg = String(e);
+        toast(`${mode === 'upgrade' ? '驱动升级失败' : '驱动修复失败'}: ${msg}`, true);
+        pushLocalLog(
+          'error',
+          `${mode === 'upgrade' ? '驱动一键同步升级失败' : '驱动一键修复失败'}: ${msg}`,
+        );
+        await refreshInstallerStatus();
+      } finally {
+        setRepairingDriver(false);
       }
-      await callBridge('installer.install', { steamvr: installerStatus.steamvrRoot });
-      await refreshInstallerStatus();
-      toast(
-        hadRunning
-          ? '已重新注入 XJBHouse 驱动，重新启动 SteamVR 即可生效'
-          : '已重新注入 XJBHouse 驱动',
-      );
-      pushLocalLog('info', '已通过一键修复重新注入 XJBHouse SteamVR 驱动');
-    } catch (e) {
-      const msg = String(e);
-      toast(`驱动修复失败: ${msg}`, true);
-      pushLocalLog('error', `驱动一键修复失败: ${msg}`);
-      await refreshInstallerStatus();
-    } finally {
-      setRepairingDriver(false);
-    }
-  }, [installerStatus, pushLocalLog, refreshInstallerStatus, repairingDriver, toast]);
+    },
+    [
+      installerStatus,
+      pushLocalLog,
+      refreshInstallerStatus,
+      repairingDriver,
+      steamvrRunning,
+      telemetryConnected,
+      toast,
+    ],
+  );
 
   // Fallback silent background OTA check 5s after mount ONLY if Rust startup monitor hasn't reported yet
   useEffect(() => {
     let cancelled = false;
     const timerId = window.setTimeout(() => {
-      if (cancelled || otaInfoRef.current !== null) return;
+      if (cancelled || isOverlayModeRef.current || otaInfoRef.current !== null) return;
       lastOtaCheckAtRef.current = Date.now();
       void checkAppUpdate('auto')
         .then((res) => {
@@ -1381,6 +1526,18 @@ export function App() {
 
   const isSteamvrActive = telemetryConnected || steamvrRunning;
 
+  if (isOverlayMode) {
+    return (
+      <VrOverlayView
+        telemetryConnected={telemetryConnected}
+        initialVisible={vrOverlayVisible}
+        isUrlPreview={isUrlOverlayMode}
+        liveStateRef={latestLiveStateRef}
+        subscribeTelemetry={subscribeTelemetry}
+      />
+    );
+  }
+
   return (
     <div className="glass-scene relative flex h-screen w-screen flex-col overflow-hidden text-zinc-900 dark:text-zinc-100">
       {/* Top Flowing Pixel-Block Aurora + Interactive Mouse Pixel Illumination Grid */}
@@ -1412,6 +1569,16 @@ export function App() {
               onClick={() => setReplacedBannerDismissed(false)}
             >
               驱动被覆盖
+            </HBadge>
+          )}
+
+          {isDriverOutdated && outdatedBannerDismissed && (
+            <HBadge
+              tone="amber"
+              dot
+              onClick={() => setOutdatedBannerDismissed(false)}
+            >
+              驱动待升级
             </HBadge>
           )}
 
@@ -1574,57 +1741,81 @@ export function App() {
         </div>
       </header>
 
-      {/* Global SteamVR Driver-Overwrite Repair Banner */}
-      {isDriverReplaced && !replacedBannerDismissed && installerStatus && (
-        <div
-          role="alert"
-          className="relative z-20 mx-4 mt-2.5 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-amber-500/[0.13] px-3.5 py-2 text-xs ring-1 ring-inset ring-amber-600/25 dark:bg-amber-400/[0.12] dark:ring-amber-300/25"
-        >
-          <div className="flex min-w-0 items-center gap-2.5">
-            <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-700 dark:text-amber-300" />
-            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-              <span className="font-semibold text-amber-950 dark:text-amber-100">
-                检测到 SteamVR 更新覆盖了 XJBHouse 驱动
-              </span>
-              <span className="text-[11px] text-amber-900/80 dark:text-amber-200/80">
-                当前已回退为原厂驱动
-                {runningRuntimesCount > 0 ? ' · Steam/SteamVR 运行中' : ''}
-              </span>
+      {/* Global SteamVR Driver-Overwrite / Outdated-After-OTA Alert Banner */}
+      {installerStatus &&
+        ((isDriverReplaced && !replacedBannerDismissed) ||
+          (isDriverOutdated && !outdatedBannerDismissed)) && (
+          <div
+            role="alert"
+            className="relative z-20 mx-4 mt-2.5 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-amber-500/[0.13] px-3.5 py-2 text-xs ring-1 ring-inset ring-amber-600/25 dark:bg-amber-400/[0.12] dark:ring-amber-300/25"
+          >
+            <div className="flex min-w-0 items-center gap-2.5">
+              <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-700 dark:text-amber-300" />
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <span className="font-semibold text-amber-950 dark:text-amber-100">
+                  {isDriverReplaced
+                    ? '检测到 SteamVR 更新覆盖了 XJBHouse 驱动'
+                    : `检测到 SteamVR 内的定位驱动版本较旧（${
+                        installerStatus.installedVersion?.trim()
+                          ? formatVersionTag(installerStatus.installedVersion)
+                          : '旧版'
+                      } → v${cleanAppVersion}）`}
+                </span>
+                <span className="text-[11px] text-amber-900/80 dark:text-amber-200/80">
+                  {isDriverReplaced
+                    ? '当前已回退为原厂驱动'
+                    : '桌面端已更新，重新注入后新版定位与校准修复方可生效'}
+                  {runningRuntimesCount > 0 ? ' · Steam/SteamVR 运行中' : ''}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2">
+              <HButton
+                variant="amber"
+                size="xs"
+                disabled={repairingDriver || !installerStatus.packageHasDriver}
+                onClick={() =>
+                  void handleQuickSyncDriver(isDriverReplaced ? 'repair' : 'upgrade')
+                }
+              >
+                {isDriverReplaced
+                  ? repairingDriver
+                    ? '正在修复...'
+                    : runningRuntimesCount > 0
+                      ? '关闭 SteamVR 并一键修复'
+                      : '一键重新注入驱动'
+                  : repairingDriver
+                    ? '正在升级...'
+                    : runningRuntimesCount > 0
+                      ? '关闭 SteamVR 并一键升级'
+                      : '一键同步升级驱动'}
+              </HButton>
+              <HButton
+                variant="secondary"
+                size="xs"
+                onClick={() => void switchTab('firmware')}
+              >
+                查看状态
+              </HButton>
+              <button
+                type="button"
+                aria-label="暂时收起提示"
+                title="暂时收起提示"
+                onClick={() => {
+                  if (isDriverReplaced) {
+                    setReplacedBannerDismissed(true);
+                  } else {
+                    setOutdatedBannerDismissed(true);
+                  }
+                }}
+                className="flex size-6 cursor-pointer items-center justify-center rounded-md text-amber-800/75 transition-colors duration-150 hover:bg-amber-500/15 hover:text-amber-950 dark:text-amber-200/75 dark:hover:bg-amber-300/15 dark:hover:text-amber-50"
+              >
+                <XMarkIcon className="size-3.5" />
+              </button>
             </div>
           </div>
-
-          <div className="flex shrink-0 items-center gap-2">
-            <HButton
-              variant="amber"
-              size="xs"
-              disabled={repairingDriver || !installerStatus.packageHasDriver}
-              onClick={() => void handleRepairReplacedDriver()}
-            >
-              {repairingDriver
-                ? '正在修复...'
-                : runningRuntimesCount > 0
-                  ? '关闭 SteamVR 并一键修复'
-                  : '一键重新注入驱动'}
-            </HButton>
-            <HButton
-              variant="secondary"
-              size="xs"
-              onClick={() => void switchTab('firmware')}
-            >
-              查看状态
-            </HButton>
-            <button
-              type="button"
-              aria-label="暂时收起提示"
-              title="暂时收起提示"
-              onClick={() => setReplacedBannerDismissed(true)}
-              className="flex size-6 cursor-pointer items-center justify-center rounded-md text-amber-800/75 transition-colors duration-150 hover:bg-amber-500/15 hover:text-amber-950 dark:text-amber-200/75 dark:hover:bg-amber-300/15 dark:hover:text-amber-50"
-            >
-              <XMarkIcon className="size-3.5" />
-            </button>
-          </div>
-        </div>
-      )}
+        )}
 
       {/* Global Software OTA Update Banner */}
       {otaInfo?.hasUpdate && !updateBannerDismissed && (
@@ -1706,6 +1897,11 @@ export function App() {
               refreshDongles={refreshDongles}
               rfRenderer={rfRenderer}
               toast={toast}
+              onOpenDongleFirmware={() => {
+                setFwInitialSubTab('existing');
+                void switchTab('firmware');
+                openGuide(null, 'dongle');
+              }}
             />
           )}
           {activeTab === 'devices' && (

@@ -18,10 +18,160 @@ pub struct LaunchConfig {
     pub initial_page: Option<String>,
     pub initial_theme: Option<String>,
     pub open_tab: Option<String>,
+    pub post_ota: bool,
 }
 
 #[cfg(target_os = "windows")]
-struct SingleInstanceGuard(*mut core::ffi::c_void);
+const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\XJBHouse_Desktop_SingleInstance\0";
+#[cfg(target_os = "windows")]
+const WINDOW_INFO_MAPPING_NAME: &str = "Local\\XJBHouse_Desktop_WindowInfo\0";
+#[cfg(target_os = "windows")]
+const WINDOW_INFO_MAGIC: u64 = 0x584A_4248_574E_4431; // "XJBHWND1"
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct SharedDesktopWindowInfo {
+    magic: std::sync::atomic::AtomicU64,
+    hwnd: std::sync::atomic::AtomicU64,
+    pid: std::sync::atomic::AtomicU32,
+    reserved: u32,
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) struct DesktopWindowInfoMapping {
+    mapping_handle: *mut core::ffi::c_void,
+    view_ptr: *mut core::ffi::c_void,
+}
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for DesktopWindowInfoMapping {}
+#[cfg(target_os = "windows")]
+unsafe impl Sync for DesktopWindowInfoMapping {}
+
+#[cfg(target_os = "windows")]
+impl DesktopWindowInfoMapping {
+    pub(crate) fn create_named(name_nul: &str) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows::Win32::System::Memory::{
+            CreateFileMappingW, MapViewOfFile, FILE_MAP_ALL_ACCESS, PAGE_READWRITE,
+        };
+
+        let name_w: Vec<u16> = name_nul.encode_utf16().collect();
+        let map_size = core::mem::size_of::<SharedDesktopWindowInfo>() as u32;
+        unsafe {
+            let h = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                map_size,
+                PCWSTR(name_w.as_ptr()),
+            )
+            .ok()?;
+            if h.is_invalid() {
+                return None;
+            }
+            let view = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, map_size as usize);
+            if view.Value.is_null() {
+                let _ = CloseHandle(h);
+                return None;
+            }
+            let info = &*(view.Value as *const SharedDesktopWindowInfo);
+            info.magic.store(0, Ordering::Release);
+            info.hwnd.store(0, Ordering::Relaxed);
+            info.pid.store(0, Ordering::Relaxed);
+            Some(Self {
+                mapping_handle: h.0,
+                view_ptr: view.Value,
+            })
+        }
+    }
+
+    pub(crate) fn publish(&self, hwnd: windows::Win32::Foundation::HWND, pid: u32) {
+        use std::sync::atomic::Ordering;
+        if self.view_ptr.is_null() {
+            return;
+        }
+        unsafe {
+            let info = &*(self.view_ptr as *const SharedDesktopWindowInfo);
+            info.magic.store(0, Ordering::Release);
+            info.hwnd.store(hwnd.0 as usize as u64, Ordering::Relaxed);
+            info.pid.store(pid, Ordering::Relaxed);
+            info.magic.store(WINDOW_INFO_MAGIC, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn read_named(name_nul: &str) -> Option<(windows::Win32::Foundation::HWND, u32)> {
+        use std::sync::atomic::Ordering;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{CloseHandle, HWND};
+        use windows::Win32::System::Memory::{
+            MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+        let name_w: Vec<u16> = name_nul.encode_utf16().collect();
+        let map_size = core::mem::size_of::<SharedDesktopWindowInfo>();
+        unsafe {
+            let h = OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(name_w.as_ptr())).ok()?;
+            if h.is_invalid() {
+                return None;
+            }
+            let view = MapViewOfFile(h, FILE_MAP_READ, 0, 0, map_size);
+            if view.Value.is_null() {
+                let _ = CloseHandle(h);
+                return None;
+            }
+            let info = &*(view.Value as *const SharedDesktopWindowInfo);
+            let magic = info.magic.load(Ordering::Acquire);
+            let hwnd_raw = info.hwnd.load(Ordering::Relaxed);
+            let pid = info.pid.load(Ordering::Relaxed);
+            let _ = UnmapViewOfFile(view);
+            let _ = CloseHandle(h);
+
+            if magic != WINDOW_INFO_MAGIC || hwnd_raw == 0 || pid == 0 {
+                return None;
+            }
+            let hwnd = HWND(hwnd_raw as usize as *mut core::ffi::c_void);
+            if !IsWindow(hwnd).as_bool() {
+                return None;
+            }
+            Some((hwnd, pid))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for DesktopWindowInfoMapping {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::System::Memory::{UnmapViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS};
+
+        unsafe {
+            if !self.view_ptr.is_null() {
+                let info = &*(self.view_ptr as *const SharedDesktopWindowInfo);
+                info.magic.store(0, Ordering::Release);
+                let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.view_ptr,
+                });
+                self.view_ptr = core::ptr::null_mut();
+            }
+            if !self.mapping_handle.is_null() {
+                let _ = CloseHandle(HANDLE(self.mapping_handle));
+                self.mapping_handle = core::ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct SingleInstanceGuard {
+    mutex_handle: *mut core::ffi::c_void,
+    window_info: Option<DesktopWindowInfoMapping>,
+}
 
 #[cfg(target_os = "windows")]
 unsafe impl Send for SingleInstanceGuard {}
@@ -31,13 +181,14 @@ unsafe impl Sync for SingleInstanceGuard {}
 #[cfg(target_os = "windows")]
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        self.window_info = None;
+        if !self.mutex_handle.is_null() {
             unsafe {
                 let _ = windows::Win32::Foundation::CloseHandle(
-                    windows::Win32::Foundation::HANDLE(self.0),
+                    windows::Win32::Foundation::HANDLE(self.mutex_handle),
                 );
             }
-            self.0 = core::ptr::null_mut();
+            self.mutex_handle = core::ptr::null_mut();
         }
     }
 }
@@ -65,29 +216,59 @@ pub struct AppInfoResponse {
 }
 
 #[tauri::command]
-fn xjb_app_info(state: State<'_, AppState>) -> AppInfoResponse {
-    let snap = state.telemetry.snapshot();
-    AppInfoResponse {
+async fn xjb_app_info(app: AppHandle) -> AppInfoResponse {
+    let (bridge, telemetry, vr, launch) = {
+        let state = app.state::<AppState>();
+        (
+            state.bridge.clone(),
+            state.telemetry.clone(),
+            state.vr.clone(),
+            state.launch.clone(),
+        )
+    };
+    let fallback_launch = launch.clone();
+    tokio::task::spawn_blocking(move || {
+        let snap = telemetry.snapshot();
+        AppInfoResponse {
+            product: "XJBHouse",
+            version: bridge.version(),
+            bridge_loaded: bridge.is_loaded(),
+            bridge_path: bridge.loaded_path(),
+            telemetry_port: snap.port,
+            telemetry_connected: snap.connected,
+            vr_overlay_running: vr.is_running(),
+            vr_overlay_visible: vr.is_visible(),
+            launch,
+        }
+    })
+    .await
+    .unwrap_or_else(|_| AppInfoResponse {
         product: "XJBHouse",
-        version: state.bridge.version(),
-        bridge_loaded: state.bridge.is_loaded(),
-        bridge_path: state.bridge.loaded_path(),
-        telemetry_port: snap.port,
-        telemetry_connected: snap.connected,
-        vr_overlay_running: state.vr.is_running(),
-        vr_overlay_visible: state.vr.is_visible(),
-        launch: state.launch.clone(),
-    }
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        bridge_loaded: false,
+        bridge_path: None,
+        telemetry_port: telemetry::DEFAULT_TELEMETRY_PORT,
+        telemetry_connected: false,
+        vr_overlay_running: false,
+        vr_overlay_visible: false,
+        launch: fallback_launch,
+    })
 }
 
 #[tauri::command]
-fn xjb_telemetry_snapshot(state: State<'_, AppState>) -> TelemetryCache {
-    state.telemetry.snapshot()
+async fn xjb_telemetry_snapshot(app: AppHandle) -> TelemetryCache {
+    let telemetry = app.state::<AppState>().telemetry.clone();
+    tokio::task::spawn_blocking(move || telemetry.snapshot())
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
-fn xjb_telemetry_cmd(state: State<'_, AppState>, command: Value) -> Result<u64, String> {
-    state.telemetry.send_command(command)
+async fn xjb_telemetry_cmd(state: State<'_, AppState>, command: Value) -> Result<u64, String> {
+    let telemetry = state.telemetry.clone();
+    tokio::task::spawn_blocking(move || telemetry.send_command(command))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[cfg(target_os = "windows")]
@@ -206,30 +387,36 @@ async fn xjb_bridge_invoke(
 }
 
 #[tauri::command]
-fn xjb_vr_keyboard(
-    state: State<'_, AppState>,
+async fn xjb_vr_keyboard(
+    app: AppHandle,
     description: String,
     existing: String,
     user_value: u64,
 ) -> bool {
-    state
-        .bridge
-        .vr_show_keyboard(&description, &existing, user_value)
+    let bridge = app.state::<AppState>().bridge.clone();
+    tokio::task::spawn_blocking(move || bridge.vr_show_keyboard(&description, &existing, user_value))
+        .await
+        .unwrap_or(false)
 }
 
 #[tauri::command]
-fn xjb_toggle_vr_overlay(
+async fn xjb_toggle_vr_overlay(
     app: AppHandle,
     state: State<'_, AppState>,
     enable: bool,
 ) -> Result<bool, String> {
-    if enable {
-        state.vr.start(app, state.bridge.clone())?;
-        Ok(true)
-    } else {
-        state.vr.stop();
-        Ok(false)
+    if state.launch.overlay_mode {
+        if !enable {
+            state.vr.stop();
+            state.vr.release_ipc();
+            app.exit(0);
+            return Ok(false);
+        }
+        return Ok(true);
     }
+    tokio::task::spawn_blocking(move || vr_overlay::set_external_overlay_enabled(enable))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 pub(crate) fn tab_to_wparam(tab: Option<&str>) -> usize {
@@ -276,10 +463,11 @@ unsafe extern "system" fn xjb_main_subclass_proc(
 ) -> windows::Win32::Foundation::LRESULT {
     use std::cell::Cell;
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        IsIconic, IsZoomed, SetForegroundWindow, ShowWindow, SC_MINIMIZE, SC_RESTORE, SW_RESTORE,
-        WA_INACTIVE, WM_ACTIVATE, WM_NCDESTROY, WM_SYSCOMMAND,
+        IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SC_MINIMIZE, SC_RESTORE,
+        SW_RESTORE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_NCDESTROY, WM_SYSCOMMAND,
     };
 
     thread_local! {
@@ -309,33 +497,33 @@ unsafe extern "system" fn xjb_main_subclass_proc(
                     if IsIconic(hwnd).as_bool() {
                         let _ = ShowWindow(hwnd, SW_RESTORE);
                     }
+                    let _ = SetFocus(hwnd);
                     IN_RESTORE.with(|f| f.set(false));
                 }
+                return LRESULT(0);
             }
         }
         m if m == WM_APP_RESTORE => {
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
             if IsIconic(hwnd).as_bool() {
-                let _ = DefSubclassProc(
-                    hwnd,
-                    WM_SYSCOMMAND,
-                    WPARAM(SC_RESTORE as usize),
-                    LPARAM(0),
-                );
-                if IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                let reentrant = IN_RESTORE.with(|f| f.replace(true));
+                if !reentrant {
+                    let _ = DefSubclassProc(
+                        hwnd,
+                        WM_SYSCOMMAND,
+                        WPARAM(SC_RESTORE as usize),
+                        LPARAM(0),
+                    );
+                    if IsIconic(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    IN_RESTORE.with(|f| f.set(false));
                 }
-            } else if !IsZoomed(hwnd).as_bool() {
-                // Keep tao's internal WindowFlags::MINIMIZED cleared if cross-process
-                // ShowWindow(SW_RESTORE) already unminimized the HWND before this message ran.
-                let _ = DefSubclassProc(
-                    hwnd,
-                    WM_SYSCOMMAND,
-                    WPARAM(SC_RESTORE as usize),
-                    LPARAM(0),
-                );
-                let _ = ShowWindow(hwnd, SW_RESTORE);
             }
             let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(hwnd);
             if let Some(tab) = wparam_to_tab(wparam.0) {
                 if let Some(app) = MAIN_APP_HANDLE.get() {
                     let _ = app.emit("xjb://open-tab", json!({ "tab": tab }));
@@ -357,6 +545,7 @@ fn install_main_window_subclass(app: &AppHandle) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Shell::SetWindowSubclass;
+    use windows::Win32::UI::WindowsAndMessaging::{ChangeWindowMessageFilterEx, MSGFLT_ALLOW};
 
     let _ = MAIN_APP_HANDLE.set(app.clone());
     let Some(win) = app.get_webview_window("main") else {
@@ -370,7 +559,15 @@ fn install_main_window_subclass(app: &AppHandle) {
         _ => return,
     };
     unsafe {
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_APP_RESTORE, MSGFLT_ALLOW, None);
         let _ = SetWindowSubclass(hwnd, Some(xjb_main_subclass_proc), WIN_SUBCLASS_ID, 0);
+    }
+    if let Some(st) = app.try_state::<AppState>() {
+        if let Some(ref guard) = st._single_instance {
+            if let Some(ref shm) = guard.window_info {
+                shm.publish(hwnd, std::process::id());
+            }
+        }
     }
 }
 
@@ -405,12 +602,149 @@ pub(crate) fn restore_main_window(app: &AppHandle, target_tab: Option<&str>) {
     }
 }
 
+pub(crate) fn is_matching_desktop_window_candidate(
+    class_name: &str,
+    title: &str,
+    is_tool_window: bool,
+    exe_path: &str,
+) -> bool {
+    if class_name != "Window Class" || is_tool_window {
+        return false;
+    }
+    let trimmed_title = title.trim();
+    if trimmed_title.eq_ignore_ascii_case("XJBHouse VR Overlay")
+        || trimmed_title.eq_ignore_ascii_case(notify::NOTIFY_HOST_WINDOW_TITLE)
+    {
+        return false;
+    }
+    let exe_name = exe_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    exe_name.eq_ignore_ascii_case("xjbhouse.exe")
+}
+
+#[cfg(target_os = "windows")]
+fn query_process_image_path(pid: u32) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        if proc.is_invalid() {
+            return None;
+        }
+        let mut buf = [0_u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = CloseHandle(proc);
+        if !ok || size == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..size as usize]))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn find_desktop_window_via_enum() -> Option<(windows::Win32::Foundation::HWND, u32)> {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
+        IsWindow, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+    };
+
+    struct SearchState {
+        self_pid: u32,
+        found: Option<(HWND, u32)>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam.0 as *mut SearchState);
+        if !IsWindow(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == state.self_pid {
+            return BOOL(1);
+        }
+
+        let mut class_buf = [0_u16; 64];
+        let class_len = GetClassNameW(hwnd, &mut class_buf);
+        if class_len <= 0 {
+            return BOOL(1);
+        }
+        let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+        if class_name != "Window Class" {
+            return BOOL(1);
+        }
+
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let is_tool = (ex_style & (WS_EX_TOOLWINDOW.0 as isize)) != 0;
+        if is_tool {
+            return BOOL(1);
+        }
+
+        let mut title_buf = [0_u16; 128];
+        let title_len = GetWindowTextW(hwnd, &mut title_buf);
+        let title = if title_len > 0 {
+            String::from_utf16_lossy(&title_buf[..title_len as usize])
+        } else {
+            String::new()
+        };
+
+        let Some(exe_path) = query_process_image_path(pid) else {
+            return BOOL(1);
+        };
+
+        if is_matching_desktop_window_candidate(&class_name, &title, is_tool, &exe_path) {
+            state.found = Some((hwnd, pid));
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut search = SearchState {
+        self_pid: std::process::id(),
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut search as *mut SearchState as isize));
+    }
+    search.found
+}
+
+#[cfg(target_os = "windows")]
+fn discover_existing_desktop_window() -> Option<(windows::Win32::Foundation::HWND, u32)> {
+    for _ in 0..24 {
+        if let Some(pair) = DesktopWindowInfoMapping::read_named(WINDOW_INFO_MAPPING_NAME) {
+            return Some(pair);
+        }
+        if let Some(pair) = find_desktop_window_via_enum() {
+            return Some(pair);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    None
+}
+
 #[cfg(target_os = "windows")]
 fn acquire_desktop_single_instance(open_tab: Option<&str>) -> Option<SingleInstanceGuard> {
-    use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        AllowSetForegroundWindow, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
+        SMTO_ABORTIFHUNG, SW_RESTORE,
     };
 
     const ERROR_ALREADY_EXISTS: u32 = 183;
@@ -424,9 +758,7 @@ fn acquire_desktop_single_instance(open_tab: Option<&str>) -> Option<SingleInsta
         fn GetLastError() -> u32;
     }
 
-    let mutex_name: Vec<u16> = "Local\\XJBHouse_Desktop_SingleInstance\0"
-        .encode_utf16()
-        .collect();
+    let mutex_name: Vec<u16> = SINGLE_INSTANCE_MUTEX_NAME.encode_utf16().collect();
     unsafe {
         let handle = CreateMutexW(core::ptr::null_mut(), 0, mutex_name.as_ptr());
         if handle.is_null() {
@@ -434,25 +766,33 @@ fn acquire_desktop_single_instance(open_tab: Option<&str>) -> Option<SingleInsta
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(HANDLE(handle));
-            let class_w: Vec<u16> = "Tauri Window\0".encode_utf16().collect();
-            let title_w: Vec<u16> = "XJBHouse\0".encode_utf16().collect();
-            let existing = FindWindowW(PCWSTR(class_w.as_ptr()), PCWSTR(title_w.as_ptr()))
-                .ok()
-                .filter(|h| !h.is_invalid())
-                .or_else(|| {
-                    FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr()))
-                        .ok()
-                        .filter(|h| !h.is_invalid())
-                });
-            if let Some(hwnd) = existing {
+            if let Some((hwnd, pid)) = discover_existing_desktop_window() {
+                if pid != 0 {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
                 let tab_code = tab_to_wparam(open_tab);
-                let _ = PostMessageW(hwnd, WM_APP_RESTORE, WPARAM(tab_code), LPARAM(0));
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
+                let mut msg_res: usize = 0;
+                let sent = SendMessageTimeoutW(
+                    hwnd,
+                    WM_APP_RESTORE,
+                    WPARAM(tab_code),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    1500,
+                    Some(&mut msg_res),
+                );
+                if sent.0 == 0 {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                }
             }
             std::process::exit(0);
         }
-        Some(SingleInstanceGuard(handle))
+        let window_info = DesktopWindowInfoMapping::create_named(WINDOW_INFO_MAPPING_NAME);
+        Some(SingleInstanceGuard {
+            mutex_handle: handle,
+            window_info,
+        })
     }
 }
 
@@ -503,14 +843,15 @@ async fn xjb_apply_update(
 }
 
 #[tauri::command]
-fn xjb_open_external(url: String) -> Result<(), String> {
-    updater::open_external_url(&url)
+async fn xjb_open_external(url: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || updater::open_external_url(&url))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn xjb_notify_user(
+async fn xjb_notify_user(
     app: AppHandle,
-    state: State<'_, AppState>,
     title: String,
     body: String,
     vr_text: Option<String>,
@@ -518,27 +859,67 @@ fn xjb_notify_user(
     dedupe_key: Option<String>,
     target_tab: Option<String>,
 ) -> bool {
-    let suppress_desktop = state.launch.initial_page.is_some();
-    notify::notify_user(
-        Some(&app),
-        &state.bridge,
-        state.vr.is_running(),
-        suppress_desktop,
-        &title,
-        &body,
-        vr_text.as_deref(),
-        persistent.unwrap_or(false),
-        dedupe_key.as_deref(),
-        target_tab.as_deref(),
-    )
+    let (bridge, vr, suppress_desktop) = {
+        let state = app.state::<AppState>();
+        (
+            state.bridge.clone(),
+            state.vr.clone(),
+            state.launch.initial_page.is_some(),
+        )
+    };
+    let app_clone = app.clone();
+    tokio::task::spawn_blocking(move || {
+        notify::notify_user(
+            Some(&app_clone),
+            &bridge,
+            vr.is_running(),
+            suppress_desktop,
+            &title,
+            &body,
+            vr_text.as_deref(),
+            persistent.unwrap_or(false),
+            dedupe_key.as_deref(),
+            target_tab.as_deref(),
+        )
+    })
+    .await
+    .unwrap_or(false)
 }
 
-fn spawn_startup_monitor(app: AppHandle, bridge: NativeBridge, vr: VrOverlayController) {
+pub(crate) fn is_driver_outdated_status(status: &Value, current_version: &str) -> bool {
+    if status.get("replaced").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    if let Some(flag) = status.get("driverOutdated").and_then(Value::as_bool) {
+        return flag;
+    }
+    if status.get("installed").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    let installed_ver = status
+        .get("installedVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    installed_ver.is_empty() || updater::is_newer_version(installed_ver, current_version)
+}
+
+fn spawn_startup_monitor(
+    app: AppHandle,
+    bridge: NativeBridge,
+    vr: VrOverlayController,
+    overlay_mode: bool,
+) {
     let _ = std::thread::Builder::new()
         .name("xjbhouse-startup-monitor".to_string())
         .spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(1800));
 
+            if !overlay_mode {
+                updater::run_desktop_startup_maintenance();
+            }
+
+            let current = bridge.version();
             if let Ok(status) = bridge.call_checked("installer.status", &json!({})) {
                 if status.get("replaced").and_then(Value::as_bool) == Some(true) {
                     let _ = app.emit("xjb://driver-replaced", &status);
@@ -554,10 +935,23 @@ fn spawn_startup_monitor(app: AppHandle, bridge: NativeBridge, vr: VrOverlayCont
                         Some("driver-replaced"),
                         Some("room"),
                     );
+                } else if is_driver_outdated_status(&status, &current) {
+                    let _ = app.emit("xjb://driver-replaced", &status);
+                    notify::notify_user(
+                        Some(&app),
+                        &bridge,
+                        vr.is_running(),
+                        false,
+                        "XJBHouse · 驱动版本待升级",
+                        "桌面端已更新，点击前往「驱动固件」页同步升级 SteamVR 驱动。",
+                        Some("XJBHouse 桌面端已更新，请前往「驱动固件」页同步升级 SteamVR 驱动"),
+                        false,
+                        Some("driver-outdated"),
+                        Some("firmware"),
+                    );
                 }
             }
 
-            let current = bridge.version();
             let res = updater::check_update(&current, "auto", "");
             if res.has_update && res.error.is_empty() {
                 let _ = app.emit("xjb://ota-update", &res);
@@ -587,6 +981,7 @@ fn spawn_startup_monitor(app: AppHandle, bridge: NativeBridge, vr: VrOverlayCont
 
 fn run_cli_check() {
     let bridge = NativeBridge::load_default();
+    let current = bridge.version();
 
     if let Ok(status) = bridge.call_checked("installer.status", &json!({})) {
         if status.get("replaced").and_then(Value::as_bool) == Some(true) {
@@ -596,10 +991,16 @@ fn run_cli_check() {
                 Some("driver-replaced"),
                 Some("room"),
             );
+        } else if is_driver_outdated_status(&status, &current) {
+            notify::notify_desktop_blocking(
+                "XJBHouse · 驱动版本待升级",
+                "桌面端已更新，点击前往「驱动固件」页同步升级 SteamVR 驱动。",
+                Some("driver-outdated"),
+                Some("firmware"),
+            );
         }
     }
 
-    let current = bridge.version();
     let res = updater::check_update(&current, "auto", "");
     if res.has_update && res.error.is_empty() {
         let ver = &res.latest_version;
@@ -616,14 +1017,14 @@ fn run_cli_check() {
     bridge.shutdown();
 }
 
-fn parse_cli_args() -> (LaunchConfig, bool) {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+pub(crate) fn parse_cli_args_from(args: &[String]) -> (LaunchConfig, bool) {
     let mut cfg = LaunchConfig::default();
     let mut check_only = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--overlay" => cfg.overlay_mode = true,
+            "--post-ota" => cfg.post_ota = true,
             "--check" => {
                 check_only = true;
                 let rest = args[i + 1..].join(" ");
@@ -656,6 +1057,11 @@ fn parse_cli_args() -> (LaunchConfig, bool) {
         i += 1;
     }
     (cfg, check_only)
+}
+
+fn parse_cli_args() -> (LaunchConfig, bool) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    parse_cli_args_from(&args)
 }
 
 pub fn run() {
@@ -700,6 +1106,28 @@ pub fn run() {
         return;
     }
 
+    let overlay_ipc = if launch.overlay_mode {
+        std::env::set_var(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling --disable-background-timer-throttling --disable-renderer-backgrounding",
+        );
+        let base_dir = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let overlay_udf = base_dir.join("XJBHouse").join("webview-overlay");
+        let _ = std::fs::create_dir_all(&overlay_udf);
+        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &overlay_udf);
+        Some(vr_overlay::OverlayIpcGuard::acquire_or_exit())
+    } else {
+        if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+            std::env::set_var(
+                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                "--disable-features=CalculateNativeWinOcclusion",
+            );
+        }
+        None
+    };
+
     #[cfg(target_os = "windows")]
     let single_instance = if !launch.overlay_mode && launch.initial_page.is_none() {
         acquire_desktop_single_instance(launch.open_tab.as_deref())
@@ -709,7 +1137,7 @@ pub fn run() {
 
     let bridge = NativeBridge::load_default();
     let telemetry = TelemetryHub::new(resolve_telemetry_port());
-    let vr = VrOverlayController::new(launch.overlay_mode);
+    let vr = VrOverlayController::new(launch.overlay_mode, overlay_ipc);
 
     let overlay_on_boot = launch.overlay_mode;
     let skip_startup_monitor = launch.initial_page.is_some();
@@ -727,7 +1155,9 @@ pub fn run() {
         .setup(move |app| {
             telemetry.spawn_worker(Some(app.handle().clone()));
             if overlay_on_boot {
+                vr_overlay::prepare_overlay_window(app.handle());
                 if vr.start(app.handle().clone(), bridge.clone()).is_err() {
+                    vr.release_ipc();
                     std::process::exit(0);
                 }
             } else {
@@ -735,7 +1165,12 @@ pub fn run() {
                 install_main_window_subclass(app.handle());
             }
             if !skip_startup_monitor {
-                spawn_startup_monitor(app.handle().clone(), bridge.clone(), vr.clone());
+                spawn_startup_monitor(
+                    app.handle().clone(),
+                    bridge.clone(),
+                    vr.clone(),
+                    overlay_on_boot,
+                );
             }
             Ok(())
         })
@@ -757,7 +1192,10 @@ pub fn run() {
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
                 let st = app_handle.state::<AppState>();
-                st.vr.stop();
+                if st.launch.overlay_mode {
+                    st.vr.stop();
+                    st.vr.release_ipc();
+                }
                 st.bridge.shutdown();
             }
         });
@@ -784,5 +1222,161 @@ mod tests {
         assert_eq!(tab_to_wparam(None), 0);
         assert_eq!(tab_to_wparam(Some("unknown")), 0);
         assert_eq!(wparam_to_tab(0), None);
+    }
+
+    #[test]
+    fn cli_args_parse_post_ota_and_open_tab() {
+        let args = vec![
+            "--open-tab".to_string(),
+            "firmware".to_string(),
+            "--post-ota".to_string(),
+            "--theme".to_string(),
+            "dark".to_string(),
+        ];
+        let (cfg, check_only) = parse_cli_args_from(&args);
+        assert!(!check_only);
+        assert!(!cfg.overlay_mode);
+        assert!(cfg.post_ota);
+        assert_eq!(cfg.open_tab.as_deref(), Some("firmware"));
+        assert_eq!(cfg.initial_theme.as_deref(), Some("dark"));
+
+        let ov_args = vec![
+            "--overlay".to_string(),
+            "--driver".to_string(),
+            "D:\\SteamVR\\drivers\\lighthouse\\bin\\win64".to_string(),
+        ];
+        let (ov_cfg, ov_check) = parse_cli_args_from(&ov_args);
+        assert!(!ov_check);
+        assert!(ov_cfg.overlay_mode);
+        assert!(!ov_cfg.post_ota);
+        assert_eq!(
+            ov_cfg.driver_dir.as_deref(),
+            Some("D:\\SteamVR\\drivers\\lighthouse\\bin\\win64")
+        );
+    }
+
+    #[test]
+    fn desktop_window_candidate_filtering_excludes_explorer_notify_and_overlay() {
+        assert!(is_matching_desktop_window_candidate(
+            "Window Class",
+            "XJBHouse",
+            false,
+            "C:\\Users\\user\\AppData\\Local\\xjbhouse\\xjbhouse.exe"
+        ));
+        // Explorer folder named XJBHouse
+        assert!(!is_matching_desktop_window_candidate(
+            "CabinetWClass",
+            "XJBHouse",
+            false,
+            "C:\\Windows\\explorer.exe"
+        ));
+        // Notification hidden host window
+        assert!(!is_matching_desktop_window_candidate(
+            "XJBHouseNotifyWnd",
+            "XJBHouseNotifyHost",
+            true,
+            "C:\\Users\\user\\AppData\\Local\\xjbhouse\\xjbhouse.exe"
+        ));
+        // Headless --overlay window (WS_EX_TOOLWINDOW or overlay title)
+        assert!(!is_matching_desktop_window_candidate(
+            "Window Class",
+            "XJBHouse VR Overlay",
+            true,
+            "C:\\Users\\user\\AppData\\Local\\xjbhouse\\xjbhouse.exe"
+        ));
+        assert!(!is_matching_desktop_window_candidate(
+            "Window Class",
+            "XJBHouse VR Overlay",
+            false,
+            "C:\\Users\\user\\AppData\\Local\\xjbhouse\\xjbhouse.exe"
+        ));
+        // Unrelated Tauri app
+        assert!(!is_matching_desktop_window_candidate(
+            "Window Class",
+            "XJBHouse",
+            false,
+            "C:\\Apps\\other-tauri-app.exe"
+        ));
+    }
+
+    #[test]
+    fn driver_outdated_status_detection_respects_replaced_and_bridge_flag() {
+        assert!(!is_driver_outdated_status(
+            &json!({"installed": false, "replaced": true, "driverOutdated": true}),
+            "1.2.0"
+        ));
+        assert!(is_driver_outdated_status(
+            &json!({"installed": true, "replaced": false, "driverOutdated": true}),
+            "1.2.0"
+        ));
+        assert!(!is_driver_outdated_status(
+            &json!({"installed": true, "replaced": false, "driverOutdated": false}),
+            "1.2.0"
+        ));
+        // Fallback when bridge DLL predates driverOutdated field
+        assert!(is_driver_outdated_status(
+            &json!({"installed": true, "replaced": false, "installedVersion": "1.0.0"}),
+            "1.2.0"
+        ));
+        assert!(!is_driver_outdated_status(
+            &json!({"installed": true, "replaced": false, "installedVersion": "1.2.0"}),
+            "1.2.0"
+        ));
+        assert!(!is_driver_outdated_status(
+            &json!({"installed": false, "replaced": false}),
+            "1.2.0"
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn shared_desktop_window_info_roundtrip_and_invalid_hwnd_rejection() {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{HINSTANCE, HWND};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HMENU, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        let pid = std::process::id();
+        let map_name = format!("Local\\XJBHouse_Test_WindowInfo_{}\0", pid);
+        let shm = DesktopWindowInfoMapping::create_named(&map_name).expect("create test mapping");
+
+        // Initially zeroed -> None
+        assert!(DesktopWindowInfoMapping::read_named(&map_name).is_none());
+
+        let cls: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let title: Vec<u16> = "XJBTestDummy\0".encode_utf16().collect();
+        let dummy_hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                HWND::default(),
+                HMENU::default(),
+                HINSTANCE::default(),
+                None,
+            )
+            .expect("create dummy hwnd")
+        };
+
+        shm.publish(dummy_hwnd, pid);
+        let (read_hwnd, read_pid) =
+            DesktopWindowInfoMapping::read_named(&map_name).expect("read live hwnd");
+        assert_eq!(read_hwnd.0, dummy_hwnd.0);
+        assert_eq!(read_pid, pid);
+
+        // Once HWND is destroyed, IsWindow guard rejects stale HWND
+        unsafe {
+            let _ = DestroyWindow(dummy_hwnd);
+        }
+        assert!(DesktopWindowInfoMapping::read_named(&map_name).is_none());
+
+        drop(shm);
+        assert!(DesktopWindowInfoMapping::read_named(&map_name).is_none());
     }
 }
