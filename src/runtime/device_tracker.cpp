@@ -1061,6 +1061,7 @@ void DeviceTracker::UpdateOutput() {
     return;
   }
   constexpr double kCoastTau = 0.12, kCoastAfter = 0.06, kHandoverGlide = 0.25, kHandoverGlideFor = 0.5;
+  constexpr double kCoastGlide = 0.045, kCoastRotGlide = 0.035, kCoastGlideFor = 0.18;
   const Eigen::Vector3d p = raw.worldFromImu.translation();
   const Eigen::Quaterniond q(raw.worldFromImu.rotation());
   if (!haveSmooth_) {
@@ -1070,11 +1071,18 @@ void DeviceTracker::UpdateOutput() {
   } else {
     const double dt = raw.deviceTime - lastRaw_.deviceTime;
     if (dt >= 0 && dt < 0.25) {
+      // The glide runs on output time: dt is filter time, and across a reacquire or RF gap it
+      // spans the whole dark gap, so a 41 cm correction went 37 % through in one frame
+      // (vrchat-01: an 18 cm step). When exiting coastAnchor_, also extrapolate from the
+      // decayed host velocity over output step rather than pre-coast raw velocity over dt.
+      const double step = std::clamp(Now() - lastSmoothAt_, 0.0, dt);
+      const double motionDt = coastAnchor_.has_value() ? step : dt;
+      const Eigen::Vector3d prevVel = coastAnchor_.has_value() ? output_.velocity : lastRaw_.velocity;
       // Where the last raw pose was heading; what it can't explain is a jump. The mean of
       // the two velocities, so acceleration within the step (a head starting to turn)
       // reads as motion rather than as a jump.
-      const Eigen::Vector3d expectP = lastRaw_.worldFromImu.translation() + 0.5 * (lastRaw_.velocity + raw.velocity) * dt;
-      const Eigen::Vector3d rot = 0.5 * (lastRaw_.angularVelocity + raw.angularVelocity) * dt;
+      const Eigen::Vector3d expectP = lastRaw_.worldFromImu.translation() + 0.5 * (prevVel + raw.velocity) * motionDt;
+      const Eigen::Vector3d rot = 0.5 * (lastRaw_.angularVelocity + raw.angularVelocity) * motionDt;
       const Eigen::Quaterniond expectQ = (rot.norm() > 1e-12 ? Eigen::Quaterniond(Eigen::AngleAxisd(rot.norm(), rot.normalized()))
                                                              : Eigen::Quaterniond::Identity()) * Eigen::Quaterniond(lastRaw_.worldFromImu.rotation());
       const Eigen::Vector3d jumpP = p - expectP;
@@ -1093,8 +1101,24 @@ void DeviceTracker::UpdateOutput() {
       if (Eigen::AngleAxisd(jumpQ).angle() > threshQ)
         offsetQ_ = offsetQ_ * jumpQ.conjugate();
       // Corrections over 10 cm glide 2.5x slower (they were jumps of a wrong pose).
+      // Even with 0 ms user smoothing, exiting a >60 ms coast or absorbing an unphysical
+      // multi-centimeter / multi-degree snap keeps a short floor so limbs do not teleport
+      // in one frame, while normal continuous motion stays strictly at the configured 0 ms.
       double tauP = offsetP_.norm() > 0.1 ? 2.5 * smoothPosition_ : smoothPosition_;
       double tauQ = smoothRotation_;
+      const double snapRampP = ramp(offsetP_.norm(), 0.03, 0.10);
+      if (snapRampP > 0.0) {
+        tauP = std::max(tauP, snapRampP * (0.045 + 0.030 * snapRampP));
+      }
+      const double offsetAngle = offsetQ_.angularDistance(Eigen::Quaterniond::Identity());
+      const double snapRampQ = ramp(offsetAngle, 0.08726646, 0.34906585);  // 5 deg .. 20 deg
+      if (snapRampQ > 0.0) {
+        tauQ = std::max(tauQ, snapRampQ * (0.030 + 0.025 * snapRampQ));
+      }
+      if (coastAnchor_.has_value() || Now() - coastRecoveredAt_ < kCoastGlideFor) {
+        tauP = std::max(tauP, kCoastGlide);
+        tauQ = std::max(tauQ, kCoastRotGlide);
+      }
       // After a switch of primary base the new base's light moves the pose by what the filter's own view of that
       // base, refined from this device's light, disagrees with the room's (a Beyond in a 4-base room: 12-45 mm).
       // That glides, slowly and whatever the smoothing setting: at 5 ms each switch was a snap of the view, at 60 ms
@@ -1104,10 +1128,6 @@ void DeviceTracker::UpdateOutput() {
         tauP = std::max(tauP, kHandoverGlide);
         tauQ = std::max(tauQ, kHandoverGlide);
       }
-      // The glide runs on output time: dt is filter time, and across a reacquire it
-      // spans the whole dark gap, so a 41 cm correction went 37 % through in one frame
-      // (vrchat-01: an 18 cm step).
-      const double step = std::clamp(Now() - lastSmoothAt_, 0.0, dt);
       const double keepP = tauP > 0 ? std::exp(-step / tauP) : 0.0;
       const double keepQ = tauQ > 0 ? std::exp(-step / tauQ) : 0.0;
       offsetP_ *= keepP;
@@ -1153,7 +1173,10 @@ void DeviceTracker::UpdateOutput() {
     out.acceleration.setZero();
     offsetP_ = outP - p;  // so light coming back glides from here
   } else {
-    coastAnchor_.reset();
+    if (coastAnchor_) {
+      coastRecoveredAt_ = Now();
+      coastAnchor_.reset();
+    }
   }
   out.worldFromImu.translation() = outP;
   out.worldFromImu.linear() = outQ.toRotationMatrix();

@@ -691,3 +691,103 @@ TEST(SpaceCalibrator, ProtectedHeadTrackerFlagAndTiltDamping) {
   EXPECT_GT(std::abs(yawMovedDeg), 0.7);
   EXPECT_LT(tiltMovedDeg, std::abs(yawMovedDeg) * 0.45);
 }
+
+TEST(SpaceCalibrator, FarFromOriginRotationLagDoesNotTriggerOutlierOrRecenter) {
+  const Eigen::Isometry3d baseY = MakeIso(Eigen::Vector3d(0.45, 0.02, -0.80), 32.0, 0.5, -0.4);
+  const Eigen::Isometry3d mountC = MakeIso(Eigen::Vector3d(0.037, 0.060, -0.045), -35.0, 12.0, -8.0);
+  const Eigen::Isometry3d mountCInv = mountC.inverse();
+
+  SpaceCalibrator cal;
+  cal.SetRoomId("room-far-origin");
+  std::string err;
+  ASSERT_TRUE(cal.SetContinuous(true, "LHR-HEAD", true, &err)) << err;
+
+  double now = 1.0;
+  for (int i = 0; i < 260 && !cal.Telemetry().mountLearned; ++i) {
+    now += 0.025;
+    const Eigen::Isometry3d b = FigureEightPose(i * 0.05);
+    CalibRefPose hmd{"QUEST-PRO", true, true, 0.8, baseY * b * mountCInv};
+    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.8, b};
+    cal.Step(now, &hmd, {}, {headTk});
+  }
+  ASSERT_TRUE(cal.Telemetry().mountLearned);
+
+  // 玩家站在距主基站原点 ~4.77m 处（复刻真实游玩区位置），先建立稳定锚点
+  const Eigen::Vector3d farPos(3.96, 1.65, -2.10);
+  const Eigen::Isometry3d anchorB = MakeIso(farPos, 15.0, 0.0, 0.0);
+  for (int i = 0; i < 5; ++i) {
+    now += 0.033;
+    CalibRefPose hmd{"QUEST-PRO", true, true, 0.15, baseY * anchorB * mountCInv};
+    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.15, anchorB};
+    cal.Step(now, &hmd, {}, {headTk});
+  }
+
+  // 模拟玩家跨步 26 cm 并轻微转头，无线串流延迟造成 3.3° 瞬时旋转相位差（头顶位置偏差 < 5 mm）：
+  // 在 4.77m 杠杆下，yInst 原点平移差高达 ~275 mm (> 250 mm)，旧逻辑会误判为 Recenter 3 帧硬跳变！
+  const Eigen::Vector3d pelvisInWorld(3.96, 1.00, -2.10);
+  Eigen::Vector3d prevMappedPelvis = cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity()) * pelvisInWorld;
+  const Eigen::Isometry3d stepB = MakeIso(farPos + Eigen::Vector3d(0.18, 0.0, 0.19), 22.0, 0.0, 0.0);
+  const Eigen::Isometry3d laggedHeadA =
+      MakeIso((baseY * stepB).translation(), 32.0 + 22.0 + 3.3, 0.5, -0.4) * mountCInv;
+
+  for (int frame = 1; frame <= 6; ++frame) {
+    now += 0.033;
+    CalibRefPose hmd{"QUEST-PRO", true, true, 0.6, laggedHeadA};
+    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.6, stepB};
+    cal.Step(now, &hmd, {}, {headTk});
+
+    const Eigen::Vector3d curMappedPelvis = cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity()) * pelvisInWorld;
+    const double pelvisStepMm = (curMappedPelvis - prevMappedPelvis).norm() * 1000.0;
+    EXPECT_LT(pelvisStepMm, 5.0) << "frame=" << frame << " triggered an unexpected whole-body snap";
+    prevMappedPelvis = curMappedPelvis;
+  }
+}
+
+TEST(SpaceCalibrator, DanceHeadTurnDampsSteadyUpdateWithoutBlockingExplicitRecenter) {
+  const Eigen::Isometry3d baseY = MakeIso(Eigen::Vector3d(0.30, 0.0, -0.90), -25.0, 0.3, 0.2);
+  const Eigen::Isometry3d mountC = MakeIso(Eigen::Vector3d(0.02, 0.09, -0.04), 45.0, -8.0, 3.0);
+  const Eigen::Isometry3d mountCInv = mountC.inverse();
+
+  SpaceCalibrator cal;
+  cal.SetRoomId("room-dance");
+  std::string err;
+  ASSERT_TRUE(cal.SetContinuous(true, "LHR-HEAD", true, &err)) << err;
+
+  double now = 2.0;
+  for (int i = 0; i < 260 && !cal.Telemetry().mountLearned; ++i) {
+    now += 0.025;
+    const Eigen::Isometry3d b = FigureEightPose(i * 0.05);
+    CalibRefPose hmd{"QUEST-PRO", true, true, 0.8, baseY * b * mountCInv};
+    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.8, b};
+    cal.Step(now, &hmd, {}, {headTk});
+  }
+  ASSERT_TRUE(cal.Telemetry().mountLearned);
+  const Eigen::Isometry3d steadyY = cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
+
+  // 1. 跳舞快速转头（角速度 2.8 rad/s > 2.4 rad/s）伴随 4.5° 串流相位滞后持续 1 秒：
+  // 稳态动态权重衰减为 0，全局矩阵 y_ 保持锁定不随转头晃动全身
+  const Eigen::Isometry3d laggedY = MakeIso(baseY.translation(), -20.5, 1.8, -1.2);
+  for (int i = 0; i < 30; ++i) {
+    now += 0.033;
+    const Eigen::Isometry3d b = MakeIso(Eigen::Vector3d(0.20, 1.60, -0.30), i * 5.2, 0.0, 0.0);
+    CalibRefPose hmd{"QUEST-PRO", true, true, 2.8, laggedY * b * mountCInv};
+    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 2.8, b};
+    cal.Step(now, &hmd, {}, {headTk});
+  }
+  const Eigen::Isometry3d afterDanceTurn = cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
+  EXPECT_LT(AngleErrorDeg(afterDanceTurn.linear(), steadyY.linear()), 0.01);
+
+  // 2. 边轻微晃头（角速度 1.8 rad/s）边收到宿主显式重置中心事件 NotifyHostRecenter：3 帧瞬时吸附不受阻断
+  const Eigen::Isometry3d recenteredY = MakeIso(Eigen::Vector3d(-1.10, 0.0, 0.85), 75.0, 0.3, 0.2);
+  const Eigen::Isometry3d poseB = MakeIso(Eigen::Vector3d(0.20, 1.60, -0.30), 10.0, 0.0, 0.0);
+  cal.NotifyHostRecenter();
+  for (int frame = 1; frame <= 3; ++frame) {
+    now += 0.033;
+    CalibRefPose hmd{"QUEST-PRO", true, true, 1.8, recenteredY * poseB * mountCInv};
+    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 1.8, poseB};
+    cal.Step(now, &hmd, {}, {headTk});
+  }
+  const Eigen::Isometry3d afterRecenter = cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
+  EXPECT_LT(PosErrorMm(afterRecenter.translation(), recenteredY.translation()), 0.5);
+  EXPECT_LT(AngleErrorDeg(afterRecenter.linear(), recenteredY.linear()), 0.05);
+}

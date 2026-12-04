@@ -30,6 +30,10 @@ constexpr double kMaxStepPosM = 0.045;
 constexpr double kMaxStepYawDeg = 2.5;
 constexpr double kMaxStepTiltDeg = 1.2;
 constexpr double kMaxTiltSpikeDeg = 8.0;
+constexpr double kSteadyFullWeightAngRad = 1.0;
+constexpr double kSteadyZeroWeightAngRad = 2.4;
+constexpr double kSteadyFullWeightLinMps = 0.50;
+constexpr double kSteadyZeroWeightLinMps = 1.10;
 
 bool IsFiniteIsometry(const Eigen::Isometry3d& iso) {
   return iso.matrix().allFinite();
@@ -1007,18 +1011,17 @@ void SpaceCalibrator::Step(double now,
         haveRecentStep ? (tgt->worldFromTarget.translation() - lastTargetWorld_.translation()).norm() : 0.0;
 
     // 区分“头显重置中心”与“绑头追踪器光学野值/反射跳变”：
+    //  - 仅在头顶当前真实位置 pB 处评估偏移（杜绝距原点 4~5m 时微小转头相位差被放大为数百毫米原点平移假象）；
     //  - 仅当头显自身位姿发生阶跃（或收到宿主重置中心事件）且头顶 TK 连续平稳时，确认 3 帧后 0 秒瞬时吸附；
     //  - 若头显平滑而头顶 TK / yInst 突跳（> 150mm 或 > 12°），判定为光学反射/异常跳变并严格冻结 y_，拒绝带飞全身！
+    const Eigen::Vector3d pB = tgt->worldFromTarget.translation();
     const double instHeadOffsetMm =
-        (expectedTargetInRaw.translation() - (y_ * tgt->worldFromTarget).translation()).norm() * 1000.0;
-    const double instTransDiffMm = (yInst.translation() - y_.translation()).norm() * 1000.0;
+        (expectedTargetInRaw.translation() - (y_ * pB)).norm() * 1000.0;
     const double instRotDiffRad = RotationDistanceRad(y_.linear(), yInst.linear());
     const bool isRecenterMagnitude = (instHeadOffsetMm > kRecenterJumpMm) ||
-                                     (instTransDiffMm > kRecenterJumpMm) ||
                                      (instRotDiffRad > kRecenterJumpDeg * kDegToRad);
     const bool isOutlierMagnitude = isRecenterMagnitude ||
                                     (instHeadOffsetMm > kOutlierFreezeMm) ||
-                                    (instTransDiffMm > kOutlierFreezeMm) ||
                                     (instRotDiffRad > kOutlierFreezeDeg * kDegToRad);
     if (isOutlierMagnitude) {
       const bool hostSignaledRecenter = (now <= hostRecenterUntil_);
@@ -1028,8 +1031,12 @@ void SpaceCalibrator::Step(double now,
         const double hmdAnchorRot = RotationDistanceRad(lastGoodHmdRaw_.linear(), hmd->rawFromRef.linear());
         const double tkAnchorPos = (tgt->worldFromTarget.translation() - lastGoodTargetWorld_.translation()).norm();
         const double tkAnchorRot = RotationDistanceRad(lastGoodTargetWorld_.linear(), tgt->worldFromTarget.linear());
-        const bool hmdJumped = (hmdAnchorPos > 0.20) || (hmdAnchorRot > 15.0 * kDegToRad);
-        const bool tkStayedContinuous = (tkAnchorPos < 0.20) && (tkAnchorRot < 20.0 * kDegToRad);
+        const bool hmdJumped = hostSignaledRecenter
+                                   ? ((hmdAnchorPos > 0.20) || (hmdAnchorRot > 15.0 * kDegToRad))
+                                   : ((hmdAnchorPos > 0.25) || (hmdAnchorRot > 20.0 * kDegToRad));
+        const bool tkStayedContinuous = hostSignaledRecenter
+                                            ? ((tkAnchorPos < 0.20) && (tkAnchorRot < 20.0 * kDegToRad))
+                                            : ((tkAnchorPos < 0.10) && (tkAnchorRot < 10.0 * kDegToRad));
         hmdStepDetected = hmdJumped && tkStayedContinuous;
       }
 
@@ -1040,7 +1047,7 @@ void SpaceCalibrator::Step(double now,
           recenterCandidateY_ = yInst;
           recenterCalmFrames_ = 1;
         } else {
-          const double candPosMm = (yInst.translation() - recenterCandidateY_.translation()).norm() * 1000.0;
+          const double candPosMm = ((yInst * pB) - (recenterCandidateY_ * pB)).norm() * 1000.0;
           const double candRotDeg = RotationDistanceRad(recenterCandidateY_.linear(), yInst.linear()) / kDegToRad;
           const bool tkStepCalm = !haveRecentStep || (stepPosB < 0.12 && stepRotB < 12.0 * kDegToRad);
           if (candPosMm < 35.0 && candRotDeg < 3.5 && tkStepCalm) {
@@ -1080,7 +1087,7 @@ void SpaceCalibrator::Step(double now,
         outlierCandidateY_ = yInst;
         outlierStableSince_ = now;
       } else {
-        const double candPosMm = (yInst.translation() - outlierCandidateY_.translation()).norm() * 1000.0;
+        const double candPosMm = ((yInst * pB) - (outlierCandidateY_ * pB)).norm() * 1000.0;
         const double candRotDeg = RotationDistanceRad(outlierCandidateY_.linear(), yInst.linear()) / kDegToRad;
         if (!rigidStepOk || candPosMm > 30.0 || candRotDeg > 3.0) {
           outlierCandidateY_ = yInst;
@@ -1113,18 +1120,33 @@ void SpaceCalibrator::Step(double now,
     recenterFromHmd_ = false;
     hasOutlierCandidate_ = false;
 
-    // 刚体运动一致性门控：头显与头顶追踪器刚性绑定，单步旋转角增量不一致（如遮挡前夕扭曲）时跳过更新
+    // 刚体运动一致性门控：头显与头顶追踪器刚性绑定，单步旋转角增量不一致（如遮挡前夕扭曲）时跳过更新；
+    // 若上一帧曾因单帧野值跳变污染 lastHmdRaw_ 而本帧已回到与 y_ 紧密吻合态，仍需刷新可靠锚点供后续重置中心比对。
     if (haveRecentStep && std::abs(stepRotA - stepRotB) > kMaxRigidRotMismatchDeg * kDegToRad) {
       lastContTime_ = now;
       recordStepPose();
-      const Eigen::Vector3d currentMapped = (y_ * tgt->worldFromTarget).translation();
+      if (instHeadOffsetMm < 25.0 && instRotDiffRad < 2.5 * kDegToRad) {
+        recordGoodAnchor();
+      }
+      const Eigen::Vector3d currentMapped = (y_ * pB);
       liveOffsetMm_ = (expectedTargetInRaw.translation() - currentMapped).norm() * 1000.0;
       return;
     }
 
     const double dt = (lastContTime_ > -1e200) ? std::clamp(now - lastContTime_, 0.0, 0.25) : 0.0;
+    const double stepDt = haveRecentStep ? (now - lastStepTime_) : 0.0;
+    const double linSpeedB = (stepDt >= 0.005) ? (stepPosB / stepDt) : 0.0;
+    const double maxAngSpeed = std::max(tgt->angularSpeedRad, hmd->angularSpeedRad);
+    const double angWeight = 1.0 - std::clamp((maxAngSpeed - kSteadyFullWeightAngRad) /
+                                                  (kSteadyZeroWeightAngRad - kSteadyFullWeightAngRad),
+                                              0.0, 1.0);
+    const double linWeight = 1.0 - std::clamp((linSpeedB - kSteadyFullWeightLinMps) /
+                                                  (kSteadyZeroWeightLinMps - kSteadyFullWeightLinMps),
+                                              0.0, 1.0);
+    const double motionWeight = angWeight * linWeight;
     lastContTime_ = now;
-    if (dt > 0.0) {
+    if (dt > 0.0 && motionWeight > 0.0) {
+      const double effDt = dt * motionWeight;
       Eigen::Quaterniond qCur(y_.linear());
       Eigen::Quaterniond qTarget(yInst.linear());
       qCur.normalize();
@@ -1143,8 +1165,8 @@ void SpaceCalibrator::Step(double now,
       Eigen::Quaterniond qTilt = (qDelta * qYaw.conjugate()).normalized();
       if (qTilt.w() < 0.0) qTilt.coeffs() = -qTilt.coeffs();
 
-      const double alphaYaw = 1.0 - std::exp(-dt / kContinuousTauSec);
-      const double alphaTilt = 1.0 - std::exp(-dt / kContinuousTiltTauSec);
+      const double alphaYaw = 1.0 - std::exp(-effDt / kContinuousTauSec);
+      const double alphaTilt = 1.0 - std::exp(-effDt / kContinuousTiltTauSec);
 
       const double rawYawAngle = 2.0 * std::atan2(std::abs(qYaw.y()), qYaw.w());
       const double clampedYawAngle = std::min(rawYawAngle, kMaxStepYawDeg * kDegToRad);
@@ -1153,7 +1175,7 @@ void SpaceCalibrator::Step(double now,
 
       const double tiltVecNorm = qTilt.vec().norm();
       const Eigen::Vector3d tiltAxis =
-          (tiltVecNorm > 1e-12) ? (qTilt.vec() / tiltVecNorm) : Eigen::Vector3d::UnitX();
+          (tiltVecNorm > 1e-12) ? Eigen::Vector3d(qTilt.vec() / tiltVecNorm) : Eigen::Vector3d(1.0, 0.0, 0.0);
       const double rawTiltAngle = 2.0 * std::atan2(tiltVecNorm, qTilt.w());
       const double clampedTiltAngle = (rawTiltAngle > kMaxTiltSpikeDeg * kDegToRad)
                                           ? 0.0
@@ -1163,7 +1185,6 @@ void SpaceCalibrator::Step(double now,
       const Eigen::Quaterniond qNext = (qTiltStep * qYawStep * qCur).normalized();
 
       // 围绕当前绑头追踪器中心平滑过渡平移（带单步创新度限幅，防止瞬态毛刺拉偏全身），消除远原点旋转杠杆效应
-      const Eigen::Vector3d pB = tgt->worldFromTarget.translation();
       const Eigen::Vector3d mappedCur = y_ * pB;
       const Eigen::Vector3d mappedTarget = yInst * pB;
       Eigen::Vector3d deltaPos = mappedTarget - mappedCur;
@@ -1180,12 +1201,12 @@ void SpaceCalibrator::Step(double now,
     recordStepPose();
     recordGoodAnchor();
 
-    const Eigen::Vector3d currentMapped = (y_ * tgt->worldFromTarget).translation();
+    const Eigen::Vector3d currentMapped = (y_ * pB);
     liveOffsetMm_ = (expectedTargetInRaw.translation() - currentMapped).norm() * 1000.0;
 
-    // 周期性节流写盘（每 30s 且漂移修正超过 5mm 或 0.5° 时才保存，避免频繁磁盘写入）
+    // 周期性节流写盘（每 30s 且头部局部修正超过 5mm 或旋转超过 0.5° 时才保存，避免频繁磁盘写入）
     if (now - lastAutoSaveTime_ >= 30.0) {
-      const double posMoved = (y_.translation() - lastSavedY_.translation()).norm();
+      const double posMoved = ((y_ * pB) - (lastSavedY_ * pB)).norm();
       const double rotMoved = RotationDistanceRad(y_.linear(), lastSavedY_.linear());
       if (posMoved > 0.005 || rotMoved > 0.5 * kDegToRad) {
         SaveToCurrentSlot();

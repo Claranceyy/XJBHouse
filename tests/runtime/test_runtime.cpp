@@ -177,6 +177,7 @@ struct DeviceTrackerTestAccess {
   static void SetHeldPose(DeviceTracker& d, const Eigen::Isometry3d& pose) { d.heldPose_ = pose; }
   static bool HasHeldPose(const DeviceTracker& d) { return d.heldPose_.has_value(); }
   static void UpdateOutput(DeviceTracker& d) { d.UpdateOutput(); }
+  static void SetNow(DeviceTracker& d, double now) { d.latestImu_ = now; }
   static void Check(DeviceTracker& d, double now) { d.latestImu_ = now; d.CheckHealth(); }
   static void Sync(DeviceTracker& d) { d.SyncRoom(); }
   static void SetAcquiredAt(DeviceTracker& d, double t) { d.acquiredAt_ = t; }
@@ -227,6 +228,82 @@ TEST(DeviceTrackerOutput, InvalidTrackingClearsAHeldPose) {
   DeviceTrackerTestAccess::UpdateOutput(tracker);
   EXPECT_FALSE(tracker.Output().valid);
   EXPECT_FALSE(DeviceTrackerTestAccess::HasHeldPose(tracker));
+}
+
+TEST(DeviceTrackerOutput, ZeroSmoothingKeepsNormalMotionInstantButGlidesSnapsAndCoastExit) {
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+
+  TrackedObjectModel model;
+  model.points = {{{-0.05, 0.0, 0.0}}, {{0.05, 0.0, 0.0}}, {{0.0, 0.05, 0.0}}, {{0.0, -0.05, 0.0}}};
+  model.normals.assign(4, {0, 0, 1});
+  for (int i = 0; i < 4; ++i) model.channelToIndex[i] = i;
+
+  DeviceTracker tracker("LHR-LIMB", model, &room);
+  tracker.OnBaseConfig(Config(1), {});
+  tracker.SetSmoothing(0.0, 0.0);
+  tracker.SetHoldStill(false);
+
+  auto seedAt = [&](double t, const Eigen::Vector3d& pos, const Eigen::Vector3d& vel = Eigen::Vector3d::Zero()) {
+    LighthouseDirect::Seed s;
+    s.base = 1;
+    s.calibrated = true;
+    s.time = t;
+    s.baseFromImu.translation() = pos;
+    s.velocity = vel;
+    ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).SeedPose(s));
+    DeviceTrackerTestAccess::SetNow(tracker, t);
+  };
+
+  seedAt(10.00, Eigen::Vector3d(0.0, 1.0, -2.0));
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+  ASSERT_TRUE(tracker.Output().valid);
+  EXPECT_NEAR(tracker.Output().worldFromImu.translation().x(), 0.0, 1e-9);
+
+  // 1. 常规小步修正（1.2 cm < 3 cm）在 0 ms 平滑下严格保持 0 延迟单帧直达
+  seedAt(10.01, Eigen::Vector3d(0.012, 1.0, -2.0));
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+  EXPECT_NEAR(tracker.Output().worldFromImu.translation().x(), 0.012, 1e-9);
+
+  // 2. 异常大阶跃（12 cm > 3 cm）在 0 ms 配置下绝不单帧硬瞬移，而是分多帧平滑收敛
+  seedAt(10.02, Eigen::Vector3d(0.132, 1.0, -2.0));
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+  const double firstSnapX = tracker.Output().worldFromImu.translation().x();
+  EXPECT_GT(firstSnapX, 0.014);
+  EXPECT_LT(firstSnapX, 0.045);  // 首帧仅前进约 1.5 cm，而非硬跳 12 cm
+  for (int i = 1; i <= 35; ++i) {
+    seedAt(10.02 + 0.01 * i, Eigen::Vector3d(0.132, 1.0, -2.0));
+    DeviceTrackerTestAccess::UpdateOutput(tracker);
+  }
+  EXPECT_NEAR(tracker.Output().worldFromImu.translation().x(), 0.132, 0.002);
+
+  // 3. 缺光 >60 ms 进入 Coasting 后重获光照（哪怕残差仅 2.4 cm < 3 cm），首帧与后续帧均按恢复保底平滑归位
+  seedAt(11.00, Eigen::Vector3d(0.200, 1.0, -2.0), Eigen::Vector3d(0.4, 0.0, 0.0));
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+
+  // 缺光 80 ms：仅推进 IMU 时钟至 11.08s（LastOpticalTime 仍停在 11.00s），进入 Coasting 衰减滑行
+  ImuSample imu{};
+  imu.time = 11.08;
+  imu.accel = {0.0, 9.80665, 0.0};
+  tracker.OnImu(imu);
+  tracker.Process();
+  DeviceTrackerTestAccess::SetNow(tracker, 11.08);
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+  const double coastedX = tracker.Output().worldFromImu.translation().x();
+
+  // 11.09s 光照恢复，真实位置与 coastedX 相差 2.4 cm：首帧步长远小于 2.4 cm
+  const double targetX = coastedX - 0.024;
+  seedAt(11.09, Eigen::Vector3d(targetX, 1.0, -2.0));
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+  const double firstRecoverX = tracker.Output().worldFromImu.translation().x();
+  const double firstRecoverStep = std::abs(firstRecoverX - coastedX);
+  EXPECT_LT(firstRecoverStep, 0.008);
+
+  seedAt(11.10, Eigen::Vector3d(targetX, 1.0, -2.0));
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+  const double secondRecoverStep = std::abs(tracker.Output().worldFromImu.translation().x() - firstRecoverX);
+  EXPECT_LT(secondRecoverStep, 0.008);
 }
 
 TEST(DeviceRole, ComesFromDeviceClassOnly) {

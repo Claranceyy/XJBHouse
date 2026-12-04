@@ -629,7 +629,7 @@ class Device : public ITrackedDeviceServerDriver {
     for (int i = 0; i < 3; ++i) {
       p.vecPosition[i] = scale_ * pose.worldFromImu.position[size_t(i)];
       p.vecVelocity[i] = scale_ * pose.velocity[size_t(i)];
-      p.vecAcceleration[i] = pose.acceleration[size_t(i)];  // SteamVR predicts with it (swings curve)
+      p.vecAcceleration[i] = scale_ * pose.acceleration[size_t(i)];  // SteamVR predicts with it (swings curve)
     }
     // Angular velocity in the device (IMU) frame, as the stock driver reports it.
     const auto& o = pose.worldFromImu.orientation;
