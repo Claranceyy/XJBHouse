@@ -178,6 +178,9 @@ struct DeviceTrackerTestAccess {
   static bool HasHeldPose(const DeviceTracker& d) { return d.heldPose_.has_value(); }
   static void UpdateOutput(DeviceTracker& d) { d.UpdateOutput(); }
   static void Check(DeviceTracker& d, double now) { d.latestImu_ = now; d.CheckHealth(); }
+  static void Sync(DeviceTracker& d) { d.SyncRoom(); }
+  static void SetAcquiredAt(DeviceTracker& d, double t) { d.acquiredAt_ = t; }
+  static bool MultiRoom(const DeviceTracker& d) { return d.multiRoom_; }
   static void Acquired(DeviceTracker& d) { d.OnAcquired(); }
   static void Frame(DeviceTracker& d, const OpticalFrame& f) { d.HandleFrame(f); }
 };
@@ -1031,6 +1034,157 @@ TEST(DeviceRecovery, InvalidImuCalibrationIsNeverCarriedOver) {
   EXPECT_TRUE(discarded);
   EXPECT_NE(DeviceTrackerTestAccess::Core(tracker).Filter().x[28], 0.5);  // reset, not rejected state
   DeviceTrackerTestAccess::Acquired(tracker);
+}
+
+// In a 3-base Lighthouse 2.0 room (where all channel periods are < 20 ms), a tracker whose
+// initial primary base goes dark near the floor while 2 alt bases stay lit must still enable
+// multiRoom_ and hand over seamlessly to the best-lit located base without losing tracking.
+TEST(DeviceRecovery, Lh2PrimaryDarkHandsOverToBestVisibleLocatedBase) {
+  TrackedObjectModel model;
+  model.points = {{{-0.08, -0.07, -0.02}}, {{0.08, -0.07, 0.02}}, {{-0.08, 0.07, 0.03}},
+                  {{0.08, 0.07, -0.03}}, {{0, 0, 0.08}}, {{0.04, 0.01, -0.06}}};
+  model.normals.assign(6, {0, 0, 1});
+  for (int i = 0; i < 6; ++i) model.channelToIndex[i] = i;
+
+  auto lh2Base = [](uint32_t serial, int channel) {
+    BaseConfig c;
+    c.valid = true;
+    c.serial = serial;
+    c.hardwareVersion = 15;
+    c.model = ModelForHardware(c.hardwareVersion);
+    c.cal.assign(14, 0.0);
+    BaseDynamicState d;
+    d.mode = 4;
+    d.sobChannel = channel;
+    d.accelDir = {0.f, 1.f, 0.f};
+    return std::make_pair(c, d);
+  };
+
+  RoomMap room;
+  const auto [c1, d1] = lh2Base(1, 0);
+  const auto [c2, d2] = lh2Base(2, 1);
+  const auto [c3, d3] = lh2Base(3, 2);
+  room.OnBaseSeen(c1, d1);
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+  room.OnBaseSeen(c2, d2);
+  room.OnBaseSeen(c3, d3);
+  room.ApplySolved(2, Pose(0.5, 0.0, 0.0, 0.0), 3e-5, 1e-6, 50, 1e-4);
+  room.ApplySolved(3, Pose(-0.5, 0.0, 0.0, 0.0), 3e-5, 1e-6, 50, 1e-4);
+  ASSERT_NE(room.Base(2), nullptr);
+  ASSERT_NE(room.Base(3), nullptr);
+
+  DeviceTracker tracker("LHR-FOOT", model, &room);
+  tracker.OnBaseConfig(c1, d1);
+  tracker.OnBaseConfig(c2, d2);
+  tracker.OnBaseConfig(c3, d3);
+
+  const Eigen::Isometry3d worldFromImu = Pose(0.0, 0.0, -2.0, 0.0);
+  {
+    LighthouseDirect::Seed seed;
+    seed.base = 1;
+    seed.calibrated = true;
+    seed.time = 10.0;
+    seed.baseFromImu = room.Base(1)->worldFromBase.inverse() * worldFromImu;
+    ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).SeedPose(seed));
+    DeviceTrackerTestAccess::SetAcquiredAt(tracker, 10.0);
+  }
+
+  auto makeLh2Sweep = [&](const BaseConfig& base, int channel, const Eigen::Isometry3d& worldFromBase,
+                          double syncTime, int axis) {
+    OpticalFrame f;
+    f.baseSerial = base.serial;
+    f.axis = axis;
+    f.syncTime = syncTime;
+    f.idealPeriod = double(sob::kPeriodTicks[size_t(channel)]) * sob::kTickSeconds;
+    f.averagePeriod = f.previousPeriod = f.idealPeriod;
+    f.leftSyncIsReal = f.rightSyncIsReal = true;
+    const Eigen::Isometry3d baseFromDevice = worldFromBase.inverse() * worldFromImu;
+    for (int i = 0; i < 6; ++i) {
+      const Eigen::Vector3d p = baseFromDevice * Eigen::Vector3d(model.points[size_t(i)].data());
+      const double angle = lh::model::BaseAngle(base.model, axis, p.x(), p.y(), p.z(), base.cal.data());
+      f.samples.push_back({i, axis, syncTime + (axis ? 0.010 : 0.003), angle, 5e-6});
+    }
+    return f;
+  };
+
+  // Base 1 is occluded near the floor; Base 2 sweeps every revolution, Base 3 every second revolution.
+  for (int rev = 1; rev <= 56; ++rev) {
+    const double sync = 10.0 + 0.020 * rev;
+    for (int axis = 0; axis < 2; ++axis) {
+      DeviceTrackerTestAccess::Frame(tracker, makeLh2Sweep(c2, 1, room.Base(2)->worldFromBase, sync, axis));
+      if ((rev & 1) == 0) {
+        DeviceTrackerTestAccess::Frame(tracker, makeLh2Sweep(c3, 2, room.Base(3)->worldFromBase, sync + 0.001, axis));
+      }
+    }
+  }
+  EXPECT_TRUE(DeviceTrackerTestAccess::MultiRoom(tracker));
+  // Simulate SOB hold (~80 ms behind newest IMU): handover must still recognize Base 2 as lit and switch.
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+  DeviceTrackerTestAccess::Check(tracker, 11.20);
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+
+  EXPECT_TRUE(DeviceTrackerTestAccess::Core(tracker).Bootstrapped());
+  EXPECT_EQ(DeviceTrackerTestAccess::Core(tracker).BaseSerial(0), 2u);
+  EXPECT_EQ(DeviceTrackerTestAccess::Core(tracker).BaseSerial(1), 3u);
+  EXPECT_TRUE(tracker.Output().valid);
+  EXPECT_LT((tracker.Output().worldFromImu.translation() - worldFromImu.translation()).norm(), 0.005);
+  bool switched = false, handedOver = false;
+  for (const auto& line : tracker.TakeLogs()) {
+    switched |= line.find("switching to base 00000002") != std::string::npos;
+    handedOver |= line.find("handed over to base 00000002") != std::string::npos;
+  }
+  EXPECT_TRUE(switched);
+  EXPECT_TRUE(handedOver);
+}
+
+// SyncRoom() must sync newly allocated alt slots even when room_->Revision() stopped incrementing,
+// allow origin pairs when roomSigma is 6-24 mm (or locked/settled), and correct angular offsets down
+// to ~0.05 deg instead of leaving a 0.5 deg (~3.5 cm at 4 m) deadzone.
+TEST(DeviceRecovery, SyncRoomAlignsOriginPairsNewSlotsAndSubHalfDegreeOffsets) {
+  TrackedObjectModel model;
+  model.points = {{{-0.08, -0.07, -0.02}}, {{0.08, -0.07, 0.02}}, {{-0.08, 0.07, 0.03}},
+                  {{0.08, 0.07, -0.03}}, {{0, 0, 0.08}}, {{0.04, 0.01, -0.06}}};
+  model.normals.assign(6, {0, 0, 1});
+  for (int i = 0; i < 6; ++i) model.channelToIndex[i] = i;
+
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+  room.OnBaseSeen(Config(2), {});
+  // Place Base 2 with roomSigma = 10 mm (3 * 0.01^2 = 3e-4, >= old 5 mm gate, < 25 mm).
+  const Eigen::Isometry3d worldFrom2 = Pose(2.5, 0.2, -3.5, 160.0);
+  room.ApplySolved(2, worldFrom2, 3 * 0.01 * 0.01, 1e-6, 45, 1e-4);
+  ASSERT_NE(room.Base(2), nullptr);
+  const uint64_t steadyRevision = room.Revision();
+
+  DeviceTracker tracker("LHR-SYNC", model, &room);
+  tracker.OnBaseConfig(Config(1), {});
+  tracker.OnBaseConfig(Config(2), {});
+  LighthouseDirect::Seed seed;
+  seed.base = 1;
+  seed.calibrated = true;
+  seed.time = 5.0;
+  seed.baseFromImu.translation() = Eigen::Vector3d(0, 0, -2);
+  ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).SeedPose(seed));
+
+  // First SyncRoom runs before Base 2 enters the filter; room.Revision() will not change again.
+  DeviceTrackerTestAccess::Sync(tracker);
+  ASSERT_EQ(room.Revision(), steadyRevision);
+
+  // Add Base 2 with a 0.3 deg (0.00524 rad < old 0.0087 rad) angular discrepancy (~2.1 cm at 4 m).
+  const Eigen::Isometry3d target = room.Base(2)->worldFromBase.inverse() * room.Base(1)->worldFromBase;
+  Eigen::Isometry3d drifted = target;
+  drifted.linear() = Eigen::AngleAxisd(0.3 * M_PI / 180.0, Eigen::Vector3d::UnitY()).toRotationMatrix() * target.linear();
+  ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).AddKnownAltBase(2, drifted, 4e-4, 4e-4));
+
+  DeviceTrackerTestAccess::Sync(tracker);
+  ASSERT_EQ(room.Revision(), steadyRevision);
+  const auto estimates = DeviceTrackerTestAccess::Core(tracker).AltEstimates();
+  ASSERT_EQ(estimates.size(), 1u);
+  const double dp = (estimates[0].altFromPrimary.translation() - target.translation()).norm();
+  const double dr = Eigen::AngleAxisd(target.rotation().transpose() * estimates[0].altFromPrimary.rotation()).angle();
+  EXPECT_LT(dp, 1e-9);
+  EXPECT_LT(dr, 1e-9);
 }
 
 TEST(RoomMap, PersistsRoomsConfigsAndOotxFrames) {

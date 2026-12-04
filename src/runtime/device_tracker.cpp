@@ -101,7 +101,7 @@ void DeviceTracker::ResetFilter() {
   frameBuffer_.clear(); keyframes_.clear();
   lastKeyframe_ = -1e300;
   lastFrame_.clear(); preferLocatedSince_.reset();
-  altSyncRevision_ = ~uint64_t{0};
+  altSlotSync_ = {};
   backwardPulses_ = 0;
   rejectStreak_.clear();
   disagreeing_.clear();
@@ -128,6 +128,15 @@ void DeviceTracker::OnPulse(const LightPulse& pulse) {
   // filter's own 2 s optical timeout handles.
   if (filter_->Bootstrapped() && pulse.time < filter_->Time() - 0.1) ++backwardPulses_;
   else backwardPulses_ = 0;
+}
+
+bool DeviceTracker::IsLh2Frame(const OpticalFrame& frame) const {
+  if (frame.baseSerial) {
+    const auto it = bases_.find(frame.baseSerial);
+    if (it != bases_.end() && (it->second.first.model != 1 || it->second.second.sobChannel >= 0)) return true;
+  }
+  // SobDisambiguator frames carry no sync flash (nominalSyncWidth == 0) and channel periods 18.48..19.98 ms.
+  return frame.nominalSyncWidth == 0 && frame.idealPeriod > 0.018 && frame.idealPeriod < 0.0205;
 }
 
 double DeviceTracker::Now() const { return latestImu_.value_or(filter_->Time()); }
@@ -268,6 +277,7 @@ void DeviceTracker::HandleFrame(const OpticalFrame& incoming) {
   if (frame.baseSerial) lastFrame_[frame.baseSerial] = frame.syncTime;
   // Frames carry the time between their base's sweeps in idealPeriod (1/60 stock).
   sweepInterval_ = frame.idealPeriod > 0 ? frame.idealPeriod : sweepInterval_;
+  lh2_ |= IsLh2Frame(frame);
   multiRoom_ |= frame.idealPeriod > 0.02;  // multi-station frames carry N/60
   filter_->SetSweepInterval(sweepInterval_);
   if (!wasTracking && avoidBase_ && frame.baseSerial == avoidBase_->first) {
@@ -398,6 +408,12 @@ void DeviceTracker::HandleFrame(const OpticalFrame& incoming) {
     while (!recent.empty() && recent.front().first < frame.syncTime - 2) recent.pop_front();
   }
   if (!wasTracking && filter_->Bootstrapped()) OnAcquired();
+  int filterBases = 0;
+  for (int slot = 0; slot < 4; ++slot) filterBases += filter_->BaseSerial(slot) != 0;
+  const size_t roomBases = (room_ && room_->Active()) ? room_->Active()->bases.size() : 0;
+  // LH2 channels all have idealPeriod = 887000..959000 / 48e6 < 0.02 s, so enable primary-dark
+  // handover whenever LH2 multi-base tracking is active or the active room has > 2 bases.
+  multiRoom_ |= roomBases > 2 || (lh2_ && (filterBases >= 2 || lastFrame_.size() >= 2 || roomBases >= 2));
   CollectKeyframe(frame);
 }
 
@@ -613,91 +629,111 @@ void DeviceTracker::SyncRoom() {
   // rejected frame teaches it nothing it would stay wrong (the left controller of
   // session-post rejected 14 % of A101B835's frames for 50 s while the room was still
   // under the old fixed 5 mm confidence gate).
-  bool rejecting = false;
-  for (const auto& [key, streak] : rejectStreak_) rejecting |= streak >= kRejectStreak;
-  if (room_->Revision() != altSyncRevision_ || rejecting) {
-    altSyncRevision_ = room_->Revision();
-    const RoomBase* p = room_->Base(primary);
-    for (const auto& e : filter_->AltEstimates()) {
-      const RoomBase* a = room_->Base(e.serial);
-      // The origin is never "solved" (the solver measures every other base against
-      // it), but a filter whose alternate base is the origin still needs the solved
-      // primary's correction: without it the left controller of session-ms-01 rejected
-      // a third of that base's frames for two minutes.
-      // A base of the pair knocked and being relearned: the room's relationship is
-      // stale and the filter's own, held confidently, makes it reject the base's light
-      // (ms4-01: a third of the knocked origin's frames, for minutes, the controller
-      // too still for the solver to gather keyframes). Loosen it once (5 cm, 2 deg) so
-      // the filter relearns the pair from the light itself.
-      const bool relearning = (p && p->relearn) || (a && a->relearn) ||
-                              (room_->OriginRelearning() && ((p && p->origin) || (a && a->origin)));
-      // For 10 s from the knock: then the filter has walked there, and taking oversized
-      // steps any longer lets misattributed frames (a round change) drag it away.
-      const auto since = loosened_.find(e.serial);
-      filter_->SetAltBaseRelearn(e.serial, relearning && (since == loosened_.end() || Now() - since->second < 10));
-      if (!relearning) loosened_.erase(e.serial);
-      else if (loosened_.emplace(e.serial, Now()).second) {
+  for (int s = 0; s < 3; ++s) {
+    const uint32_t serial = filter_->BaseSerial(s + 1);
+    auto& sync = altSlotSync_[size_t(s)];
+    if (!serial || sync.primary != primary || sync.alt != serial) {
+      sync = {primary, serial, ~uint64_t{0}, -1e300};
+    }
+  }
+  const RoomBase* p = room_->Base(primary);
+  for (const auto& e : filter_->AltEstimates()) {
+    int slotIdx = -1;
+    for (int s = 0; s < 3; ++s)
+      if (filter_->BaseSerial(s + 1) == e.serial) { slotIdx = s; break; }
+    if (slotIdx < 0) continue;
+    AltSlotSync& sync = altSlotSync_[size_t(slotIdx)];
+    const RoomBase* a = room_->Base(e.serial);
+    // The origin is never "solved" (the solver measures every other base against
+    // it), but a filter whose alternate base is the origin still needs the solved
+    // primary's correction: without it the left controller of session-ms-01 rejected
+    // a third of that base's frames for two minutes.
+    // A base of the pair knocked and being relearned: the room's relationship is
+    // stale and the filter's own, held confidently, makes it reject the base's light
+    // (ms4-01: a third of the knocked origin's frames, for minutes, the controller
+    // too still for the solver to gather keyframes). Loosen it once (5 cm, 2 deg) so
+    // the filter relearns the pair from the light itself.
+    const bool relearning = (p && p->relearn) || (a && a->relearn) ||
+                            (room_->OriginRelearning() && ((p && p->origin) || (a && a->origin)));
+    // For 10 s from the knock: then the filter has walked there, and taking oversized
+    // steps any longer lets misattributed frames (a round change) drag it away.
+    const auto since = loosened_.find(e.serial);
+    filter_->SetAltBaseRelearn(e.serial, relearning && (since == loosened_.end() || Now() - since->second < 10));
+    if (!relearning) {
+      loosened_.erase(e.serial);
+    } else {
+      sync.revision = ~uint64_t{0};
+      if (loosened_.emplace(e.serial, Now()).second) {
         filter_->SetKnownAltBase(e.serial, e.altFromPrimary, 3 * 0.05 * 0.05, 3 * 0.035 * 0.035);
         char text[128];
         std::snprintf(text, sizeof text, "base %08X or %08X relearning in the room: loosened their relationship", primary, e.serial);
         Log(text);
-        continue;
       }
-      if (relearning) continue;  // the room's relationship is stale until re-placed
-      const auto placed = [](const RoomBase* x) { return x && (x->solved || x->origin); };
-      if (!placed(p) || !placed(a) || !(p->solved || a->solved)) continue;
-      const double roomVariance = p->positionVariance + a->positionVariance;
-      const double roomSigma = std::sqrt(roomVariance / 3);
-      const Eigen::Isometry3d target = a->worldFromBase.inverse() * p->worldFromBase;
-      const double dp = (target.translation() - e.altFromPrimary.translation()).norm();
-      const double dr = Eigen::AngleAxisd(target.rotation().transpose() * e.altFromPrimary.rotation()).angle();
-      int& streak0 = rejectStreak_[{e.serial, 0}];
-      int& streak1 = rejectStreak_[{e.serial, 1}];
-      const int streak = std::max(streak0, streak1);
-      // A pair with the origin is synced routinely only once the room is sure of it
-      // (< 5 mm): syncing every device onto a still-converging solve against the
-      // origin kept vrchat-01's devices rejecting 5-10 % of the light for minutes (0 %
-      // without). A filter rejecting the light still takes it.
-      if ((p->origin || a->origin) && roomSigma >= 0.005 && streak < kRejectStreak) continue;
-      // Either base re-placed by the room since (moved, knocked): this device's view of
-      // the pair is from before; take the room's at once.
-      const std::pair<uint32_t, uint32_t> epochs{p->epoch, a->epoch};
-      const auto [known, inserted] = altEpochs_.try_emplace(e.serial, epochs);
-      const bool replaced = !inserted && known->second != epochs;
-      known->second = epochs;
-      bool apply;
-      if (replaced) {
-        apply = dp > 0.002 || dr > 0.0005;
-        if (apply) {
-          char text[160];
-          std::snprintf(text, sizeof text, "base %08X or %08X re-placed in the room: their relationship taken (%.1f mm, %.2f deg)",
-                        primary, e.serial, dp * 1e3, dr * 57.2958);
-          Log(text);
-        }
-      } else if (streak >= kRejectStreak) {
-        // Only where the room clearly disagrees with the filter: otherwise the light is
-        // rejected for some other reason (a reflection, a bad calibration).
-        apply = dp > 0.01 || dr > 0.0087;
-        // The filter already agrees with a confident room and still rejects the
-        // light: the device's pose is what's wrong (session-post: a left controller
-        // bootstrapped on E236DC40 into a pose its A101B835 light never fit, rejected
-        // for 40 s while it drifted, until it ran out of bounds).
-        // Held off by the reacquire backoff: do not even queue another (see its use site).
-        if (!apply && roomSigma < 0.005 && ++disagreeing_[e.serial] >= 2 && Now() >= reacquireBlockedUntil_)
-          reacquireOn_ = e.serial;
-        streak0 = streak1 = 0;
-      } else {
-        // The room is the joint view of every device: a filter clearly off it (> 1 cm,
-        // 0.5 deg) takes it; smaller differences are the filter's own, smoother
-        // refinement. (Leaving each device its own view, as stock does, left three of
-        // vrchat-01's five devices rejecting a fifth of one base's light for minutes.)
-        apply = dp > 0.01 || dr > 0.0087;
-      }
-      if (apply) disagreeing_[e.serial] = 0;
-      if (apply)
-        filter_->SetKnownAltBase(e.serial, target, std::max(roomVariance, kAltPriorVariance),
-                                 std::max(p->rotationVariance + a->rotationVariance, AltRotFloor(p, a)));
+      continue;  // the room's relationship is stale until re-placed
     }
+    const auto placed = [](const RoomBase* x) { return x && (x->solved || x->origin); };
+    if (!placed(p) || !placed(a) || !(p->solved || a->solved)) continue;
+    const double roomVariance = p->positionVariance + a->positionVariance;
+    const double roomSigma = std::sqrt(roomVariance / 3);
+    int& streak0 = rejectStreak_[{e.serial, 0}];
+    int& streak1 = rejectStreak_[{e.serial, 1}];
+    const int streak = std::max(streak0, streak1);
+    // Allow syncing origin pairs once locked, settled/learned, or converged within 25 mm
+    // (while still holding back unrefined 30-200 mm initial guesses unless light is rejected).
+    if (p->origin || a->origin) {
+      const RoomBase* other = p->origin ? a : p;
+      const int obs = std::max(other->observations, other->storedObservations);
+      const bool settled = (RoomMap::Locked(*other) || obs >= BaseStationState::kLearnedObservations) &&
+                           other->positionVariance <= BaseStationState::kLearnedLockedSigma * BaseStationState::kLearnedLockedSigma;
+      if (!RoomMap::Locked(*other) && !settled && roomSigma >= 0.025 && streak < kRejectStreak) continue;
+    }
+    const Eigen::Isometry3d target = a->worldFromBase.inverse() * p->worldFromBase;
+    const double dp = (target.translation() - e.altFromPrimary.translation()).norm();
+    const double dr = Eigen::AngleAxisd(target.rotation().transpose() * e.altFromPrimary.rotation()).angle();
+    const bool revChanged = sync.revision != room_->Revision();
+    const bool drifted = roomSigma < 0.015 && Now() - sync.lastDriftSync >= 1.0 && (dp > 0.003 || dr > 0.0017);
+    if (!revChanged && streak < kRejectStreak && !drifted) continue;
+    sync.revision = room_->Revision();
+    sync.lastDriftSync = Now();
+    // Either base re-placed by the room since (moved, knocked): this device's view of
+    // the pair is from before; take the room's at once.
+    const std::pair<uint32_t, uint32_t> epochs{p->epoch, a->epoch};
+    const auto [known, inserted] = altEpochs_.try_emplace(e.serial, epochs);
+    const bool replaced = !inserted && known->second != epochs;
+    known->second = epochs;
+    bool apply;
+    if (replaced) {
+      apply = dp >= 2e-4 || dr >= 5e-4;
+      if (dp > 0.002 || dr > 0.0005) {
+        char text[160];
+        std::snprintf(text, sizeof text, "base %08X or %08X re-placed in the room: their relationship taken (%.1f mm, %.2f deg)",
+                      primary, e.serial, dp * 1e3, dr * 57.2958);
+        Log(text);
+      }
+    } else if (streak >= kRejectStreak) {
+      // Only where the room clearly disagrees with the filter: otherwise the light is
+      // rejected for some other reason (a reflection, a bad calibration).
+      const bool clearlyOff = dp > 0.01 || dr > 0.0087;
+      apply = dp >= 2e-4 || dr >= 8.7e-4;
+      // The filter already agrees with a confident room and still rejects the
+      // light: the device's pose is what's wrong (session-post: a left controller
+      // bootstrapped on E236DC40 into a pose its A101B835 light never fit, rejected
+      // for 40 s while it drifted, until it ran out of bounds).
+      // Held off by the reacquire backoff: do not even queue another (see its use site).
+      if (!clearlyOff && roomSigma < 0.005 && ++disagreeing_[e.serial] >= 2 && Now() >= reacquireBlockedUntil_)
+        reacquireOn_ = e.serial;
+      else if (clearlyOff)
+        disagreeing_[e.serial] = 0;
+      streak0 = streak1 = 0;
+    } else {
+      // Tighten deadzone to 0.2 mm / ~0.05 deg (0.5 deg caused ~3.5 cm offset at 4 m
+      // between upper-body and lower-body trackers seeing different subsets of bases).
+      apply = dp >= 2e-4 || dr >= 8.7e-4;
+      if (apply) disagreeing_[e.serial] = 0;
+    }
+    if (apply)
+      filter_->SetKnownAltBase(e.serial, target, std::max(roomVariance, kAltPriorVariance),
+                               std::max(p->rotationVariance + a->rotationVariance, AltRotFloor(p, a)));
   }
   if (!calibrated || imuDisabled_) return;
   for (const auto& e : filter_->AltEstimates()) {
@@ -771,66 +807,110 @@ void DeviceTracker::CheckHealth() {
   if (!stock && multiRoom_) {
     const uint32_t primary = filter_->BaseSerial(0);
     // Well-lit frames (>= 4 sensors) the filter used in the last 0.5 s, and the last
-    // one: a base glimpsed on 1-2 sensors anchors nothing.
+    // one: a base glimpsed on 1-2 sensors anchors nothing. Count the 0.5 s window up to
+    // the base's newest well-lit sweep so SobDisambiguator's ~50-90 ms hold does not
+    // truncate LH2 sweep counts, and allow up to 0.2 s behind Now() for LH2 hold.
     const auto lit = [&](uint32_t base, double* last) {
-      int n = 0;
       *last = -1e9;
       for (const auto& [t, sensors] : recentUsed_[base])
-        if (sensors >= 4) { *last = t; n += Now() - t < 0.5; }
+        if (sensors >= 4) *last = t;
+      int n = 0;
+      for (const auto& [t, sensors] : recentUsed_[base])
+        if (sensors >= 4 && *last - t < 0.5) ++n;
       return n;
     };
     double primaryLast = 0;
     lit(primary, &primaryLast);
     uint32_t visible = 0;
+    int bestLit = 0;
+    const double maxDark = lh2_ ? 0.2 : 0.1;
     for (int slot = 1; slot < 4; ++slot) {
       const uint32_t b = filter_->BaseSerial(slot);
+      const RoomBase* candidate = b ? room_->Base(b) : nullptr;
+      if (!candidate || candidate->relearn) continue;
       double last = 0;
       // Half its sweeps in the last 0.5 s (a weakly lit base fails to reacquire on).
       const double sweeps = 0.5 / std::max(sweepInterval_ * 0.5, 1.0 / 120);
-      if (b && lit(b, &last) >= 0.4 * sweeps && Now() - last < 0.1) visible = b;
+      const int n = lit(b, &last);
+      if (n >= 0.4 * sweeps && Now() - last < maxDark && n > bestLit) {
+        bestLit = n;
+        visible = b;
+      }
     }
-    if (primary && visible && Now() - acquiredAt_ > 1.0 && Now() - primaryLast > 0.5 && room_->Base(visible)) {
+    if (primary && visible && Now() - acquiredAt_ > 1.0 && Now() - primaryLast > 0.5) {
       char text[128];
       std::snprintf(text, sizeof text, "primary base %08X dark for %.0f ms, switching to base %08X", primary,
                     std::min(9999.0, (Now() - primaryLast) * 1000), visible);
       Log(text);
       const auto f = filter_->Filter();
+      const double fTime = filter_->Time();
+      const auto altEstimates = filter_->AltEstimates();
+      const auto pendingImu = filter_->PendingImu();
+      const std::array<uint32_t, 3> prevAlts = {filter_->BaseSerial(1), filter_->BaseSerial(2), filter_->BaseSerial(3)};
       if (f.updateCount > 200 && f.CalibrationHealthy()) carry_ = f;
       // Hand the pose over to the new base through the room map instead of losing
-      // tracking until it bootstraps again (a headset turns its sensors away from the
-      // primary base all the time; each reset blanked the view for a moment).
+      // tracking until it bootstraps again. Prefer the filter's active altFromPrimary
+      // for `visible` so nullspace drift accumulated while `primary` was dark is
+      // cancelled in `visible`'s frame; UpdateOutput() glides any world-pose step.
       const RoomBase* from = room_->Base(primary);
       const RoomBase* to = room_->Base(visible);
       std::optional<LighthouseDirect::Seed> seed;
-      if (from && to && carry_) {
-        const Eigen::Isometry3d toFromPrimary = to->worldFromBase.inverse() * from->worldFromBase;
-        LighthouseDirect::Seed s;
-        s.base = visible;
-        s.time = filter_->Time();
-        s.baseFromImu = toFromPrimary * BaseFromImu(f.x);
-        s.velocity = toFromPrimary.linear() * Eigen::Vector3d(f.x[3], f.x[4], f.x[5]);
-        s.angularVelocity = Eigen::Vector3d(f.x[13], f.x[14], f.x[15]);
-        // The room map's error between the two bases enters as pose uncertainty.
-        s.positionVariance = f.P(0, 0) + from->positionVariance + to->positionVariance;
-        s.rotationVariance = f.P(9, 9) + from->rotationVariance + to->rotationVariance;
-        s.velocityVariance = f.P(3, 3);
-        s.tilt = RoomTilt(*to);
-        s.tiltVariance = std::max(to->rotationVariance, 1e-6);
-        seed = s;
+      if (to) {
+        const LighthouseDirect::AltEstimate* altEst = nullptr;
+        for (const auto& e : altEstimates)
+          if (e.serial == visible) { altEst = &e; break; }
+        if (altEst || from) {
+          const Eigen::Isometry3d toFromPrimary =
+              altEst ? altEst->altFromPrimary : (to->worldFromBase.inverse() * from->worldFromBase);
+          LighthouseDirect::Seed s;
+          s.base = visible;
+          s.time = fTime;
+          s.baseFromImu = toFromPrimary * BaseFromImu(f.x);
+          s.velocity = toFromPrimary.linear() * Eigen::Vector3d(f.x[3], f.x[4], f.x[5]);
+          s.angularVelocity = Eigen::Vector3d(f.x[13], f.x[14], f.x[15]);
+          const double extraPosVar = altEst ? altEst->translationVariance / 3
+                                            : (from->positionVariance + to->positionVariance);
+          const double extraRotVar = altEst ? altEst->rotationVariance / 3
+                                            : (from->rotationVariance + to->rotationVariance);
+          s.positionVariance = std::max(f.P(0, 0) + extraPosVar, 1e-6);
+          s.rotationVariance = std::max(f.P(9, 9) + extraRotVar, 1e-6);
+          s.velocityVariance = std::max(f.P(3, 3), 1e-6);
+          s.tilt = RoomTilt(*to);
+          s.tiltVariance = std::max(to->rotationVariance, 1e-6);
+          seed = s;
+        }
       }
       ResetFilter();
       switchedAt_ = Now();
       handedOverAt_ = Now();
       if (seed) {
-        seed->carry = &*carry_;
-        seed->calibrated = carry_->updateCount > 200;
+        const bool useCarry = carry_ && carry_->CalibrationHealthy();
+        seed->carry = useCarry ? &*carry_ : nullptr;
+        seed->calibrated = useCarry && carry_->updateCount > 200;
         if (filter_->SeedPose(*seed)) {
+          for (uint32_t b : prevAlts) {
+            if (!b || b == visible) continue;
+            const RoomBase* alt = room_->Base(b);
+            if (!alt || alt->relearn || alt->positionVariance >= 0.01) continue;
+            const Eigen::Isometry3d altFromNewPrimary = alt->worldFromBase.inverse() * to->worldFromBase;
+            filter_->AddKnownAltBase(b, altFromNewPrimary,
+                                     std::max(alt->positionVariance + to->positionVariance, kAltPriorVariance),
+                                     std::max(alt->rotationVariance + to->rotationVariance, AltRotFloor(alt, to)),
+                                     false);
+          }
+          for (const auto& imu : pendingImu)
+            if (imu.time >= seed->time) filter_->OnImu(imu);
           acquiredAt_ = Now();
+          acquiredWithCarry_ = useCarry;
           calibratedLogged_ = seed->calibrated;
           updatesAtAcquire_ = filter_->Filter().updateCount;
           std::snprintf(text, sizeof text, "handed over to base %08X through the room map", visible);
           Log(text);
+        } else {
+          avoidBase_ = std::make_pair(primary, Now() + 1.0);
         }
+      } else {
+        avoidBase_ = std::make_pair(primary, Now() + 1.0);
       }
       return;
     }
@@ -989,7 +1069,7 @@ void DeviceTracker::UpdateOutput() {
     offsetQ_.setIdentity();
   } else {
     const double dt = raw.deviceTime - lastRaw_.deviceTime;
-    if (dt > 0 && dt < 0.25) {
+    if (dt >= 0 && dt < 0.25) {
       // Where the last raw pose was heading; what it can't explain is a jump. The mean of
       // the two velocities, so acceleration within the step (a head starting to turn)
       // reads as motion rather than as a jump.

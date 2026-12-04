@@ -134,6 +134,7 @@ class DeviceTracker {
   void UpdateOutput();
   void CollectKeyframe(const OpticalFrame& frame);
   void DropForeignSweeps(OpticalFrame* frame);
+  bool IsLh2Frame(const OpticalFrame& frame) const;
   double Now() const;
   void Log(std::string text) { logs_.push_back(id_ + ": " + text); }
 
@@ -151,7 +152,13 @@ class DeviceTracker {
   uint64_t calmUpdates_ = 0;
   std::optional<double> latestImu_;
   uint64_t roomRevision_ = ~uint64_t{0};
-  uint64_t altSyncRevision_ = 0;
+  struct AltSlotSync {
+    uint32_t primary = 0;
+    uint32_t alt = 0;
+    uint64_t revision = ~uint64_t{0};
+    double lastDriftSync = -1e300;
+  };
+  std::array<AltSlotSync, 3> altSlotSync_{};
   uint64_t updatesAtAcquire_ = 0;
   // Acquisitions in a row that started from a carried calibration and lost the light again before
   // converging: the carried calibration may be why (CheckHealth drops it after kCarryStrikes).
@@ -233,7 +240,8 @@ class DeviceTracker {
   double acquiredAt_ = 0;
   double firstTrackedAt_ = 0;  // first acquire since this device attached (keyframe votes)
   static constexpr double kVoteSettle = 10;  // s from it before its keyframes may vote a base moved
-  bool multiRoom_ = false;  // a lhbs multi-station frame was seen  // device time of the last (re)acquisition  // device time of the last deliberate primary switch  // base -> sync time of its last frame the filter used
+  bool multiRoom_ = false;  // multi-base room (lhbs multi-station, LH2 >= 2 bases, or > 2 room bases)
+  bool lh2_ = false;        // LH2 ("sync on beam") optical frames seen on this tracker
   double sweepInterval_ = 1.0 / 60;  // of the last frame's base
   double inertialLag_ = 0.12;  // s behind the newest IMU sample the filter may advance without light
   TrackerOutput output_, lastRaw_;
