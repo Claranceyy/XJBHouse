@@ -18,13 +18,21 @@ import {
 import {
   callBridge,
   checkAppUpdate,
+  closeMainWindow,
   getAppInfo,
   getTelemetrySnapshot,
+  isMainWindowMaximized,
+  minimizeMainWindow,
   notifyUser,
   onEvent,
+  onMainWindowMaximizedChange,
   setWindowTheme,
   showVrKeyboard,
+  startMainWindowDrag,
+  startMainWindowResize,
+  toggleMaximizeMainWindow,
   type VrInputEvent,
+  type WindowResizeDirection,
 } from './backend';
 import { PixelAuroraBackdrop, PixelClickSparks } from './components/PointerEffects';
 import { SetupGuideModal, type GuideStepId } from './components/SetupGuideModal';
@@ -288,6 +296,8 @@ export function App() {
   const [fwInitialBoardId, setFwInitialBoardId] = useState<number | undefined>(undefined);
 
   const [vrOverlayVisible, setVrOverlayVisible] = useState(false);
+  const [windowMaximized, setWindowMaximized] = useState(false);
+  const lastHeaderClickRef = useRef({ time: 0, x: 0, y: 0 });
 
   const [guideOpen, setGuideOpen] = useState(false);
   const guideOpenRef = useRef(false);
@@ -1520,6 +1530,59 @@ export function App() {
     [],
   );
 
+  useEffect(() => {
+    if (isOverlayMode) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void isMainWindowMaximized().then((m) => {
+      if (!disposed) setWindowMaximized(m);
+    });
+    void onMainWindowMaximizedChange((m) => {
+      if (!disposed) setWindowMaximized(m);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [isOverlayMode]);
+
+  const handleHeaderMouseDown = useCallback((e: React.MouseEvent<HTMLElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target?.closest(
+        'button, a, input, select, textarea, [role="tab"], [role="radio"], [data-no-drag]',
+      )
+    ) {
+      return;
+    }
+    const now = performance.now();
+    const prev = lastHeaderClickRef.current;
+    const isDoubleClick =
+      e.detail === 2 ||
+      (now - prev.time < 320 && Math.hypot(e.screenX - prev.x, e.screenY - prev.y) < 6);
+    if (isDoubleClick) {
+      lastHeaderClickRef.current = { time: 0, x: 0, y: 0 };
+      void toggleMaximizeMainWindow().then(setWindowMaximized);
+      return;
+    }
+    lastHeaderClickRef.current = { time: now, x: e.screenX, y: e.screenY };
+    void startMainWindowDrag();
+  }, []);
+
+  const handleEdgeResize = useCallback(
+    (dir: WindowResizeDirection) => (e: React.MouseEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      void startMainWindowResize(dir);
+    },
+    [],
+  );
+
   const isSteamvrActive = telemetryConnected || steamvrRunning;
 
   if (isOverlayMode) {
@@ -1535,7 +1598,57 @@ export function App() {
   }
 
   return (
-    <div className="glass-scene relative flex h-screen w-screen flex-col overflow-hidden text-zinc-900 dark:text-zinc-100">
+    <div
+      className={`glass-scene relative flex h-screen w-screen flex-col overflow-hidden text-zinc-900 dark:text-zinc-100 ${
+        windowMaximized ? '' : 'ring-1 ring-inset ring-zinc-900/12 dark:ring-white/[0.08]'
+      }`}
+    >
+      {/* Invisible 8-Direction Frameless Resize Handles (Active When Unmaximized) */}
+      {!windowMaximized && (
+        <>
+          <div
+            aria-hidden="true"
+            onMouseDown={handleEdgeResize('North')}
+            className="fixed top-0 right-2.5 left-2.5 z-50 h-1.5 cursor-ns-resize"
+          />
+          <div
+            aria-hidden="true"
+            onMouseDown={handleEdgeResize('South')}
+            className="fixed right-2.5 bottom-0 left-2.5 z-50 h-1.5 cursor-ns-resize"
+          />
+          <div
+            aria-hidden="true"
+            onMouseDown={handleEdgeResize('West')}
+            className="fixed top-2.5 bottom-2.5 left-0 z-50 w-1.5 cursor-ew-resize"
+          />
+          <div
+            aria-hidden="true"
+            onMouseDown={handleEdgeResize('East')}
+            className="fixed top-2.5 right-0 bottom-2.5 z-50 w-1.5 cursor-ew-resize"
+          />
+          <div
+            aria-hidden="true"
+            onMouseDown={handleEdgeResize('NorthWest')}
+            className="fixed top-0 left-0 z-50 size-2.5 cursor-nwse-resize"
+          />
+          <div
+            aria-hidden="true"
+            onMouseDown={handleEdgeResize('NorthEast')}
+            className="fixed top-0 right-0 z-50 size-2.5 cursor-nesw-resize"
+          />
+          <div
+            aria-hidden="true"
+            onMouseDown={handleEdgeResize('SouthWest')}
+            className="fixed bottom-0 left-0 z-50 size-2.5 cursor-nesw-resize"
+          />
+          <div
+            aria-hidden="true"
+            onMouseDown={handleEdgeResize('SouthEast')}
+            className="fixed right-0 bottom-0 z-50 size-2.5 cursor-nwse-resize"
+          />
+        </>
+      )}
+
       {/* Top Flowing Pixel-Block Aurora + Interactive Mouse Pixel Illumination Grid */}
       <PixelAuroraBackdrop isDark={isDark} paused={guideOpen} />
 
@@ -1544,8 +1657,11 @@ export function App() {
         {tabAnnouncement}
       </div>
 
-      {/* Restrained Floating Monochrome Header Dock */}
-      <header className="relative z-20 mx-4 mt-3.5 flex shrink-0 items-center justify-between gap-3">
+      {/* Restrained Floating Monochrome Header Dock (Custom Frameless Drag Titlebar) */}
+      <header
+        onMouseDown={handleHeaderMouseDown}
+        className="relative z-20 flex shrink-0 items-center justify-between gap-3 px-4 pt-3.5 select-none"
+      >
         {/* Left: Brand Mark + Clean Version + Optional Update Badge */}
         <div className="glass-dock flex shrink-0 items-center gap-2.5 rounded-xl py-1.5 pr-3 pl-2 whitespace-nowrap">
           <PixelBrandMark className="size-7 shrink-0 drop-shadow-xs" />
@@ -1662,8 +1778,8 @@ export function App() {
           </div>
         </nav>
 
-        {/* Right: System/Light/Dark Switcher + Setup Guide */}
-        <div className="glass-dock flex shrink-0 items-center gap-2 rounded-xl px-2 py-1.5 whitespace-nowrap">
+        {/* Right: System/Light/Dark Switcher + Setup Guide + Built-In Window Controls */}
+        <div className="glass-dock flex shrink-0 items-center gap-1.5 rounded-xl px-2 py-1.5 whitespace-nowrap">
           <div
             ref={themeGroupRef}
             role="radiogroup"
@@ -1717,6 +1833,87 @@ export function App() {
             <BookOpenIcon className="size-3.5" />
             向导
           </HButton>
+
+          <div
+            aria-hidden="true"
+            className="mx-0.5 h-4 w-px bg-zinc-900/12 dark:bg-white/12"
+          />
+
+          <div className="flex items-center gap-0.5" data-no-drag>
+            <button
+              type="button"
+              aria-label="最小化"
+              title="最小化"
+              onClick={() => void minimizeMainWindow()}
+              className="flex size-7 cursor-pointer items-center justify-center rounded-lg text-zinc-500 transition-colors duration-150 hover:bg-zinc-900/[0.07] hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/[0.09] dark:hover:text-white"
+            >
+              <svg viewBox="0 0 12 12" className="size-3" fill="none" aria-hidden="true">
+                <path
+                  d="M2.25 6h7.5"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </button>
+
+            <button
+              type="button"
+              aria-label={windowMaximized ? '向下还原' : '最大化'}
+              title={windowMaximized ? '向下还原' : '最大化'}
+              onClick={() => void toggleMaximizeMainWindow().then(setWindowMaximized)}
+              className="flex size-7 cursor-pointer items-center justify-center rounded-lg text-zinc-500 transition-colors duration-150 hover:bg-zinc-900/[0.07] hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/[0.09] dark:hover:text-white"
+            >
+              {windowMaximized ? (
+                <svg viewBox="0 0 12 12" className="size-3" fill="none" aria-hidden="true">
+                  <rect
+                    x="2"
+                    y="3.5"
+                    width="6.5"
+                    height="6.5"
+                    rx="1.2"
+                    stroke="currentColor"
+                    strokeWidth="1.35"
+                  />
+                  <path
+                    d="M4 3.5V2.8A.8.8 0 0 1 4.8 2h4.4a.8.8 0 0 1 .8.8v4.4a.8.8 0 0 1-.8.8H8.5"
+                    stroke="currentColor"
+                    strokeWidth="1.35"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              ) : (
+                <svg viewBox="0 0 12 12" className="size-3" fill="none" aria-hidden="true">
+                  <rect
+                    x="2.25"
+                    y="2.25"
+                    width="7.5"
+                    height="7.5"
+                    rx="1.5"
+                    stroke="currentColor"
+                    strokeWidth="1.45"
+                  />
+                </svg>
+              )}
+            </button>
+
+            <button
+              type="button"
+              aria-label="关闭窗口"
+              title="关闭"
+              onClick={() => void closeMainWindow()}
+              className="flex size-7 cursor-pointer items-center justify-center rounded-lg text-zinc-500 transition-colors duration-150 hover:bg-rose-500 hover:text-white dark:text-zinc-400 dark:hover:bg-rose-500 dark:hover:text-white"
+            >
+              <svg viewBox="0 0 12 12" className="size-3" fill="none" aria-hidden="true">
+                <path
+                  d="M2.75 2.75l6.5 6.5M9.25 2.75l-6.5 6.5"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </button>
+          </div>
         </div>
       </header>
 

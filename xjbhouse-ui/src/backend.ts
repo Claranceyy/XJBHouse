@@ -1,5 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+
+export type WindowResizeDirection = Parameters<
+  ReturnType<typeof getCurrentWindow>['startResizeDragging']
+>[0];
 import type {
   AppInfo,
   BridgeDongle,
@@ -1102,6 +1107,88 @@ export async function notifyUser(params: {
     });
   } catch {
     return false;
+  }
+}
+
+let mockWindowMaximized = false;
+const mockWindowMaxListeners = new Set<(maximized: boolean) => void>();
+
+export async function minimizeMainWindow(): Promise<void> {
+  if (!hasTauri()) return;
+  try {
+    await getCurrentWindow().minimize();
+  } catch {
+    // ignore
+  }
+}
+
+export async function toggleMaximizeMainWindow(): Promise<boolean> {
+  if (!hasTauri()) {
+    mockWindowMaximized = !mockWindowMaximized;
+    mockWindowMaxListeners.forEach((cb) => cb(mockWindowMaximized));
+    return mockWindowMaximized;
+  }
+  try {
+    const win = getCurrentWindow();
+    await win.toggleMaximize();
+    return await win.isMaximized();
+  } catch {
+    return false;
+  }
+}
+
+export async function closeMainWindow(): Promise<void> {
+  if (!hasTauri()) return;
+  try {
+    await getCurrentWindow().close();
+  } catch {
+    // ignore
+  }
+}
+
+export async function isMainWindowMaximized(): Promise<boolean> {
+  if (!hasTauri()) return mockWindowMaximized;
+  try {
+    return await getCurrentWindow().isMaximized();
+  } catch {
+    return false;
+  }
+}
+
+export async function onMainWindowMaximizedChange(
+  handler: (maximized: boolean) => void,
+): Promise<UnlistenFn> {
+  if (!hasTauri()) {
+    mockWindowMaxListeners.add(handler);
+    return () => {
+      mockWindowMaxListeners.delete(handler);
+    };
+  }
+  const win = getCurrentWindow();
+  return win.onResized(async () => {
+    try {
+      handler(await win.isMaximized());
+    } catch {
+      // ignore
+    }
+  });
+}
+
+export async function startMainWindowDrag(): Promise<void> {
+  if (!hasTauri()) return;
+  try {
+    await getCurrentWindow().startDragging();
+  } catch {
+    // ignore
+  }
+}
+
+export async function startMainWindowResize(direction: WindowResizeDirection): Promise<void> {
+  if (!hasTauri()) return;
+  try {
+    await getCurrentWindow().startResizeDragging(direction);
+  } catch {
+    // ignore
   }
 }
 
