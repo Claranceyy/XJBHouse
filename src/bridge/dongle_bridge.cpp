@@ -3,6 +3,7 @@
 #include "common/doorman_channel_settings.hpp"
 #include "common/dongle_firmware.hpp"
 #include "common/radio_image.hpp"
+#include "common/slimevr_flash.hpp"
 #include "dongle.hpp"
 #include "radio.hpp"
 
@@ -51,7 +52,7 @@ std::shared_ptr<openhouse::dongle::Dongle> FindDongleBySerial(const std::string&
   const auto& dongles = mgr.Dongles();
   if (serial.empty()) return dongles.size() == 1 ? dongles.front() : nullptr;
   for (const auto& d : dongles) {
-    if (d->Serial() == serial) return d;
+    if (d->Serial() == serial || lh::slimevr_flash::SerialMatches(d->Serial(), serial)) return d;
   }
   return nullptr;
 }

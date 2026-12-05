@@ -665,19 +665,38 @@ char* FlashDongleExisting(const json& params) {
     std::lock_guard scanLock(g_scanMutex);
     PauseAllUsbForJob();
     ScopedReleaseAllHandles releaseAllGuard;
-    const auto dongles = openhouse::installer::FindDoormanDongles();
+    bool matched = false;
+    std::vector<openhouse::installer::DoormanDongleInfo> dongles;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      if (attempt > 0) {
+        openhouse::installer::ReleaseAllDeviceHandles();
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+      }
+      dongles = openhouse::installer::FindDoormanDongles();
+      if (dongles.empty()) continue;
+      auto it = std::find_if(dongles.begin(), dongles.end(), [&](const auto& d) {
+        return !serial.empty() && lh::slimevr_flash::SerialMatches(d.serial, serial);
+      });
+      if (it != dongles.end()) {
+        targetDongle = *it;
+        matched = true;
+      } else if ((serial.empty() || dongles.front().serial.empty()) && dongles.size() == 1) {
+        targetDongle = dongles.front();
+        matched = true;
+      }
+      if (matched && targetDongle.firmware != 0) break;
+    }
     if (dongles.empty()) {
       return Err("未检测到 Doorman 接收器");
     }
-    auto it = std::find_if(dongles.begin(), dongles.end(), [&](const auto& d) { return !serial.empty() && d.serial == serial; });
-    if (it == dongles.end()) {
-      if (serial.empty() && dongles.size() == 1) {
-        targetDongle = dongles.front();
-      } else {
-        return Err("未检测到目标 Doorman 接收器 " + serial);
+    if (!matched) {
+      std::string seen;
+      for (const auto& d : dongles) {
+        if (!seen.empty()) seen += ", ";
+        seen += d.serial.empty() ? "(无序列号)" : d.serial;
       }
-    } else {
-      targetDongle = *it;
+      return Err("未检测到目标 Doorman 接收器 " + serial +
+                 (seen.empty() ? std::string{} : "（当前在线: " + seen + "）"));
     }
     if (targetDongle.IndexRadio()) {
       return Err("Index 头显无线电仅支持原厂签名恢复，不支持自定义升级");
@@ -740,8 +759,9 @@ char* FlashDongleExisting(const json& params) {
           openhouse::installer::ReleaseAllDeviceHandles();
           std::this_thread::sleep_for(std::chrono::milliseconds(600));
           const auto refreshed = openhouse::installer::FindDoormanDongles();
-          auto it = std::find_if(refreshed.begin(), refreshed.end(),
-                                 [&](const auto& d) { return d.serial == targetDongle.serial; });
+          auto it = std::find_if(refreshed.begin(), refreshed.end(), [&](const auto& d) {
+            return lh::slimevr_flash::SerialMatches(d.serial, targetDongle.serial);
+          });
           if (it == refreshed.end()) {
             lastErr = "重试前未检测到接收器 " + targetDongle.serial;
             continue;

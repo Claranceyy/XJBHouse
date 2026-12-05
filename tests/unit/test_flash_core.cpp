@@ -10,6 +10,7 @@
 #include <nlohmann/json.hpp>
 
 #include "common/doorman_channel_settings.hpp"
+#include "common/slimevr_flash.hpp"
 #include "drives.hpp"
 #include "platform/platform.hpp"
 #include "radio.hpp"
@@ -465,6 +466,15 @@ TEST(FirmwareFlashLockTest, StandaloneReceiverUpdateRefusesWhenExternalFlashLock
   EXPECT_FALSE(okBypassedLock);
   EXPECT_TRUE(enterCalled);
   EXPECT_EQ(err, "simulated-enter-abort");
+}
+
+TEST(DoormanSerialMatchTest, MatchesRawUsbSerialAgainstOhdgPrefixedManagerSerial) {
+  // DongleManager / DevicesView emits "OHDG-<usbSerial>", while FindDoormanDongles() returns raw "<usbSerial>".
+  EXPECT_TRUE(lh::slimevr_flash::SerialMatches("BB8CA2A2A7A84F67", "OHDG-BB8CA2A2A7A84F67"));
+  EXPECT_TRUE(lh::slimevr_flash::SerialMatches("OHDG-BB8CA2A2A7A84F67", "BB8CA2A2A7A84F67"));
+  EXPECT_TRUE(lh::slimevr_flash::SerialMatches("bb8ca2a2a7a84f67", "OHDG-BB8CA2A2A7A84F67"));
+  EXPECT_TRUE(lh::slimevr_flash::SerialMatches("OHDG-BB8CA2A2A7A84F67", "OHDG-BB8CA2A2A7A84F67"));
+  EXPECT_FALSE(lh::slimevr_flash::SerialMatches("BB8CA2A2A7A84F67", "OHDG-0000000000000000"));
 }
 
 }  // namespace

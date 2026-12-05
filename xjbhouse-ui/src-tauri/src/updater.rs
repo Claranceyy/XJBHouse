@@ -2134,8 +2134,12 @@ mod tests {
         assert_eq!(parse_version("v1.0.0-cn1"), Some([1, 0, 0, i32::MAX, 1]));
         assert_eq!(parse_version("v1.0.0-zh2"), Some([1, 0, 0, i32::MAX, 2]));
         assert_eq!(parse_version("v1.3.5.01"), Some([1, 3, 5, i32::MAX, 1]));
+        assert_eq!(parse_version("v1.3.5.02"), Some([1, 3, 5, i32::MAX, 2]));
         assert!(is_newer_version("1.3.5", "v1.3.5.01"));
+        assert!(is_newer_version("1.3.5.01", "v1.3.5.02"));
+        assert!(is_newer_version("1.3.5", "v1.3.5.02"));
         assert!(!is_newer_version("1.3.5.01", "v1.3.5.01"));
+        assert!(!is_newer_version("1.3.5.02", "v1.3.5.02"));
         assert_eq!(parse_version(""), None);
         assert_eq!(parse_version("not-a-version"), None);
 
