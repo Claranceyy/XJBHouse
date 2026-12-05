@@ -13,8 +13,6 @@ void USB_IRQHandler(void) __attribute__((weak, alias("Default_Handler")));
 void CT32B0_IRQHandler(void) __attribute__((weak, alias("Default_Handler")));
 void CT32B1_IRQHandler(void) __attribute__((weak, alias("Default_Handler")));
 
-void Default_Handler(void) { for (;;) {} }
-
 /* Runs before anything else: put every emitter-related line into its known
  * OFF state, because the laser driver is an external chip whose configuration
  * survives an MCU reset (e.g. after ISP re-entry from the stock firmware). */
@@ -26,6 +24,15 @@ static void safe_outputs(void)
     gpio_output(PIN_SYNC_GATE, false);
     gpio_output(PIN_CARRIER_EN, false);
     gpio_output(PIN_EMITTER_PWR_N, true);   /* stock: low only when locked + emitting */
+}
+
+/* A fault (or an interrupt nothing handles) stops the firmware, and with it the laser checks that run
+ * every revolution and every SysTick: a laser left on would stay on even if its rotor then slowed or
+ * stopped. So the emitter lines go to OFF first, as at reset, and only then does it stop. */
+void Default_Handler(void)
+{
+    safe_outputs();
+    for (;;) {}
 }
 
 extern uint32_t _mailbox;

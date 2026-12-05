@@ -1,13 +1,18 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowPathIcon,
+  BoltIcon,
   CheckIcon,
+  ExclamationTriangleIcon,
+  MoonIcon,
   PencilSquareIcon,
+  PowerIcon,
   SparklesIcon,
   ViewfinderCircleIcon,
   XMarkIcon,
 } from '@heroicons/react/20/solid';
-import { callBridge } from '../backend';
-import { HBadge, HButton, HCard, HSelect } from '../components/ui';
+import { callBridge, sendTelemetryCmd } from '../backend';
+import { HBadge, HButton, HCard, HSegmented, HSelect, HSwitch } from '../components/ui';
 import { useBaseNames } from '../lib/baseNames';
 import {
   EASE_MORPH,
@@ -17,7 +22,12 @@ import {
   getMotionDuration,
   prefersReducedMotion,
 } from '../lib/motion';
-import type { TelemetryState } from '../types';
+import type {
+  BaseStationBleStation,
+  BaseStationBleStatus,
+  TelemetryBase,
+  TelemetryState,
+} from '../types';
 
 const CH_OPTIONS = Array.from({ length: 16 }, (_, i) => ({
   value: i + 1,
@@ -78,6 +88,7 @@ export function BasesView({
   const [targetChMap, setTargetChMap] = useState<Record<string, number>>({});
   const [busySerial, setBusySerial] = useState<string | null>(null);
   const [resolving, setResolving] = useState(false);
+  const [bleCmdBusy, setBleCmdBusy] = useState(false);
   const [baseNames, setBaseName] = useBaseNames();
   const [editingSerial, setEditingSerial] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState('');
@@ -115,20 +126,155 @@ export function BasesView({
   const activeAnimsRef = useRef<Set<Animation>>(new Set());
 
   const bases = liveState?.bases ?? [];
-  const basesSig = bases.map((b) => b.serial).join('|');
+  const bleStatus: BaseStationBleStatus | undefined = liveState?.settings?.baseStations;
+  const bleStations = bleStatus?.stations ?? [];
+  const bleServiceRunning = Boolean(bleStatus?.running);
+  const bleAdapterReady = Boolean(bleServiceRunning && bleStatus?.library !== false && bleStatus?.adapter);
+  const bleManageOn = Boolean(bleAdapterReady && bleStatus?.manage);
 
-  const hasHtcHmd = useMemo(() => {
-    const hmd = liveState?.hmd;
-    if (hmd?.connected) {
-      const sig = `${hmd.manufacturer || ''} ${hmd.model || ''} ${hmd.trackingSystem || ''}`;
-      if (/\b(htc|vive|cosmos)\b/i.test(sig)) return true;
+  interface UnifiedBaseItem {
+    key: string;
+    serial: string;
+    bleTarget: string;
+    lh2: boolean;
+    optical: TelemetryBase | null;
+    ble: BaseStationBleStation | null;
+  }
+
+  const unifiedBases = useMemo<UnifiedBaseItem[]>(() => {
+    const out: UnifiedBaseItem[] = [];
+    const matchedBleIds = new Set<string>();
+
+    for (const b of bases) {
+      const linked =
+        bleStations.find(
+          (st) =>
+            (st.serial && st.serial.toUpperCase() === b.serial.toUpperCase()) ||
+            (st.name && st.name.toUpperCase() === b.serial.toUpperCase()),
+        ) ?? null;
+      if (linked) matchedBleIds.add(linked.id);
+      out.push({
+        key: b.serial,
+        serial: b.serial,
+        bleTarget: linked?.serial || linked?.id || b.serial,
+        lh2: b.lh2,
+        optical: b,
+        ble: linked,
+      });
     }
-    return Boolean(
-      liveState?.devices?.some(
-        (d) => d.role === 'hmd' && d.connected && /\b(htc|vive|cosmos)\b/i.test(d.model || ''),
-      ),
-    );
-  }, [liveState?.hmd, liveState?.devices]);
+
+    for (const st of bleStations) {
+      if (matchedBleIds.has(st.id)) continue;
+      const key = st.serial || st.id;
+      out.push({
+        key,
+        serial: st.serial || st.name || st.id,
+        bleTarget: st.serial || st.id,
+        lh2: st.version === 2,
+        optical: null,
+        ble: st,
+      });
+    }
+
+    return out;
+  }, [bases, bleStations]);
+
+  const roomPowerTargets = unifiedBases.filter((item) => Boolean(item.ble?.serial));
+  const basesSig = unifiedBases.map((item) => item.key).join('|');
+
+  const updateBaseBleSettings = async (patch: {
+    manage?: boolean;
+    autoPower?: boolean;
+    sleep?: 'standby' | 'off';
+  }) => {
+    if (!liveState) return;
+    setBleCmdBusy(true);
+    try {
+      await sendTelemetryCmd({ cmd: 'baseStations', ...patch }, true);
+    } catch (e) {
+      toast(String(e), true);
+    } finally {
+      setBleCmdBusy(false);
+    }
+  };
+
+  const sendPowerTo = async (
+    targetSerial: string,
+    label: string,
+    state: 'on' | 'standby' | 'off',
+  ) => {
+    setBusySerial(targetSerial);
+    try {
+      await sendTelemetryCmd({ cmd: 'basePower', serial: targetSerial, state }, true);
+      const verb = state === 'on' ? '唤醒' : state === 'standby' ? '待机' : '关机';
+      toast(`已向基站 ${label} 发送${verb}指令`);
+    } catch (e) {
+      toast(String(e), true);
+    } finally {
+      setBusySerial(null);
+    }
+  };
+
+  const sendPowerAll = async (state: 'on' | 'standby' | 'off') => {
+    const targets = roomPowerTargets
+      .map((item) => ({
+        serial: item.bleTarget,
+        state: !item.lh2 && state === 'standby' ? 'off' : state,
+      }));
+    if (targets.length === 0) {
+      toast('当前尚未发现可控制的蓝牙基站', true);
+      return;
+    }
+    setBleCmdBusy(true);
+    try {
+      for (const t of targets) {
+        await sendTelemetryCmd({ cmd: 'basePower', serial: t.serial, state: t.state, roomOnly: true }, true);
+      }
+      const verb = state === 'on' ? '唤醒' : state === 'standby' ? '待机' : '关机';
+      toast(`已向 ${targets.length} 台基站发送${verb}指令`);
+    } catch (e) {
+      toast(String(e), true);
+    } finally {
+      setBleCmdBusy(false);
+    }
+  };
+
+  const resolveConflicts = async () => {
+    if (!liveState || bases.length === 0) return;
+    setResolving(true);
+    try {
+      if (bleServiceRunning) {
+        if (!bleManageOn) {
+          toast('请先开启「启用蓝牙电源管理」以通过驱动蓝牙服务写入信道', true);
+          return;
+        }
+        const { moved: moves } = await callBridge<{ moved: Array<{ serial: string; from: number; to: number }> }>(
+          'ble.plan_channels', { time: liveState.t, bases });
+        if (moves.length === 0) {
+          toast('当前所有 2.0 基站信道均无冲突');
+          return;
+        }
+        for (const mv of moves) {
+          await sendTelemetryCmd({ cmd: 'baseChannel', serial: mv.serial, channel: mv.to }, true);
+        }
+        toast(`已向蓝牙服务提交 ${moves.length} 台基站的信道调整`);
+      } else {
+        const res = await callBridge<{
+          moved: Array<{ serial: string; from: number; to: number }>;
+          message?: string;
+        }>('ble.auto_resolve_channels', { time: liveState.t, bases });
+        if (res.moved && res.moved.length > 0) {
+          toast(`已自动调整 ${res.moved.length} 台基站信道`);
+        } else {
+          toast(res.message || '当前基站信道无冲突');
+        }
+      }
+    } catch (e) {
+      toast(String(e), true);
+    } finally {
+      setResolving(false);
+    }
+  };
 
   const cleanupMotion = () => {
     activeAnimsRef.current.forEach((anim) => anim.cancel());
@@ -363,71 +509,178 @@ export function BasesView({
   }, [basesSig]);
 
   return (
-    <div ref={viewRootRef} className="flex h-full flex-col gap-4">
-      <HCard className="flex shrink-0 flex-wrap items-center justify-between gap-3 p-4">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="flex size-9 items-center justify-center rounded-xl bg-zinc-900/[0.06] text-zinc-700 ring-1 ring-inset ring-zinc-900/8 dark:bg-white/[0.07] dark:text-zinc-200 dark:ring-white/10">
-            <ViewfinderCircleIcon className="size-5" />
-          </div>
-          <span className="text-sm font-bold text-zinc-900 dark:text-white">光学基站管理</span>
-          <HBadge tone="zinc">{bases.length} 台</HBadge>
-          {hasHtcHmd ? (
-            <HBadge tone="emerald" dot>
-              HTC 头显蓝牙已连接
+    <div ref={viewRootRef} className="flex h-full flex-col gap-3.5">
+      <HCard className="flex shrink-0 flex-col gap-3 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex size-8 items-center justify-center rounded-xl bg-zinc-900/[0.06] text-zinc-700 ring-1 ring-inset ring-zinc-900/8 dark:bg-white/[0.07] dark:text-zinc-200 dark:ring-white/10">
+              <ViewfinderCircleIcon className="size-4.5" />
+            </div>
+            <span className="text-sm font-bold text-zinc-900 dark:text-white">光学基站管理</span>
+            <HBadge tone="zinc" className="font-mono tabular-nums">
+              {unifiedBases.length} 台
             </HBadge>
-          ) : (
-            <HBadge tone="zinc">未检测到 HTC 头显 · 蓝牙调信道已禁用</HBadge>
-          )}
+
+            {!liveState ? (
+              <HBadge tone="zinc">等待定位驱动连接</HBadge>
+            ) : !bleServiceRunning ? (
+              <HBadge tone="amber" title={bleStatus?.error || '蓝牙辅助进程尚未启动'}>
+                蓝牙服务离线
+              </HBadge>
+            ) : bleStatus?.library === false ? (
+              <HBadge tone="rose">缺少蓝牙组件</HBadge>
+            ) : !bleStatus?.adapter ? (
+              <HBadge tone="amber">未检测到蓝牙适配器</HBadge>
+            ) : (
+              <HBadge tone="emerald" dot>
+                {bleStatus.adapterInfo ? `蓝牙就绪 · ${bleStatus.adapterInfo}` : '系统蓝牙已就绪'}
+              </HBadge>
+            )}
+
+            {bleStatus?.scanning && <HBadge tone="sky">扫描中...</HBadge>}
+            {bleStatus?.waking && <HBadge tone="amber">正在唤醒基站...</HBadge>}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {bleAdapterReady && (
+              <>
+                <HButton
+                  variant="secondary"
+                  size="xs"
+                  disabled={!bleManageOn || Boolean(bleStatus?.scanning) || bleCmdBusy}
+                  onClick={() =>
+                    void sendTelemetryCmd({ cmd: 'baseScan' })
+                      .then(() => toast('已发起蓝牙基站扫描'))
+                      .catch((e) => toast(String(e), true))
+                  }
+                >
+                  <ArrowPathIcon
+                    className={`size-3.5 ${bleStatus?.scanning ? 'animate-spin' : ''}`}
+                  />
+                  扫描蓝牙
+                </HButton>
+                <HButton
+                  variant="soft"
+                  size="xs"
+                  disabled={!bleManageOn || roomPowerTargets.length === 0 || bleCmdBusy}
+                  onClick={() => void sendPowerAll('on')}
+                >
+                  <BoltIcon className="size-3.5" />
+                  唤醒本房间（{roomPowerTargets.length} 台）
+                </HButton>
+                <HButton
+                  variant="secondary"
+                  size="xs"
+                  disabled={!bleManageOn || roomPowerTargets.length === 0 || bleCmdBusy}
+                  onClick={() =>
+                    void sendPowerAll(bleStatus?.sleep === 'off' ? 'off' : 'standby')
+                  }
+                >
+                  <MoonIcon className="size-3.5" />
+                  {bleStatus?.sleep === 'off' ? '本房间关机' : '本房间待机'}（{roomPowerTargets.length} 台）
+                </HButton>
+              </>
+            )}
+
+            <HButton
+              variant="primary"
+              size="xs"
+              disabled={
+                resolving ||
+                !liveState ||
+                !bases.some((b) => b.lh2) ||
+                (bleServiceRunning && !bleManageOn)
+              }
+              title={
+                bleServiceRunning && !bleManageOn
+                  ? '请先开启「蓝牙电源与信道管理」开关'
+                  : '自动检查并错开同信道 2.0 基站'
+              }
+              onClick={() => void resolveConflicts()}
+            >
+              <SparklesIcon className="size-3.5" />
+              {resolving ? '排布中...' : '自动排布冲突信道'}
+            </HButton>
+          </div>
         </div>
 
-        <HButton
-          variant={hasHtcHmd ? 'primary' : 'secondary'}
-          size="sm"
-          disabled={!hasHtcHmd || resolving || bases.length === 0}
-          onClick={async () => {
-            if (!hasHtcHmd || !liveState || bases.length === 0) return;
-            setResolving(true);
-            try {
-              const res = await callBridge<{
-                moved: Array<{ serial: string; from: number; to: number }>;
-                message?: string;
-              }>('ble.auto_resolve_channels', { time: liveState.t, bases });
-              if (res.moved && res.moved.length > 0) {
-                toast(`已自动调整 ${res.moved.length} 台基站信道`);
-              } else {
-                toast(res.message || '当前基站信道无冲突');
-              }
-            } catch (e) {
-              toast(String(e), true);
-            } finally {
-              setResolving(false);
-            }
-          }}
-        >
-          <SparklesIcon className="size-3.5" />
-          {resolving ? '排布中...' : '蓝牙自动排布冲突信道'}
-        </HButton>
+        {/* BLE Auto Power & Sleep Settings Row */}
+        {liveState && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-900/[0.08] pt-2.5 text-xs dark:border-white/10">
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="inline-flex items-center gap-2 text-zinc-700 dark:text-zinc-200">
+                <HSwitch
+                  ariaLabel="蓝牙电源与信道管理"
+                  checked={Boolean(bleStatus?.manage)}
+                  disabled={bleCmdBusy || !bleServiceRunning}
+                  onChange={(v) => void updateBaseBleSettings({ manage: v })}
+                />
+                <span className="font-semibold">蓝牙电源与信道管理</span>
+              </label>
+
+              <label className="inline-flex items-center gap-2 text-zinc-700 dark:text-zinc-200">
+                <HSwitch
+                  ariaLabel="随 SteamVR 自动开关机"
+                  checked={Boolean(bleStatus?.autoPower)}
+                  disabled={bleCmdBusy || !bleStatus?.manage || !bleServiceRunning}
+                  onChange={(v) => void updateBaseBleSettings({ autoPower: v })}
+                />
+                <span className="font-medium">随 SteamVR 自动开关机</span>
+              </label>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                退出 SteamVR 时 2.0 基站
+              </span>
+              <HSegmented<'standby' | 'off'>
+                value={bleStatus?.sleep === 'off' ? 'off' : 'standby'}
+                disabled={bleCmdBusy || !bleStatus?.manage || !bleServiceRunning}
+                items={[
+                  { id: 'standby', label: '待机 (推荐)' },
+                  { id: 'off', label: '关机' },
+                ]}
+                onChange={(v) => void updateBaseBleSettings({ sleep: v })}
+              />
+            </div>
+          </div>
+        )}
+
+        {bleStatus?.error && (
+          <div className="flex items-center gap-2 rounded-xl bg-amber-500/[0.10] px-3 py-1.5 text-xs text-amber-900 ring-1 ring-inset ring-amber-500/25 dark:bg-amber-400/[0.09] dark:text-amber-200 dark:ring-amber-300/22">
+            <ExclamationTriangleIcon className="size-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
+            <span className="truncate">{bleStatus.error}</span>
+          </div>
+        )}
       </HCard>
 
-      {bases.length === 0 ? (
+      {unifiedBases.length === 0 ? (
         <HCard className="flex flex-1 items-center justify-center p-10 text-xs font-medium text-zinc-500 dark:text-zinc-400">
-          未连接定位驱动或尚未观测到光学基站
+          {liveState
+            ? bleManageOn
+              ? '尚未观测到光学基站或蓝牙基站，请点击右上角「扫描蓝牙」或开启基站电源'
+              : '尚未观测到光学基站（开启上方「蓝牙电源与信道管理」可自动扫描并唤醒休眠基站）'
+            : '未连接定位驱动或尚未观测到光学基站'}
         </HCard>
       ) : (
         <div
           ref={gridRef}
           className="relative grid min-h-0 grid-cols-2 gap-4 overflow-x-hidden overflow-y-auto pr-0.5"
         >
-          {bases.map((b) => {
-            const curCh = Number(b.channel) || 1;
-            const chosenCh = targetChMap[b.serial] ?? curCh;
-            const isBusy = busySerial === b.serial;
-            const remark = baseNames[b.serial] || '';
-            const isEditing = editingSerial === b.serial;
+          {unifiedBases.map((item) => {
+            const b = item.optical;
+            const st = item.ble;
+            const curCh = b ? Number(b.channel) || 1 : 1;
+            const chosenCh = targetChMap[item.key] ?? curCh;
+            const isBusy = busySerial === item.key || busySerial === item.bleTarget || Boolean(st?.busy);
+            const remark = baseNames[item.serial] || '';
+            const isEditing = editingSerial === item.serial;
+            const canPowerBle = bleManageOn;
+            const canChannelBle = item.lh2 && (bleServiceRunning ? bleManageOn : true);
 
             return (
-              <div key={b.serial} data-base-id={b.serial} className="flex flex-col">
-                <HCard className="flex h-full flex-1 flex-col justify-between gap-4 p-5">
+              <div key={item.key} data-base-id={item.key} className="flex flex-col">
+                <HCard className="flex h-full flex-1 flex-col justify-between gap-3.5 p-4.5">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0 flex-1">
                       {isEditing ? (
@@ -443,7 +696,7 @@ export function BasesView({
                               onKeyDown={(e) => {
                                 if (e.key === 'Enter') {
                                   e.preventDefault();
-                                  commitEditName(b.serial, editingDraft);
+                                  commitEditName(item.serial, editingDraft);
                                 } else if (e.key === 'Escape') {
                                   e.preventDefault();
                                   cancelEditName();
@@ -454,7 +707,7 @@ export function BasesView({
                             <button
                               type="button"
                               title="保存备注"
-                              onClick={() => commitEditName(b.serial, editingDraft)}
+                              onClick={() => commitEditName(item.serial, editingDraft)}
                               className="xjb-btn-primary inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg"
                             >
                               <CheckIcon className="size-4" />
@@ -473,7 +726,7 @@ export function BasesView({
                               <button
                                 key={preset}
                                 type="button"
-                                onClick={() => commitEditName(b.serial, preset)}
+                                onClick={() => commitEditName(item.serial, preset)}
                                 className="cursor-pointer rounded-md bg-zinc-900/[0.05] px-2 py-0.5 text-[11px] font-medium text-zinc-600 transition-colors hover:bg-[var(--xjb-accent)] hover:text-[var(--xjb-accent-fg)] dark:bg-white/[0.07] dark:text-zinc-300"
                               >
                                 {preset}
@@ -482,7 +735,7 @@ export function BasesView({
                             {remark && (
                               <button
                                 type="button"
-                                onClick={() => commitEditName(b.serial, '')}
+                                onClick={() => commitEditName(item.serial, '')}
                                 className="cursor-pointer rounded-md px-2 py-0.5 text-[11px] font-medium text-rose-600 transition-colors hover:bg-rose-500/12 dark:text-rose-300"
                               >
                                 清空
@@ -495,7 +748,7 @@ export function BasesView({
                           <div className="flex flex-wrap items-center gap-2">
                             <button
                               type="button"
-                              onClick={() => startEditName(b.serial)}
+                              onClick={() => startEditName(item.serial)}
                               title="点击编辑基站备注"
                               className="group inline-flex min-w-0 cursor-pointer items-center gap-1.5 text-left"
                             >
@@ -504,94 +757,195 @@ export function BasesView({
                                   remark ? '' : 'font-mono'
                                 }`}
                               >
-                                {remark || b.serial}
+                                {remark || item.serial}
                               </span>
                               <PencilSquareIcon className="size-3.5 shrink-0 text-zinc-400 opacity-70 transition-all group-hover:text-[var(--xjb-accent)] group-hover:opacity-100 dark:text-zinc-500" />
                             </button>
                             {remark && (
                               <span className="font-mono text-xs text-zinc-400 dark:text-zinc-500">
-                                {b.serial}
+                                {item.serial}
                               </span>
                             )}
                           </div>
-                          <div className="mt-1.5 flex items-center gap-2">
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                             <HBadge tone="zinc">
-                              {b.lh2 ? 'Lighthouse 2.0' : `Lighthouse 1.0 (${b.mode || b.channel})`}
+                              {item.lh2
+                                ? 'Lighthouse 2.0'
+                                : `Lighthouse 1.0${b?.mode || b?.channel ? ` (${b.mode || b.channel})` : ''}`}
                             </HBadge>
-                            <HBadge tone={b.seen ? 'emerald' : 'zinc'} dot={b.seen}>
-                              {b.seen ? '观测中' : '离线'}
-                            </HBadge>
+                            {b ? (
+                              <HBadge tone={b.seen ? 'emerald' : 'zinc'} dot={b.seen}>
+                                {b.seen ? '光学观测中' : '光学离线'}
+                              </HBadge>
+                            ) : (
+                              <HBadge tone="sky" dot>
+                                蓝牙已发现
+                              </HBadge>
+                            )}
+                            {st && (
+                              <HBadge
+                                tone={st.busy ? 'amber' : st.error ? 'rose' : 'emerald'}
+                                className="font-mono text-[10.5px]"
+                                title={st.error || st.name}
+                              >
+                                {st.busy
+                                  ? 'BLE 处理中...'
+                                  : st.error
+                                    ? 'BLE 异常'
+                                    : st.action
+                                      ? `BLE: ${st.action}`
+                                      : `BLE ${st.name}`}
+                              </HBadge>
+                            )}
                           </div>
                         </>
                       )}
                     </div>
                     <span className="shrink-0 rounded-xl bg-zinc-900/[0.06] px-3 py-1 font-mono text-sm font-bold text-zinc-900 ring-1 ring-inset ring-zinc-900/12 dark:bg-white/[0.08] dark:text-zinc-100 dark:ring-white/14">
-                      Ch {b.channel || '?'}
+                      {b ? `Ch ${b.channel || '?'}` : '休眠'}
                     </span>
                   </div>
 
-                  <div className="glass-well grid grid-cols-3 gap-2 rounded-2xl p-3 font-mono text-xs tabular-nums">
-                    <div>
-                      <div className="text-[11px] text-zinc-500 dark:text-zinc-400">空间位置</div>
-                      <div className="mt-0.5 font-semibold text-zinc-800 dark:text-zinc-100">
-                        {b.p[0].toFixed(2)}, {b.p[1].toFixed(2)}, {b.p[2].toFixed(2)}
+                  {b ? (
+                    <div className="glass-well grid grid-cols-3 gap-2 rounded-2xl p-3 font-mono text-xs tabular-nums">
+                      <div>
+                        <div className="text-[11px] text-zinc-500 dark:text-zinc-400">空间位置</div>
+                        <div className="mt-0.5 font-semibold text-zinc-800 dark:text-zinc-100">
+                          {b.p[0].toFixed(2)}, {b.p[1].toFixed(2)}, {b.p[2].toFixed(2)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-zinc-500 dark:text-zinc-400">收敛误差</div>
+                        <div className="mt-0.5 font-semibold text-zinc-800 dark:text-zinc-100">
+                          {(b.sigma * 1000).toFixed(2)} mm
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-zinc-500 dark:text-zinc-400">有效观测</div>
+                        <div className="mt-0.5 font-semibold text-zinc-800 dark:text-zinc-100">
+                          {b.observations}
+                        </div>
                       </div>
                     </div>
-                    <div>
-                      <div className="text-[11px] text-zinc-500 dark:text-zinc-400">收敛误差</div>
-                      <div className="mt-0.5 font-semibold text-zinc-800 dark:text-zinc-100">
-                        {(b.sigma * 1000).toFixed(2)} mm
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[11px] text-zinc-500 dark:text-zinc-400">有效观测</div>
-                      <div className="mt-0.5 font-semibold text-zinc-800 dark:text-zinc-100">
-                        {b.observations}
-                      </div>
-                    </div>
-                  </div>
-
-                  {b.lh2 && (
-                    <div className="flex flex-wrap items-center gap-2 border-t border-zinc-900/[0.08] pt-3 dark:border-white/10">
-                      <HSelect
-                        value={chosenCh}
-                        options={CH_OPTIONS}
-                        disabled={!hasHtcHmd || isBusy}
-                        onChange={(v) => setTargetChMap((prev) => ({ ...prev, [b.serial]: v }))}
-                        className="w-36"
-                      />
-                      <HButton
-                        variant={hasHtcHmd ? 'primary' : 'secondary'}
-                        size="sm"
-                        disabled={!hasHtcHmd || isBusy}
-                        onClick={async () => {
-                          if (!hasHtcHmd) return;
-                          setBusySerial(b.serial);
-                          try {
-                            await callBridge('ble.set_base_channel', {
-                              serial: b.serial,
-                              from: curCh,
-                              to: chosenCh,
-                            });
-                            toast(
-                              `基站 ${remark ? `${remark} (${b.serial})` : b.serial} 已切换至信道 ${chosenCh}`,
-                            );
-                          } catch (e) {
-                            toast(String(e), true);
-                          } finally {
-                            setBusySerial(null);
-                          }
-                        }}
-                      >
-                        {isBusy ? '写入中...' : '蓝牙写入信道'}
-                      </HButton>
-                      {!hasHtcHmd && (
-                        <span className="ml-auto text-[11px] font-medium text-zinc-400 dark:text-zinc-500">
-                          需 HTC 头显
-                        </span>
-                      )}
+                  ) : (
+                    <div className="glass-well rounded-2xl px-3 py-2.5 text-xs text-zinc-500 dark:text-zinc-400">
+                      基站当前处于休眠或未被光学观测到，可通过下方蓝牙按钮直接唤醒。
                     </div>
                   )}
+
+                  {st?.error && (
+                    <div className="truncate text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                      蓝牙错误：{st.error}
+                    </div>
+                  )}
+
+                  {/* Per-Station BLE Power & LH2 Channel Controls */}
+                  <div className="space-y-2 border-t border-zinc-900/[0.08] pt-3 dark:border-white/10">
+                    {canPowerBle && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="mr-1 text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
+                          蓝牙电源
+                        </span>
+                        <HButton
+                          variant="soft"
+                          size="xs"
+                          disabled={isBusy}
+                          onClick={() =>
+                            void sendPowerTo(
+                              item.bleTarget,
+                              remark ? `${remark} (${item.serial})` : item.serial,
+                              'on',
+                            )
+                          }
+                        >
+                          <BoltIcon className="size-3" />
+                          开机
+                        </HButton>
+                        {item.lh2 && (
+                          <HButton
+                            variant="secondary"
+                            size="xs"
+                            disabled={isBusy}
+                            onClick={() =>
+                              void sendPowerTo(
+                                item.bleTarget,
+                                remark ? `${remark} (${item.serial})` : item.serial,
+                                'standby',
+                              )
+                            }
+                          >
+                            <MoonIcon className="size-3" />
+                            待机
+                          </HButton>
+                        )}
+                        <HButton
+                          variant="secondary"
+                          size="xs"
+                          disabled={isBusy}
+                          onClick={() =>
+                            void sendPowerTo(
+                              item.bleTarget,
+                              remark ? `${remark} (${item.serial})` : item.serial,
+                              'off',
+                            )
+                          }
+                        >
+                          <PowerIcon className="size-3" />
+                          关机
+                        </HButton>
+                      </div>
+                    )}
+
+                    {item.lh2 && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <HSelect
+                          value={chosenCh}
+                          options={CH_OPTIONS}
+                          disabled={!canChannelBle || isBusy}
+                          onChange={(v) => setTargetChMap((prev) => ({ ...prev, [item.key]: v }))}
+                          className="w-32"
+                        />
+                        <HButton
+                          variant={canChannelBle ? 'primary' : 'secondary'}
+                          size="xs"
+                          disabled={!canChannelBle || isBusy}
+                          onClick={async () => {
+                            if (!canChannelBle) return;
+                            setBusySerial(item.key);
+                            try {
+                              if (bleServiceRunning) {
+                                await sendTelemetryCmd({
+                                  cmd: 'baseChannel',
+                                  serial: item.bleTarget,
+                                  channel: chosenCh,
+                                }, true);
+                              } else {
+                                await callBridge('ble.set_base_channel', {
+                                  serial: item.serial,
+                                  from: curCh,
+                                  to: chosenCh,
+                                });
+                              }
+                              toast(
+                                `基站 ${remark ? `${remark} (${item.serial})` : item.serial} ${bleServiceRunning ? '已提交信道设置' : '已写入信道'} ${chosenCh}`,
+                              );
+                            } catch (e) {
+                              toast(String(e), true);
+                            } finally {
+                              setBusySerial(null);
+                            }
+                          }}
+                        >
+                          {isBusy ? '写入中...' : '蓝牙写入信道'}
+                        </HButton>
+                        {bleServiceRunning && !bleManageOn && (
+                          <span className="ml-auto text-[11px] font-medium text-zinc-400 dark:text-zinc-500">
+                            需开启上方蓝牙管理
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </HCard>
               </div>
             );

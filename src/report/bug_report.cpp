@@ -3,6 +3,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
@@ -10,6 +11,7 @@
 #include <fstream>
 #include <limits>
 #include <sstream>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -28,12 +30,35 @@ namespace lh {
 namespace {
 namespace fs = std::filesystem;
 
+std::tm LocalTime(std::time_t time) {
+  std::tm local{};
+#ifdef _WIN32
+  localtime_s(&local, &time);
+#else
+  localtime_r(&time, &local);
+#endif
+  return local;
+}
+
 // A plain zip (deflate, data descriptors, no zip64: 4 GB per file and in total).
 class ZipWriter {
  public:
+  ~ZipWriter() {
+    if (out_) std::fclose(out_);
+    if (out_ || failed_) {
+      std::error_code ec;
+      fs::remove(path_, ec);
+    }
+  }
+  // Exclusive creation protects previous reports even across processes and PID reuse.
   bool Open(const fs::path& path) {
-    out_.open(path, std::ios::binary | std::ios::trunc);
-    return bool(out_);
+    path_ = path;
+#ifdef _WIN32
+    out_ = _wfopen(path.c_str(), L"wbx");
+#else
+    out_ = std::fopen(path.c_str(), "wbx");
+#endif
+    return out_ != nullptr;
   }
   bool AddText(const std::string& name, const std::string& text) {
     std::istringstream in(text);
@@ -57,22 +82,28 @@ class ZipWriter {
       U32(0x02014b50); U16(20); U16(20); U16(0x0808); U16(e.method); U16(time_); U16(date_);
       U32(e.crc); U32(uint32_t(e.compressed)); U32(uint32_t(e.size));
       U16(uint16_t(e.name.size())); U16(0); U16(0); U16(0); U16(0); U32(0); U32(uint32_t(e.offset));
-      out_.write(e.name.data(), std::streamsize(e.name.size()));
+      Write(e.name.data(), std::streamsize(e.name.size()));
     }
     const uint64_t size = Offset() - start;
     if (start > kMax || size > kMax) return false;
     U32(0x06054b50); U16(0); U16(0); U16(uint16_t(entries_.size())); U16(uint16_t(entries_.size()));
     U32(uint32_t(size)); U32(uint32_t(start)); U16(0);
-    out_.close();
-    return !out_.fail();
+    if (std::fclose(std::exchange(out_, nullptr)) != 0) failed_ = true;
+    return !failed_;
   }
 
  private:
   static constexpr uint64_t kMax = std::numeric_limits<uint32_t>::max();
   struct Entry { std::string name; uint32_t crc = 0; uint64_t size = 0, compressed = 0, offset = 0; uint16_t method = 8; };
 
-  uint64_t Offset() { return uint64_t(out_.tellp()); }
-  void U16(uint16_t v) { const char b[2] = {char(v), char(v >> 8)}; out_.write(b, 2); }
+  uint64_t Offset() const { return bytes_; }
+  void Write(const char* data, size_t size) {
+    if (failed_) return;
+    const size_t written = std::fwrite(data, 1, size, out_);
+    bytes_ += written;
+    failed_ = written != size;
+  }
+  void U16(uint16_t v) { const char b[2] = {char(v), char(v >> 8)}; Write(b, 2); }
   void U32(uint32_t v) { U16(uint16_t(v)); U16(uint16_t(v >> 16)); }
 
   bool Add(const std::string& name, std::istream& in, bool store = false) {
@@ -81,7 +112,7 @@ class ZipWriter {
     // Flag 0x0808: sizes and CRC follow the data (data descriptor), names are UTF-8.
     U32(0x04034b50); U16(20); U16(0x0808); U16(e.method); U16(time_); U16(date_);
     U32(0); U32(0); U32(0); U16(uint16_t(name.size())); U16(0);
-    out_.write(name.data(), std::streamsize(name.size()));
+    Write(name.data(), std::streamsize(name.size()));
     std::vector<char> input(1 << 16), output(1 << 16);
     uLong crc = crc32(0, nullptr, 0);
     if (store) {
@@ -90,7 +121,7 @@ class ZipWriter {
         const auto got = size_t(in.gcount());
         if (got == 0) break;
         crc = crc32(crc, reinterpret_cast<const Bytef*>(input.data()), uInt(got));
-        out_.write(input.data(), std::streamsize(got));
+        Write(input.data(), std::streamsize(got));
         e.size += got;
       }
       e.compressed = e.size;
@@ -111,7 +142,7 @@ class ZipWriter {
         z.avail_out = uInt(output.size());
         deflate(&z, flush);
         const size_t made = output.size() - z.avail_out;
-        out_.write(output.data(), std::streamsize(made));
+        Write(output.data(), std::streamsize(made));
         e.compressed += made;
       } while (z.avail_out == 0);
     } while (flush != Z_FINISH);
@@ -121,16 +152,19 @@ class ZipWriter {
     if (e.size > kMax || e.compressed > kMax || e.offset > kMax) return false;
     U32(0x08074b50); U32(e.crc); U32(uint32_t(e.compressed)); U32(uint32_t(e.size));
     entries_.push_back(std::move(e));
-    return bool(out_);
+    return !failed_;
   }
   void Stamp() {
     const std::time_t t = std::time(nullptr);
-    const std::tm local = *std::localtime(&t);
+    const std::tm local = LocalTime(t);
     time_ = uint16_t(local.tm_hour << 11 | local.tm_min << 5 | local.tm_sec / 2);
     date_ = uint16_t((local.tm_year - 80) << 9 | (local.tm_mon + 1) << 5 | local.tm_mday);
   }
 
-  std::ofstream out_;
+  fs::path path_;
+  std::FILE* out_ = nullptr;
+  uint64_t bytes_ = 0;
+  bool failed_ = false;
   std::vector<Entry> entries_;
   uint16_t time_ = 0, date_ = 0;
 };
@@ -162,7 +196,8 @@ std::string SystemLine() {
 std::string Timestamp(const char* format) {
   const std::time_t t = std::time(nullptr);
   char text[64];
-  std::strftime(text, sizeof text, format, std::localtime(&t));
+  const std::tm local = LocalTime(t);
+  std::strftime(text, sizeof text, format, &local);
   return text;
 }
 
@@ -223,14 +258,10 @@ std::string SaveBugReportOnce(const BugReportOptions& options, std::string* erro
     if (error) *error = why;
     return std::string();
   };
-  const fs::path dir = BugReportDirectory();
+  const fs::path dir = platform::FsPath(BugReportDirectory());
   std::error_code ec;
   fs::create_directories(dir, ec);
   if (ec) return fail("cannot create " + Utf8(dir) + ": " + ec.message());
-  // The process id too: the driver and the viewer can both save one in the same second.
-  const fs::path zip = dir / ("openhouse-report-" + Timestamp("%Y%m%d-%H%M%S") + "-" +
-                              std::to_string(platform::ProcessId()) + ".zip");
-
   // (name in the zip, source); a missing one is listed as such in info.txt.
   std::vector<std::pair<std::string, fs::path>> files;
   const fs::path config = platform::ConfigDirectory();
@@ -289,7 +320,14 @@ std::string SaveBugReportOnce(const BugReportOptions& options, std::string* erro
   if (vrsettings.empty()) info << "missing: steamvr.vrsettings\n";
 
   ZipWriter writer;
-  if (!writer.Open(zip)) return fail("cannot write " + Utf8(zip));
+  const std::string stem = "openhouse-report-" + Timestamp("%Y%m%d-%H%M%S") + "-" +
+                           std::to_string(platform::ProcessId());
+  fs::path zip;
+  for (unsigned int index = 0;; ++index) {
+    zip = dir / (stem + (index ? "-" + std::to_string(index) : "") + ".zip");
+    if (writer.Open(zip)) break;
+    if (errno != EEXIST) return fail("cannot create " + Utf8(zip));
+  }
   bool ok = writer.AddText("info.txt", info.str());
   if (!vrsettings.empty()) ok = ok && writer.AddText("steamvr/steamvr.vrsettings", vrsettings);
   if (!options.log.empty()) ok = ok && writer.AddText("openhouse-log.txt", options.log);

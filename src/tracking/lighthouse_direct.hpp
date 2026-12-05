@@ -56,6 +56,11 @@ class LighthouseDirect {
   void SetImprovements(bool multiStart, double gateSigma, bool swing = false) {
     multiStart_ = multiStart; filter_.gateSigma = gateSigma; swing_ = swing;
     filter_.gravityTolerance = multiStart ? 0.98 : 0.49033249999999996;
+    if (!swing_) {
+      filter_.holdSlowStates = false;
+      filter_.holdImuCalibration = imuDisabled_;
+      vibrationAccelScale_ = 1.0;
+    }
   }
   // Not stock: disable IMU integration for a device with a dead/corrupted IMU (optical-only tracking).
   void SetImuDisabled(bool disabled) {
@@ -102,7 +107,9 @@ class LighthouseDirect {
     double p[3] = {}, v[3] = {}, q[4] = {1, 0, 0, 0}, w[3] = {};  // base frame; w body
     double a[3] = {};  // base frame, gravity removed: the newest sample's (or the state's)
   };
-  Predicted PredictNow() const;
+  // Optional antiOvershootStrength (0..1): applies smooth damping and soft radial tether
+  // during clipped/long-lag IMU open-loop extrapolation (for non-HMD output only; 0 = untouched).
+  Predicted PredictNow(double antiOvershootStrength = 0.0) const;
   // Not stock, for sorting LH1 pulses (tracking/pulse_sorter.hpp): where the pose, carried
   // forward like PredictNow's, puts this sensor's hit at time t, for both planes of every base
   // in the filter. Returns how many entries (8 at most); none without a pose worth asking.

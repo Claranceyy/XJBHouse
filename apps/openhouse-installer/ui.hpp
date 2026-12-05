@@ -2,6 +2,7 @@
 // guided flow. Long work (copying, flashing, looking for devices) runs on worker threads; the
 // UI only draws their state.
 #pragma once
+#include "common/nordic_dfu.hpp"
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -212,7 +213,7 @@ class Ui {
   int dongleBoard_ = 0;  // board picked: 0 UF2, 1 Holyiot 21017, 2 PCA10059 (DoormanDongleInfo::board)
   struct DongleSeen {
     std::vector<Uf2Drive> drives;
-    std::vector<std::string> ports;
+    std::vector<lh::dfu::BootloaderPort> ports;
     std::vector<DoormanDongleInfo> dongles;
     std::vector<std::string> indexRadios, indexBootloaders;   // the Index's stock radios, and radios in Valve's bootloader
   };

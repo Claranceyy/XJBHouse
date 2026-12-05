@@ -83,16 +83,36 @@ void DeviceTracker::SetImuDisabled(bool on) {
   }
 }
 
+void DeviceTracker::ApplyFilterMode() {
+  // LH_STOCK_FILTER: the verified stock behaviour (including 20 ms inertial lag and no PredictNow),
+  // kept intact for legacy A/B replay comparisons.
+  // UI hot-toggle `tuning_.stockFilter`: disables non-stock EKF patches (violent/vibration/clipping/gates)
+  // and output smoothing/coasting/still-hold, while keeping 120 ms lag + PredictNow so LH2 (50 ms SOB hold)
+  // does not drop late optical frames.
+  static const bool envStock = std::getenv("LH_STOCK_FILTER") != nullptr;
+  const bool stock = envStock || tuning_.stockFilter;
+  predictOutput_ = !envStock;
+  inertialLag_ = envStock ? 0.02 : 0.12;
+  smoothOutput_ = !stock;
+  holdStill_ = !stock;
+  if (filter_) filter_->SetImprovements(!stock, stock ? 0.0 : kGateSigma, !stock);
+  if (!smoothOutput_) {
+    haveSmooth_ = false;
+    offsetP_.setZero();
+    offsetQ_.setIdentity();
+    recoverySpanP_ = 0.0;
+    recoverySpanQ_ = 0.0;
+    coastAnchor_.reset();
+    heldPose_.reset();
+  }
+}
+
 void DeviceTracker::ResetFilter() {
   ++lightDiag_.resets;
   filter_ = std::make_unique<LighthouseDirect>(model_);
   refusedLit_ = 0;
   calibratedAt_ = 0;
-  // LH_STOCK_FILTER: the verified stock behaviour, for A/B comparisons.
-  static const bool stock = std::getenv("LH_STOCK_FILTER") != nullptr;
-  predictOutput_ = smoothOutput_ = holdStill_ = !stock;
-  inertialLag_ = stock ? 0.02 : 0.12;
-  if (!stock) filter_->SetImprovements(true, kGateSigma, true);
+  ApplyFilterMode();
   filter_->SetImuDisabled(imuDisabled_);
   filter_->SetMixedLightScatter(mixedScatter_[0], mixedScatter_[1], mixedScatter_[2], mixedScatter_[3]);
   for (const auto& [serial, base] : bases_) filter_->OnBaseConfig(base.first, base.second);
@@ -774,7 +794,8 @@ void DeviceTracker::CheckHealth() {
   // Multi-station rooms only: on vrchat-01 (stock, 2 bases) switching fired 47 times
   // and the bases' room poses disagreeing by centimetres made each a jump (spikes > 5
   // cm 0 -> 13); the stock path rides those stretches out better there.
-  static const bool stock = std::getenv("LH_STOCK_FILTER") != nullptr;
+  static const bool envStock = std::getenv("LH_STOCK_FILTER") != nullptr;
+  const bool stock = envStock || tuning_.stockFilter;
   if (reacquireOn_) {
     const uint32_t on = reacquireOn_, primary = filter_->BaseSerial(0);
     reacquireOn_ = 0;
@@ -972,8 +993,9 @@ void DeviceTracker::CheckHealth() {
   ResetFilter();
 }
 
-TrackerOutput DeviceTracker::RawOutput() const {
+TrackerOutput DeviceTracker::RawOutput(Eigen::Vector3d* rawWorldAccel) const {
   TrackerOutput out;
+  if (rawWorldAccel) rawWorldAccel->setZero();
   out.deviceTime = filter_->Time();
   if (!filter_->Bootstrapped()) {
     out.state = hadTrack_ ? TrackingState::Lost : TrackingState::Uninitialized;
@@ -1002,7 +1024,11 @@ TrackerOutput DeviceTracker::RawOutput() const {
   out.filterPosition = base->worldFromBase * baseFromImu.translation();
   out.filterTime = filter_->Time();
   if (predictOutput_) {
-    const auto now = filter_->PredictNow();
+    // 抑过冲去程软阻尼/限幅仅对非 HMD 设备（TK 与手柄）生效，避免头显画面发闷引起晕动。
+    const double antiStrength = (smoothOutput_ && tuning_.mode == OutputSmoothingMode::AntiOvershoot && allowHold_)
+                                    ? tuning_.antiOvershootStrength
+                                    : 0.0;
+    const auto now = filter_->PredictNow(antiStrength);
     out.deviceTime = now.time;
     baseFromImu.translation() = Eigen::Vector3d(now.p);
     baseFromImu.linear() = Eigen::Quaterniond(now.q[0], now.q[1], now.q[2], now.q[3]).toRotationMatrix();
@@ -1012,7 +1038,9 @@ TrackerOutput DeviceTracker::RawOutput() const {
   }
   out.worldFromImu = base->worldFromBase * baseFromImu;
   out.velocity = base->worldFromBase.rotation() * velocity;
-  if (reportAcceleration_ && !imuDisabled_) out.acceleration = base->worldFromBase.rotation() * acceleration;
+  const Eigen::Vector3d worldAccel = imuDisabled_ ? Eigen::Vector3d::Zero() : (base->worldFromBase.rotation() * acceleration);
+  if (rawWorldAccel) *rawWorldAccel = worldAccel;
+  if (reportAcceleration_ && !imuDisabled_ && !tuning_.stockFilter) out.acceleration = worldAccel;
   out.angularVelocity = out.worldFromImu.rotation() * omega;
   const double age = Now() - filter_->LastOpticalTime();
   out.valid = true;
@@ -1035,7 +1063,8 @@ TrackerOutput DeviceTracker::RawOutput() const {
 //    kCoastTau, instead of 2 s of free inertial integration (live: 71 cm of drift,
 //    snapped back when light returned). Orientation stays the IMU's.
 void DeviceTracker::UpdateOutput() {
-  TrackerOutput raw = RawOutput();
+  Eigen::Vector3d rawWorldAccel = Eigen::Vector3d::Zero();
+  TrackerOutput raw = RawOutput(&rawWorldAccel);
   // A deliberate primary switch (CheckHealth) reacquires within ~0.1 s: hold the last
   // pose as coasting meanwhile instead of telling the host the device is lost.
   if (!raw.valid && output_.valid && switchedAt_ && Now() - *switchedAt_ < 0.5) {
@@ -1048,10 +1077,15 @@ void DeviceTracker::UpdateOutput() {
     return;
   }
   if (raw.valid) switchedAt_.reset();
-  if (!smoothOutput_ || !raw.valid) {
+  const bool rawBypass = !smoothOutput_ || tuning_.mode == OutputSmoothingMode::Off;
+  if (rawBypass || !raw.valid) {
     haveSmooth_ = false;
+    offsetP_.setZero();
+    offsetQ_.setIdentity();
+    recoverySpanP_ = 0.0;
+    recoverySpanQ_ = 0.0;
     coastAnchor_.reset();
-    if (!raw.valid) {
+    if (!raw.valid || rawBypass) {
       // A held pose belongs to the old valid track. If the device was moved while
       // lost, keeping it makes the first valid output after reacquisition reuse the
       // old location (including while the new primary base is still unlocated).
@@ -1062,12 +1096,18 @@ void DeviceTracker::UpdateOutput() {
   }
   constexpr double kCoastTau = 0.12, kCoastAfter = 0.06, kHandoverGlide = 0.25, kHandoverGlideFor = 0.5;
   constexpr double kCoastGlide = 0.045, kCoastRotGlide = 0.035, kCoastGlideFor = 0.18;
+  const bool fastMode = (tuning_.mode == OutputSmoothingMode::FastRecovery ||
+                         tuning_.mode == OutputSmoothingMode::AntiOvershoot);
+  const double antiStrength =
+      (tuning_.mode == OutputSmoothingMode::AntiOvershoot && allowHold_) ? tuning_.antiOvershootStrength : 0.0;
   const Eigen::Vector3d p = raw.worldFromImu.translation();
   const Eigen::Quaterniond q(raw.worldFromImu.rotation());
   if (!haveSmooth_) {
     haveSmooth_ = true;
     offsetP_.setZero();
     offsetQ_.setIdentity();
+    recoverySpanP_ = 0.0;
+    recoverySpanQ_ = 0.0;
   } else {
     const double dt = raw.deviceTime - lastRaw_.deviceTime;
     if (dt >= 0 && dt < 0.25) {
@@ -1100,41 +1140,111 @@ void DeviceTracker::UpdateOutput() {
       if (jumpP.norm() > threshP) offsetP_ -= jumpP;
       if (Eigen::AngleAxisd(jumpQ).angle() > threshQ)
         offsetQ_ = offsetQ_ * jumpQ.conjugate();
-      // Corrections over 10 cm glide 2.5x slower (they were jumps of a wrong pose).
-      // Even with 0 ms user smoothing, exiting a >60 ms coast or absorbing an unphysical
-      // multi-centimeter / multi-degree snap keeps a short floor so limbs do not teleport
-      // in one frame, while normal continuous motion stays strictly at the configured 0 ms.
-      double tauP = offsetP_.norm() > 0.1 ? 2.5 * smoothPosition_ : smoothPosition_;
-      double tauQ = smoothRotation_;
-      const double snapRampP = ramp(offsetP_.norm(), 0.03, 0.10);
-      if (snapRampP > 0.0) {
-        tauP = std::max(tauP, snapRampP * (0.045 + 0.030 * snapRampP));
+
+      if (!fastMode) {
+        // ---- Classic（原版 OpenHouse 行为，逐项保持不变）----
+        // Corrections over 10 cm glide 2.5x slower (they were jumps of a wrong pose).
+        // Even with 0 ms user smoothing, exiting a >60 ms coast or absorbing an unphysical
+        // multi-centimeter / multi-degree snap keeps a short floor so limbs do not teleport
+        // in one frame, while normal continuous motion stays strictly at the configured 0 ms.
+        double tauP = offsetP_.norm() > 0.1 ? 2.5 * smoothPosition_ : smoothPosition_;
+        double tauQ = smoothRotation_;
+        const double snapRampP = ramp(offsetP_.norm(), 0.03, 0.10);
+        if (snapRampP > 0.0) {
+          tauP = std::max(tauP, snapRampP * (0.045 + 0.030 * snapRampP));
+        }
+        const double offsetAngle = offsetQ_.angularDistance(Eigen::Quaterniond::Identity());
+        const double snapRampQ = ramp(offsetAngle, 0.08726646, 0.34906585);  // 5 deg .. 20 deg
+        if (snapRampQ > 0.0) {
+          tauQ = std::max(tauQ, snapRampQ * (0.030 + 0.025 * snapRampQ));
+        }
+        if (coastAnchor_.has_value() || Now() - coastRecoveredAt_ < kCoastGlideFor) {
+          tauP = std::max(tauP, kCoastGlide);
+          tauQ = std::max(tauQ, kCoastRotGlide);
+        }
+        // After a switch of primary base the new base's light moves the pose by what the filter's own view of that
+        // base, refined from this device's light, disagrees with the room's (a Beyond in a 4-base room: 12-45 mm).
+        // That glides, slowly and whatever the smoothing setting: at 5 ms each switch was a snap of the view, at 60 ms
+        // still a wobble (worst kick per switch 2.6 mm median), at 0.25 s 0.9 mm, under the frame-to-frame motion.
+        // Holding the filter to the room instead, to avoid the disagreement, made tracking worse everywhere else.
+        if (Now() - handedOverAt_ < kHandoverGlideFor) {
+          tauP = std::max(tauP, kHandoverGlide);
+          tauQ = std::max(tauQ, kHandoverGlide);
+        }
+        const double keepP = tauP > 0 ? std::exp(-step / tauP) : 0.0;
+        const double keepQ = tauQ > 0 ? std::exp(-step / tauQ) : 0.0;
+        offsetP_ *= keepP;
+        offsetQ_ = Eigen::Quaterniond::Identity().slerp(keepQ, offsetQ_);
+      } else {
+        // ---- FastRecovery / AntiOvershoot（Beta）：微抖平滑与有限时间确定性收口解耦 ----
+        constexpr double kMicroZoneP = 0.006;  // 6 mm: 以下走柔和微抖平滑，以上走有限时间确定性归位
+        constexpr double kMicroZoneQ = 0.035;  // ~2 deg
+        const double microPosTau = (tuning_.mode == OutputSmoothingMode::AntiOvershoot)
+                                       ? tuning_.antiOvershootPosSmoothing
+                                       : tuning_.fastPosSmoothing;
+        const double microRotTau = (tuning_.mode == OutputSmoothingMode::AntiOvershoot)
+                                       ? tuning_.antiOvershootRotSmoothing
+                                       : tuning_.fastRotSmoothing;
+        double recoveryTime = (tuning_.mode == OutputSmoothingMode::AntiOvershoot)
+                                  ? tuning_.antiOvershootRecovery
+                                  : tuning_.fastRecovery;
+        if (recoveryTime > 0.0 && Now() - handedOverAt_ < kHandoverGlideFor) {
+          recoveryTime = std::max(recoveryTime, std::min(0.12, recoveryTime * 2.0));
+        }
+
+        // 位置衰减
+        const double curP = offsetP_.norm();
+        if (curP > kMicroZoneP) recoverySpanP_ = std::max(recoverySpanP_, curP);
+        if (recoverySpanP_ > 0.0 || curP > kMicroZoneP) {
+          if (recoveryTime <= 1e-6 || curP <= 1e-6) {
+            offsetP_.setZero();
+            recoverySpanP_ = 0.0;
+          } else {
+            const double expNext = curP * std::exp(-step / (0.45 * recoveryTime));
+            const double minSpeed = std::max(recoverySpanP_, kMicroZoneP) / recoveryTime;
+            const double linNext = std::max(0.0, curP - minSpeed * step);
+            const double nextP = std::min(expNext, linNext);
+            if (nextP <= 1e-6) {
+              offsetP_.setZero();
+              recoverySpanP_ = 0.0;
+            } else {
+              offsetP_ *= (nextP / curP);
+            }
+          }
+        } else {
+          const double keepP = microPosTau > 0.0 ? std::exp(-step / microPosTau) : 0.0;
+          offsetP_ *= keepP;
+        }
+
+        // 旋转衰减
+        const double curQ = offsetQ_.angularDistance(Eigen::Quaterniond::Identity());
+        if (curQ > kMicroZoneQ) recoverySpanQ_ = std::max(recoverySpanQ_, curQ);
+        if (recoverySpanQ_ > 0.0 || curQ > kMicroZoneQ) {
+          if (recoveryTime <= 1e-6 || curQ <= 1e-6) {
+            offsetQ_.setIdentity();
+            recoverySpanQ_ = 0.0;
+          } else {
+            const double expNext = curQ * std::exp(-step / (0.45 * recoveryTime));
+            const double minSpeed = std::max(recoverySpanQ_, kMicroZoneQ) / recoveryTime;
+            const double linNext = std::max(0.0, curQ - minSpeed * step);
+            const double nextQ = std::min(expNext, linNext);
+            if (nextQ <= 1e-6) {
+              offsetQ_.setIdentity();
+              recoverySpanQ_ = 0.0;
+            } else {
+              offsetQ_ = Eigen::Quaterniond::Identity().slerp(nextQ / curQ, offsetQ_);
+            }
+          }
+        } else {
+          const double keepQ = microRotTau > 0.0 ? std::exp(-step / microRotTau) : 0.0;
+          offsetQ_ = Eigen::Quaterniond::Identity().slerp(keepQ, offsetQ_);
+        }
       }
-      const double offsetAngle = offsetQ_.angularDistance(Eigen::Quaterniond::Identity());
-      const double snapRampQ = ramp(offsetAngle, 0.08726646, 0.34906585);  // 5 deg .. 20 deg
-      if (snapRampQ > 0.0) {
-        tauQ = std::max(tauQ, snapRampQ * (0.030 + 0.025 * snapRampQ));
-      }
-      if (coastAnchor_.has_value() || Now() - coastRecoveredAt_ < kCoastGlideFor) {
-        tauP = std::max(tauP, kCoastGlide);
-        tauQ = std::max(tauQ, kCoastRotGlide);
-      }
-      // After a switch of primary base the new base's light moves the pose by what the filter's own view of that
-      // base, refined from this device's light, disagrees with the room's (a Beyond in a 4-base room: 12-45 mm).
-      // That glides, slowly and whatever the smoothing setting: at 5 ms each switch was a snap of the view, at 60 ms
-      // still a wobble (worst kick per switch 2.6 mm median), at 0.25 s 0.9 mm, under the frame-to-frame motion.
-      // Holding the filter to the room instead, to avoid the disagreement, made tracking worse everywhere else.
-      if (Now() - handedOverAt_ < kHandoverGlideFor) {
-        tauP = std::max(tauP, kHandoverGlide);
-        tauQ = std::max(tauQ, kHandoverGlide);
-      }
-      const double keepP = tauP > 0 ? std::exp(-step / tauP) : 0.0;
-      const double keepQ = tauQ > 0 ? std::exp(-step / tauQ) : 0.0;
-      offsetP_ *= keepP;
-      offsetQ_ = Eigen::Quaterniond::Identity().slerp(keepQ, offsetQ_);
     } else if (dt >= 0.25 || dt < -0.25) {
       offsetP_.setZero();
       offsetQ_.setIdentity();
+      recoverySpanP_ = 0.0;
+      recoverySpanQ_ = 0.0;
     }
   }
   lastRaw_ = raw;
@@ -1144,7 +1254,11 @@ void DeviceTracker::UpdateOutput() {
   Eigen::Quaterniond outQ = (offsetQ_ * q).normalized();
   // Still: the pose it came to rest at, whatever few-sensor optics (one base, a side
   // on the sheet) make of it meanwhile (live: 21 cm of depth drift on a bed).
-  if (still_ && holdStill_ && allowHold_) {
+  // 在新模式下，等待未归零的纠偏偏移收口后再锁静止，避免把过冲残余偏移冻在半路。
+  const bool allowStillNow =
+      !fastMode ||
+      (offsetP_.norm() <= 0.002 && offsetQ_.angularDistance(Eigen::Quaterniond::Identity()) <= 0.01);
+  if (still_ && holdStill_ && allowHold_ && allowStillNow) {
     if (!heldPose_) heldPose_ = Eigen::Isometry3d(Eigen::Translation3d(outP) * outQ);
     offsetP_ = heldPose_->translation() - p;  // moving off glides from here
     offsetQ_ = (Eigen::Quaterniond(heldPose_->rotation()) * q.conjugate()).normalized();
@@ -1165,13 +1279,35 @@ void DeviceTracker::UpdateOutput() {
   // A lone multi-station base sweeps every N revolutions (66 ms at N = 4): that is
   // not darkness yet.
   if (dark > std::max(kCoastAfter, 1.25 * sweepInterval_)) {
-    if (!coastAnchor_) coastAnchor_ = CoastAnchor{outP, raw.velocity, raw.deviceTime};
-    const double t = std::max(0.0, raw.deviceTime - coastAnchor_->time);
-    const double decay = std::exp(-t / kCoastTau);
-    outP = coastAnchor_->position + coastAnchor_->velocity * kCoastTau * (1 - decay);
-    out.velocity = coastAnchor_->velocity * decay;
-    out.acceleration.setZero();
-    offsetP_ = outP - p;  // so light coming back glides from here
+    if (!coastAnchor_) {
+      coastAnchor_ = CoastAnchor{outP, raw.velocity, raw.deviceTime, outP, raw.velocity, raw.deviceTime};
+    }
+    if (antiStrength > 0.0) {
+      // 抑过冲模式（非 HMD）：Coasting 期间实时响应 IMU 反向刹车或静止信号，迅速刹停不再硬滑。
+      const double coastDt = std::clamp(raw.deviceTime - coastAnchor_->lastTime, 0.0, 0.1);
+      const double tauBase = 0.12 - 0.075 * antiStrength;   // s: 0.12 -> 0.045
+      const double tauBrake = 0.045 - 0.033 * antiStrength; // s: 0.045 -> 0.012
+      const double speed = coastAnchor_->lastVel.norm();
+      const double decel = speed > 1e-4 ? (-rawWorldAccel.dot(coastAnchor_->lastVel) / speed) : 0.0;
+      const double velRatio = speed > 1e-4 ? (raw.velocity.dot(coastAnchor_->lastVel) / (speed * speed)) : 0.0;
+      const bool braking = still_ || raw.velocity.norm() < 0.15 || decel > 3.0 || velRatio < 0.35;
+      const double tau = braking ? tauBrake : tauBase;
+      const double decay = coastDt > 0.0 ? std::exp(-coastDt / tau) : 1.0;
+      coastAnchor_->lastPos += coastAnchor_->lastVel * (tau * (1.0 - decay));
+      coastAnchor_->lastVel *= decay;
+      coastAnchor_->lastTime = raw.deviceTime;
+      outP = coastAnchor_->lastPos;
+      out.velocity = coastAnchor_->lastVel;
+      out.acceleration.setZero();
+      offsetP_ = outP - p;
+    } else {
+      const double t = std::max(0.0, raw.deviceTime - coastAnchor_->time);
+      const double decay = std::exp(-t / kCoastTau);
+      outP = coastAnchor_->position + coastAnchor_->velocity * kCoastTau * (1 - decay);
+      out.velocity = coastAnchor_->velocity * decay;
+      out.acceleration.setZero();
+      offsetP_ = outP - p;  // so light coming back glides from here
+    }
   } else {
     if (coastAnchor_) {
       coastRecoveredAt_ = Now();

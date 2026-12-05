@@ -10,6 +10,7 @@
   dongle.py slots | pair [SECS [SLOT [any]]] | forget SLOT|all | channels | slotstats SLOT
   dongle.py home [MASK]              hop channels of its own (0x00FF / 0xFF00 for two side by side;
                                      0xFFFF = all 16; at least 5 channels (8 before fw 0x0030); RAM only, a replug clears it)
+  dongle.py sync [SECS] | on|off      in step with other dongles (fw 0x0035+): leading/following, error, slot
   dongle.py crash-test 1             deliberate HardFault (tests the crash record)
   dongle.py bank-update [DIR]        update over USB: write the bank it isn't running from
                                      DIR/doorman_dongle_<board>_a.bin / _b.bin, restart into it
@@ -21,8 +22,10 @@
   DONGLE=Kuroshin dongle.py ...      with several dongles: the one whose name or serial has this
 Only touches 6767:0727 devices and UF2 drives with INFO_UF2.TXT; never Valve dongles (28de:*).
 """
-import glob, os, pathlib, shutil, struct, subprocess, sys, time
+import glob, os, pathlib, struct, subprocess, sys, time
 import hid
+
+from uf2_target import copy_image, inspect_drive, select_boot_drive, serial_matches, validate_image
 
 VID, PID = 0x6767, 0x0727
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -34,8 +37,9 @@ def dongles():
 
 def open_dev(want=None):
     want = os.environ.get("DONGLE", "") if want is None else want   # with several: part of a name or serial
-    for d in dongles():
-        if want in d["product_string"] or want in (d.get("serial_number") or ""): return hid.Device(path=d["path"])
+    matches = [d for d in dongles() if want in d["product_string"] or want in (d.get("serial_number") or "")]
+    if len(matches) > 1: sys.exit("multiple matching receivers; set DONGLE to the selected receiver's serial")
+    if matches: return hid.Device(path=matches[0]["path"])
     sys.exit(f"dongle app not found (6767:0727 'Doorman Dongle'{' ' + want if want else ''})")
 
 _seq = 0
@@ -69,11 +73,12 @@ def try_mount():
             if any(k in lab.upper() for k in ("NICENANO", "UF2", "PROMICRO", "NRF52")):
                 subprocess.run(["udisksctl", "mount", "-b", "/dev/" + p[0]], capture_output=True)
 
-def wait_drive(timeout=15):
+def wait_drive(timeout=15, serial="", before=()):
     t = time.time()
     while time.time() - t < timeout:
-        d = find_uf2_drives()
-        if d: return d[0]
+        drives = [inspect_drive(p) for p in sorted(set(find_uf2_drives()))]
+        target = select_boot_drive(drives, serial, before)
+        if target: return target
         try_mount(); time.sleep(0.5)
     return None
 
@@ -88,27 +93,74 @@ def info():
         names = {1: "HardFault", 2: "MemManage", 3: "BusFault", 4: "UsageFault", 5: "WDT", 6: "hang"}
         print(f"last crash: {names.get(typ, typ)} pc={pc:#x} lr={lr:#x} cfsr={cfsr:#x} hfsr={hfsr:#x} (total {cnt})")
 
+def device_id(info):
+    if len(info) < 60 or info[:4] != b"OHDG":
+        raise ValueError("receiver did not return a complete Doorman identity")
+    low, high = struct.unpack_from("<II", info, 20)
+    return f"{high:08X}{low:08X}"
+
+
+def returning_info(serial):
+    matches = [d for d in dongles() if serial_matches(d.get("serial_number"), serial)]
+    if len(matches) > 1:
+        raise ValueError("multiple receivers report the expected device ID")
+    if matches:
+        h = hid.Device(path=matches[0]["path"])
+        try:
+            status, payload = cmd(h, 0x01)
+            if not status and serial_matches(device_id(payload), serial):
+                return payload
+        finally:
+            h.close()
+    return None
+
+
 def flash(arg):
-    path = arg if arg.endswith(".uf2") else os.path.join(BUILD, f"doorman_dongle_{arg}.uf2")
-    if not os.path.exists(path): sys.exit(f"{path} missing: run make in doorman/dongle-fw")
-    drive = (find_uf2_drives() or [None])[0]
-    if not drive:
-        h = open_dev(); cmd(h, 0x10); h.close()
-        print("dongle -> UF2 bootloader ...")
-        drive = wait_drive()
-        if not drive: sys.exit("UF2 drive did not appear (double-tap reset puts it there by hand)")
-    print(open(os.path.join(drive, "INFO_UF2.TXT")).read().strip())
-    print(f"copy {os.path.basename(path)} -> {drive}")
-    try:
-        shutil.copyfile(path, os.path.join(drive, "NEW.UF2")); os.sync()
-    except OSError:
-        pass   # the drive disappears when the bootloader restarts into the app
-    t = time.time()
-    while time.time() - t < 15:
-        if any((d.get("product_string") or "").startswith("Doorman ") for d in hid.enumerate(VID, PID)):
-            time.sleep(0.3); info(); return
+    path = pathlib.Path(arg if arg.endswith(".uf2") else os.path.join(BUILD, f"doorman_dongle_{arg}.uf2"))
+    if not path.is_file() or path.stat().st_size > 256 * 1024:
+        sys.exit(f"{path}: missing or oversized receiver image")
+    data = path.read_bytes()
+    before = [inspect_drive(p) for p in sorted(set(find_uf2_drives()))]
+    apps = list(dongles())
+    want = os.environ.get("DONGLE", "").upper()
+    apps = [d for d in apps if want in (d["product_string"] or "").upper() or want in (d.get("serial_number") or "").upper()]
+    boot = [d for d in before if not want or want in d.serial.upper() or serial_matches(d.serial, want)]
+    if len(apps) + len(boot) != 1:
+        sys.exit("select exactly one receiver (DONGLE=serial), or connect it alone")
+    expected_board = None
+    if apps:
+        target = apps[0]
+        h = hid.Device(path=target["path"])
+        try:
+            status, payload = cmd(h, 0x01)
+            serial = device_id(payload)
+            if status or not serial_matches(serial, target.get("serial_number")):
+                sys.exit("unable to match the selected receiver's USB and chip IDs")
+            expected_board = payload[57]
+            status, _ = cmd(h, 0x10)
+            if status: sys.exit("the receiver refused to enter its bootloader")
+        finally:
+            h.close()
+        drive = wait_drive(serial=serial, before=before)
+        if not drive: sys.exit("the selected receiver's UF2 drive did not appear")
+    else:
+        drive = select_boot_drive(boot)
+        serial = drive.serial
+    _, sd = validate_image(data, drive.info)
+    print(f"{drive.info.strip()}\ncopy {path.name} -> {drive.path} ({serial})")
+    copy_image(drive, data)
+    for _ in range(50):
         time.sleep(0.3)
-    sys.exit("app did not come back within 15 s (check with bootinfo / dmesg)")
+        try:
+            current = returning_info(serial)
+        except (TimeoutError, OSError, hid.HIDException):
+            continue
+        if current and bool(current[6]) == sd and (expected_board is None or current[57] == expected_board):
+            version = struct.unpack_from("<H", current, 4)[0]
+            print(f"Receiver {device_id(current)} returned, board {current[57]}, firmware {version:#06x}")
+            return
+    sys.exit("firmware sent, but the selected receiver's identity and firmware could not be read back")
+
 
 def scan():
     h = open_dev(); rows = []
@@ -196,6 +248,8 @@ def bank_update(folder):
     import zlib
     h = open_dev()
     st, d = cmd(h, 0x01)
+    serial = device_id(d)
+    if st: sys.exit("unable to identify receiver")
     if d[59] not in (1, 2): sys.exit("older firmware without banks: update it through its bootloader (flash)")
     running = "a" if d[59] == 1 else "b"
     target = "b" if running == "a" else "a"
@@ -216,9 +270,11 @@ def bank_update(folder):
     for _ in range(50):
         time.sleep(0.2)
         try:
-            h = open_dev(); st, d = cmd(h, 0x01)
-            print(f"back: fw {d[4] | d[5] << 8:#06x} in bank {'A' if d[59] == 1 else 'B'}"); return
-        except (SystemExit, TimeoutError, OSError, hid.HIDException):
+            state = returning_info(serial)
+            if state and state[59] == (1 if target == "a" else 2) and state[57] == d[57] and state[6] == d[6]:
+                print(f"back: {serial}, fw {struct.unpack_from('<H', state, 4)[0]:#06x} in bank {target.upper()}")
+                return
+        except (TimeoutError, OSError, hid.HIDException):
             pass
     sys.exit("the dongle didn't come back")
 
@@ -324,6 +380,22 @@ def repeater(a):
             print(f"  {i:4d}  {polls:7.0f}  {loss:4.1f}%  {min(100, loss + 100 * d(pg, e) / polls):9.1f}%  {d(pg, e):9.0f}  {d(pg, e + 4):7.0f}  {y[pg][e + 8]}")
     else: sys.exit("repeater status [SECS] | set MAIN [ID] | clear | use on|off [ID]")
 
+def sync(secs):
+    h = open_dev()
+    t = time.time()
+    while True:
+        st, d = cmd(h, 0x44)
+        if st: sys.exit("this dongle firmware can't run in step (0x0035+)")
+        mode, rank, cnt, slot8, n = d[0], d[1], d[2], d[3], d[4]
+        err, = struct.unpack_from("<h", d, 5)
+        hits, lost, root = struct.unpack_from("<3I", d, 7)
+        print(f"{['alone', 'leading', 'following'][mode] if mode < 3 else mode} rank {rank} cycle {cnt}/8 "
+              f"slot {slot8 * 8} us x {n} | error {err:+d} us, corrections {hits}, lost leader {lost}x, "
+              f"leader {root:08x}, beacon lag {d[19]} us, dongles heard {d[20]}"
+              + (" | windows %d heard %d behind %d room %d us" % (*struct.unpack_from("<3I", d, 21), d[33] * 8) if len(d) > 33 else ""))
+        if time.time() - t >= secs: break
+        time.sleep(1)
+
 def main():
     a = sys.argv[1:] or ["info"]
     c = a[0]
@@ -334,6 +406,9 @@ def main():
         for k in range(6):
             s = slot_stats(h, k)
             if s["polls"]: print(f"slot {k}:", s)
+    elif c == "sync" and len(a) > 1 and a[1] in ("on", "off"):
+        cmd(open_dev(), 0x44, bytes([1, 1 if a[1] == "off" else 0])); print("sync", a[1])
+    elif c == "sync": sync(float(a[1]) if len(a) > 1 else 0)
     elif c == "signal": signal(float(a[1]) if len(a) > 1 else 0, int(a[2]) if len(a) > 2 else 0)
     elif c == "slots": slots()
     elif c == "pair":
@@ -365,10 +440,26 @@ def main():
     elif c == "reset": cmd(open_dev(), 0x12)
     elif c == "crash-clear": cmd(open_dev(), 0x14)
     elif c == "crash-test": cmd(open_dev(), 0x13, bytes([int(a[1])]))
-    elif c == "dfu": cmd(open_dev(), 0x10); print("drive:", wait_drive())
+    elif c == "dfu":
+        h = open_dev()
+        try:
+            _, payload = cmd(h, 0x01)
+            serial = device_id(payload)
+            old = [inspect_drive(p) for p in set(find_uf2_drives())]
+            status, _ = cmd(h, 0x10)
+            if status: sys.exit("the selected receiver refused DFU mode")
+        finally: h.close()
+        drive = wait_drive(serial=serial, before=old)
+        print("drive:", drive.path if drive else "selected bootloader not found")
     elif c == "bootinfo":
-        d = wait_drive(3)
-        print(open(os.path.join(d, "INFO_UF2.TXT")).read() if d else "no UF2 drive mounted")
+        # Read-only inspection also works on older bootloaders without a device serial.
+        drives = sorted(set(find_uf2_drives()))
+        if not drives:
+            try_mount()
+            drives = sorted(set(find_uf2_drives()))
+        for drive in drives:
+            print(drive, pathlib.Path(drive, "INFO_UF2.TXT").read_text(errors="replace"))
+        if not drives: print("no UF2 drive mounted")
     elif c == "flash": flash(a[1])
     elif c == "scan": scan()
     elif c == "bank-update": bank_update(a[1] if len(a) > 1 else BUILD)
@@ -376,4 +467,7 @@ def main():
     else: print(__doc__)
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, OSError) as error:
+        sys.exit(str(error))

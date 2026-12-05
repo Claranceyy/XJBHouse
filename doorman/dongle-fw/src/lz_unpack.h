@@ -11,6 +11,8 @@
    A match copies length bytes from offset bytes back in the output (offset 1..65535, may overlap). */
 #include <stdint.h>
 
+/* Compact payloads use bounded unsigned LEB128 offsets and a minimum match of three. */
+#define LZ_COMPACT_MAGIC 0x324C484Fu
 #define LZ_MAGIC 0x5A4C484Fu   /* "OHLZ" */
 
 typedef struct {
@@ -32,7 +34,7 @@ static inline uint32_t lz_ext(const uint8_t **s, const uint8_t *end, uint32_t v,
 }
 
 /* Unpacks the stream (n bytes) into exactly raw bytes; 0 on a malformed stream or a size mismatch. */
-static inline int lz_unpack(const uint8_t *s, uint32_t n, uint32_t raw, const lz_sink_t *k)
+static inline int lz_unpack(const uint8_t *s, uint32_t n, uint32_t raw, int compact, const lz_sink_t *k)
 {
   const uint8_t *end = s + n;
   uint32_t out = 0;
@@ -43,10 +45,21 @@ static inline int lz_unpack(const uint8_t *s, uint32_t n, uint32_t raw, const lz
     if (bad || lit > (uint32_t)(end - s) || lit > raw - out) return 0;
     while (lit--) { k->put(k->ctx, *s++); out++; }
     if (s == end) break;                                   /* the last sequence: literals only */
-    if (end - s < 2) return 0;
-    const uint32_t off = (uint32_t)s[0] | (uint32_t)s[1] << 8;
-    s += 2;
-    const uint32_t len = lz_ext(&s, end, t & 15u, &bad) + 4;
+    uint32_t off = 0;
+    if (compact) {
+      for (unsigned shift = 0;; shift += 7) {
+        if (s == end || shift > 14) return 0;
+        const uint32_t byte = *s++;
+        off |= (byte & 127u) << shift;
+        if (!(byte & 128u)) break;
+      }
+      if (off > 65535u) return 0;
+    } else {
+      if (end - s < 2) return 0;
+      off = (uint32_t)s[0] | (uint32_t)s[1] << 8;
+      s += 2;
+    }
+    const uint32_t len = lz_ext(&s, end, t & 15u, &bad) + (compact ? 3u : 4u);
     if (bad || off == 0 || off > out || len > raw - out) return 0;
     for (uint32_t i = 0; i < len; i++, out++) k->put(k->ctx, k->get(k->ctx, out - off));
   }

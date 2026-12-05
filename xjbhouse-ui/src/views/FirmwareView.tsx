@@ -55,7 +55,9 @@ import {
   type OtaProgressEvent,
 } from '../types';
 
-export type FwSubTab = 'existing' | 'first' | 'radio' | 'basestation' | 'devicetype';
+import { DeviceTypePanel } from '../components/DeviceTypePanel';
+import { firmwareGuideStep, type FirmwareRoute } from '../firmwareRoute';
+import type { GuideStepId } from '../components/SetupGuideModal';
 export type UiLocale = 'zh' | 'en' | 'ja' | 'ko';
 
 const OTA_CHANNEL_STORAGE_KEY = 'xjb-ota-channel';
@@ -293,19 +295,29 @@ export function FirmwareView({
   onOtaInfoChange,
   appVersion,
   onOpenGuide,
+  route,
+  onRouteHandled,
 }: {
   installerStatus: InstallerStatus | null;
   refreshInstallerStatus: (customPath?: string) => Promise<void>;
   pushLocalLog: (level: string, text: string) => void;
   toast: (msg: string, err?: boolean) => void;
   dongles?: BridgeDongle[];
-  initialSubTab?: FwSubTab;
-  initialBoardId?: number;
+  route?: FirmwareRoute;
+  onRouteHandled: () => void;
   otaInfo?: OtaCheckResult | null;
   onOtaInfoChange?: (info: OtaCheckResult | null) => void;
   appVersion?: string;
-  onOpenGuide?: (triggerEl?: HTMLElement | null) => void;
+  onOpenGuide: (triggerEl?: HTMLElement | null, step?: GuideStepId, route?: FirmwareRoute) => void;
 }) {
+  const [showDeviceTypes, setShowDeviceTypes] = useState(false);
+  useEffect(() => {
+    if (!route) return;
+    if (route.subTab === 'devicetype') setShowDeviceTypes(true);
+    else onOpenGuide(null, firmwareGuideStep(route.subTab), route);
+    onRouteHandled();
+  }, [route, onOpenGuide, onRouteHandled]);
+
   const [steamvrDraft, setSteamvrDraft] = useState(installerStatus?.steamvrRoot ?? '');
   const [installerBusy, setInstallerBusy] = useState(false);
   const [closingRuntimes, setClosingRuntimes] = useState(false);
@@ -397,7 +409,7 @@ export function FirmwareView({
     [scanningRestore, restoreJob?.running, installerStatus?.steamvrRoot, steamvrDraft, toast],
   );
 
-  const initialRestoreScanRef = useRef(false);
+  const initialRestoreScanRef = useRef(Boolean(route));
   useEffect(() => {
     if (initialRestoreScanRef.current) return;
     initialRestoreScanRef.current = true;
@@ -445,7 +457,7 @@ export function FirmwareView({
   }, [restoreJob?.running, pushLocalLog, scanTrackersForRestore, toast]);
 
   const executeTrackerRestore = async () => {
-    if (!fwScan || restoreJob?.running) return;
+    if (!fwScan || restoreJob?.running || otaApplying) return;
     const curSteamvr = (installerStatus?.steamvrRoot || steamvrDraft).trim();
     if (!curSteamvr) {
       toast('恢复原厂固件需要先指定有效的 SteamVR 安装目录', true);
@@ -618,7 +630,7 @@ export function FirmwareView({
   };
 
   const handleApplyUpdate = async () => {
-    if (!effectiveOtaInfo?.downloadUrl || otaApplying || otaChecking) return;
+    if (!effectiveOtaInfo?.downloadUrl || otaApplying || otaChecking || restoreJob?.running) return;
     setOtaApplying(true);
     setOtaProgress({
       stage: 'checking',
@@ -776,12 +788,13 @@ export function FirmwareView({
 
   const wiredList = fwScan?.wiredDevices ?? [];
   const selectedWiredCount = wiredList.filter((w) => wiredSel[w.serial] ?? true).length;
-  const restoreBusy = Boolean(restoreJob?.running);
+  const restoreBusy = Boolean(restoreJob?.running) || otaApplying;
 
   return (
     <div className="grid h-full grid-cols-12 gap-4 overflow-y-auto pr-0.5">
       {/* LEFT COLUMN: SteamVR Driver Status + Software Update + Tracker Stock Firmware Restore */}
       <div className="col-span-12 flex min-h-0 flex-col gap-3.5 lg:col-span-6">
+        {showDeviceTypes && <DeviceTypePanel steamvr={installerStatus?.steamvrRoot} />}
         {/* Card 1: SteamVR Driver Status */}
         <HCard className="flex flex-col gap-3 p-4">
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
@@ -795,6 +808,7 @@ export function FirmwareView({
             </div>
 
             <div className="flex items-center gap-1.5">
+              <HButton size="xs" variant="secondary" onClick={() => setShowDeviceTypes((v) => !v)}>设备类型</HButton>
               {onOpenGuide && (
                 <HButton variant="soft" size="xs" onClick={(e) => onOpenGuide(e.currentTarget)}>
                   <BookOpenIcon className="size-3.5" />
@@ -1218,7 +1232,7 @@ export function FirmwareView({
                 <HButton
                   size="sm"
                   variant="primary"
-                  disabled={otaApplying || otaChecking}
+                  disabled={otaApplying || otaChecking || restoreBusy}
                   onClick={() => void handleApplyUpdate()}
                 >
                   <ArrowDownTrayIcon className="size-3.5" />
@@ -1387,6 +1401,7 @@ export function FirmwareView({
                         </HBadge>
                       </div>
                       <HSwitch
+                        ariaLabel={`恢复 ${w.modelName} · ${w.serial} 原厂固件`}
                         checked={checked}
                         disabled={restoreBusy}
                         onChange={(v) => setWiredSel((prev) => ({ ...prev, [w.serial]: v }))}

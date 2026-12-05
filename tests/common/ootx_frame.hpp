@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -13,8 +14,8 @@ inline std::vector<uint8_t> LhbsFrame(const std::vector<uint8_t>& payload) {
     bits.push_back(uint8_t(b));
     if (bits.size() > 18 && bits.size() % 17 == 0) bits.push_back(1);
   };
-  auto bytes = [&](const uint8_t* p, size_t n) {
-    for (size_t i = 0; i < n; ++i)
+  auto bytes = [&](const uint8_t* p, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i)
       for (int k = 7; k >= 0; --k) bit((p[i] >> k) & 1);
   };
   const uint8_t len[2] = {uint8_t(payload.size()), 0};

@@ -306,6 +306,277 @@ TEST(DeviceTrackerOutput, ZeroSmoothingKeepsNormalMotionInstantButGlidesSnapsAnd
   EXPECT_LT(secondRecoverStep, 0.008);
 }
 
+TEST(DeviceTrackerOutput, FastRecoveryConvergesInBoundedTimeAndRespectsZeroMs) {
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+
+  TrackedObjectModel model;
+  model.points = {{{-0.05, 0.0, 0.0}}, {{0.05, 0.0, 0.0}}, {{0.0, 0.05, 0.0}}, {{0.0, -0.05, 0.0}}};
+  model.normals.assign(4, {0, 0, 1});
+  for (int i = 0; i < 4; ++i) model.channelToIndex[i] = i;
+
+  DeviceTracker tracker("LHR-FAST", model, &room);
+  tracker.OnBaseConfig(Config(1), {});
+  tracker.SetHoldStill(false);
+
+  OutputTuning fast{};
+  fast.mode = OutputSmoothingMode::FastRecovery;
+  fast.fastPosSmoothing = 0.04;
+  fast.fastRotSmoothing = 0.04;
+  fast.fastRecovery = 0.045;
+  tracker.SetOutputTuning(fast);
+
+  auto seedAt = [&](double t, const Eigen::Vector3d& pos) {
+    LighthouseDirect::Seed s;
+    s.base = 1;
+    s.calibrated = true;
+    s.time = t;
+    s.baseFromImu.translation() = pos;
+    ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).SeedPose(s));
+    DeviceTrackerTestAccess::SetNow(tracker, t);
+  };
+
+  seedAt(10.00, Eigen::Vector3d(0.0, 1.0, -2.0));
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+  ASSERT_TRUE(tracker.Output().valid);
+
+  // 1. 静止微抖（3 mm < 6 mm）走柔和微抖平滑（不单帧硬跳到 3 mm）
+  seedAt(10.01, Eigen::Vector3d(0.003, 1.0, -2.0));
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+  EXPECT_GT(tracker.Output().worldFromImu.translation().x(), 0.0002);
+  EXPECT_LT(tracker.Output().worldFromImu.translation().x(), 0.0015);
+
+  // 2. 12 cm 大阶跃：首帧平滑起步，且在 50 ms（5 帧 × 10 ms）内彻底归零无长尾
+  seedAt(10.02, Eigen::Vector3d(0.123, 1.0, -2.0));
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+  const double firstX = tracker.Output().worldFromImu.translation().x();
+  EXPECT_GT(firstX, 0.025);
+  EXPECT_LT(firstX, 0.080);
+
+  for (int i = 1; i <= 4; ++i) {
+    seedAt(10.02 + 0.01 * i, Eigen::Vector3d(0.123, 1.0, -2.0));
+    DeviceTrackerTestAccess::UpdateOutput(tracker);
+  }
+  EXPECT_NEAR(tracker.Output().worldFromImu.translation().x(), 0.123, 1e-4);
+
+  // 3. 归位收口拉到 0 ms 时彻底尊重 0 延迟单帧直达（不加 75 ms 保底）
+  fast.fastRecovery = 0.0;
+  tracker.SetOutputTuning(fast);
+  seedAt(10.10, Eigen::Vector3d(0.243, 1.0, -2.0));
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+  EXPECT_NEAR(tracker.Output().worldFromImu.translation().x(), 0.243, 1e-9);
+}
+
+TEST(DeviceTrackerOutput, AntiOvershootDampsClippedPredictNowAndBrakesCoastingForNonHmdOnly) {
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+
+  TrackedObjectModel model;
+  model.points = {{{-0.05, 0.0, 0.0}}, {{0.05, 0.0, 0.0}}, {{0.0, 0.05, 0.0}}, {{0.0, -0.05, 0.0}}};
+  model.normals.assign(4, {0, 0, 1});
+  for (int i = 0; i < 4; ++i) model.channelToIndex[i] = i;
+
+  auto runClippedPredict = [&](OutputSmoothingMode mode, bool isHmd) {
+    DeviceTracker tracker(isHmd ? "LHR-HMD" : "LHR-TK", model, &room);
+    tracker.OnBaseConfig(Config(1), {});
+    tracker.SetHoldStill(!isHmd);
+    OutputTuning tuning{};
+    tuning.mode = mode;
+    tuning.antiOvershootStrength = 0.80;
+    tuning.reportAcceleration = false;
+    tracker.SetOutputTuning(tuning);
+
+    LighthouseDirect::Seed s;
+    s.base = 1;
+    s.calibrated = true;
+    s.time = 20.0;
+    s.baseFromImu.translation() = Eigen::Vector3d(0.0, 1.0, -2.0);
+    s.velocity = Eigen::Vector3d(3.0, 0.0, 0.0);
+    EXPECT_TRUE(DeviceTrackerTestAccess::Core(tracker).SeedPose(s));
+
+    // 连续 80 ms 饱和加速度计冲击（250 Hz）
+    for (int i = 1; i <= 20; ++i) {
+      ImuSample imu{};
+      imu.time = 20.0 + i * 0.004;
+      imu.accel = {78.0, 9.80665, 0.0};
+      imu.saturated = 0x1;  // X 轴削波
+      tracker.OnImu(imu);
+    }
+    tracker.Process();
+    return tracker.Output().worldFromImu.translation().x();
+  };
+
+  const double classicX = runClippedPredict(OutputSmoothingMode::Classic, false);
+  const double antiTkX = runClippedPredict(OutputSmoothingMode::AntiOvershoot, false);
+  const double antiHmdX = runClippedPredict(OutputSmoothingMode::AntiOvershoot, true);
+
+  // 非 HMD 在抑过冲模式下显著压低削波前冲；HMD 保持不限幅以防晕动
+  EXPECT_LT(antiTkX, classicX - 0.08);
+  EXPECT_NEAR(antiHmdX, classicX, 1e-6);
+
+  // Coasting 期间（即使关闭加速度预测）遇到 IMU 反向刹车，抑过冲模式刹停显著快于经典模式
+  auto runCoastBrake = [&](OutputSmoothingMode mode) {
+    DeviceTracker tracker("LHR-COAST", model, &room);
+    tracker.OnBaseConfig(Config(1), {});
+    tracker.SetHoldStill(true);
+    OutputTuning tuning{};
+    tuning.mode = mode;
+    tuning.antiOvershootStrength = 0.80;
+    tuning.reportAcceleration = false;
+    tracker.SetOutputTuning(tuning);
+
+    LighthouseDirect::Seed s;
+    s.base = 1;
+    s.calibrated = true;
+    s.time = 30.0;
+    s.baseFromImu.translation() = Eigen::Vector3d(0.0, 1.0, -2.0);
+    s.velocity = Eigen::Vector3d(2.0, 0.0, 0.0);
+    EXPECT_TRUE(DeviceTrackerTestAccess::Core(tracker).SeedPose(s));
+    DeviceTrackerTestAccess::SetNow(tracker, 30.0);
+    DeviceTrackerTestAccess::UpdateOutput(tracker);
+
+    // 70 ms 无光进入 Coasting，随后持续 40 ms 强烈反向刹车
+    for (int i = 1; i <= 28; ++i) {
+      const double t = 30.0 + i * 0.004;
+      ImuSample imu{};
+      imu.time = t;
+      imu.accel = {i >= 18 ? -35.0 : 0.0, 9.80665, 0.0};
+      tracker.OnImu(imu);
+      tracker.Process();
+    }
+    return tracker.Output().velocity.x();
+  };
+
+  const double classicCoastVx = runCoastBrake(OutputSmoothingMode::Classic);
+  const double antiCoastVx = runCoastBrake(OutputSmoothingMode::AntiOvershoot);
+  EXPECT_LT(antiCoastVx, classicCoastVx * 0.45);
+}
+
+TEST(DeviceTrackerOutput, OffModeBypassesAllSmoothingAndSupportsHotSwitching) {
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+
+  TrackedObjectModel model;
+  model.points = {{{-0.05, 0.0, 0.0}}, {{0.05, 0.0, 0.0}}, {{0.0, 0.05, 0.0}}, {{0.0, -0.05, 0.0}}};
+  model.normals.assign(4, {0, 0, 1});
+  for (int i = 0; i < 4; ++i) model.channelToIndex[i] = i;
+
+  DeviceTracker tracker("LHR-OFF", model, &room);
+  tracker.OnBaseConfig(Config(1), {});
+  tracker.SetHoldStill(true);
+
+  auto seedAt = [&](double t, const Eigen::Vector3d& pos) {
+    LighthouseDirect::Seed s;
+    s.base = 1;
+    s.calibrated = true;
+    s.time = t;
+    s.baseFromImu.translation() = pos;
+    ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).SeedPose(s));
+    DeviceTrackerTestAccess::SetNow(tracker, t);
+  };
+
+  // 先在经典模式制造一个未归零的偏移，再热切到关闭模式，应立即直出原始位姿
+  seedAt(40.00, Eigen::Vector3d(0.0, 1.0, -2.0));
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+  seedAt(40.01, Eigen::Vector3d(0.15, 1.0, -2.0));
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+  EXPECT_LT(tracker.Output().worldFromImu.translation().x(), 0.05);
+
+  OutputTuning off{};
+  off.mode = OutputSmoothingMode::Off;
+  tracker.SetOutputTuning(off);
+  seedAt(40.02, Eigen::Vector3d(0.15, 1.0, -2.0));
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+  EXPECT_NEAR(tracker.Output().worldFromImu.translation().x(), 0.15, 1e-9);
+
+  // 关闭模式下，后续 18 cm 跳变也严格单帧直达，且不启用静止锁
+  DeviceTrackerTestAccess::SetHeldPose(tracker, Pose(0.0, 1.0, -2.0, 0.0));
+  seedAt(40.03, Eigen::Vector3d(0.33, 1.0, -2.0));
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+  EXPECT_NEAR(tracker.Output().worldFromImu.translation().x(), 0.33, 1e-9);
+  EXPECT_FALSE(DeviceTrackerTestAccess::HasHeldPose(tracker));
+
+  // 再热切回快速归位，无需重置滤波器即可继续无缝追踪
+  OutputTuning fast{};
+  fast.mode = OutputSmoothingMode::FastRecovery;
+  fast.fastRecovery = 0.04;
+  tracker.SetOutputTuning(fast);
+  seedAt(40.04, Eigen::Vector3d(0.45, 1.0, -2.0));
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+  EXPECT_GT(tracker.Output().worldFromImu.translation().x(), 0.35);
+  EXPECT_LT(tracker.Output().worldFromImu.translation().x(), 0.43);
+}
+
+TEST(DeviceTrackerOutput, StockFilterHotToggleDisablesImprovementsAndSmoothingWhileKeepingLh2Lag) {
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+
+  TrackedObjectModel model;
+  model.points = {{{-0.05, 0.0, 0.0}}, {{0.05, 0.0, 0.0}}, {{0.0, 0.05, 0.0}}, {{0.0, -0.05, 0.0}}};
+  model.normals.assign(4, {0, 0, 1});
+  for (int i = 0; i < 4; ++i) model.channelToIndex[i] = i;
+
+  DeviceTracker tracker("LHR-STOCK-HOT", model, &room);
+  tracker.OnBaseConfig(Config(1), {});
+  tracker.SetHoldStill(true);
+
+  auto& core = DeviceTrackerTestAccess::Core(tracker);
+  ASSERT_GT(core.Filter().gateSigma, 0.0);
+
+  auto seedAt = [&](double t, const Eigen::Vector3d& pos) {
+    LighthouseDirect::Seed s;
+    s.base = 1;
+    s.calibrated = true;
+    s.time = t;
+    s.baseFromImu.translation() = pos;
+    ASSERT_TRUE(core.SeedPose(s));
+    DeviceTrackerTestAccess::SetNow(tracker, t);
+  };
+
+  seedAt(50.00, Eigen::Vector3d(0.0, 1.0, -2.0));
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+  core.FilterForTest().holdSlowStates = true;
+
+  // 热切换开启原版滤波模式：立即关闭非原版 EKF 门控/慢状态冻结、输出平滑与冲击加速度上报
+  OutputTuning stock{};
+  stock.mode = OutputSmoothingMode::Classic;
+  stock.reportAcceleration = true;
+  stock.stockFilter = true;
+  tracker.SetOutputTuning(stock);
+
+  EXPECT_DOUBLE_EQ(core.Filter().gateSigma, 0.0);
+  EXPECT_FALSE(core.Filter().holdSlowStates);
+
+  seedAt(50.01, Eigen::Vector3d(0.12, 1.0, -2.0));
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+  EXPECT_NEAR(tracker.Output().worldFromImu.translation().x(), 0.12, 1e-9);
+
+  // 推进 80 ms IMU（模拟 2.0 基站 50-80 ms 解码等待窗口）：EKF 时钟仍停留在 50.01 不会提前吃掉迟到光帧，
+  // 但 PredictNow 仍把输出前推到 50.09，且不向 SteamVR 上报未滤波冲击加速度。
+  for (int i = 1; i <= 20; ++i) {
+    ImuSample imu{};
+    imu.time = 50.01 + i * 0.004;
+    imu.accel = {30.0, 9.80665, 0.0};
+    tracker.OnImu(imu);
+  }
+  tracker.Process();
+  EXPECT_NEAR(core.Time(), 50.01, 1e-9);
+  EXPECT_NEAR(tracker.Output().deviceTime, 50.09, 1e-6);
+  EXPECT_DOUBLE_EQ(tracker.Output().acceleration.norm(), 0.0);
+
+  // 热切换关闭原版滤波模式：不重置滤波器即可恢复门控与输出平滑
+  stock.stockFilter = false;
+  tracker.SetOutputTuning(stock);
+  EXPECT_GT(core.Filter().gateSigma, 0.0);
+  seedAt(50.10, Eigen::Vector3d(0.24, 1.0, -2.0));
+  DeviceTrackerTestAccess::UpdateOutput(tracker);
+  EXPECT_LT(tracker.Output().worldFromImu.translation().x(), 0.22);
+}
+
 TEST(DeviceRole, ComesFromDeviceClassOnly) {
   EXPECT_EQ(RoleFromConfig(R"({"device_class":"hmd","model_number":"Vive. MV"})"), DeviceRole::Hmd);
   EXPECT_EQ(RoleFromConfig(R"({"device_class":"controller","model_number":"Knuckles Right"})"), DeviceRole::Controller);
@@ -1293,6 +1564,53 @@ TEST(RoomMap, PersistsRoomsConfigsAndOotxFrames) {
   second.OnBaseSeen(Config(0x11), moved);
   EXPECT_TRUE(second.Base(0x11)->origin);  // the origin itself is never relearned
   std::filesystem::remove(path);
+}
+
+namespace {
+double testNow = 1e9;
+double TestClock() { return testNow; }
+}  // namespace
+
+// Two rooms, a base in each: walking from one into the other moves to it once the first room's
+// base is out of sight, and back again (it stayed in the first room for good).
+TEST(RoomMap, MovesToTheRoomWhoseBasesAreInView) {
+  const auto dir = std::filesystem::temp_directory_path();
+  const auto pid = std::to_string(lh::platform::ProcessId());
+  const auto a = (dir / ("lh-test-rooma-" + pid + ".json")).string(), b = (dir / ("lh-test-roomb-" + pid + ".json")).string();
+  RoomMap::SetClockForTest(&TestClock);
+  {
+    RoomMap room;
+    room.OnBaseSeen(Config(0x11), {});
+    room.EstablishOrigin(0x11, {0.0, 0.0}, 1e-6);
+    ASSERT_TRUE(room.Save(a));
+    testNow += 10;
+    RoomMap other;
+    other.OnBaseSeen(Config(0x22), {});
+    other.EstablishOrigin(0x22, {0.0, 0.0}, 1e-6);
+    ASSERT_TRUE(other.Save(b));
+  }
+  auto ja = nlohmann::json::parse(ReadFile(a)), jb = nlohmann::json::parse(ReadFile(b));
+  for (auto& r : jb["rooms"]) ja["rooms"].push_back(r);
+  for (auto& c : jb["baseStations"]) ja["baseStations"].push_back(c);
+  std::ofstream(a) << ja.dump();
+  RoomMap room;
+  ASSERT_TRUE(room.Load(a));
+  room.OnBaseSeen(Config(0x11), {});
+  ASSERT_NE(room.Active(), nullptr);
+  const std::string first = room.Active()->id;
+  testNow += 5;
+  room.OnBaseSeen(Config(0x22), {});  // both in view: stay
+  EXPECT_EQ(room.Active()->id, first);
+  testNow += 60;
+  room.OnBaseSeen(Config(0x22), {});  // only the second room's base for a minute
+  ASSERT_NE(room.Base(0x22), nullptr);
+  EXPECT_NE(room.Active()->id, first);
+  testNow += 60;
+  room.OnBaseSeen(Config(0x11), {});  // and back
+  EXPECT_EQ(room.Active()->id, first);
+  RoomMap::SetClockForTest(nullptr);
+  std::filesystem::remove(a);
+  std::filesystem::remove(b);
 }
 
 struct ReplayResult {

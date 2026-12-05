@@ -15,10 +15,8 @@
 #include <functional>
 
 #include "common/dongle_bank.hpp"
-#ifdef LH_DONGLE_FIRMWARE_UI
 #include "common/dongle_firmware.hpp"
-#include "common/nordic_dfu.hpp"
-#endif
+#include "receiver_update.hpp"
 #include "common/doorman_channel_settings.hpp"
 #include "common/ui_scale.hpp"
 #include "common/ui_theme.hpp"
@@ -203,35 +201,11 @@ std::string Uptime(uint32_t ms) {
   return t;
 }
 
-#ifdef LH_DONGLE_FIRMWARE_UI
-// Folders of mounted UF2 drives (the dongle's update mode shows up as one).
-std::vector<fs::path> Uf2Drives() {
-  std::vector<fs::path> out;
-  std::error_code ec;
-#ifdef _WIN32
-  const DWORD mask = GetLogicalDrives();
-  for (int i = 0; i < 26; ++i)
-    if (mask & (1u << i)) {
-      const fs::path root = std::string(1, char('A' + i)) + ":\\";
-      if (fs::exists(root / "INFO_UF2.TXT", ec)) out.push_back(root);
-    }
-#else
-  const char* user = std::getenv("USER");
-  std::vector<fs::path> bases = {"/media", "/mnt"};
-  if (user) { bases.push_back(fs::path("/run/media") / user); bases.push_back(fs::path("/media") / user); }
-  for (const auto& base : bases) {
-    if (!fs::is_directory(base, ec)) continue;
-    for (const auto& e : fs::directory_iterator(base, ec))
-      if (fs::exists(e.path() / "INFO_UF2.TXT", ec)) out.push_back(e.path());
-  }
-#endif
-  return out;
-}
-#endif
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------
-Ui::Ui() : driver_(lh::telemetry::kDefaultPort) {
+Ui::Ui(bool firmwarePage) : driver_(lh::telemetry::kDefaultPort), firmwarePage_(firmwarePage) {
   std::ifstream in(SettingsPath());
   const json j = json::parse(in, nullptr, false);
   // Kept in a variable: items() refers to the object it came from.
@@ -247,16 +221,14 @@ Ui::Ui() : driver_(lh::telemetry::kDefaultPort) {
   if (const char* page = std::getenv("OPENHOUSE_DONGLE_PAGE")) {   // testing, with the snapshot
     const std::string p = page;
     page_ = p == "slots" ? Page::Slots : p == "radio" ? Page::Radio : p == "channels" ? Page::Channels
-          : p == "timing" ? Page::Timing : p == "repeater" ? Page::Repeater : p == "firmware" ? Page::Firmware
+          : p == "timing" ? Page::Timing : p == "repeater" ? Page::Repeater : (firmwarePage_ && p == "firmware") ? Page::Firmware
           : p == "about" ? Page::About : Page::Overview;
   }
   channelPolicy_ = lh::doorman_channels::LoadPolicyFromSettings();
 }
 
 Ui::~Ui() {
-#ifdef LH_DONGLE_FIRMWARE_UI
   if (updater_.joinable()) updater_.join();
-#endif
 }
 
 void Ui::SaveSettings() {
@@ -338,9 +310,7 @@ void Ui::SelectTab(std::string_view tab) {
   else if (tab == "channels") page_ = Page::Channels;
   else if (tab == "timing") page_ = Page::Timing;
   else if (tab == "repeater") page_ = Page::Repeater;
-#ifdef LH_DONGLE_FIRMWARE_UI
-  else if (tab == "firmware") page_ = Page::Firmware;
-#endif
+  else if (firmwarePage_ && tab == "firmware") page_ = Page::Firmware;
 }
 
 void Ui::CommitSlotName(std::string_view raw) {
@@ -514,11 +484,8 @@ void Ui::Draw(float width, float height) {
         case Page::Timing: Timing(d); break;
         case Page::Repeater: Repeater(d); break;
         case Page::Firmware:
-#ifdef LH_DONGLE_FIRMWARE_UI
-          Firmware(d);
-#else
-          Overview(d);
-#endif
+          if (firmwarePage_) Firmware(d);
+          else Overview(d);
           break;
         case Page::About: break;
       }
@@ -2565,11 +2532,7 @@ void Ui::Repeater(const DongleState& d) {
   RepeaterModals();
   DongleStrip(d);
   if (!d.extras) {
-#ifdef LH_DONGLE_FIRMWARE_UI
-    const bool canFw = !embeddedDraw_;
-#else
-    const bool canFw = false;
-#endif
+    const bool canFw = firmwarePage_ && !embeddedDraw_;
     if (NeedsFirmware("repeater role", canFw)) page_ = Page::Firmware;
     return;
   }
@@ -2667,12 +2630,8 @@ void Ui::DongleStrip(const DongleState& d) {
     if (ImGui::InvisibleButton("card", ImVec2(cw, ch))) {
       dongle_ = s.serial;
       if (old) {
-#ifdef LH_DONGLE_FIRMWARE_UI
-        if (!embeddedDraw_) page_ = Page::Firmware;
+        if (firmwarePage_ && !embeddedDraw_) page_ = Page::Firmware;
         else Toast("Update dongle firmware in openhouse-installer", false, 4);
-#else
-        Toast("Update dongle firmware in openhouse-installer", false, 4);
-#endif
       }
     }
     const bool hover = ImGui::IsItemHovered();
@@ -3401,11 +3360,7 @@ void Ui::Timing(const DongleState& d) {
   Title("Timing", Icon::Timing);
   if (!d.extras) {   // the nav item is hidden; this shows after switching dongles here
     Loadout(d, true);
-#ifdef LH_DONGLE_FIRMWARE_UI
-    const bool canFw = !embeddedDraw_;
-#else
-    const bool canFw = false;
-#endif
+    const bool canFw = firmwarePage_ && !embeddedDraw_;
     if (NeedsFirmware("timing modes", canFw)) page_ = Page::Firmware;
     return;
   }
@@ -3470,12 +3425,8 @@ void Ui::Loadout(const DongleState& d, bool oldFw) {
     if (hover) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     if (clicked && clickable) {
       if (st == CardState::Locked) {
-#ifdef LH_DONGLE_FIRMWARE_UI
-        if (!embeddedDraw_) page_ = Page::Firmware;
+        if (firmwarePage_ && !embeddedDraw_) page_ = Page::Firmware;
         else Toast("Update dongle firmware in openhouse-installer", false, 4);
-#else
-        Toast("Update dongle firmware in openhouse-installer", false, 4);
-#endif
       } else {
         dongle->SetTimingMode(m, Report("Mode " + std::to_string(m)));
         if (keep >= 0) { keepModes_[d.serial] = m; knownDirty_ = true; }   // the pin follows the selection
@@ -3800,7 +3751,6 @@ void Ui::TimingForRepeater(const DongleState& d) {
   }
 }
 
-#ifdef LH_DONGLE_FIRMWARE_UI
 void Ui::Firmware(const DongleState& d) {
   Title("Firmware", lh::ui::Icon::Chip);
   const auto dongle = Current();
@@ -3865,7 +3815,7 @@ void Ui::Firmware(const DongleState& d) {
     ImGui::BeginDisabled(!exists || updating_);
     if (TintButton(updating_ ? "Updating..." : "Update", kAccent, -1)) ImGui::OpenPopup("Update?");
     ImGui::EndDisabled();
-    if (Confirm("Update?", "Every device drops for about 10 s")) StartUpdate(dongle, firmwarePath_, d.NordicDfu());
+    if (Confirm("Update?", "Every device drops for about 10 s")) StartUpdate(dongle, firmwarePath_);
   }
   {
     std::lock_guard lock(updateMutex_);
@@ -3913,73 +3863,34 @@ void Ui::StartBankUpdate(std::shared_ptr<Dongle> dongle, const fs::path& dir, co
                      [this, set](bool ok, const std::string& message) { set(ok ? message : "Update failed: " + message, !ok); updating_ = false; });
 }
 
-void Ui::StartUpdate(std::shared_ptr<Dongle> dongle, const std::string& file, bool nordicDfu) {
+void Ui::StartUpdate(std::shared_ptr<Dongle> dongle, const std::string& file) {
   if (updating_) return;
   if (updater_.joinable()) updater_.join();
   updating_ = true;
-  const auto set = [this](const std::string& s, bool error = false) {
+  const auto d = dongle->Snapshot();
+  const auto set = [this](const std::string& message, bool error = false) {
     std::lock_guard lock(updateMutex_);
-    updateStatus_ = s;
     updateError_ = error;
+    updateStatus_ = message;
   };
-  set("Putting the dongle in update mode...");
-  if (nordicDfu) {
-    updater_ = std::thread([this, dongle, file, set] {
-      lh::dfu::Image image;
+  set("Identifying the selected receiver...");
+  updater_ = std::thread([this, serial = dongle->Serial(), board = d.board, sd = d.softdeviceVariant, file, set] {
+    try {
+      uint16_t version = 0;
       std::string error;
-      if (!lh::dfu::LoadHex(file, 0x1000, 0xDA000, &image, &error) || image.base != 0x1000) {
-        set(error.empty() ? "This file isn't built for this dongle." : "Can't use this file: " + error, true);
-        updating_ = false;
-        return;
-      }
-      const auto before = lh::dfu::FindBootloaderPorts();
-      dongle->EnterBootloader(nullptr);
-      std::string port;
-      for (const double until = Now() + 20; Now() < until && port.empty();) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
-        for (const auto& p : lh::dfu::FindBootloaderPorts())
-          if (std::find(before.begin(), before.end(), p) == before.end()) port = p;
-      }
-      if (port.empty()) { set("The DFU bootloader didn't show up. Press the dongle's RESET button and try again.", true); updating_ = false; return; }
-      std::this_thread::sleep_for(std::chrono::milliseconds(500));  // let the port settle
-      const bool ok = lh::dfu::Flash(port, image, [&](float f) {
-        char text[64];
-        std::snprintf(text, sizeof text, "Sending firmware... %d%%", int(f * 100));
-        set(text);
-      }, &error);
-      set(ok ? "Done: the dongle restarts with the new firmware." : "Update failed: " + error, !ok);
-      updating_ = false;
-    });
-    return;
-  }
-  updater_ = std::thread([this, dongle, file, set] {
-    const auto before = Uf2Drives();
-    dongle->EnterBootloader(nullptr);
-    const double until = Now() + 20;
-    fs::path drive;
-    while (Now() < until && drive.empty()) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(250));
-      for (const auto& d : Uf2Drives())
-        if (std::find(before.begin(), before.end(), d) == before.end() || before.size() == 0) drive = d;
-    }
-    if (drive.empty()) {
-      set("The update drive didn't show up. If it appeared but isn't mounted, mount it and copy the file onto it yourself.", true);
-      updating_ = false;
-      return;
-    }
-    set("Copying onto " + lh::platform::PathUtf8(drive) + "...");
-    std::error_code ec;
-    fs::copy_file(fs::u8path(file), drive / fs::u8path(file).filename(), fs::copy_options::overwrite_existing, ec);
-    std::error_code gone;
-    if (ec && fs::exists(drive, gone)) {   // the drive leaves as the dongle restarts: that's success
-      set("Copy failed: " + ec.message(), true);
-    } else {
-      set("Done: the dongle restarts with the new firmware.");
+      const bool ok = installer::UpdateLegacyReceiver(serial, board, sd, fs::u8path(file),
+          [set](float f) { set("Sending firmware... " + std::to_string(int(100 * f)) + "%"); }, &version, &error);
+      if (ok) {
+        char result[112];
+        std::snprintf(result, sizeof result, "Receiver %s returned, running firmware 0x%04X.", serial.c_str(), version);
+        set(result);
+      } else set("Update failed: " + error, true);
+    } catch (const std::exception& e) {
+      set(e.what(), true);
     }
     updating_ = false;
   });
 }
-#endif
 
 void Ui::About() {
   Title("About", lh::ui::Icon::About);

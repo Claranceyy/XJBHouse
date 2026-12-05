@@ -2,7 +2,7 @@
 #include "ui.hpp"
 #include "driver_check.hpp"
 #ifdef LH_ENABLE_DONGLE_UI
-#include "../doorman-dongle-manager/ui.hpp"
+#include "doorman-dongle-manager/ui.hpp"
 #endif
 
 #include <imgui.h>
@@ -203,7 +203,7 @@ std::string FindSteamVRLogDir() {
 }
 }  // namespace
 
-Ui::Ui(int port) : client_(port) {
+Ui::Ui(int port, bool firmwarePage) : client_(port) {
   std::ifstream in(SettingsPath());
   const json j = json::parse(in, nullptr, false);
   if (j.is_object()) {
@@ -212,7 +212,7 @@ Ui::Ui(int port) : client_(port) {
   }
   update_.Start();
 #ifdef LH_ENABLE_DONGLE_UI
-  dongleUi_ = std::make_unique<openhouse::dongle::Ui>();
+  dongleUi_ = std::make_unique<openhouse::dongle::Ui>(firmwarePage);
   dongleUi_->SetExternalDriver(&client_);
 #endif
   // OPENHOUSE_OVERLAY_PAGE (testing, with OPENHOUSE_OVERLAY_SNAPSHOT): the page shown first.

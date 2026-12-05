@@ -39,10 +39,7 @@ stdenv.mkDerivation {
   pname = "openhouse-bin";
   inherit (release) version;
 
-  src = fetchurl {
-    url = "https://github.com/YusufOzmen01/openhouse/releases/download/v${release.version}/openhouse-linux-x64.tar.gz";
-    inherit (release) sha256;
-  };
+  src = fetchurl { inherit (release) url sha256; };
 
   nativeBuildInputs = [ autoPatchelfHook copyDesktopItems ];
   # What the release binaries link: the C++ runtime (the tools and the driver), udev, OpenGL and X11

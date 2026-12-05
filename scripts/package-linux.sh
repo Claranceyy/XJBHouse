@@ -37,11 +37,11 @@ for package in openvr glfw systemd; do
 done
 find "$out/lh-licenses" -xtype l -delete  # a link whose target wasn't there
 # Every app stands alone (liblh's code is built in); none keeps the build directory as its RUNPATH.
-for app in lhtool lhcapture lhviz lhsession openhouse-viewer openhouse-overlay doorman-dongle-manager; do
+while IFS= read -r app; do
   cp "$build/$app" "$out/apps/"
   strip "$out/apps/$app"
   patchelf --remove-rpath "$out/apps/$app"
-done
+done < "$repo/scripts/linux-apps.txt"
 # The apps' menu logos (the installer's menu entries).
 mkdir -p "$out/apps/icons"
 cp "$repo/cmake/linux/openhouse.png" "$repo/cmake/linux/dongle-manager.png" "$out/apps/icons/"
@@ -50,5 +50,6 @@ python3 "$repo/scripts/fetch-lighthouse-ble.py" linux "$out/apps" > /dev/null
 # Runnable straight out of the archive.
 chmod 755 "$out/openhouse-installer" "$out"/apps/* "$out/apps/icons"
 chmod 644 "$out"/apps/icons/*.png
+python3 "$repo/scripts/stage-update-verifier.py" linux "$out"
 tar czf "$repo/dist/xjbhouse-linux-x64.tar.gz" -C "$repo/dist" xjbhouse-linux-x64
 echo "Packaged $repo/dist/xjbhouse-linux-x64.tar.gz"

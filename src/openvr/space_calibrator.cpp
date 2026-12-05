@@ -17,12 +17,17 @@ constexpr double kMinPairAngleRad = 12.0 * kDegToRad;
 constexpr double kMaxPairAngleRad = 150.0 * kDegToRad;
 constexpr double kMaxPairAngleDiffRad = 8.0 * kDegToRad;
 constexpr double kMinAxisSpreadRatio = 0.10;
+constexpr double kMinPosCondRatio = 0.025;
 
-// 采样增量门限：相邻样本需满足最小旋转或位移增量，避免静止刷满样本
-constexpr double kStaticMinRotStepRad = 1.5 * kDegToRad;
-constexpr double kStaticMinPosStepM = 0.015;
+// 采样增量门限：强制要求有效旋转增量，禁止纯平移绕过旋转门控导致 t_C/t_Y 病态放大
+constexpr double kStaticMinRotStepRad = 2.0 * kDegToRad;
+constexpr double kStaticMinRefRotStepRad = 0.8 * kDegToRad;
 constexpr double kMountMinRotStepRad = 1.8 * kDegToRad;
 constexpr std::size_t kMountMaxWindow = 100;
+constexpr std::size_t kMaxRawStreamSize = 3000;
+constexpr double kRawStreamMaxAgeSec = 35.0;
+constexpr double kMaxTimeSyncSec = 0.080;
+constexpr double kMaxStreamInterpGapSec = 0.15;
 
 // 持续校准抗野值与分轴阻尼常数
 constexpr double kMaxRigidRotMismatchDeg = 6.5;
@@ -112,6 +117,84 @@ double RotationDistanceRad(const Eigen::Matrix3d& a, const Eigen::Matrix3d& b) {
   qa.normalize();
   qb.normalize();
   return qa.angularDistance(qb);
+}
+
+Eigen::Matrix3d Skew(const Eigen::Vector3d& v) {
+  Eigen::Matrix3d m;
+  m << 0.0, -v.z(), v.y(),
+       v.z(), 0.0, -v.x(),
+      -v.y(), v.x(), 0.0;
+  return m;
+}
+
+Eigen::Matrix3d ExpSO3(const Eigen::Vector3d& w) {
+  const double theta = w.norm();
+  if (theta < 1e-12) return Eigen::Matrix3d::Identity();
+  return Eigen::AngleAxisd(theta, w / theta).toRotationMatrix();
+}
+
+Eigen::Vector3d LogSO3(const Eigen::Matrix3d& r) {
+  Eigen::Quaterniond q(r);
+  if (q.squaredNorm() < 1e-12) return Eigen::Vector3d::Zero();
+  q.normalize();
+  if (q.w() < 0.0) q.coeffs() = -q.coeffs();
+  const double vNorm = q.vec().norm();
+  if (vNorm < 1e-12) return Eigen::Vector3d::Zero();
+  const double angle = 2.0 * std::atan2(vNorm, q.w());
+  return (angle / vNorm) * q.vec();
+}
+
+Eigen::Isometry3d InterpolateIsometry(const Eigen::Isometry3d& a, const Eigen::Isometry3d& b, double u) {
+  const double t = std::clamp(u, 0.0, 1.0);
+  Eigen::Quaterniond qa(a.linear()), qb(b.linear());
+  qa.normalize();
+  qb.normalize();
+  Eigen::Isometry3d out = Eigen::Isometry3d::Identity();
+  out.linear() = qa.slerp(t, qb).toRotationMatrix();
+  out.translation() = (1.0 - t) * a.translation() + t * b.translation();
+  return out;
+}
+
+bool SampleStreamTargetAt(const std::vector<CalibSamplePair>& stream, double tQuery, Eigen::Isometry3d* out) {
+  if (stream.size() < 2) return false;
+  if (tQuery < stream.front().timestamp || tQuery > stream.back().timestamp) return false;
+  auto it = std::lower_bound(stream.begin(), stream.end(), tQuery,
+                             [](const CalibSamplePair& s, double t) { return s.timestamp < t; });
+  if (it == stream.begin()) {
+    *out = it->worldFromTarget;
+    return true;
+  }
+  if (it == stream.end()) {
+    *out = stream.back().worldFromTarget;
+    return true;
+  }
+  const auto& s1 = *it;
+  const auto& s0 = *(it - 1);
+  const double span = s1.timestamp - s0.timestamp;
+  if (!(span >= 0.0) || span > kMaxStreamInterpGapSec) return false;
+  const double u = (span > 1e-9) ? ((tQuery - s0.timestamp) / span) : 0.0;
+  *out = InterpolateIsometry(s0.worldFromTarget, s1.worldFromTarget, u);
+  return IsFiniteIsometry(*out);
+}
+
+double MedianOf(std::vector<double> vals) {
+  if (vals.empty()) return 0.0;
+  const std::size_t mid = vals.size() / 2;
+  std::nth_element(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(mid), vals.end());
+  return vals[mid];
+}
+
+void AppendRawStreamFrame(std::vector<CalibSamplePair>& stream, const CalibSamplePair& frame) {
+  if (!stream.empty() && frame.timestamp <= stream.back().timestamp + 1e-6) return;
+  stream.push_back(frame);
+  const double cutoff = frame.timestamp - kRawStreamMaxAgeSec;
+  std::size_t drop = 0;
+  while (drop < stream.size() && (stream[drop].timestamp < cutoff || (stream.size() - drop) > kMaxRawStreamSize)) {
+    ++drop;
+  }
+  if (drop > 0) {
+    stream.erase(stream.begin(), stream.begin() + static_cast<std::ptrdiff_t>(drop));
+  }
 }
 
 int ComputeAxisCoveragePct(double axisSpreadRatio, double posCondRatio) {
@@ -276,17 +359,39 @@ bool SolveSpaceCalibration(const std::vector<CalibSamplePair>& samples,
   if (outMetrics) *outMetrics = CalibSolveMetrics{};
   const std::size_t n = samples.size();
   if (n < 12) {
-    if (outError) *outError = "采样数量不足，请沿多个方向画 8 字旋转设备";
+    if (outError) *outError = "采样数量不足，请缓慢多方向转动（立体 8 字 / 上下俯仰与翻滚）";
     return false;
   }
 
   // 1. 旋转解算：A_k * C = Y * B_k => (R_Aj * R_Ai^T) = R_Y * (R_Bj * R_Bi^T) * R_Y^T
+  // 样本数较多时均匀子采样至 ~120 帧构造旋转配对（避免 O(N^2) 过大），后续全量样本参与精化。
+  std::vector<std::size_t> pairIdx;
+  constexpr std::size_t kMaxRotPairSamples = 120;
+  if (n <= kMaxRotPairSamples) {
+    pairIdx.resize(n);
+    for (std::size_t i = 0; i < n; ++i) pairIdx[i] = i;
+  } else {
+    pairIdx.reserve(kMaxRotPairSamples);
+    for (std::size_t k = 0; k < kMaxRotPairSamples; ++k) {
+      pairIdx.push_back((k * (n - 1)) / (kMaxRotPairSamples - 1));
+    }
+  }
+
+  struct RotPair {
+    double weight = 0.0;
+    Eigen::Vector3d axisA = Eigen::Vector3d::Zero();
+    Eigen::Vector3d axisB = Eigen::Vector3d::Zero();
+  };
+  std::vector<RotPair> rotPairs;
+  rotPairs.reserve((pairIdx.size() * (pairIdx.size() - 1)) / 2);
+
   Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
-  int validPairs = 0;
-  for (std::size_t i = 0; i < n; ++i) {
+  for (std::size_t ai = 0; ai < pairIdx.size(); ++ai) {
+    const std::size_t i = pairIdx[ai];
     const Eigen::Matrix3d rAiT = samples[i].rawFromRef.linear().transpose();
     const Eigen::Matrix3d rBiT = samples[i].worldFromTarget.linear().transpose();
-    for (std::size_t j = i + 1; j < n; ++j) {
+    for (std::size_t aj = ai + 1; aj < pairIdx.size(); ++aj) {
+      const std::size_t j = pairIdx[aj];
       const Eigen::Matrix3d dRA = samples[j].rawFromRef.linear() * rAiT;
       const Eigen::Matrix3d dRB = samples[j].worldFromTarget.linear() * rBiT;
 
@@ -307,12 +412,12 @@ bool SolveSpaceCalibration(const std::vector<CalibSamplePair>& samples,
 
       const double weight = std::sin(0.25 * (angA + angB));
       cov.noalias() += weight * (axisA * axisB.transpose());
-      ++validPairs;
+      rotPairs.push_back({weight, axisA, axisB});
     }
   }
 
-  if (validPairs < 6) {
-    if (outError) *outError = "有效旋转幅度不足，请沿多个方向画 8 字旋转设备";
+  if (rotPairs.size() < 6) {
+    if (outError) *outError = "有效旋转幅度不足，请缓慢多方向转动（立体 8 字 / 上下俯仰与翻滚）";
     return false;
   }
 
@@ -321,24 +426,59 @@ bool SolveSpaceCalibration(const std::vector<CalibSamplePair>& samples,
   const double axisSpreadRatio = (sv(0) > 1e-6) ? (sv(1) / sv(0)) : 0.0;
   if (outMetrics) outMetrics->axisSpreadRatio = axisSpreadRatio;
   if (!(sv(0) > 1e-6) || axisSpreadRatio <= kMinAxisSpreadRatio) {
-    if (outError) *outError = "请沿多个方向画 8 字旋转设备";
+    if (outError) *outError = "旋转方向偏单一，请沿多个方向缓慢画立体 8 字转动设备";
     return false;
   }
 
-  const Eigen::Matrix3d U = svdRot.matrixU();
-  const Eigen::Matrix3d V = svdRot.matrixV();
-  Eigen::Matrix3d D = Eigen::Matrix3d::Identity();
-  if ((U * V.transpose()).determinant() < 0.0) D(2, 2) = -1.0;
-  const Eigen::Matrix3d rY = U * D * V.transpose();
+  Eigen::Matrix3d rY = ProjectToSO3(cov);
 
-  // 求安装偏移旋转 R_C：R_Ak^T * R_Y * R_Bk 的正交均值
+  // 旋转轴 Huber IRLS 抗野值迭代（压制偶发手滑/遮挡前夕帧）
+  std::vector<double> pairErrs(rotPairs.size(), 0.0);
+  for (int iter = 0; iter < 2; ++iter) {
+    for (std::size_t m = 0; m < rotPairs.size(); ++m) {
+      pairErrs[m] = (rotPairs[m].axisA - rY * rotPairs[m].axisB).norm();
+    }
+    const double delta = std::max(0.03, 1.5 * MedianOf(pairErrs));
+    Eigen::Matrix3d covRob = Eigen::Matrix3d::Zero();
+    for (std::size_t m = 0; m < rotPairs.size(); ++m) {
+      const double e = pairErrs[m];
+      const double hw = (e <= delta) ? 1.0 : (delta / std::max(e, 1e-9));
+      covRob.noalias() += (rotPairs[m].weight * hw) * (rotPairs[m].axisA * rotPairs[m].axisB.transpose());
+    }
+    if (covRob.allFinite() && covRob.norm() > 1e-6) {
+      rY = ProjectToSO3(covRob);
+    }
+  }
+
+  // 求安装偏移旋转 R_C：R_Ak^T * R_Y * R_Bk 的抗野值正交均值，并计算每帧旋转一致性权重
   Eigen::Matrix3d sumRC = Eigen::Matrix3d::Zero();
   for (std::size_t k = 0; k < n; ++k) {
     sumRC.noalias() += samples[k].rawFromRef.linear().transpose() * rY * samples[k].worldFromTarget.linear();
   }
-  const Eigen::Matrix3d rC = ProjectToSO3(sumRC);
+  Eigen::Matrix3d rC = ProjectToSO3(sumRC);
 
-  // 2. 平移解算：R_Ak * t_C - I * t_Y = R_Y * p_Bk - p_Ak (3N x 6 线性最小二乘)
+  std::vector<double> rotWeights(n, 1.0);
+  std::vector<double> rotErrs(n, 0.0);
+  for (int iter = 0; iter < 2; ++iter) {
+    for (std::size_t k = 0; k < n; ++k) {
+      rotErrs[k] = RotationDistanceRad(samples[k].rawFromRef.linear() * rC, rY * samples[k].worldFromTarget.linear());
+    }
+    const double medRot = MedianOf(rotErrs);
+    const double rotDelta = std::max(2.5 * kDegToRad, 2.0 * medRot);
+    Eigen::Matrix3d sumRCRob = Eigen::Matrix3d::Zero();
+    for (std::size_t k = 0; k < n; ++k) {
+      const double e = rotErrs[k];
+      double w = (e <= rotDelta) ? 1.0 : (rotDelta / std::max(e, 1e-9));
+      if (medRot < 4.0 * kDegToRad && e > 15.0 * kDegToRad) w *= 0.1;
+      rotWeights[k] = w;
+      sumRCRob.noalias() += w * (samples[k].rawFromRef.linear().transpose() * rY * samples[k].worldFromTarget.linear());
+    }
+    if (sumRCRob.allFinite() && sumRCRob.norm() > 1e-6) {
+      rC = ProjectToSO3(sumRCRob);
+    }
+  }
+
+  // 2. 平移解算：R_Ak * t_C - I * t_Y = R_Y * p_Bk - p_Ak (3N x 6 加权 Huber IRLS)
   Eigen::MatrixXd G(static_cast<Eigen::Index>(3 * n), 6);
   Eigen::VectorXd rhs(static_cast<Eigen::Index>(3 * n));
   for (std::size_t k = 0; k < n; ++k) {
@@ -348,30 +488,146 @@ bool SolveSpaceCalibration(const std::vector<CalibSamplePair>& samples,
     rhs.segment<3>(row) = rY * samples[k].worldFromTarget.translation() - samples[k].rawFromRef.translation();
   }
 
-  Eigen::JacobiSVD<Eigen::MatrixXd> svdPos(G, Eigen::ComputeThinU | Eigen::ComputeThinV);
-  const auto& gsv = svdPos.singularValues();
+  Eigen::JacobiSVD<Eigen::MatrixXd> svdCond(G, Eigen::ComputeThinU | Eigen::ComputeThinV);
+  const auto& gsv = svdCond.singularValues();
   const double posCondRatio = (gsv.size() >= 6 && gsv(0) > 1e-6) ? (gsv(5) / gsv(0)) : 0.0;
   if (outMetrics) outMetrics->posCondRatio = posCondRatio;
-  if (gsv.size() < 6 || !(gsv(0) > 1e-6) || posCondRatio < 1e-4) {
-    if (outError) *outError = "请沿多个方向画 8 字旋转设备";
+  if (gsv.size() < 6 || !(gsv(0) > 1e-6) || posCondRatio < kMinPosCondRatio) {
+    if (outError) *outError = "旋转幅度或方向覆盖不足，请沿多个方向缓慢画立体 8 字转动设备";
     return false;
   }
 
-  const Eigen::VectorXd sol = svdPos.solve(rhs);
+  std::vector<double> sampleWeights = rotWeights;
+  Eigen::VectorXd sol = svdCond.solve(rhs);
   if (!sol.allFinite()) {
     if (outError) *outError = "空间标定矩阵求解数值异常，请重试";
     return false;
   }
 
-  const Eigen::Vector3d tC = sol.segment<3>(0);
-  const Eigen::Vector3d tY = sol.segment<3>(3);
+  Eigen::MatrixXd Gw(static_cast<Eigen::Index>(3 * n), 6);
+  Eigen::VectorXd rhsw(static_cast<Eigen::Index>(3 * n));
+  std::vector<double> posErrs(n, 0.0);
+  for (int iter = 0; iter < 4; ++iter) {
+    for (std::size_t k = 0; k < n; ++k) {
+      const double sw = std::sqrt(std::max(sampleWeights[k], 1e-6));
+      const auto row = static_cast<Eigen::Index>(3 * k);
+      Gw.block<3, 6>(row, 0) = sw * G.block<3, 6>(row, 0);
+      rhsw.segment<3>(row) = sw * rhs.segment<3>(row);
+    }
+    Eigen::JacobiSVD<Eigen::MatrixXd> svdW(Gw, Eigen::ComputeThinU | Eigen::ComputeThinV);
+    const Eigen::VectorXd solTry = svdW.solve(rhsw);
+    if (!solTry.allFinite()) break;
+    sol = solTry;
 
-  const Eigen::VectorXd residual = G * sol - rhs;
-  double sqSum = 0.0;
-  for (std::size_t k = 0; k < n; ++k) {
-    sqSum += residual.segment<3>(static_cast<Eigen::Index>(3 * k)).squaredNorm();
+    const Eigen::VectorXd res = G * sol - rhs;
+    for (std::size_t k = 0; k < n; ++k) {
+      posErrs[k] = res.segment<3>(static_cast<Eigen::Index>(3 * k)).norm();
+    }
+    const double posDelta = std::max(0.008, 2.0 * MedianOf(posErrs));
+    for (std::size_t k = 0; k < n; ++k) {
+      const double e = posErrs[k];
+      double hw = (e <= posDelta) ? 1.0 : (posDelta / std::max(e, 1e-9));
+      // 迭代 2 轮 Huber 锁定内点后，对 > 3.5*delta 的大幅手滑/野值帧强抑制，避免单向偏置拉偏平移
+      if (iter >= 2 && e > 3.5 * posDelta) {
+        hw *= 0.02;
+      }
+      sampleWeights[k] = rotWeights[k] * hw;
+    }
   }
-  const double rmsMm = 1000.0 * std::sqrt(sqSum / static_cast<double>(n));
+
+  Eigen::Vector3d tC = sol.segment<3>(0);
+  Eigen::Vector3d tY = sol.segment<3>(3);
+
+  // 3. 质心参数化联合 SE(3) Gauss-Newton 精化（同时利用位置与姿态约束联合精调 R_Y, R_C, t_Y, t_C）
+  Eigen::Vector3d pBMean = Eigen::Vector3d::Zero();
+  double wSumMean = 0.0;
+  for (std::size_t k = 0; k < n; ++k) {
+    pBMean += sampleWeights[k] * samples[k].worldFromTarget.translation();
+    wSumMean += sampleWeights[k];
+  }
+  if (wSumMean > 1e-9) pBMean /= wSumMean;
+
+  constexpr double kRotAnchorScale = 0.25;  // 0.25 m/rad (~4.4 mm/deg)
+  auto evalObjective = [&](const Eigen::Matrix3d& rYCur, const Eigen::Matrix3d& rCCur,
+                           const Eigen::Vector3d& tYCur, const Eigen::Vector3d& tCCur) -> double {
+    double cost = 0.0;
+    for (std::size_t k = 0; k < n; ++k) {
+      const Eigen::Vector3d ep =
+          rYCur * samples[k].worldFromTarget.translation() + tYCur -
+          samples[k].rawFromRef.translation() - samples[k].rawFromRef.linear() * tCCur;
+      const Eigen::Vector3d er =
+          LogSO3((rYCur * samples[k].worldFromTarget.linear()) * (samples[k].rawFromRef.linear() * rCCur).transpose());
+      cost += sampleWeights[k] * (ep.squaredNorm() + (kRotAnchorScale * kRotAnchorScale) * er.squaredNorm());
+    }
+    return cost;
+  };
+
+  double curCost = evalObjective(rY, rC, tY, tC);
+  for (int gn = 0; gn < 5; ++gn) {
+    const Eigen::Vector3d tYc = tY + rY * pBMean;
+    Eigen::Matrix<double, 12, 12> H = Eigen::Matrix<double, 12, 12>::Zero();
+    Eigen::Matrix<double, 12, 1> g = Eigen::Matrix<double, 12, 1>::Zero();
+    for (std::size_t k = 0; k < n; ++k) {
+      const double wk = sampleWeights[k];
+      const Eigen::Vector3d rpB = rY * (samples[k].worldFromTarget.translation() - pBMean);
+      const Eigen::Vector3d ep = rpB + tYc - samples[k].rawFromRef.translation() - samples[k].rawFromRef.linear() * tC;
+
+      Eigen::Matrix<double, 3, 12> Jp = Eigen::Matrix<double, 3, 12>::Zero();
+      Jp.block<3, 3>(0, 0) = -Skew(rpB);
+      Jp.block<3, 3>(0, 6) = Eigen::Matrix3d::Identity();
+      Jp.block<3, 3>(0, 9) = -samples[k].rawFromRef.linear();
+      H.noalias() += wk * (Jp.transpose() * Jp);
+      g.noalias() += wk * (Jp.transpose() * ep);
+
+      const Eigen::Vector3d er =
+          LogSO3((rY * samples[k].worldFromTarget.linear()) * (samples[k].rawFromRef.linear() * rC).transpose());
+      Eigen::Matrix<double, 3, 12> Jr = Eigen::Matrix<double, 3, 12>::Zero();
+      Jr.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity();
+      Jr.block<3, 3>(0, 3) = -samples[k].rawFromRef.linear();
+      const double wr = wk * (kRotAnchorScale * kRotAnchorScale);
+      H.noalias() += wr * (Jr.transpose() * Jr);
+      g.noalias() += wr * (Jr.transpose() * er);
+    }
+
+    H.diagonal().array() += 1e-7;
+    const Eigen::Matrix<double, 12, 1> dx = H.ldlt().solve(-g);
+    if (!dx.allFinite()) break;
+    if (dx.norm() < 1e-7) break;
+
+    bool accepted = false;
+    for (double stepScale : {1.0, 0.5, 0.25}) {
+      const Eigen::Matrix<double, 12, 1> sdx = stepScale * dx;
+      const Eigen::Matrix3d rYTry = ProjectToSO3(ExpSO3(sdx.segment<3>(0)) * rY);
+      const Eigen::Matrix3d rCTry = ProjectToSO3(ExpSO3(sdx.segment<3>(3)) * rC);
+      const Eigen::Vector3d tYcTry = tYc + sdx.segment<3>(6);
+      const Eigen::Vector3d tYTry = tYcTry - rYTry * pBMean;
+      const Eigen::Vector3d tCTry = tC + sdx.segment<3>(9);
+      const double nextCost = evalObjective(rYTry, rCTry, tYTry, tCTry);
+      if (std::isfinite(nextCost) && nextCost < curCost) {
+        rY = rYTry;
+        rC = rCTry;
+        tY = tYTry;
+        tC = tCTry;
+        curCost = nextCost;
+        accepted = true;
+        break;
+      }
+    }
+    if (!accepted) break;
+  }
+
+  double sqSum = 0.0;
+  double wSum = 0.0;
+  for (std::size_t k = 0; k < n; ++k) {
+    const Eigen::Vector3d ep =
+        rY * samples[k].worldFromTarget.translation() + tY -
+        samples[k].rawFromRef.translation() - samples[k].rawFromRef.linear() * tC;
+    const double wk = std::max(sampleWeights[k], 1e-6);
+    sqSum += wk * ep.squaredNorm();
+    wSum += wk;
+  }
+  const double rmsMm = (wSum > 1e-9) ? (1000.0 * std::sqrt(sqSum / wSum)) : 999.0;
+  const double mountOffsetMm = tC.norm() * 1000.0;
 
   if (outY) {
     *outY = Eigen::Isometry3d::Identity();
@@ -388,6 +644,7 @@ bool SolveSpaceCalibration(const std::vector<CalibSamplePair>& samples,
     outMetrics->rmsErrorMm = rmsMm;
     outMetrics->axisSpreadRatio = axisSpreadRatio;
     outMetrics->posCondRatio = posCondRatio;
+    outMetrics->mountOffsetMm = mountOffsetMm;
     outMetrics->axisCoveragePct = ComputeAxisCoveragePct(axisSpreadRatio, posCondRatio);
     EvaluateCalibrationQuality(rmsMm, outMetrics->axisCoveragePct,
                                &outMetrics->qualityScore, &outMetrics->qualityGrade,
@@ -397,10 +654,155 @@ bool SolveSpaceCalibration(const std::vector<CalibSamplePair>& samples,
   return true;
 }
 
+bool SolveSpaceCalibrationWithTimeSync(const std::vector<CalibSamplePair>& samples,
+                                       const std::vector<CalibSamplePair>& rawStream,
+                                       Eigen::Isometry3d* outY,
+                                       Eigen::Isometry3d* outC,
+                                       double* outRmsErrorMm,
+                                       std::string* outError,
+                                       CalibSolveMetrics* outMetrics) {
+  if (rawStream.size() < 20 || samples.size() < 12 ||
+      !(samples.back().timestamp > samples.front().timestamp + 0.05) ||
+      !(rawStream.back().timestamp > rawStream.front().timestamp + 0.05)) {
+    return SolveSpaceCalibration(samples, outY, outC, outRmsErrorMm, outError, outMetrics);
+  }
+
+  auto buildShifted = [&](double dtSec, const std::vector<std::size_t>& idxs) -> std::vector<CalibSamplePair> {
+    std::vector<CalibSamplePair> shifted;
+    shifted.reserve(idxs.size());
+    for (const std::size_t idx : idxs) {
+      const auto& s = samples[idx];
+      Eigen::Isometry3d bShifted = Eigen::Isometry3d::Identity();
+      if (std::abs(dtSec) < 1e-9) {
+        bShifted = s.worldFromTarget;
+      } else if (!SampleStreamTargetAt(rawStream, s.timestamp - dtSec, &bShifted)) {
+        continue;
+      }
+      shifted.push_back({s.rawFromRef, bShifted, s.timestamp});
+    }
+    return shifted;
+  };
+
+  std::vector<std::size_t> allIdx(samples.size());
+  for (std::size_t i = 0; i < samples.size(); ++i) allIdx[i] = i;
+
+  std::vector<std::size_t> subIdx;
+  constexpr std::size_t kSearchSamples = 48;
+  if (samples.size() <= kSearchSamples) {
+    subIdx = allIdx;
+  } else {
+    subIdx.reserve(kSearchSamples);
+    for (std::size_t k = 0; k < kSearchSamples; ++k) {
+      subIdx.push_back((k * (samples.size() - 1)) / (kSearchSamples - 1));
+    }
+  }
+
+  auto evalCandidate = [&](double dtSec, const std::vector<std::size_t>& idxs,
+                           double* outRms, double* outMountMm) -> bool {
+    const auto shifted = buildShifted(dtSec, idxs);
+    if (shifted.size() < std::max<std::size_t>(12, idxs.size() / 2)) return false;
+    Eigen::Isometry3d yTmp, cTmp;
+    double rmsTmp = 0.0;
+    CalibSolveMetrics mTmp;
+    if (!SolveSpaceCalibration(shifted, &yTmp, &cTmp, &rmsTmp, nullptr, &mTmp)) return false;
+    if (outRms) *outRms = rmsTmp;
+    if (outMountMm) *outMountMm = mTmp.mountOffsetMm;
+    return true;
+  };
+
+  double bestDt = 0.0;
+  double bestScore = 1e300;
+  double subRms0 = 0.0, subMount0 = 0.0;
+  if (evalCandidate(0.0, subIdx, &subRms0, &subMount0)) {
+    bestScore = subRms0;
+  }
+
+  // 粗搜 [-80ms, +80ms] 步长 10ms
+  for (int step = -8; step <= 8; ++step) {
+    const double dt = step * 0.010;
+    double rms = 0.0, mountMm = 0.0;
+    if (evalCandidate(dt, subIdx, &rms, &mountMm) && rms < bestScore) {
+      bestScore = rms;
+      bestDt = dt;
+    }
+  }
+  // 精搜 bestDt ± 10ms 步长 2ms
+  const double coarseCenter = bestDt;
+  for (int step = -5; step <= 5; ++step) {
+    const double dt = std::clamp(coarseCenter + step * 0.002, -kMaxTimeSyncSec, kMaxTimeSyncSec);
+    double rms = 0.0, mountMm = 0.0;
+    if (evalCandidate(dt, subIdx, &rms, &mountMm) && rms < bestScore) {
+      bestScore = rms;
+      bestDt = dt;
+    }
+  }
+
+  Eigen::Isometry3d y0, c0, yBest, cBest;
+  double rms0 = 0.0, rmsBest = 0.0;
+  std::string err0, errBest;
+  CalibSolveMetrics m0, mBest;
+
+  const bool ok0 = SolveSpaceCalibration(samples, &y0, &c0, &rms0, &err0, &m0);
+  bool okBest = false;
+  if (std::abs(bestDt) >= 0.0015) {
+    const auto shiftedBest = buildShifted(bestDt, allIdx);
+    if (shiftedBest.size() >= std::max<std::size_t>(12, (samples.size() * 2) / 3)) {
+      okBest = SolveSpaceCalibration(shiftedBest, &yBest, &cBest, &rmsBest, &errBest, &mBest);
+    }
+  }
+
+  const bool preferShifted =
+      okBest &&
+      mBest.mountOffsetMm <= SpaceCalibrator::kStaticMaxMountOffsetM * 1000.0 &&
+      (!ok0 || (rmsBest < rms0 * 0.85 && (rms0 - rmsBest) > 1.0));
+
+  if (preferShifted) {
+    if (outY) *outY = yBest;
+    if (outC) *outC = cBest;
+    if (outRmsErrorMm) *outRmsErrorMm = rmsBest;
+    if (outMetrics) {
+      *outMetrics = mBest;
+      outMetrics->estimatedLagMs = bestDt * 1000.0;
+    }
+    if (outError) outError->clear();
+    return true;
+  }
+
+  if (ok0) {
+    if (outY) *outY = y0;
+    if (outC) *outC = c0;
+    if (outRmsErrorMm) *outRmsErrorMm = rms0;
+    if (outMetrics) {
+      *outMetrics = m0;
+      outMetrics->estimatedLagMs = 0.0;
+    }
+    if (outError) outError->clear();
+    return true;
+  }
+
+  if (outMetrics) *outMetrics = m0;
+  if (outError) *outError = !err0.empty() ? err0 : errBest;
+  return false;
+}
+
 int SpaceCalibrator::SamplesTargetForSpeed(const std::string& speed) {
   if (speed == "fast") return 75;
   if (speed == "slow") return 300;
   return 150;
+}
+
+void SpaceCalibrator::ClearSamplingBuffers() {
+  samples_.clear();
+  rawStream_.clear();
+  lastSampleTime_ = -1e300;
+  lastRawStreamTime_ = -1e300;
+  staticMismatchStreak_ = 0;
+}
+
+bool SpaceCalibrator::IsStaticRefHmd(const CalibRefPose* hmd) const {
+  if (refSerial_.empty() || refSerial_ == "hmd") return true;
+  if (hmd && !hmd->serial.empty() && hmd->serial == refSerial_) return true;
+  return false;
 }
 
 void SpaceCalibrator::ResetContinuousRuntimeState() {
@@ -491,7 +893,7 @@ void SpaceCalibrator::LoadFromJson(const json& j) {
 
   instantAligned_ = false;
   ResetContinuousRuntimeState();
-  samples_.clear();
+  ClearSamplingBuffers();
   liveNeedsMultiAxis_ = false;
   liveQualityHint_.clear();
   lastError_.clear();
@@ -574,7 +976,7 @@ void SpaceCalibrator::SyncExternalConfig(const json& j) {
     } else {
       mountLearned_ = true;
     }
-    samples_.clear();
+    ClearSamplingBuffers();
     liveNeedsMultiAxis_ = false;
     liveQualityHint_.clear();
     instantAligned_ = false;
@@ -632,7 +1034,7 @@ void SpaceCalibrator::SyncExternalConfig(const json& j) {
     if (*cont != continuous_) {
       continuous_ = *cont;
       ResetContinuousRuntimeState();
-      samples_.clear();
+      ClearSamplingBuffers();
       if (continuous_) {
         instantAligned_ = false;
       }
@@ -779,10 +1181,10 @@ bool SpaceCalibrator::StartStatic(const std::string& refSerial, const std::strin
   speed_ = spd;
   refSerial_ = refSerial.empty() ? "hmd" : refSerial;
   targetSerial_ = targetSerial;
-  samples_.clear();
+  staticRefIsHmd_ = (refSerial_.empty() || refSerial_ == "hmd");
+  ClearSamplingBuffers();
   liveNeedsMultiAxis_ = false;
   liveQualityHint_.clear();
-  lastSampleTime_ = -1e300;
   lastError_.clear();
   state_ = "sampling";
   pendingStartBuzz_ = targetSerial_;
@@ -791,7 +1193,7 @@ bool SpaceCalibrator::StartStatic(const std::string& refSerial, const std::strin
 }
 
 void SpaceCalibrator::Cancel() {
-  samples_.clear();
+  ClearSamplingBuffers();
   liveNeedsMultiAxis_ = false;
   liveQualityHint_.clear();
   lastError_.clear();
@@ -816,7 +1218,7 @@ bool SpaceCalibrator::SetContinuous(bool enabled, const std::optional<std::strin
     } else {
       mountLearned_ = true;
     }
-    samples_.clear();
+    ClearSamplingBuffers();
     liveNeedsMultiAxis_ = false;
     liveQualityHint_.clear();
     instantAligned_ = false;
@@ -829,10 +1231,9 @@ bool SpaceCalibrator::SetContinuous(bool enabled, const std::optional<std::strin
   continuous_ = enabled;
   ResetContinuousRuntimeState();
   lastError_.clear();
-  samples_.clear();
+  ClearSamplingBuffers();
   liveNeedsMultiAxis_ = false;
   liveQualityHint_.clear();
-  lastSampleTime_ = -1e300;
 
   if (continuous_) {
     enabled_ = true;
@@ -853,10 +1254,9 @@ void SpaceCalibrator::ResetMount() {
   mountAxisCoveragePct_ = -1;
   instantAligned_ = false;
   ResetContinuousRuntimeState();
-  samples_.clear();
+  ClearSamplingBuffers();
   liveNeedsMultiAxis_ = false;
   liveQualityHint_.clear();
-  lastSampleTime_ = -1e300;
   lastError_.clear();
   if (continuous_ && enabled_ && !contTrackerSerial_.empty()) {
     state_ = "learning_mount";
@@ -897,7 +1297,7 @@ void SpaceCalibrator::SetEnabled(std::optional<bool> enabled, std::optional<bool
       changed = true;
     }
     if (!enabled_) {
-      samples_.clear();
+      ClearSamplingBuffers();
       liveNeedsMultiAxis_ = false;
       liveQualityHint_.clear();
       lastError_.clear();
@@ -934,7 +1334,7 @@ void SpaceCalibrator::ClearCurrentRoom() {
   rmsErrorMm_ = 0.0;
   axisCoveragePct_ = -1;
   manual_ = {};
-  samples_.clear();
+  ClearSamplingBuffers();
   liveNeedsMultiAxis_ = false;
   liveQualityHint_.clear();
   lastError_.clear();
@@ -976,33 +1376,85 @@ void SpaceCalibrator::Step(double now,
     return nullptr;
   };
 
-  // ---- 模式 1：单次 8 字静态校准采样 ----
+  // ---- 模式 1：单次三轴静态校准采样 ----
   if (!continuous_ && state_ == "sampling") {
+    staticRefIsHmd_ = IsStaticRefHmd(hmd);
     const CalibRefPose* ref = findRef(refSerial_);
     const CalibTargetPose* tgt = findTarget(targetSerial_);
-    if (!ref || !ref->connected || !ref->valid || !tgt || !tgt->connected || !tgt->valid) return;
-    if (tgt->state != TrackingState::Tracking || tgt->basesSeen < 1) return;
-    if (tgt->angularSpeedRad > 8.0 || ref->angularSpeedRad > 8.0) return;
-    if (!IsFiniteIsometry(ref->rawFromRef) || !IsFiniteIsometry(tgt->worldFromTarget)) return;
-    if (now - lastSampleTime_ < 0.008) return;
+    if (!ref || !ref->connected || !ref->valid || !IsFiniteIsometry(ref->rawFromRef)) {
+      liveNeedsMultiAxis_ = true;
+      liveQualityHint_ = "参考设备暂时未就绪，请保持头显或手柄处于追踪状态";
+      return;
+    }
+    if (!tgt || !tgt->connected || !tgt->valid || tgt->state != TrackingState::Tracking ||
+        tgt->basesSeen < 1 || !IsFiniteIsometry(tgt->worldFromTarget)) {
+      liveNeedsMultiAxis_ = true;
+      liveQualityHint_ = "目标设备暂时遮挡或未定位，请移至基站视野内继续";
+      return;
+    }
+
+    // 计算瞬时线速度并记录高频原始轨迹（供解算时自动搜索并补偿串流延迟 Δt）
+    double linSpeedB = 0.0;
+    double linSpeedA = 0.0;
+    if (!rawStream_.empty()) {
+      const double rawDt = now - rawStream_.back().timestamp;
+      if (rawDt >= 0.004 && rawDt <= 0.20) {
+        linSpeedB = (tgt->worldFromTarget.translation() - rawStream_.back().worldFromTarget.translation()).norm() / rawDt;
+        linSpeedA = (ref->rawFromRef.translation() - rawStream_.back().rawFromRef.translation()).norm() / rawDt;
+      }
+    }
+    if (now - lastRawStreamTime_ >= 0.008) {
+      AppendRawStreamFrame(rawStream_, {ref->rawFromRef, tgt->worldFromTarget, now});
+      lastRawStreamTime_ = now;
+    }
+
+    if (tgt->angularSpeedRad > kStaticMaxAngularSpeedRad || ref->angularSpeedRad > kStaticMaxAngularSpeedRad) {
+      liveNeedsMultiAxis_ = true;
+      liveQualityHint_ = "转动过快，请放慢速度平稳转动";
+      return;
+    }
+    if (linSpeedB > kStaticMaxLinearSpeedMps || linSpeedA > kStaticMaxLinearSpeedMps) {
+      liveNeedsMultiAxis_ = true;
+      liveQualityHint_ = "挥动过快，请在胸前小范围缓慢转动";
+      return;
+    }
+    if (now - lastSampleTime_ < kStaticMinSampleIntervalSec) return;
 
     if (!samples_.empty()) {
       const auto& prev = samples_.back();
       const double dRotB = RotationDistanceRad(prev.worldFromTarget.linear(), tgt->worldFromTarget.linear());
       const double dRotA = RotationDistanceRad(prev.rawFromRef.linear(), ref->rawFromRef.linear());
-      const double dPosB = (tgt->worldFromTarget.translation() - prev.worldFromTarget.translation()).norm();
-      if (dRotB < kStaticMinRotStepRad && dPosB < kStaticMinPosStepM) return;
-      if (std::abs(dRotA - dRotB) >= kMaxPairAngleDiffRad) return;
+      if (dRotB < kStaticMinRotStepRad) return;
+      if (dRotA < kStaticMinRefRotStepRad || std::abs(dRotA - dRotB) >= kMaxPairAngleDiffRad) {
+        ++staticMismatchStreak_;
+        if (staticMismatchStreak_ >= 6) {
+          liveNeedsMultiAxis_ = true;
+          liveQualityHint_ = "检测到两设备未同步紧贴，请捏牢固定并确认参考设备选对";
+        }
+        return;
+      }
     }
 
-    samples_.push_back({ref->rawFromRef, tgt->worldFromTarget});
+    staticMismatchStreak_ = 0;
+    samples_.push_back({ref->rawFromRef, tgt->worldFromTarget, now});
     lastSampleTime_ = now;
-    if (samples_.size() >= 18) {
+    if (samples_.size() >= 16) {
       const double spread = ComputeLiveAxisSpreadRatio(samples_);
       liveNeedsMultiAxis_ = (spread >= 0.0 && spread < 0.16);
-      liveQualityHint_ = liveNeedsMultiAxis_
-                             ? "旋转方向偏单一，请补充抬头、低头与左右歪头动作"
-                             : "请沿多个方向缓慢画 8 字旋转设备";
+      if (staticRefIsHmd_) {
+        liveQualityHint_ = liveNeedsMultiAxis_
+                               ? "旋转方向偏单一，请补充抬头、低头与左右歪头动作"
+                               : "保持追踪器紧贴头显，缓慢左右转头、抬头低头与歪头";
+      } else {
+        liveQualityHint_ = liveNeedsMultiAxis_
+                               ? "旋转方向偏单一，请补充上下俯仰与拧腕翻滚动作"
+                               : "捏牢手柄与追踪器，在胸前小范围缓慢三轴翻腕转动";
+      }
+    } else {
+      liveNeedsMultiAxis_ = false;
+      liveQualityHint_ = staticRefIsHmd_
+                             ? "保持追踪器紧贴头显，缓慢多方向转头（左右/俯仰/歪头）"
+                             : "捏牢手柄与追踪器，在胸前小范围缓慢三轴翻腕转动";
     }
 
     const int targetCount = SamplesTargetForSpeed(speed_);
@@ -1012,13 +1464,18 @@ void SpaceCalibrator::Step(double now,
       double rmsMm = 0.0;
       std::string err;
       CalibSolveMetrics metrics;
-      if (SolveSpaceCalibration(samples_, &solvedY, &solvedC, &rmsMm, &err, &metrics)) {
+      const bool solved =
+          SolveSpaceCalibrationWithTimeSync(samples_, rawStream_, &solvedY, &solvedC, &rmsMm, &err, &metrics);
+      const double mountOffsetM = solvedC.translation().norm();
+      if (solved && rmsMm <= kStaticMaxRmsMm && mountOffsetM <= kStaticMaxMountOffsetM) {
         y_ = solvedY;
+        manual_ = {};
         hasCalibration_ = true;
         rmsErrorMm_ = rmsMm;
         axisCoveragePct_ = metrics.axisCoveragePct;
         liveNeedsMultiAxis_ = false;
         liveQualityHint_.clear();
+        ClearSamplingBuffers();
         state_ = "aligned";
         lastError_.clear();
         pendingSuccessBuzz_ = targetSerial_;
@@ -1026,9 +1483,21 @@ void SpaceCalibrator::Step(double now,
         dirty_ = true;
       } else {
         state_ = "error";
-        lastError_ = err;
-        liveNeedsMultiAxis_ = (metrics.axisSpreadRatio <= 0.16);
-        liveQualityHint_ = err;
+        if (!solved) {
+          lastError_ = err;
+          liveNeedsMultiAxis_ = (metrics.axisSpreadRatio <= 0.16 || metrics.posCondRatio < kMinPosCondRatio);
+        } else if (mountOffsetM > kStaticMaxMountOffsetM) {
+          const int cm = static_cast<int>(std::lround(mountOffsetM * 100.0));
+          lastError_ = "检测到设备间距解算异常（" + std::to_string(cm) +
+                       " cm），请将两设备紧贴固定并充分多方向缓慢转动后重试";
+          liveNeedsMultiAxis_ = true;
+        } else {
+          const int mm = static_cast<int>(std::lround(rmsMm));
+          lastError_ = "校准拟合误差过大（" + std::to_string(mm) +
+                       " mm），两设备可能松动或参考设备选错，请捏牢放慢速度重试";
+          liveNeedsMultiAxis_ = false;
+        }
+        liveQualityHint_ = lastError_;
       }
     }
     return;
@@ -1097,6 +1566,10 @@ void SpaceCalibrator::Step(double now,
     if (!mountLearned_) {
       state_ = "learning_mount";
       liveOffsetMm_.reset();
+      if (now - lastRawStreamTime_ >= 0.008) {
+        AppendRawStreamFrame(rawStream_, {hmd->rawFromRef, tgt->worldFromTarget, now});
+        lastRawStreamTime_ = now;
+      }
       if (!calmMotion || now - lastSampleTime_ < 0.01) return;
 
       if (!samples_.empty()) {
@@ -1110,7 +1583,7 @@ void SpaceCalibrator::Step(double now,
       if (samples_.size() >= kMountMaxWindow) {
         samples_.erase(samples_.begin());
       }
-      samples_.push_back({hmd->rawFromRef, tgt->worldFromTarget});
+      samples_.push_back({hmd->rawFromRef, tgt->worldFromTarget, now});
       lastSampleTime_ = now;
       if (samples_.size() >= 18) {
         const double spread = ComputeLiveAxisSpreadRatio(samples_);
@@ -1126,8 +1599,9 @@ void SpaceCalibrator::Step(double now,
         double rmsMm = 0.0;
         std::string err;
         CalibSolveMetrics metrics;
-        const bool solved = SolveSpaceCalibration(samples_, &solvedY, &solvedC, &rmsMm, &err, &metrics);
-        if (solved && rmsMm < 60.0) {
+        const bool solved =
+            SolveSpaceCalibrationWithTimeSync(samples_, rawStream_, &solvedY, &solvedC, &rmsMm, &err, &metrics);
+        if (solved && rmsMm < 60.0 && solvedC.translation().norm() <= kStaticMaxMountOffsetM) {
           mountC_ = solvedC;
           mountTrackerSerial_ = contTrackerSerial_;
           mountRmsErrorMm_ = rmsMm;
@@ -1153,12 +1627,12 @@ void SpaceCalibrator::Step(double now,
           liveOffsetMm_ = 0.0;
           state_ = "aligned";
           lastError_.clear();
-          samples_.clear();
+          ClearSamplingBuffers();
           SaveToCurrentSlot();
           lastAutoSaveTime_ = now;
           dirty_ = true;
         } else if (!solved) {
-          liveNeedsMultiAxis_ = (metrics.axisSpreadRatio <= 0.16 || metrics.posCondRatio < 0.02);
+          liveNeedsMultiAxis_ = (metrics.axisSpreadRatio <= 0.16 || metrics.posCondRatio < kMinPosCondRatio);
           liveQualityHint_ = liveNeedsMultiAxis_
                                  ? "旋转方向偏单一，请补充抬头、低头与左右歪头动作"
                                  : "姿态变化不足，请多方向缓慢转头完成学习";
@@ -1544,7 +2018,9 @@ SpaceCalibTelemetry SpaceCalibrator::Telemetry() const {
                         ? liveQualityHint_
                         : (state_ == "learning_mount"
                                ? "请缓慢多方向转头以学习支架偏移"
-                               : "请沿多个方向缓慢画 8 字旋转设备");
+                               : (staticRefIsHmd_
+                                      ? "保持追踪器紧贴头显，缓慢多方向转头（左右/俯仰/歪头）"
+                                      : "捏牢手柄与追踪器，在胸前小范围缓慢三轴翻腕转动"));
   } else if (hasCalibration_ || useMountQuality) {
     t.axisCoveragePct = effectiveCov;
     EvaluateCalibrationQuality(effectiveRms, effectiveCov, &t.qualityScore, &t.qualityGrade, &t.qualityHint);

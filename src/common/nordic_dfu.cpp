@@ -1,4 +1,6 @@
 #include "nordic_dfu.hpp"
+#include "sha256.hpp"
+#include "common/slimevr_flash.hpp"
 #include "platform/platform.hpp"
 
 #include <algorithm>
@@ -6,7 +8,10 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
 #include <map>
+#include <mutex>
+#include <set>
 #include <thread>
 
 #include <zlib.h>
@@ -38,17 +43,7 @@ int Nibble(char c) {
 
 // ---- CRC-32 (IEEE, as zlib: the bootloader's object CRC) ----
 uint32_t Crc32(const uint8_t* p, size_t n, uint32_t crc = 0) {
-  static uint32_t table[256] = {};
-  if (!table[1]) {
-    for (uint32_t i = 0; i < 256; ++i) {
-      uint32_t c = i;
-      for (int k = 0; k < 8; ++k) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-      table[i] = c;
-    }
-  }
-  crc = ~crc;
-  while (n--) crc = table[(crc ^ *p++) & 0xFF] ^ (crc >> 8);
-  return ~crc;
+  return static_cast<uint32_t>(crc32_z(crc, p, n));
 }
 
 void Put32(std::vector<uint8_t>& v, uint32_t x) {
@@ -69,46 +64,6 @@ void FieldBytes(std::vector<uint8_t>& v, int field, const std::vector<uint8_t>& 
   Varint(v, uint32_t(field << 3 | 2));
   Varint(v, uint32_t(b.size()));
   v.insert(v.end(), b.begin(), b.end());
-}
-
-// SHA-256 (the init packet carries the image's hash; nrfutil stores it byte-reversed)
-std::vector<uint8_t> Sha256(const std::vector<uint8_t>& msg) {
-  static const uint32_t k[64] = {
-      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
-      0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
-      0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
-      0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
-      0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-      0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
-  uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-  std::vector<uint8_t> m = msg;
-  const uint64_t bits = uint64_t(msg.size()) * 8;
-  m.push_back(0x80);
-  while (m.size() % 64 != 56) m.push_back(0);
-  for (int i = 7; i >= 0; --i) m.push_back(uint8_t(bits >> (8 * i)));
-  auto rotr = [](uint32_t x, int n) { return (x >> n) | (x << (32 - n)); };
-  for (size_t off = 0; off < m.size(); off += 64) {
-    uint32_t w[64];
-    for (int i = 0; i < 16; ++i)
-      w[i] = uint32_t(m[off + 4 * i]) << 24 | uint32_t(m[off + 4 * i + 1]) << 16 | uint32_t(m[off + 4 * i + 2]) << 8 | m[off + 4 * i + 3];
-    for (int i = 16; i < 64; ++i) {
-      const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-      const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
-    for (int i = 0; i < 64; ++i) {
-      const uint32_t t1 = hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + k[i] + w[i];
-      const uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
-      hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    }
-    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
-  }
-  std::vector<uint8_t> out;
-  for (uint32_t x : h)
-    for (int i = 3; i >= 0; --i) out.push_back(uint8_t(x >> (8 * i)));
-  return out;
 }
 
 std::vector<uint8_t> InitPacket(const std::vector<uint8_t>& app) {
@@ -147,6 +102,7 @@ bool ReadVarint(const uint8_t*& p, const uint8_t* end, uint64_t* v) {
   *v = 0;
   for (int shift = 0; p < end && shift < 64; shift += 7) {
     const uint8_t c = *p++;
+    if (shift == 63 && c > 1) return false;
     *v |= uint64_t(c & 0x7F) << shift;
     if (!(c & 0x80)) return true;
   }
@@ -157,7 +113,7 @@ bool ParsePb(const std::vector<uint8_t>& msg, std::vector<PbField>* out) {
   const uint8_t *p = msg.data(), *end = p + msg.size();
   while (p < end) {
     uint64_t key;
-    if (!ReadVarint(p, end, &key)) return false;
+    if (!ReadVarint(p, end, &key) || key < 8 || key >> 3 > 0x1FFFFFFF) return false;
     PbField f;
     f.field = int(key >> 3);
     f.wire = int(key & 7);
@@ -315,7 +271,9 @@ class Dfu {
       if (n < 0) { *error = "the dongle went away"; return false; }
       for (long i = 0; i < n; ++i) {
         const uint8_t b = buf[i];
+        if (frame.size() > 4096) { *error = "oversized DFU response"; return false; }
         if (b == 0xC0) {
+          if (esc) { *error = "incomplete SLIP escape"; return false; }
           if (frame.size() >= 3 && frame[0] == kResponse && frame[1] == msg[0]) {
             if (frame[2] != 0x01) {
               *error = "the bootloader said: " + ResultText(frame[2], frame.size() > 3 ? frame[3] : 0);
@@ -327,7 +285,8 @@ class Dfu {
           frame.clear();
           esc = false;
         } else if (esc) {
-          frame.push_back(b == 0xDC ? 0xC0 : b == 0xDD ? 0xDB : b);
+          if (b != 0xDC && b != 0xDD) { *error = "invalid SLIP escape"; return false; }
+          frame.push_back(b == 0xDC ? 0xC0 : 0xDB);
           esc = false;
         } else if (b == 0xDB) {
           esc = true;
@@ -379,18 +338,22 @@ class Dfu {
 }  // namespace
 
 bool LoadHex(const std::string& path, uint32_t minAddress, uint32_t maxAddress, Image* image, std::string* error) {
-  std::ifstream in(path);
+  std::ifstream in(lh::platform::FsPath(path), std::ios::binary | std::ios::ate);
   if (!in) { *error = "can't read " + path; return false; }
+  if (minAddress >= maxAddress || in.tellg() < 0 || in.tellg() > 16 * 1024 * 1024) {
+    *error = "invalid flash address range or oversized HEX file"; return false;
+  }
+  in.seekg(0);
   std::map<uint32_t, uint8_t> bytes;
   uint32_t upper = 0;
   std::string line;
   int lineNo = 0;
   bool ended = false;
-  while (std::getline(in, line) && !ended) {
+  while (std::getline(in, line)) {
     ++lineNo;
     while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
     if (line.empty()) continue;
-    if (line[0] != ':' || line.size() < 11 || line.size() % 2 == 0) { *error = "bad hex line " + std::to_string(lineNo); return false; }
+    if (ended || line.size() > 521 || line[0] != ':' || line.size() < 11 || line.size() % 2 == 0) { *error = "bad hex line " + std::to_string(lineNo); return false; }
     std::vector<uint8_t> r;
     for (size_t i = 1; i + 1 < line.size(); i += 2) {
       const int hi = Nibble(line[i]), lo = Nibble(line[i + 1]);
@@ -403,15 +366,34 @@ bool LoadHex(const std::string& path, uint32_t minAddress, uint32_t maxAddress, 
     const uint32_t offset = uint32_t(r[1]) << 8 | r[2];
     const uint8_t* d = r.data() + 4;
     switch (r[3]) {
-      case 0x00:
-        for (int i = 0; i < r[0]; ++i) bytes[upper + offset + uint32_t(i)] = d[i];
+      case 0x00: {
+        const uint64_t start = uint64_t(upper) + offset;
+        if (r[0] && (start < minAddress || start + r[0] > maxAddress)) {
+          *error = "HEX data outside the target application region"; return false;
+        }
+        for (unsigned i = 0; i < r[0]; ++i) {
+          const auto [it, inserted] = bytes.emplace(uint32_t(start + i), d[i]);
+          if (!inserted && it->second != d[i]) { *error = "conflicting HEX data"; return false; }
+        }
         break;
-      case 0x01: ended = true; break;
-      case 0x02: upper = (uint32_t(d[0]) << 8 | d[1]) << 4; break;
-      case 0x04: upper = (uint32_t(d[0]) << 8 | d[1]) << 16; break;
-      default: break;  // start addresses
+      }
+      case 0x01:
+        if (r[0] != 0 || offset) { *error = "invalid HEX end record"; return false; }
+        ended = true;
+        break;
+      case 0x02:
+      case 0x04:
+        if (r[0] != 2 || offset) { *error = "invalid HEX address record"; return false; }
+        upper = ((uint32_t(d[0]) << 8) | d[1]) << (r[3] == 2 ? 4 : 16);
+        break;
+      case 0x03:
+      case 0x05:
+        if (r[0] != 4 || offset) { *error = "invalid HEX start record"; return false; }
+        break;
+      default: *error = "unsupported HEX record"; return false;
     }
   }
+  if (!ended || in.bad()) { *error = "incomplete HEX file"; return false; }
   if (bytes.empty()) { *error = "the hex file is empty"; return false; }
   const uint32_t lo = bytes.begin()->first, hi = bytes.rbegin()->first + 1;
   if (lo < minAddress || hi > maxAddress) {
@@ -420,43 +402,90 @@ bool LoadHex(const std::string& path, uint32_t minAddress, uint32_t maxAddress, 
     *error = text;
     return false;
   }
+  const uint64_t length = (uint64_t(hi) - lo + 3) & ~uint64_t(3);
+  if (lo + length > maxAddress) { *error = "padded HEX image exceeds flash region"; return false; }
   image->base = lo;
-  image->data.assign((hi - lo + 3) & ~3u, 0xFF);  // whole words: flash is written in words
+  image->data.assign(static_cast<size_t>(length), 0xFF);  // whole words: flash is written in words
   for (const auto& [a, b] : bytes) image->data[a - lo] = b;
   return true;
 }
 
-std::vector<std::string> FindBootloaderPorts() {
-  std::vector<std::string> out;
+#ifdef _WIN32
+static std::string UsbLocation(DEVINST node) {
+  wchar_t paths[1024] = {};
+  ULONG size = sizeof paths;
+  if (CM_Get_DevNode_Registry_PropertyW(node, CM_DRP_LOCATION_PATHS, nullptr, paths, &size, 0) != CR_SUCCESS) return {};
+  return lh::platform::ToUtf8(paths);  // first path in the UTF-16 REG_MULTI_SZ
+}
+#endif
+
+std::string DoormanUsbLocation(const std::string& serial) {
+  if (serial.empty()) return {};
+#ifdef _WIN32
+  std::string id = R"(USB\VID_6767&PID_0727\)" + lh::slimevr_flash::NormalizeSerial(serial);
+  DEVINST node;
+  if (CM_Locate_DevNodeA(&node, id.data(), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) return UsbLocation(node);
+#else
+  std::error_code ec;
+  for (const auto& e : std::filesystem::directory_iterator("/sys/bus/usb/devices", ec)) {
+    std::string vid, pid, value;
+    if (std::ifstream(e.path() / "idVendor") >> vid && vid == "6767" &&
+        std::ifstream(e.path() / "idProduct") >> pid && pid == "0727" &&
+        std::ifstream(e.path() / "serial") >> value && lh::slimevr_flash::SerialMatches(value, serial))
+      return std::filesystem::canonical(e.path(), ec).string();
+  }
+#endif
+  return {};
+}
+
+std::vector<BootloaderPort> FindSerialPortsWithIdentity(uint16_t vid, uint16_t pid) {
+  std::vector<BootloaderPort> out;
 #ifdef _WIN32
   static const GUID kPorts = {0x4D36E978, 0xE325, 0x11CE, {0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18}};
   HDEVINFO set = SetupDiGetClassDevsW(&kPorts, nullptr, nullptr, DIGCF_PRESENT);
   if (set == INVALID_HANDLE_VALUE) return out;
   char want[32];
-  std::snprintf(want, sizeof want, "VID_%04X&PID_%04X", kVid, kPid);
+  std::snprintf(want, sizeof want, "VID_%04X&PID_%04X", vid, pid);
   SP_DEVINFO_DATA info{};
   info.cbSize = sizeof info;
   for (DWORD i = 0; SetupDiEnumDeviceInfo(set, i, &info); ++i) {
-    char ids[1024] = {};
-    if (!SetupDiGetDeviceRegistryPropertyA(set, &info, SPDRP_HARDWAREID, nullptr, reinterpret_cast<BYTE*>(ids), sizeof ids - 2, nullptr))
-      continue;
-    bool match = false;
-    for (const char* s = ids; *s; s += std::strlen(s) + 1) {
-      std::string id = s;
-      for (auto& c : id) c = char(std::toupper(static_cast<unsigned char>(c)));
-      if (id.find(want) != std::string::npos) match = true;
+    char id[512] = {};
+    if (CM_Get_Device_IDA(info.DevInst, id, sizeof id - 1, 0) != CR_SUCCESS) continue;
+    std::string ids = lh::slimevr_flash::Upper(id);
+    if (ids.find(want) == std::string::npos) continue;
+    DEVINST usbNode = info.DevInst;
+    if (ids.find("&MI_") != std::string::npos) {
+      DEVINST parent;
+      char pidBuf[512] = {};
+      if (CM_Get_Parent(&parent, info.DevInst, 0) == CR_SUCCESS &&
+          CM_Get_Device_IDA(parent, pidBuf, sizeof pidBuf - 1, 0) == CR_SUCCESS) {
+        usbNode = parent;
+        ids = lh::slimevr_flash::Upper(pidBuf);
+      }
     }
-    if (!match) continue;
+    std::string serial;
+    const size_t slash = ids.rfind('\\');
+    if (slash != std::string::npos) {
+      const std::string tail = ids.substr(slash + 1);
+      // Windows synthesizes instance IDs containing '&' when a USB device has no real serial string.
+      if (tail.find('&') == std::string::npos) serial = tail;
+    }
     HKEY key = SetupDiOpenDevRegKey(set, &info, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
     if (key == INVALID_HANDLE_VALUE) continue;
     char name[64] = {};
     DWORD size = sizeof name - 1, type = 0;
     if (RegQueryValueExA(key, "PortName", nullptr, &type, reinterpret_cast<BYTE*>(name), &size) == ERROR_SUCCESS && type == REG_SZ)
-      out.push_back(name);
+      out.push_back({name, serial, UsbLocation(usbNode)});
     RegCloseKey(key);
   }
   SetupDiDestroyDeviceInfoList(set);
 #else
+  auto readLine = [](const std::string& file) {
+    std::ifstream f(file);
+    std::string v;
+    std::getline(f, v);
+    return lh::slimevr_flash::Trim(v);
+  };
   auto readHex = [](const std::string& file) {
     std::ifstream f(file);
     unsigned v = 0;
@@ -467,21 +496,143 @@ std::vector<std::string> FindBootloaderPorts() {
     while (dirent* e = readdir(dir)) {
       const std::string name = e->d_name;
       if (name.rfind("ttyACM", 0) != 0) continue;
-      // device -> the USB interface; its parent holds the IDs
       const std::string usb = "/sys/class/tty/" + name + "/device/../";
-      if (readHex(usb + "idVendor") == kVid && readHex(usb + "idProduct") == kPid) out.push_back("/dev/" + name);
+      if (readHex(usb + "idVendor") == vid && readHex(usb + "idProduct") == pid) {
+        std::error_code ec;
+        const auto location = std::filesystem::canonical(usb, ec);
+        out.push_back({"/dev/" + name, lh::slimevr_flash::Upper(readLine(usb + "serial")), location.string()});
+      }
     }
     closedir(dir);
   }
-  std::sort(out.begin(), out.end());
+  std::sort(out.begin(), out.end(), [](const BootloaderPort& a, const BootloaderPort& b) { return a.port < b.port; });
 #endif
   return out;
 }
 
+std::vector<BootloaderPort> FindBootloaderPortsWithIdentity() {
+  return FindSerialPortsWithIdentity(kVid, kPid);
+}
+
+std::vector<std::string> FindBootloaderPorts() {
+  std::vector<std::string> out;
+  for (const auto& p : FindBootloaderPortsWithIdentity()) out.push_back(p.port);
+  return out;
+}
+
+namespace {
+std::mutex g_slimeCacheMu;
+std::map<std::string, SlimeVrPort> g_slimeCache;
+
+bool ProbeSlimeVrPort(Port& serial, std::string* board, std::string* target) {
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  uint8_t buf[256];
+  for (int i = 0; i < 32 && serial.Read(buf, sizeof buf) > 0; ++i) {}
+  const char* cmd = "\r\ninfo\r\n";
+  if (!serial.Write(reinterpret_cast<const uint8_t*>(cmd), std::strlen(cmd))) return false;
+  std::string text;
+  bool complete = false;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
+  while (std::chrono::steady_clock::now() < until) {
+    const long n = serial.Read(buf, sizeof buf);
+    if (n < 0) break;
+    if (n > 0) {
+      if (text.size() + size_t(n) > 8192) return false;
+      text.append(reinterpret_cast<const char*>(buf), size_t(n));
+      lh::slimevr_flash::ParseSlimeVrInfo(text, board, target, &complete);
+      if (complete) break;
+    }
+  }
+  return complete;
+}
+}  // namespace
+
+std::vector<SlimeVrPort> FindSlimeVrReceivers() {
+  constexpr uint16_t kSlimeVid = 0x1209, kSlimePid = 0x7690;
+  const auto ports = FindSerialPortsWithIdentity(kSlimeVid, kSlimePid);
+  std::set<std::string> presentKeys;
+  for (const auto& p : ports) presentKeys.insert(p.port + "|" + p.serial + "|" + p.location);
+  {
+    std::lock_guard<std::mutex> lk(g_slimeCacheMu);
+    for (auto it = g_slimeCache.begin(); it != g_slimeCache.end();) {
+      if (!presentKeys.count(it->first)) it = g_slimeCache.erase(it);
+      else ++it;
+    }
+  }
+  std::vector<SlimeVrPort> out;
+  for (const auto& p : ports) {
+    const std::string key = p.port + "|" + p.serial + "|" + p.location;
+    {
+      std::lock_guard<std::mutex> lk(g_slimeCacheMu);
+      auto it = g_slimeCache.find(key);
+      if (it != g_slimeCache.end() && !it->second.board.empty()) {
+        out.push_back(it->second);
+        continue;
+      }
+    }
+    SlimeVrPort item;
+    item.port = p.port;
+    item.serial = p.serial;
+    item.location = p.location;
+    Port serial;
+    std::string err;
+    bool complete = false;
+    if (serial.Open(p.port, &err)) complete = ProbeSlimeVrPort(serial, &item.board, &item.target);
+    if (complete && !item.board.empty()) {
+      std::lock_guard<std::mutex> lk(g_slimeCacheMu);
+      g_slimeCache[key] = item;
+    }
+    out.push_back(std::move(item));
+  }
+  return out;
+}
+
+bool SendSlimeVrDfu(const SlimeVrPort& expected,
+                    std::string* error) {
+  const auto& portName = expected.port;
+  constexpr uint16_t kSlimeVid = 0x1209, kSlimePid = 0x7690;
+  {
+    std::lock_guard<std::mutex> lk(g_slimeCacheMu);
+    for (auto it = g_slimeCache.begin(); it != g_slimeCache.end();) {
+      if (it->second.port == portName) it = g_slimeCache.erase(it);
+      else ++it;
+    }
+  }
+  // Re-verify the port still belongs to the expected SlimeVR receiver before sending `dfu`.
+  const auto ports = FindSerialPortsWithIdentity(kSlimeVid, kSlimePid);
+  auto it = std::find_if(ports.begin(), ports.end(), [&](const BootloaderPort& p) { return p.port == portName; });
+  if (it == ports.end()) {
+    if (error) *error = "SlimeVR receiver on " + portName + " was disconnected";
+    return false;
+  }
+  const std::string wantSer = lh::slimevr_flash::Upper(expected.serial);
+  if ((!wantSer.empty() && it->serial != wantSer) || (!expected.location.empty() && it->location != expected.location)) {
+    if (error) *error = "a different device is now on " + portName + "; refusing to enter DFU";
+    return false;
+  }
+  Port serial;
+  if (!serial.Open(portName, error)) return false;
+  std::string board, target;
+  if (!ProbeSlimeVrPort(serial, &board, &target) || board != expected.board || target != expected.target ||
+      !lh::doorman_boards::SlimeVrUnsupportedReason(board, target).empty() ||
+      !lh::doorman_boards::BySlimeVrBoard(board, target)) {
+    if (error) *error = "couldn't confirm the selected SlimeVR board and target on " + portName;
+    return false;
+  }
+  const char* cmd = "\r\ndfu\r\n";
+  if (!serial.Write(reinterpret_cast<const uint8_t*>(cmd), std::strlen(cmd))) {
+    if (error) *error = "failed to send dfu command to " + portName;
+    return false;
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  return true;
+}
+
 bool Flash(const std::string& portName, const Image& image, const std::function<void(float)>& progress, std::string* error,
-           const std::vector<uint8_t>* initPacket) {
+           const std::vector<uint8_t>* initPacket, const std::function<bool()>& verifyPort) {
   Port port;
   if (!port.Open(portName, error)) return false;
+  if (verifyPort && !verifyPort()) { *error = "USB device identity changed before DFU"; return false; }
   Dfu dfu(port);
   // The first bytes after the port opens can get lost: ping until it answers.
   bool alive = false;
@@ -491,8 +642,10 @@ bool Flash(const std::string& portName, const Image& image, const std::function<
   if (!dfu.Request({kSetPrn, 0, 0}, nullptr, 2.0, error)) return false;
   std::vector<uint8_t> p;
   if (!dfu.Request({kMtu}, &p, 2.0, error)) return false;
-  const size_t mtu = p.size() >= 2 ? size_t(p[0] | p[1] << 8) : 64;
-  const size_t chunk = std::max<size_t>(16, (mtu - 1) / 2 - 1);  // room for SLIP escaping and the opcode
+  if (p.size() != 2) { *error = "invalid DFU MTU reply"; return false; }
+  const size_t mtu = size_t(p[0] | p[1] << 8);
+  if (mtu < 5) { *error = "DFU MTU too small for a write"; return false; }
+  const size_t chunk = (mtu - 1) / 2 - 1;  // room for SLIP escaping and the opcode
   if (!dfu.SendObject(1, initPacket ? *initPacket : InitPacket(image.data), chunk, nullptr, error)) return false;
   return dfu.SendObject(2, image.data, chunk, progress, error);
 }
@@ -500,61 +653,7 @@ bool Flash(const std::string& portName, const Image& image, const std::function<
 // ---- Valve ----
 
 std::vector<ValvePort> FindValveBootloaders() {
-  constexpr unsigned kValveVid = 0x28DE, kValveDfuPid = 0x2104;
-  std::vector<ValvePort> out;
-#ifdef _WIN32
-  static const GUID kPorts = {0x4D36E978, 0xE325, 0x11CE, {0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18}};
-  HDEVINFO set = SetupDiGetClassDevsW(&kPorts, nullptr, nullptr, DIGCF_PRESENT);
-  if (set == INVALID_HANDLE_VALUE) return out;
-  char want[32];
-  std::snprintf(want, sizeof want, "VID_%04X&PID_%04X", kValveVid, kValveDfuPid);
-  SP_DEVINFO_DATA info{};
-  info.cbSize = sizeof info;
-  for (DWORD i = 0; SetupDiEnumDeviceInfo(set, i, &info); ++i) {
-    char id[512] = {};
-    if (CM_Get_Device_IDA(info.DevInst, id, sizeof id - 1, 0) != CR_SUCCESS) continue;
-    std::string ids = id;
-    for (auto& c : ids) c = char(std::toupper(static_cast<unsigned char>(c)));
-    if (ids.find(want) == std::string::npos) continue;
-    // A composite device's interface has a made-up instance; the serial is on its parent.
-    if (ids.find("&MI_") != std::string::npos) {
-      DEVINST parent;
-      char pid[512] = {};
-      if (CM_Get_Parent(&parent, info.DevInst, 0) == CR_SUCCESS && CM_Get_Device_IDA(parent, pid, sizeof pid - 1, 0) == CR_SUCCESS)
-        ids = pid;
-    }
-    HKEY key = SetupDiOpenDevRegKey(set, &info, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
-    if (key == INVALID_HANDLE_VALUE) continue;
-    char name[64] = {};
-    DWORD size = sizeof name - 1, type = 0;
-    if (RegQueryValueExA(key, "PortName", nullptr, &type, reinterpret_cast<BYTE*>(name), &size) == ERROR_SUCCESS && type == REG_SZ)
-      out.push_back({name, ids.substr(ids.rfind('\\') + 1)});
-    RegCloseKey(key);
-  }
-  SetupDiDestroyDeviceInfoList(set);
-#else
-  auto read = [](const std::string& file) {
-    std::ifstream f(file);
-    std::string v;
-    std::getline(f, v);
-    return v;
-  };
-  if (DIR* dir = opendir("/sys/class/tty")) {
-    while (dirent* e = readdir(dir)) {
-      const std::string name = e->d_name;
-      if (name.rfind("ttyACM", 0) != 0) continue;
-      const std::string usb = "/sys/class/tty/" + name + "/device/../";
-      unsigned vid = 0, pid = 0;
-      try { vid = unsigned(std::stoul(read(usb + "idVendor"), nullptr, 16)); pid = unsigned(std::stoul(read(usb + "idProduct"), nullptr, 16)); } catch (...) { continue; }
-      if (vid == kValveVid && pid == kValveDfuPid) out.push_back({"/dev/" + name, read(usb + "serial")});
-    }
-    closedir(dir);
-  }
-  std::sort(out.begin(), out.end(), [](const ValvePort& a, const ValvePort& b) { return a.port < b.port; });
-#endif
-  for (auto& p : out)
-    for (auto& c : p.serial) c = char(std::toupper(static_cast<unsigned char>(c)));
-  return out;
+  return FindSerialPortsWithIdentity(0x28DE, 0x2104);
 }
 
 bool ValveBootloaderInfo(const std::string& portName, uint32_t* version, uint32_t* appAddress, std::string* error) {
@@ -567,7 +666,7 @@ bool ValveBootloaderInfo(const std::string& portName, uint32_t* version, uint32_
   // Firmware version, by image: 0 the bootloader, then the SoftDevice when there is one, then the application
   // (type 1) when its bank is valid. Image 1 is the SoftDevice on an Index radio (at 0x1000, its own version).
   // No valid application (an interrupted update): it goes where the SoftDevice ends (its reported size is that end
-  // address, SD_SIZE_GET), the version is 0 (ValveInitPacket then takes the reference's).
+  // address, SD_SIZE_GET). There is no installed application version in that case.
   uint32_t sdEnd = 0x1000;
   for (uint8_t image = 1; image <= 3; ++image) {
     std::vector<uint8_t> r;
@@ -586,118 +685,104 @@ bool ValveBootloaderInfo(const std::string& portName, uint32_t* version, uint32_
   return true;
 }
 
-void ValveBootloaderExit(const std::string& portName) {
-  Port port;
-  std::string error;
-  if (!port.Open(portName, &error)) return;
-  Dfu(port).Send({0x0C});   // abort: it resets into the application
-}
 
-bool ValveInitPacket(const std::vector<uint8_t>& dat, uint32_t version, const std::vector<uint8_t>& app,
-                     std::vector<uint8_t>* packet, uint32_t* hwVersion, std::string* error) {
-  // The reference: Packet{2: SignedCommand{1: Command{2: InitCommand}, 3: signature}}.
-  std::vector<uint8_t> init, sig;
-  std::vector<PbField> top;
-  if (ParsePb(dat, &top))
-    for (const auto& f : top) {
-      std::vector<PbField> sc;
-      if (f.field != 2 || f.wire != 2 || !ParsePb(f.b, &sc)) continue;
-      for (const auto& g : sc) {
-        std::vector<PbField> c;
-        if (g.field == 1 && g.wire == 2 && ParsePb(g.b, &c)) {
-          for (const auto& h : c)
-            if (h.field == 2 && h.wire == 2) init = h.b;
-        } else if (g.field == 3 && g.wire == 2) {
-          sig = g.b;
-        }
-      }
+// Pass only the original signed command to the device. Check its declared application
+// and image digest before entering the bootloader; signature verification is performed there.
+bool CheckValvePackage(const std::vector<uint8_t>& dat, const std::vector<uint8_t>& app, uint32_t hw) {
+  if (dat.empty() || dat.size() > 16384 || app.empty() || app.size() > 1024 * 1024) return false;
+  std::vector<PbField> top, signedCommand, command, init, hash;
+  auto unique = [](const std::vector<PbField>& fields, int id, int wire) -> const PbField* {
+    const PbField* found = nullptr;
+    for (const auto& field : fields) {
+      if (field.field != id) continue;
+      if (found || field.wire != wire) return nullptr;
+      found = &field;
     }
-  std::vector<PbField> in;
-  if (init.empty() || sig.size() != 64 || !ParsePb(init, &in)) { *error = "the reference package has no signed init packet"; return false; }
-  uint32_t hw = 0, type = 0, hashType = 3, refVersion = 0;
-  std::vector<uint8_t> sdReq;
-  for (const auto& h : in) {
-    if (h.field == 1 && h.wire == 0) refVersion = uint32_t(h.v);
-    else if (h.field == 2 && h.wire == 0) hw = uint32_t(h.v);
-    else if (h.field == 3 && h.wire == 2) sdReq = h.b;   // packed varints, as they are
-    else if (h.field == 4 && h.wire == 0) type = uint32_t(h.v);
-    else if (h.field == 8 && h.wire == 2) {
-      std::vector<PbField> hh;
-      if (ParsePb(h.b, &hh))
-        for (const auto& x : hh)
-          if (x.field == 1 && x.wire == 0) hashType = uint32_t(x.v);
-    }
-  }
-  *hwVersion = hw;
-  // No application to read the version from (an interrupted update): the bootloader still holds the last one
-  // and takes the same or newer. Ours always keeps the stock version, so that's the reference's.
-  if (!version) version = refVersion;
-  std::vector<uint8_t> digest = Sha256(app);
-  std::reverse(digest.begin(), digest.end());
-  std::vector<uint8_t> ours, hash;
-  FieldVarint(ours, 1, version);
-  if (hw) FieldVarint(ours, 2, hw);
-  if (!sdReq.empty()) FieldBytes(ours, 3, sdReq);
-  FieldVarint(ours, 4, type);
-  FieldVarint(ours, 7, uint32_t(app.size()));
-  FieldVarint(hash, 1, hashType);
-  FieldBytes(hash, 2, digest);
-  FieldBytes(ours, 8, hash);
-  // Packet{1: Command{ours}, 2: SignedCommand{Command{ours}, ECDSA P-256, the reference's signature}}:
-  // this bootloader (SDK 15.2) checks the signature over the signed command and then acts on field 1.
-  auto command = [](const std::vector<uint8_t>& initCommand) {
-    std::vector<uint8_t> c;
-    FieldVarint(c, 1, 1);   // INIT
-    FieldBytes(c, 2, initCommand);
-    return c;
+    return found;
   };
-  std::vector<uint8_t> signedCmd;
-  FieldBytes(signedCmd, 1, command(ours));
-  FieldVarint(signedCmd, 2, 0);
-  FieldBytes(signedCmd, 3, sig);
-  packet->clear();
-  FieldBytes(*packet, 2, signedCmd);
-  FieldBytes(*packet, 1, command(init));
-  return true;
+  auto message = [&](const std::vector<PbField>& fields, int id, std::vector<PbField>& child) {
+    const auto* f = unique(fields, id, 2);
+    return f && !f->b.empty() && ParsePb(f->b, &child);
+  };
+  auto equals = [&](const std::vector<PbField>& fields, int id, uint64_t value) {
+    const auto* f = unique(fields, id, 0);
+    return f && f->v == value;
+  };
+  if (!ParsePb(dat, &top) || top.size() != 1 || !message(top, 2, signedCommand) ||
+      !equals(signedCommand, 2, 0) || !message(signedCommand, 1, command) ||
+      !equals(command, 1, 1) || !message(command, 2, init) ||
+      !equals(init, 2, hw) || !equals(init, 4, 0) || !equals(init, 7, app.size()) ||
+      !message(init, 8, hash) || !equals(hash, 1, 3)) return false;
+  const auto* signature = unique(signedCommand, 3, 2);
+  const auto* digest = unique(hash, 2, 2);
+  auto expected = Sha256(app);
+  std::reverse(expected.begin(), expected.end());
+  return signature && signature->b.size() == 64 && digest && digest->b == expected;
 }
 
 bool ReadZipEntry(const std::string& zip, const std::string& name, std::vector<uint8_t>* out) {
-  std::ifstream in(lh::platform::FsPath(zip), std::ios::binary);   // UTF-8 path (a user folder with non-ASCII letters)
-  const std::vector<uint8_t> z((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  constexpr size_t maxArchive = 32 * 1024 * 1024, maxEntry = 16 * 1024 * 1024;
+  std::ifstream in(lh::platform::FsPath(zip), std::ios::binary | std::ios::ate);
+  const auto length = in.tellg();
+  if (!in || length < 22 || length > std::streamoff(maxArchive)) return false;
+  std::vector<uint8_t> z(static_cast<size_t>(length));
+  in.seekg(0);
+  if (!in.read(reinterpret_cast<char*>(z.data()), std::streamsize(z.size()))) return false;
   auto u16 = [&](size_t o) { return o + 2 <= z.size() ? uint32_t(z[o] | z[o + 1] << 8) : 0u; };
   auto u32 = [&](size_t o) { return o + 4 <= z.size() ? Get32(z.data() + o) : 0u; };
   // The end of central directory record, then each entry.
   size_t eocd = std::string::npos;
   for (size_t i = z.size() >= 22 ? z.size() - 22 : 0; i + 22 <= z.size(); --i) {
-    if (u32(i) == 0x06054B50) { eocd = i; break; }
+    if (u32(i) == 0x06054B50 && i + 22 + u16(i + 20) == z.size()) { eocd = i; break; }
     if (i == 0 || z.size() - i > 22 + 65535) break;
   }
   if (eocd == std::string::npos) return false;
   size_t cd = u32(eocd + 16);
-  for (uint32_t k = 0, n = u16(eocd + 10); k < n && u32(cd) == 0x02014B50; ++k) {
-    const uint32_t method = u16(cd + 10), packed = u32(cd + 20), size = u32(cd + 24);
-    const uint32_t nameLen = u16(cd + 28), extra = u16(cd + 30), comment = u16(cd + 32), local = u32(cd + 42);
-    if (cd + 46 + nameLen > z.size()) return false;
+  if (cd > eocd || u32(eocd + 12) != eocd - cd || u16(eocd + 4) || u16(eocd + 6) ||
+      u16(eocd + 8) != u16(eocd + 10)) return false;
+  const size_t directory = cd;
+  bool found = false;
+  std::vector<uint8_t> result;
+  for (unsigned k = 0; k < u16(eocd + 10); ++k) {
+    if (eocd - cd < 46 || u32(cd) != 0x02014B50) return false;
+    const unsigned flags = u16(cd + 8), method = u16(cd + 10);
+    const uint32_t crc = u32(cd + 16), packed = u32(cd + 20), size = u32(cd + 24);
+    const size_t local = u32(cd + 42), nameLen = u16(cd + 28);
+    const size_t recordLen = 46 + nameLen + u16(cd + 30) + u16(cd + 32);
+    if (recordLen > eocd - cd) return false;
     const std::string entry(reinterpret_cast<const char*>(z.data() + cd + 46), nameLen);
-    cd += 46 + nameLen + extra + comment;
+    cd += recordLen;
     if (entry != name) continue;
-    if (u32(local) != 0x04034B50) return false;
-    const size_t data = local + 30 + u16(local + 26) + u16(local + 28);
-    if (data + packed > z.size()) return false;
-    if (method == 0) { out->assign(z.begin() + long(data), z.begin() + long(data + packed)); return true; }
-    if (method != 8) return false;
-    out->assign(size, 0);
-    z_stream s{};
-    if (inflateInit2(&s, -15) != Z_OK) return false;
-    s.next_in = const_cast<Bytef*>(z.data() + data);
-    s.avail_in = packed;
-    s.next_out = out->data();
-    s.avail_out = size;
-    const int r = inflate(&s, Z_FINISH);
-    inflateEnd(&s);
-    return r == Z_STREAM_END && s.total_out == size;
+    if (found) return false;
+    found = true;
+    if (size > maxEntry || (flags & 1) || local > directory || directory - local < 30 ||
+        u32(local) != 0x04034B50 || u16(local + 6) != flags || u16(local + 8) != method ||
+        u16(local + 26) != nameLen) return false;
+    const size_t data = local + 30 + nameLen + u16(local + 28);
+    if (data > directory || packed > directory - data ||
+        std::memcmp(z.data() + local + 30, entry.data(), nameLen) != 0) return false;
+    if (!(flags & 8) && (u32(local + 14) != crc || u32(local + 18) != packed || u32(local + 22) != size)) return false;
+    if (method == 0) {
+      if (packed != size) return false;
+      result.assign(z.begin() + data, z.begin() + data + size);
+    } else if (method == 8) {
+      result.resize(std::max<uint32_t>(1, size));
+      z_stream stream{};
+      if (inflateInit2(&stream, -15) != Z_OK) return false;
+      stream.next_in = z.data() + data;
+      stream.avail_in = packed;
+      stream.next_out = result.data();
+      stream.avail_out = static_cast<uInt>(result.size());
+      const int status = inflate(&stream, Z_FINISH);
+      inflateEnd(&stream);
+      if (status != Z_STREAM_END || stream.total_in != packed || stream.total_out != size) return false;
+      result.resize(size);
+    } else return false;
+    if (Crc32(result.data(), result.size()) != crc) return false;
   }
-  return false;
+  if (!found || cd != eocd) return false;
+  out->swap(result);
+  return true;
 }
 
 }  // namespace lh::dfu

@@ -18,8 +18,8 @@ shutil.rmtree(out, ignore_errors=True)
 (out / 'apps').mkdir(parents=True)
 files = {build / 'openvr/lighthouse/bin/win64/driver_lighthouse.dll': out / 'driver_lighthouse.dll',
          build / 'xjbhouse_bridge.dll': out / 'xjbhouse_bridge.dll'}
-# Ship headless diagnostic CLI tools only; legacy ImGui openhouse-*.exe apps are replaced by xjbhouse.exe.
-files.update({build / name: out / 'apps' / name for name in ['lhtool.exe', 'lhcapture.exe', 'lhsession.exe']})
+# Ship headless diagnostic CLI tools & BLE helper; legacy ImGui openhouse-*.exe apps are replaced by xjbhouse.exe.
+files.update({build / name: out / 'apps' / name for name in ['lhtool.exe', 'lhcapture.exe', 'lhsession.exe', 'openhouse-basestations.exe']})
 system = {'advapi32.dll', 'winhttp.dll', 'kernel32.dll', 'shlwapi.dll', 'user32.dll', 'gdi32.dll',
           'shell32.dll', 'winmm.dll', 'ole32.dll', 'comdlg32.dll', 'msvcrt.dll',
           'ucrtbase.dll', 'ntdll.dll', 'imm32.dll', 'version.dll', 'oleaut32.dll', 'setupapi.dll', 'cfgmgr32.dll', 'opengl32.dll', 'hid.dll', 'ws2_32.dll'}
@@ -36,6 +36,7 @@ for source, target in files.items():
     artifacts.append({'file': str(target.relative_to(out)), 'imports': imports,
                       'sha256': hashlib.sha256(target.read_bytes()).hexdigest()})
 subprocess.run([sys.executable, str(repo / 'scripts/stage-firmwares.py'), str(out)], check=True)
+subprocess.run([sys.executable, str(repo / 'scripts/stage-update-verifier.py'), 'windows', str(out)], check=True)
 licenses = out / 'licenses'
 licenses.mkdir(exist_ok=True)
 for copyright in (prefix / 'share').glob('*/copyright'):

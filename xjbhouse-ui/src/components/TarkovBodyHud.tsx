@@ -1,4 +1,5 @@
 import React from 'react';
+import { loadSharedHudSkin, saveSharedHudSkin } from '../bodyMap';
 import { CAT_HUD_ANCHORS, CAT_LIMB_PATHS } from './TarkovCatSkin';
 import { GIRL_HUD_ANCHORS, GIRL_LIMB_PATHS } from './TarkovGirlSkin';
 
@@ -21,9 +22,12 @@ export function loadTarkovHudSkin(): TarkovHudSkin {
   }
 }
 
-export function saveTarkovHudSkin(skin: TarkovHudSkin): void {
+/** 仅同步到本地 WebView 状态（不回写共享磁盘文件），用于接收跨进程皮肤更新 */
+export function applyTarkovHudSkinLocal(skin: TarkovHudSkin): void {
   try {
-    window.localStorage.setItem(TARKOV_SKIN_STORAGE_KEY, skin);
+    if (window.localStorage.getItem(TARKOV_SKIN_STORAGE_KEY) !== skin) {
+      window.localStorage.setItem(TARKOV_SKIN_STORAGE_KEY, skin);
+    }
   } catch {
     // ignore storage errors
   }
@@ -34,10 +38,23 @@ export function saveTarkovHudSkin(skin: TarkovHudSkin): void {
   }
 }
 
+export async function saveTarkovHudSkin(skin: TarkovHudSkin): Promise<void> {
+  await saveSharedHudSkin(skin);
+  applyTarkovHudSkinLocal(skin);
+}
+
 export function useTarkovHudSkin(): [TarkovHudSkin, (next: TarkovHudSkin) => void] {
   const [skin, setSkinState] = React.useState<TarkovHudSkin>(() => loadTarkovHudSkin());
 
   React.useEffect(() => {
+    let disposed = false;
+    const pullSharedSkin = () => {
+      void loadSharedHudSkin().then((shared) => {
+        if (disposed || !shared) return;
+        applyTarkovHudSkinLocal(shared);
+      }).catch((e) => console.warn('读取共享皮肤失败', e));
+    };
+
     const onCustom = (e: Event) => {
       const detail = (e as CustomEvent<TarkovHudSkin>).detail;
       if (detail === 'girl' || detail === 'cat' || detail === 'tarkov') {
@@ -49,17 +66,26 @@ export function useTarkovHudSkin(): [TarkovHudSkin, (next: TarkovHudSkin) => voi
         setSkinState(parseTarkovSkin(e.newValue));
       }
     };
+    const onFocusOrVisible = () => {
+      if (!document.hidden) pullSharedSkin();
+    };
+
+    pullSharedSkin();
     window.addEventListener(TARKOV_SKIN_EVENT, onCustom);
     window.addEventListener('storage', onStorage);
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
     return () => {
+      disposed = true;
       window.removeEventListener(TARKOV_SKIN_EVENT, onCustom);
       window.removeEventListener('storage', onStorage);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
     };
   }, []);
 
   const setSkin = React.useCallback((next: TarkovHudSkin) => {
-    setSkinState(next);
-    saveTarkovHudSkin(next);
+    void saveTarkovHudSkin(next).catch((e) => console.warn('保存共享皮肤失败', e));
   }, []);
 
   return [skin, setSkin];
@@ -1234,6 +1260,7 @@ export function TarkovBodyHud({
           <g
             role="button"
             tabIndex={0}
+            data-vr-action="true"
             data-skin-toggle="true"
             data-active-skin={activeSkin}
             aria-label={nextSkinLabel}

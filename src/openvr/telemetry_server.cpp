@@ -168,7 +168,11 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
       e["slot"] = r.slot; e["paired"] = r.paired; e["loss"] = r.lossPercent; e["drops"] = r.dropsPerSec;
       e["rssi"] = {r.rssiDongle, r.rssiDevice};
       if (r.firmware) { e["firmware"] = r.firmware; e["firmwareOld"] = r.firmwareOld; }
-      if (r.radio) { e["radio"] = r.radio; e["radioOld"] = r.radioOld; }
+      if (r.radio) { e["radio"] = r.radio; e["radioOld"] = r.radioOld; e["radioIncompatible"] = r.radioIncompatible; }
+      if (r.update != "none") {
+        e["update"] = r.update; e["updateProgress"] = r.updateProgress;
+        if (!r.updateError.empty()) e["updateError"] = r.updateError;
+      }
       if (r.viaRepeaterPerSec >= 0) {   // a main with repeaters in use
         e["viaRepeater"] = r.viaRepeaterPerSec; e["viaRepeaterShare"] = r.viaRepeaterPercent;
         if (r.lossAlonePercent >= 0) e["lossAlone"] = r.lossAlonePercent;
@@ -249,13 +253,17 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
   SpaceCalibTelemetry calibState = extra.spaceCalib;
   if (calibState.roomId.empty() && !snapshot.roomId.empty()) calibState.roomId = snapshot.roomId;
   const json spaceCalibJson = SpaceCalibrator::TelemetryToJson(calibState);
+  const json faceTrackingJson = extra.faceTracking
+      ? lh::face::TelemetryToJson(*extra.faceTracking)
+      : json(nullptr);
 
   const std::string line =
       json{{"type", "state"}, {"t", time},
            {"room", {{"id", snapshot.roomId}, {"settled", room.settled}, {"epoch", room.epoch}, {"settleSigma", room.settleSigma},
                      {"resets", room.resets}, {"learned", learned}, {"seen", seenBases}}},
            {"bases", bases}, {"devices", devices}, {"receivers", rx}, {"dongles", dongles},
-           {"hmd", hmdJson}, {"externalDevices", extDevices}, {"spaceCalib", spaceCalibJson}}
+           {"hmd", hmdJson}, {"externalDevices", extDevices}, {"spaceCalib", spaceCalibJson},
+           {"faceTracking", faceTrackingJson}}
           .dump(-1, ' ', false, json::error_handler_t::replace);
   std::lock_guard lock(mutex_);
   // The settings object goes in as it was set (the driver built it as JSON).
@@ -289,7 +297,10 @@ void TelemetryServer::Main() {
   while (!stop_) {
     {
       std::unique_lock lock(mutex_);
-      for (net::Socket s; (s = net::Accept(listener_)) != net::kInvalid;) {
+      for (unsigned accepts = 0; accepts < 16; ++accepts) {
+        const net::Socket s = net::Accept(listener_);
+        if (s == net::kInvalid) break;
+        if (clients_.size() >= 16) { net::Close(s); continue; }
         Client c{s, json{{"type", "hello"}, {"protocol", telemetry::kProtocolVersion}, {"name", "xjbhouse"}, {"version", lh::kVersion}, {"host", host_},
                          {"pid", int(LH_GETPID())}}.dump() + "\n"};
         for (const auto& line : backlog_) c.out += line;
@@ -313,8 +324,10 @@ void TelemetryServer::Main() {
           it->in.append(chunk, size_t(n));
         }
         size_t start = 0;
-        for (size_t nl; !drop && (nl = it->in.find('\n', start)) != std::string::npos; start = nl + 1)
-          if (commands_.size() < kMaxPending) commands_.push_back({it->id, it->in.substr(start, nl - start)});
+        for (size_t nl; !drop && (nl = it->in.find('\n', start)) != std::string::npos; start = nl + 1) {
+          if (nl - start > kMaxCommand || commands_.size() >= kMaxPending) { drop = true; break; }
+          commands_.push_back({it->id, it->in.substr(start, nl - start)});
+        }
         it->in.erase(0, start);
         if (it->in.size() > kMaxCommand) drop = true;
         if (drop) { net::Close(it->socket); it = clients_.erase(it); }

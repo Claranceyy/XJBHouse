@@ -13,10 +13,12 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <sstream>
 #include <system_error>
 #include <utility>
 
+#include "common/radio_image.hpp"
 #include "device_config.hpp"
 #include "platform/platform.hpp"
 #include "usb_transport.hpp"
@@ -34,7 +36,7 @@ constexpr double kFeatureTimeout = 0.15;
 
 constexpr uint8_t kCmdChannels = 0x27, kCmdHopTuning = 0x30, kCmdHome = 0x36, kCmdRadios = 0x38, kCmdRejoin = 0x33, kCmdSetName = 0x34, kCmdGetName = 0x35, kCmdPacked = 0x37, kCmdInfo = 0x01;
 constexpr size_t kNameMax = 59;   // what the dongle keeps (link.c DML_NAME_MAX)
-constexpr uint8_t kCmdRole = 0x3F, kCmdRepStatus = 0x3D, kCmdRelay = 0x3E;   // repeaters (ai/doorman/protocol.md)
+constexpr uint8_t kCmdRole = 0x3F, kCmdRepStatus = 0x3D, kCmdRelay = 0x3E, kCmdSync = 0x44;   // repeaters (ai/doorman/protocol.md)
 constexpr uint8_t kCmdDown = 0x21, kCmdStats = 0x23, kCmdPair = 0x24, kCmdSlots = 0x25, kCmdLive = 0x29, kCmdIdent = 0x2A;
 
 uint32_t Rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
@@ -233,10 +235,55 @@ int DoormanInterfaceCount(unsigned short firmware) { return firmware >= 0x002B ?
 bool DongleOutdated(int firmware) { return firmware > 0 && firmware < DONGLE_FW_VERSION; }
 // Only radios running openhouse's firmware (0x6A Index family, 0x0A HTC): a stock radio is the
 // installer's to replace by cable, not an update.
-bool RadioOutdated(uint32_t radio) {
-  if (radio >> 24 == DML_VERSION_IDX >> 24) return radio < DML_VERSION_IDX;
-  if (radio >> 24 == DML_VERSION_HTC >> 24) return radio < DML_VERSION_HTC;
-  return false;
+bool RadioOutdated(uint32_t radio) { return radio::Outdated(radio); }
+
+namespace {
+std::mutex g_radioMutex;
+std::string g_radioDir;
+std::map<int, std::shared_ptr<const radio::Image>> g_radioImages;   // by family, loaded once
+}  // namespace
+
+void SetRadioImageDirectory(const std::string& dir) {
+  std::lock_guard lock(g_radioMutex);
+  if (dir == g_radioDir) return;
+  g_radioDir = dir;
+  g_radioImages.clear();
+}
+
+std::shared_ptr<const radio::Image> RadioImageFor(uint32_t version, std::string* error) {
+  const radio::Family family = radio::FamilyOf(version);
+  if (family == radio::Family::Unsupported) { *error = "not an openhouse radio"; return nullptr; }
+  std::lock_guard lock(g_radioMutex);
+  if (auto it = g_radioImages.find(int(family)); it != g_radioImages.end()) return it->second;
+  if (g_radioDir.empty()) { *error = "no radio firmware here (reinstall openhouse)"; return nullptr; }
+  const std::string path = g_radioDir + "/" + radio::FileName(family);
+  std::string bytes;
+  {
+    std::ifstream in(platform::FsPath(path), std::ios::binary);
+    bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
+  auto image = std::make_shared<radio::Image>();
+  if (bytes.empty() || !radio::Parse(bytes, image.get(), error) || image->family != family) {
+    if (bytes.empty()) *error = std::string(radio::FileName(family)) + " is missing (reinstall openhouse)";
+    else if (error->empty()) *error = std::string(radio::FileName(family)) + " is for another radio";
+    return nullptr;
+  }
+  g_radioImages[int(family)] = image;
+  return image;
+}
+
+const char* RadioUpdateStateName(RadioUpdateState s) {
+  switch (s) {
+    case RadioUpdateState::None: return "none";
+    case RadioUpdateState::WaitingForDevice: return "waiting";
+    case RadioUpdateState::Sending: return "sending";
+    case RadioUpdateState::Checking: return "checking";
+    case RadioUpdateState::Restarting: return "restarting";
+    case RadioUpdateState::TurnOn: return "turnOn";
+    case RadioUpdateState::Done: return "done";
+    case RadioUpdateState::Failed: return "failed";
+  }
+  return "none";
 }
 
 std::vector<DoormanDongleFound> FindDoormanDongles(const std::vector<HidEntry>& list, std::map<std::string, int>* shared) {
@@ -732,8 +779,8 @@ bool DoormanDongle::TakeOpened() {
     s.used = s.active = s.noIdent = false; s.identSeq = -1; s.identTries = 0;
     s.havePairId = false; s.pairId = {};
     s.disambiguatedLogged = false;
-    s.relayedPs = s.takenPs = -1;
-    s.haveStats = s.logHave = false;   // a reopened dongle may have restarted: its link stats start over
+    s.relayedPs = s.takenPs = -1; s.haveTaken = false;
+    s.haveStats = s.logHave = false; s.lossN = s.lossAt = 0;   // a reopened dongle may have restarted: its link stats start over
   }
   for (int i = 0; i < kSlots; ++i) { frag_[i].clear(); packSeq_[i] = -1; }
   const uint8_t on = 1;
@@ -741,9 +788,6 @@ bool DoormanDongle::TakeOpened() {
   slotCount_ = 8;
   sentHome_ = -1;               // it may still have a home from before (until it's unplugged): told again
   haveSentTuning_ = false;
-  haveFlashHome_ = false;
-  haveFlashTuning_ = false;
-  nextFlashRead_ = 0;
   chLogLastMask_ = 0; chLogSamples_ = 0; chLogLossSum_ = {}; chLogOnCount_ = {};
   Send(kCmdInfo, nullptr, 0);   // how many slots it has
   idsSeq_[0] = idsSeq_[1] = -1;
@@ -752,6 +796,10 @@ bool DoormanDongle::TakeOpened() {
   repFw_ = -1; roleTries_ = 0; roleSeq_ = -1; repSeq_ = {-1, -1, -1, -1}; readRole_ = true; nextRep_ = 0;
   rep_ = {};
   satTotals_ = slotTotals_[0] = slotTotals_[1] = heardTotals_ = {};
+  repPage0_ = repInWindow_ = false;
+  syncSeq_ = syncMode_ = -1; nextSync_ = 0; haveSync_ = false;
+  xjbFlashState_ = -1; xjbFlashTries_ = 0; xjbNextFlashRead_ = 0;
+  xjbFlashHome_ = 0xFFFF; xjbFlashTuning_ = {};
   log_(LogLevel::Info, "Doorman Dongle " + serial_ + " opened");
   return true;
 }
@@ -805,6 +853,7 @@ void DoormanDongle::Drop() {
     s.attachedConfig.clear();
     s.havePairId = false;
     s.pairId = {};
+    s.job = {};
     s.disambiguatedLogged = false;
     s.noIdent = false;
     s.identTries = 0;
@@ -821,6 +870,8 @@ void DoormanDongle::Drop() {
   {
     std::lock_guard lock(mutex_);
     opened_ = false;
+    wantRadioUpdate_.fill({});
+    statsCache_.clear();
   }
   log_(LogLevel::Info, "Doorman Dongle " + serial_ + " closed");
 }
@@ -881,32 +932,34 @@ bool DoormanDongle::TakesHome(int channels) const {
 void DoormanDongle::SetHopTuning(const DoormanChannelPolicy::HopTuning& tuning, bool explicitRule) {
   std::lock_guard lock(mutex_);
   wantTuning_ = tuning;
-  tuningExplicit_ = explicitRule;
+  xjbTuningExplicit_ = explicitRule;
 }
 
 void DoormanDongle::Pump(double now) {
   if (!dev_ && !TakeOpened()) return;   // the transport opens it again when it's listed again
   if (writeFailed_) { Drop(); return; }   // unplugged: the writer saw it first
+  for (int i = 0; i < slotCount_; ++i) RunRadioUpdate(i, now);
   if (watchChannels_ && firmware_ >= 0x002F && now >= nextChannels_) {
     nextChannels_ = now + 2.0;   // the dongle's own round
     Send(kCmdChannels, nullptr, 0);
   }
-  if (firmware_ >= 0x0035 && (!haveFlashHome_ || !haveFlashTuning_) && now >= nextFlashRead_) {
-    nextFlashRead_ = now + 1.0;
-    if (!haveFlashHome_) {
-      const uint8_t rdHome[2] = {0, 0};
-      Send(kCmdHome, rdHome, 2);
-    }
-    if (!haveFlashTuning_) {
-      const uint8_t rdTuning[4] = {0, 0, 0, 0};
-      Send(kCmdHopTuning, rdTuning, 4);
+  // XJBHouse tail-extension probe (cmd 0xE0): stock upstream firmware answers ST_BAD_CMD immediately,
+  // falling back cleanly to host RAM replay without hardcoding firmware version gates.
+  if (firmware_ >= DML_DONGLE_MIN && xjbFlashState_ < 0 && now >= xjbNextFlashRead_) {
+    if (xjbFlashTries_ >= 3) {
+      xjbFlashState_ = 0;
+    } else {
+      xjbNextFlashRead_ = now + 0.5;
+      ++xjbFlashTries_;
+      const uint8_t sub = XJB_RF_SUB_GET;
+      Send(XJB_CMD_RF_FLASH, &sub, 1);
     }
   }
+  const bool waitXjbFlash = (firmware_ >= DML_DONGLE_MIN && xjbFlashState_ < 0);
   if (firmware_ >= 0x002F) {
-    const bool explicitHome = homeExplicit_.load();
-    const bool waitFlashHome = (firmware_ >= 0x0035 && !explicitHome && !haveFlashHome_);
-    if (!waitFlashHome) {
-      const uint16_t targetHome = (firmware_ >= 0x0035 && !explicitHome) ? flashHome_ : wantHome_.load();
+    const bool explicitHome = xjbHomeExplicit_.load();
+    if (explicitHome || !waitXjbFlash) {
+      const uint16_t targetHome = (xjbFlashState_ == 1 && !explicitHome) ? xjbFlashHome_ : wantHome_.load();
       if (int(targetHome) != sentHome_) {
         uint16_t home = targetHome;
         int channels = 0;
@@ -927,12 +980,11 @@ void DoormanDongle::Pump(double now) {
     {
       std::lock_guard lock(mutex_);
       want = wantTuning_;
-      explicitTuning = tuningExplicit_;
+      explicitTuning = xjbTuningExplicit_;
     }
-    const bool waitFlashTuning = (firmware_ >= 0x0035 && !explicitTuning && !haveFlashTuning_);
-    if (!waitFlashTuning) {
-      if (firmware_ >= 0x0035 && !explicitTuning) {
-        want = flashTuning_;
+    if (explicitTuning || !waitXjbFlash) {
+      if (xjbFlashState_ == 1 && !explicitTuning) {
+        want = xjbFlashTuning_;
       }
       const DoormanChannelPolicy::HopTuning def{};
       if (!haveSentTuning_ || want != sentTuning_) {
@@ -989,6 +1041,11 @@ void DoormanDongle::Pump(double now) {
   }
   if (now >= nextIds_) nextIds_ = now + 1.0;
   if (now >= nextMissingIds_) nextMissingIds_ = now + 0.1;
+  if (firmware_ >= 0x0035 && now >= nextSync_) {   // in step with other dongles: once a second
+    nextSync_ = now + 1.0;
+    Send(kCmdSync, nullptr, 0);
+    syncSeq_ = seq_;
+  }
   if (now >= nextStats_) {             // one paired slot's counters every 1/kSlots s: each slot once a second
     nextStats_ = now + 1.0 / kSlots;
     for (int k = 0; k < kSlots; ++k) {
@@ -1009,14 +1066,19 @@ void DoormanDongle::Pump(double now) {
     std::string line;
     for (int i = 0; i < kSlots; ++i) {
       Slot& s = slots_[i];
+      const uint32_t taken = s.haveTaken ? s.taken - s.logTaken : 0;   // answers taken from a repeater since the last line
+      s.logTaken = s.taken;
       if (!s.active || !s.haveStats) { s.logHave = false; continue; }
       if (s.logHave && !first && s.statsT > s.logT) {
         const double dt = s.statsT - s.logT;
         const uint32_t dp = s.polls - s.logPolls, dok = s.respOk - s.logOk;
-        char b[160];
-        std::snprintf(b, sizeof b, "%s slot %d: loss %.1f%%, %.1f kB/s, drops %.1f/s, rssi %d/%d dBm",
+        char b[224];
+        const int k = std::snprintf(b, sizeof b, "%s slot %d: loss %.1f%%, %.1f kB/s, drops %.1f/s, rssi %d/%d dBm",
                       line.empty() ? "" : ";", i, dp ? 100.0 * (1.0 - double(std::min(dok, dp)) / dp) : 0.0,
                       (s.bytesUp - s.logBytes) / dt / 1000, (s.drops - s.logDrops) / dt, s.rssiD, s.rssiT);
+        if (repInWindow_ && k > 0 && size_t(k) < sizeof b)   // only with repeaters: the line is as before without
+          std::snprintf(b + k, sizeof b - size_t(k), ", %u answers from a repeater (%.1f%%)", unsigned(taken),
+                        dok ? std::min(100.0, 100.0 * taken / dok) : 0.0);
         line += b;
       }
       s.logHave = true; s.logT = s.statsT;
@@ -1046,6 +1108,7 @@ void DoormanDongle::Pump(double now) {
       }
     }
     chLogSamples_ = 0; chLogLossSum_ = {}; chLogOnCount_ = {};
+    repInWindow_ = rep_.role == 0 && rep_.mask;
   }
   {   // names kept on the dongle: writes first, then every paired slot's every 2 s
     std::vector<std::pair<int, std::string>> writes;
@@ -1144,6 +1207,12 @@ void DoormanDongle::Pump(double now) {
     }
     if (s.waiting && s.active && !s.attached) Attach(i, s.waitConfig);   // has the other carrier let go?
     // Its radio's firmware, once per device (logged, and the overlay warns when it's old).
+    // An old one is asked again every 10 s: updated by an app while the driver ran (a Valve radio's restart is too
+    // short to see it gone), it kept its old version and SteamVR kept showing an update.
+    const bool recheck = s.active && s.radio && RadioOutdated(s.radio) &&
+                         (s.job.state == RadioUpdateState::None || s.job.state == RadioUpdateState::Done || s.job.state == RadioUpdateState::Failed) &&
+                         now - s.radioAskT > 10.0;
+    if (recheck) { s.radioAskT = now; const uint8_t ask[2] = {0xF0, 'X'}; Downlink(i, ask, sizeof ask); }
     if (s.active && !s.serial.empty() && !s.radio && s.radioTries < 5 && now - s.radioAskT > 3.0) {
       s.radioAskT = now;
       ++s.radioTries;
@@ -1278,6 +1347,9 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
         }
       }
     }
+  } else if (r[0] == kCmdSync && syncSeq_ >= 0 && r[1] == (syncSeq_ & 0xff)) {
+    syncSeq_ = -1;
+    if (r[2] == 0 && n >= 3 + 34) OnSyncStatus(t, d);
   } else if (r[0] == kCmdStats && r[2] == 0 && n >= 63 && statsSeq_ >= 0 && r[1] == (statsSeq_ & 0xff)) {
     Slot& s = slots_[statsSeq_ >> 8];
     statsSeq_ = -1;
@@ -1285,15 +1357,22 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
     std::memcpy(v, d, sizeof v);
     // A dongle that restarted (reset, replugged) counts from 0 again: against the old totals the
     // first rates came out as ~4e9 (140,000 kB/s, 143M drops/s in the 30 s line). Both start over.
-    if (v[0] < s.polls || v[1] < s.respOk || v[5] < s.framesUp || v[6] < s.bytesUp || v[7] < s.drops)
+    if (v[0] < s.polls || v[1] < s.respOk || v[5] < s.framesUp || v[6] < s.bytesUp || v[7] < s.drops) {
       s.haveStats = s.logHave = false;
+      s.lossN = s.lossAt = 0;
+    }
     if (s.haveStats && t > s.statsT) {
       const double dt = t - s.statsT;
       const uint32_t dp = v[0] - s.polls, dok = v[1] - s.respOk;
       s.fps = (v[5] - s.framesUp) / dt;
       s.kBps = (v[6] - s.bytesUp) / dt / 1000;
       s.dps = (v[7] - s.drops) / dt;
-      s.loss = dp ? 100.0 * (1.0 - double(std::min(dok, dp)) / dp) : -1;
+      s.lossPolls[size_t(s.lossAt)] = dp; s.lossOk[size_t(s.lossAt)] = std::min(dok, dp);
+      s.lossAt = (s.lossAt + 1) % Slot::kLossWindow;
+      s.lossN = std::min(s.lossN + 1, Slot::kLossWindow);
+      uint64_t polls = 0, ok = 0;
+      for (int k = 0; k < s.lossN; ++k) { polls += s.lossPolls[size_t(k)]; ok += s.lossOk[size_t(k)]; }
+      s.loss = polls ? 100.0 * (1.0 - double(ok) / double(polls)) : -1;
     }
     if (s.haveStats && t > s.statsT) {
       s.pollsPs = (v[0] - s.polls) / (t - s.statsT);
@@ -1318,7 +1397,9 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
       else std::snprintf(b, sizeof b, ": main, repeaters in use 0x%X", d[10]);
       log_(LogLevel::Info, "Doorman Dongle " + serial_ + b);
       rep_ = {};
-      for (auto& s : slots_) s.relayedPs = s.takenPs = -1;
+      for (auto& s : slots_) { s.relayedPs = s.takenPs = -1; s.haveTaken = false; }
+      repLogged_ = {}; repLogged_.mask = running == 0 ? d[10] : 0;   // what that line said: changes from it are logged
+      repPage0_ = false; repLogNext_ = 0; repNoSerialT_ = -1;
     }
     rep_.role = running; rep_.autoRole = autoRole; if (!autoRole) rep_.id = d[1]; rep_.mainBase = mainBase; rep_.netBase = Rd32(d + 6); rep_.mask = d[10];
     nextRep_ = 0;
@@ -1342,23 +1423,19 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
     if (firmware != firmware_) {
       firmware_ = firmware;
       haveSentTuning_ = false;
-      haveFlashHome_ = false;
-      haveFlashTuning_ = false;
+      xjbFlashState_ = firmware >= DML_DONGLE_MIN ? -1 : 0;
+      xjbFlashTries_ = 0;
+      xjbNextFlashRead_ = 0;
       char b[160];
       std::snprintf(b, sizeof b, ": firmware 0x%04X%s", firmware,
-                    DongleOutdated(firmware) ? " (older than this driver's; update it in the openhouse installer)" : "");
+                    DongleOutdated(firmware) ? " (older than this driver's; update it in the Doorman Firmware Updater)" : "");
       log_(DongleOutdated(firmware) ? LogLevel::Warn : LogLevel::Info, "Doorman Dongle " + serial_ + b);
       if (firmware >= 0x002C) Send(kCmdRadios, nullptr, 0);   // the radios it remembers, devices off too
-    }
-    if (firmware >= 0x0035 && (!haveFlashHome_ || !haveFlashTuning_)) {
-      nextFlashRead_ = t + 1.0;
-      if (!haveFlashHome_) {
-        const uint8_t rdHome[2] = {0, 0};
-        Send(kCmdHome, rdHome, 2);
-      }
-      if (!haveFlashTuning_) {
-        const uint8_t rdTuning[4] = {0, 0, 0, 0};
-        Send(kCmdHopTuning, rdTuning, 4);
+      if (firmware >= DML_DONGLE_MIN) {
+        xjbNextFlashRead_ = t + 0.5;
+        xjbFlashTries_ = 1;
+        const uint8_t sub = XJB_RF_SUB_GET;
+        Send(XJB_CMD_RF_FLASH, &sub, 1);
       }
     }
   } else if (r[0] == kCmdChannels && r[2] == 0 && n >= 37) {
@@ -1376,57 +1453,46 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
     std::lock_guard lock(channelsMutex_);
     channels_ = c;
   } else if (r[0] == kCmdHome) {
+    if (r[2] != 0 && r[1] < 0x80) {
+      log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": home channels refused (status " + std::to_string(r[2]) + ")");
+    }
+  } else if (r[0] == kCmdHopTuning) {
+    if (r[2] != 0 && r[1] < 0x80) {
+      log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": hop tuning refused (status " + std::to_string(r[2]) + ")");
+    }
+  } else if (r[0] == XJB_CMD_RF_FLASH) {
     if (r[2] != 0) {
-      if (r[1] < 0x80) {
-        log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": home channels refused (status " + std::to_string(r[2]) + ")");
+      xjbFlashState_ = 0;   // stock upstream firmware (no XJB tail extension): fall back to host RAM replay
+    } else if (n >= 15 && d[0] >= 1) {
+      const uint16_t savedHome = uint16_t(d[2] | (d[3] << 8));
+      xjbFlashHome_ = DoormanPopcount(savedHome) >= kDoormanMinHomeChannels ? savedHome : uint16_t(0xFFFF);
+      if (d[4] >= 2 && d[4] <= 25 && d[6] >= 10 && d[6] <= 50) {
+        xjbFlashTuning_.badPct = d[4];
+        xjbFlashTuning_.minOn = d[5];
+        xjbFlashTuning_.everywherePct = d[6];
+        xjbFlashTuning_.lowerQuartile = (d[7] & 1u) != 0;
+        xjbFlashTuning_.lockManual = (d[7] & 2u) != 0;
+      } else {
+        xjbFlashTuning_ = DoormanChannelPolicy::HopTuning{};
       }
-    } else if (n >= 11 && firmware_ >= 0x0035) {
-      const uint16_t curHome = uint16_t(d[0] | (d[1] << 8));
-      const uint16_t saved = uint16_t(d[6] | (d[7] << 8));
-      flashHome_ = DoormanPopcount(saved) >= kDoormanMinHomeChannels ? saved : uint16_t(0xFFFF);
-      if (!haveFlashHome_ && sentHome_ < 0 && !homeExplicit_.load() && curHome == flashHome_) {
-        sentHome_ = int(flashHome_);
-        if (flashHome_ != 0xFFFF) {
+      if (xjbFlashState_ != 1 && sentHome_ < 0 && !xjbHomeExplicit_.load() && (d[1] & XJB_RF_F_HOME_MATCH)) {
+        sentHome_ = int(xjbFlashHome_);
+        if (xjbFlashHome_ != 0xFFFF) {
           char b[96];
-          std::snprintf(b, sizeof b, ": home channels %04X (from dongle flash)", unsigned(flashHome_));
+          std::snprintf(b, sizeof b, ": home channels %04X (from dongle flash)", unsigned(xjbFlashHome_));
           log_(LogLevel::Info, "Doorman Dongle " + serial_ + b);
         }
       }
-      haveFlashHome_ = true;
-    }
-  } else if (r[0] == kCmdHopTuning) {
-    if (r[2] != 0) {
-      if (r[1] < 0x80) {
-        log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": hop tuning refused (status " + std::to_string(r[2]) + ")");
-      }
-    } else if (n >= 15 && firmware_ >= 0x0035) {
-      DoormanChannelPolicy::HopTuning cur{};
-      cur.badPct = d[0];
-      cur.minOn = d[1];
-      cur.everywherePct = d[2];
-      cur.lowerQuartile = (d[3] & 1u) != 0;
-      cur.lockManual = (d[3] & 2u) != 0;
-
-      if (d[8] >= 2 && d[8] <= 25 && d[10] >= 10 && d[10] <= 50) {
-        flashTuning_.badPct = d[8];
-        flashTuning_.minOn = d[9];
-        flashTuning_.everywherePct = d[10];
-        flashTuning_.lowerQuartile = (d[11] & 1u) != 0;
-        flashTuning_.lockManual = (d[11] & 2u) != 0;
-      } else {
-        flashTuning_ = DoormanChannelPolicy::HopTuning{};
-      }
-
       bool explicitTuning = false;
       {
         std::lock_guard lock(mutex_);
-        explicitTuning = tuningExplicit_;
+        explicitTuning = xjbTuningExplicit_;
       }
-      if (!haveFlashTuning_ && !haveSentTuning_ && !explicitTuning && cur == flashTuning_) {
-        sentTuning_ = flashTuning_;
+      if (xjbFlashState_ != 1 && !haveSentTuning_ && !explicitTuning && (d[1] & XJB_RF_F_TUNING_MATCH)) {
+        sentTuning_ = xjbFlashTuning_;
         haveSentTuning_ = true;
       }
-      haveFlashTuning_ = true;
+      xjbFlashState_ = 1;
     }
   } else if (r[0] == kCmdRadios && r[2] == 0) {
     const int count = std::min<int>(d[0], kSlots);
@@ -1469,6 +1535,7 @@ void DoormanDongle::PollRepeater(double now) {
     roleSeq_ = seq_;
     return;
   }
+  LogRepeaters(now);   // from the replies to the last round
   const uint8_t p0[2] = {0, 0}, p1 = 1;
   Send(kCmdRepStatus, p0, 1);
   repSeq_[0] = seq_;
@@ -1528,6 +1595,9 @@ void DoormanDongle::OnRepeaterReply(double t, uint8_t cmd, int kind, const uint8
     rep_.relaying = d[36] == 1;
     rep_.uselessFor = d[37];
     autoMask_ = firmware_ >= 0x0032 ? d[38] & 3 : 0;
+    for (int k = 0; k < 2; ++k) autoBase_[size_t(k)] = autoMask_ >> k & 1 ? Rd32(d + 39 + 4 * k) : 0;
+    repPage0_ = true;
+    repInWindow_ |= rep_.mask != 0;
     uint32_t v[4];
     double r[4];
     for (int k = 0; k < 2; ++k) { v[2 * k] = Rd32(d + 1 + 16 * k); v[2 * k + 1] = Rd32(d + 1 + 16 * k + 4); }   // asked, SREPs
@@ -1570,9 +1640,128 @@ void DoormanDongle::OnRepeaterReply(double t, uint8_t cmd, int kind, const uint8
     uint32_t v[12];
     double r[12];
     for (int k = 0; k < 6; ++k) { v[2 * k] = Rd32(d + 1 + 9 * k); v[2 * k + 1] = Rd32(d + 1 + 9 * k + 4); }   // relayed, taken
+    for (int k = 0; k < 6; ++k) {   // the total for the 30 s line, counted from when it's first seen or went down
+      Slot& s = slots_[first + k];
+      if (!s.haveTaken || v[2 * k + 1] < s.taken) s.logTaken = v[2 * k + 1];
+      s.taken = v[2 * k + 1]; s.haveTaken = true;
+    }
     if (!Rates(slotTotals_[first / 4], t, v, 12, r)) return;
     for (int k = 0; k < 6; ++k) { slots_[first + k].relayedPs = r[2 * k]; slots_[first + k].takenPs = r[2 * k + 1]; }
   }
+}
+
+// A main's repeaters joining and leaving, and relaying starting and stopping: one line when that changes, at
+// most every 30 s (relaying can go on and off within seconds), with the state then. A repeater that joined on
+// its own is named by its serial, which comes a few seconds after it joined: a line waits up to 8 s for it.
+void DoormanDongle::LogRepeaters(double now) {
+  if (rep_.role != 0 || !repPage0_) return;
+  RepLog cur;
+  cur.mask = rep_.mask;
+  cur.relaying = rep_.mask && rep_.relaying;
+  bool noSerial = false;
+  for (const auto& x : rep_.repeaters) {
+    if (x.id < 0 || x.id > 1) continue;
+    const size_t k = size_t(x.id);
+    cur.base[k] = x.wireless ? autoBase_[k] : 0;
+    cur.serial[k] = !x.serial.empty() || cur.base[k] != repLogged_.base[k] ? x.serial : repLogged_.serial[k];
+    noSerial |= x.wireless && x.serial.empty();
+  }
+  if (!noSerial) repNoSerialT_ = -1;
+  else if (repNoSerialT_ < 0) repNoSerialT_ = now;
+  if (cur.mask == repLogged_.mask && cur.relaying == repLogged_.relaying && cur.base == repLogged_.base) {
+    repLogged_.serial = cur.serial;   // (one known only now: for the line when it leaves)
+    return;
+  }
+  if (now < repLogNext_ || (noSerial && now - repNoSerialT_ < 8)) return;
+  const auto named = [](const std::string& s) { return s.empty() ? std::string() : " (" + s + ")"; };
+  char b[48];
+  std::snprintf(b, sizeof b, ": repeaters in use 0x%X", unsigned(cur.mask));
+  std::string line = "Doorman Dongle " + serial_ + b;
+  for (size_t k = 0; k < 2; ++k) {
+    const bool is = cur.mask >> k & 1, was = repLogged_.mask >> k & 1;
+    const bool other = is && was && cur.base[k] != repLogged_.base[k] && repLogged_.base[k];   // another one took its id
+    const std::string id = ", repeater " + std::to_string(k);
+    if (was && (!is || other)) line += id + named(repLogged_.serial[k]) + " left";
+    if (is) line += id + named(cur.serial[k]) + (!was || other ? " joined" : "");
+  }
+  if (cur.mask) line += cur.relaying ? ", relaying" : ", standby";
+  log_(LogLevel::Info, line);
+  repLogged_ = cur;
+  repLogNext_ = now + 30;
+}
+
+void DoormanDongle::SyncTiming::Observe(uint8_t value) {
+  changes += value != latest;
+  latest = value;
+  low = std::min(low, value);
+  high = std::max(high, value);
+}
+
+// cmd 0x44 (doorman/dongle-fw/src/link.c): [mode 0 alone / 1 leading / 2 following][rank][cycle]
+// [slot/8 us][count][error s16][corrections u32][leader lost u32][leader base u32][beacon lag][heard]
+// [listen windows u32][windows with an accepted leader beacon u32][cycle restarts u32][repeater reserve/8 us]
+void DoormanDongle::OnSyncStatus(double now, const uint8_t* d) {
+  const int mode = d[0];
+  int16_t err;
+  std::memcpy(&err, d + 5, 2);
+  const uint32_t root = Rd32(d + 15);
+  const SyncCounts counts{Rd32(d + 21), Rd32(d + 25), Rd32(d + 11), Rd32(d + 29)};
+  const std::string who = "Doorman Dongle " + serial_;
+  if (haveSync_) {
+    if (counts.lost > syncCounts_.lost)
+      log_(LogLevel::Warn, who + ": lost the leading dongle's timing" + (counts.lost - syncCounts_.lost > 1 ? " (" + std::to_string(counts.lost - syncCounts_.lost) + " times)" : std::string()) +
+                               ", on its own until it hears it again");
+    if (counts.behind > syncCounts_.behind)
+      log_(LogLevel::Warn, who + ": its cycle fell behind and restarted" +
+                               (counts.behind - syncCounts_.behind > 1 ? " (" + std::to_string(counts.behind - syncCounts_.behind) + " times)" : std::string()) + " while in step");
+  }
+  if (!haveSync_ || mode != syncMode_ || (mode == 2 && root != syncRoot_)) {
+    char b[160];
+    if (mode == 1) std::snprintf(b, sizeof b, ": in step, leading (%u other dongle%s, slot %u us x %u)", unsigned(d[20]), d[20] == 1 ? "" : "s",
+                                 unsigned(d[3]) * 8u, unsigned(d[4]));
+    else if (mode == 2) std::snprintf(b, sizeof b, ": in step, following the dongle with network base %08X (rank %u, error %+d us)",
+                                      unsigned(root), unsigned(d[1]), int(err));
+    else std::snprintf(b, sizeof b, ": on its own (no other dongle in step)");
+    if (haveSync_ || mode != 0) log_(LogLevel::Info, who + b);
+  }
+  const bool reset = !haveSync_ || counts.windows < syncCounts_.windows || counts.heard < syncCounts_.heard ||
+                     counts.lost < syncCounts_.lost || counts.behind < syncCounts_.behind;
+  const uint8_t slot = d[3], reserve = d[33];   // applied by the leader, last accepted beacon on the follower
+  if (!reset) {
+    // Polling at 1 Hz undercounts timing changes that happen between replies.
+    syncSlot_.Observe(slot);
+    syncReserve_.Observe(reserve);
+  }
+  const bool logDue = !reset && now >= nextSyncLog_;
+  if (logDue) {
+    if (mode == 1 || mode == 2) {
+      char windows[96] = "";
+      if (mode == 2)
+        std::snprintf(windows, sizeof windows, ", %u listen windows, %u with leader beacon",
+                      unsigned(counts.windows - syncLogBase_.windows), unsigned(counts.heard - syncLogBase_.heard));
+      const auto timingSuffix = [](const SyncTiming& timing) -> std::string {
+        if (!timing.changes) return {};
+        char details[48];
+        std::snprintf(details, sizeof details, " (%u-%u us, %u change%s)", unsigned(timing.low) * 8u,
+                      unsigned(timing.high) * 8u, timing.changes, timing.changes == 1 ? "" : "s");
+        return details;
+      };
+      char b[320];
+      std::snprintf(b, sizeof b, " sync (30 s): %s%s, %u sync losses, %u cycle restarts,"
+                                " shared slot %u us x %u%s, repeater reserve %u us%s",
+                    mode == 2 ? "following" : "leading", windows, unsigned(counts.lost - syncLogBase_.lost),
+                    unsigned(counts.behind - syncLogBase_.behind), unsigned(slot) * 8u, unsigned(d[4]),
+                    timingSuffix(syncSlot_).c_str(), unsigned(reserve) * 8u, timingSuffix(syncReserve_).c_str());
+      log_(LogLevel::Info, who + b);
+    }
+  }
+  if (reset || (logDue && (mode == 1 || mode == 2))) {   // out of step at the mark: the interval runs on to the next line
+    syncLogBase_ = counts;
+    syncSlot_ = {slot, slot, slot};
+    syncReserve_ = {reserve, reserve, reserve};
+    nextSyncLog_ = now + 30;
+  }
+  haveSync_ = true; syncMode_ = mode; syncCounts_ = counts; syncRoot_ = root;
 }
 
 void DoormanDongle::OnFrame(int slot, double t, const uint8_t* f, int n, bool last) {
@@ -1586,6 +1775,10 @@ void DoormanDongle::OnFrame(int slot, double t, const uint8_t* f, int n, bool la
     s.streamed = true;
   }
   if (f[0] == 0xF0 && n >= 6 && f[1] == 'X') { OnRadioStatus(slot, f, n); return; }   // older radios: version only
+  if (f[0] == 0xF0 && n >= 3 && (f[1] == 'Y' || f[1] == 'Z' || f[1] == '[' || f[1] == 'R')) { OnAirReply(slot, t, f, n); return; }
+  // A radio too old for this dongle's air codec: its device is listed but not tracked (its data
+  // can't be trusted) until the radio is updated.
+  if (radio::Incompatible(s.radio) && (f[0] == 'p' || f[0] == 'q' || f[0] == 's')) return;
   switch (f[0]) {
     case 0xC4: {
       if (n < 2) return;
@@ -1635,6 +1828,25 @@ void DoormanDongle::OnFrame(int slot, double t, const uint8_t* f, int n, bool la
       decoder_->OnReport(t, s.epOpt, last, rep, sizeof rep);
       return;
     }
+    case 't': {   // a main firmware the radio answered 'u' 3 sends its input as 't' [kind][report]
+      if (n < 3) return;                     // 't' [kind] alone sets the mode
+      if (f[1] == 0 || f[1] == 1) {          // the radio files these as its 'Q' / 'n' (radio 1632527453, 0x8b64)
+        uint8_t g[80];                       // DMB_MAXF: a radio frame's longest
+        const int m = std::min(n - 1, int(sizeof g));
+        g[0] = f[1] == 0 ? 'Q' : 'n';
+        std::memcpy(g + 1, f + 2, size_t(m - 1));
+        OnFrame(slot, t, g, m, last);
+        return;
+      }
+      if (f[1] != 2 || !s.attached) return;
+      // 2: the mapped-input record, which a wired device sends in type 0x0900 ([3] length, record from [4]).
+      // An EOZ glove's is 25 bytes.
+      uint8_t rep[64] = {0x01, 0x00, 0x09, uint8_t(std::min(n - 2, 60))};
+      std::memcpy(rep + 4, f + 2, rep[3]);
+      capture_->WriteReport(t, s.epBtn, last, rep, sizeof rep);
+      decoder_->OnReport(t, s.epBtn, last, rep, sizeof rep);
+      return;
+    }
     case 'Q':     // input: the wired buttons report's bytes 8..23 (u32 buttons at 8, trackpad at 0x14)
     case 'n':     // Index input: wired type 0x0700 bytes 8.. (buttons, trigger, axes, 0xa1 record at 20)
     case 'V': {   // other controller reports: the wired report from byte 2
@@ -1658,8 +1870,18 @@ void DoormanDongle::OnFrame(int slot, double t, const uint8_t* f, int n, bool la
     case 'B':
       if (s.attached && n >= 2) sink_->OnBattery(s.serial, {0.0, f[1]});
       return;
-    default:
+    default: {
+      // A frame no parser takes: logged once per kind, so a new device's input can be found
+      // from a bug report.
+      if (s.unknownSeen.size() < 16 && s.unknownSeen.insert(f[0]).second) {
+        std::string hex;
+        char b[4];
+        for (int i = 0; i < std::min(n, 32); ++i) { std::snprintf(b, sizeof b, "%02x", f[i]); hex += b; }
+        log_(LogLevel::Info, "Doorman Dongle " + serial_ + " slot " + std::to_string(slot) + ": unhandled frame " + hex +
+                                 " (" + std::to_string(n) + " bytes)");
+      }
       return;
+    }
   }
 }
 
@@ -1922,7 +2144,7 @@ void DoormanDongle::OnRadioStatus(int slot, const uint8_t* f, int n) {
       rs.radio = ver;
       char v[160];
       std::snprintf(v, sizeof v, ": radio 0x%08X%s", unsigned(ver),
-                    RadioOutdated(ver) ? " (older than this driver's; update it in the openhouse installer)" : "");
+                    RadioOutdated(ver) ? " (older than this driver's; update it in the Doorman Firmware Updater)" : "");
       log_(RadioOutdated(ver) ? LogLevel::Warn : LogLevel::Info,
            (rs.serial.empty() ? "Doorman Dongle " + serial_ + " slot " + std::to_string(slot) : std::string(rs.serial)) + v);
     }
@@ -2069,6 +2291,7 @@ void DoormanDongle::RefreshStatsCache() {     // reader thread: slots_ is its ow
   for (int i = 0; i < slotCount_; ++i) {
     const Slot& s = slots_[i];
     SlotStat st;
+    if (s.havePairId) st.pairId = s.pairId;
     st.slot = i; st.used = s.used; st.active = s.active; st.serial = s.attached ? s.serial : DeviceId();
     if (s.active) {
       st.kBytesPerSec = s.kBps; st.framesPerSec = s.fps; st.lossPercent = s.loss; st.dropsPerSec = s.dps;
@@ -2084,11 +2307,251 @@ void DoormanDongle::RefreshStatsCache() {     // reader thread: slots_ is its ow
     st.dongleFirmware = firmware_; st.dongleOld = DongleOutdated(firmware_);
     st.radio = s.active && s.radio ? s.radio : s.used ? s.storedRadio : 0;
     st.radioOld = RadioOutdated(st.radio);
+    st.radioIncompatible = radio::Incompatible(st.radio);
+    st.update = s.job.state;
+    st.updateProgress = s.job.padded.empty() ? 0.f : float(s.job.offset) / float(s.job.padded.size());
+    st.updateError = s.job.error;
     out.push_back(st);
   }
   std::lock_guard lock(mutex_);
   statsCache_.swap(out);
   repCache_ = rep_;
+}
+
+
+// ---- device radio updates over the air ----
+// The radio's own updater (radio-fw main.c air_update, downlink op 0xF0): 'Y' opens its staging area,
+// 'Z' [offset u32][block] writes the next block, '[' [signature] checks it and marks it to install,
+// 'R' restarts the radio, whose bootloader then installs it. The device stays on through all of it.
+
+bool DoormanDongle::StartRadioUpdate(int slot) {
+  if (slot < 0 || slot >= kSlots) return false;
+  std::lock_guard lock(mutex_);
+  if (!opened_ || size_t(slot) >= statsCache_.size() || !statsCache_[size_t(slot)].used ||
+      statsCache_[size_t(slot)].pairId == DoormanCarriers::PairId{}) return false;
+  wantRadioUpdate_[size_t(slot)] = statsCache_[size_t(slot)].pairId;
+  return true;
+}
+
+void DoormanDongle::AirSend(int slot, double now, const std::string& request) {
+  Slot& s = slots_[slot];
+  s.job.request = request;
+  s.job.sentT = now;
+  Downlink(slot, reinterpret_cast<const uint8_t*>(request.data()), request.size());
+}
+
+void DoormanDongle::EndRadioUpdate(int slot, double now, RadioUpdateState state, const std::string& error) {
+  Slot& s = slots_[slot];
+  s.job.activity.reset();
+  s.job.state = state;
+  s.job.error = error;
+  s.job.endT = now;
+  s.job.request.clear();
+  const std::string who = s.serial.empty() ? "Doorman Dongle " + serial_ + " slot " + std::to_string(slot) : std::string(s.serial);
+  if (state == RadioUpdateState::Done) {
+    // the dongle remembers it (shown while it's off; firmware 0x002D+), now that the radio runs it: a staged
+    // image never installed read as updated before
+    uint8_t set[5] = {uint8_t(slot)};
+    const uint32_t v = s.radio;
+    std::memcpy(set + 1, &v, 4);
+    Send(0x39, set, sizeof set);
+    char b[96];
+    std::snprintf(b, sizeof b, ": radio updated to 0x%08X", unsigned(s.radio));
+    log_(LogLevel::Info, who + b);
+  } else if (state == RadioUpdateState::Failed) {
+    log_(LogLevel::Error, who + ": radio update failed: " + error);
+  } else if (state == RadioUpdateState::TurnOn) {
+    log_(LogLevel::Warn, who + ": radio update sent; turn the device on to finish it");
+  }
+}
+
+void DoormanDongle::BeginRadioUpdate(int slot, double now) {
+  Slot& s = slots_[slot];
+  std::string error;
+  auto activity = std::make_shared<lh::platform::FirmwareActivity>();
+  if (!activity->Acquire()) { EndRadioUpdate(slot, now, RadioUpdateState::Failed, "desktop update in progress"); return; }
+  s.job.activity = std::move(activity);
+  auto image = RadioImageFor(s.radio, &error);
+  if (!image) { EndRadioUpdate(slot, now, RadioUpdateState::Failed, error); return; }
+  s.job.image = image;
+  s.job.padded = image->data;
+  s.job.padded.resize((s.job.padded.size() + 3) & ~size_t(3), '\xFF');
+  s.job.offset = 0;
+  s.job.tries = 0;
+  s.job.error.clear();
+  s.job.state = RadioUpdateState::Sending;
+  char b[120];
+  std::snprintf(b, sizeof b, ": updating its radio 0x%08X to 0x%08X", unsigned(s.radio), unsigned(image->version));
+  log_(LogLevel::Info, (s.serial.empty() ? "Doorman Dongle " + serial_ + " slot " + std::to_string(slot) : std::string(s.serial)) + b);
+  AirSend(slot, now, std::string("\xF0Y", 2));
+}
+
+void DoormanDongle::RunRadioUpdate(int slot, double now) {
+  Slot& s = slots_[slot];
+  auto& job = s.job;
+  DoormanCarriers::PairId requested{};
+  {
+    std::lock_guard lock(mutex_);
+    requested = std::exchange(wantRadioUpdate_[size_t(slot)], DoormanCarriers::PairId{});
+  }
+  bool want = requested != DoormanCarriers::PairId{};
+  const bool idle = job.state == RadioUpdateState::None || job.state == RadioUpdateState::Done ||
+                    job.state == RadioUpdateState::Failed;
+  if ((!idle && (!s.havePairId || job.pairId != s.pairId)) ||
+      (want && (!s.havePairId || requested != s.pairId))) {
+    EndRadioUpdate(slot, now, RadioUpdateState::Failed, "the selected slot's pairing changed");
+    return;
+  }
+  // On its own: a radio too old to track with, once a minute at most after a failed try.
+  if (!want && idle && autoRadioUpdate_ && s.active && s.havePairId && s.pairId != DoormanCarriers::PairId{} &&
+      radio::Incompatible(s.radio) &&
+      (job.state != RadioUpdateState::Failed || now - job.endT > 60)) {
+    want = true;
+    job.automatic = true;
+  }
+  if (radio::Incompatible(s.radio) && s.active && !s.incompatibleLogged) {
+    s.incompatibleLogged = true;
+    char b[200];
+    std::snprintf(b, sizeof b, ": radio 0x%08X is too old for this openhouse; the device won't track until its radio is updated",
+                  unsigned(s.radio));
+    log_(LogLevel::Error, (s.serial.empty() ? "Doorman Dongle " + serial_ + " slot " + std::to_string(slot) : std::string(s.serial)) + b);
+  }
+  if (want && (idle || job.state == RadioUpdateState::TurnOn || job.state == RadioUpdateState::WaitingForDevice)) {
+    job.pairId = s.pairId;
+    if (s.active && s.radio) BeginRadioUpdate(slot, now);
+    else job.state = RadioUpdateState::WaitingForDevice, job.error.clear();
+    return;
+  }
+  switch (job.state) {
+    case RadioUpdateState::WaitingForDevice:
+      if (s.active && s.radio) BeginRadioUpdate(slot, now);
+      return;
+    case RadioUpdateState::Sending:
+    case RadioUpdateState::Checking:
+    case RadioUpdateState::Restarting:
+      if (!s.active) {
+        // Gone while restarting: it's restarting (it rejoins with the new radio), or it went off.
+        if (job.state == RadioUpdateState::Restarting) {
+          job.state = RadioUpdateState::TurnOn; job.sentT = now; job.request.clear(); job.left = true;
+          return;
+        }
+        EndRadioUpdate(slot, now, RadioUpdateState::Failed, "the device went away during the update; its radio is unchanged");
+        return;
+      }
+      if (!job.request.empty() && now - job.sentT > 1.5) {
+        if (++job.tries > 6) {
+          if (job.state == RadioUpdateState::Restarting && job.image->family != radio::Family::Tracker10) {
+            // Valve's radios restart into it; the 'R' answer can be lost to the restart: wait for its version
+            job.state = RadioUpdateState::TurnOn; job.request.clear(); job.sentT = now; job.left = false;
+            return;
+          }
+          if (job.state == RadioUpdateState::Restarting) {
+            // HTC's (1.0 devices): no restart; it installs at the next power-on. Turned off, as the installer does.
+            const uint8_t off[] = {'P', 0x9f, 4, 'o', 'f', 'f', '!'};
+            Downlink(slot, off, sizeof off);
+            job.state = RadioUpdateState::TurnOn;
+            job.request.clear();
+            job.sentT = now;
+            job.left = false;   // gone only once it's seen gone: until then its version is the old one
+            log_(LogLevel::Warn, std::string(s.serial) + ": radio update sent; turn the device on to finish it");
+            return;
+          }
+          EndRadioUpdate(slot, now, RadioUpdateState::Failed, "the device stopped answering (weak signal?); its radio is unchanged");
+          return;
+        }
+        AirSend(slot, now, job.request);
+      }
+      return;
+    case RadioUpdateState::TurnOn:
+      job.activity.reset();   // the image is staged; waiting for a user power-on can take hours
+      if (!s.active) { job.left = true; job.backT = -1; return; }
+      if (!s.radio || !job.image) return;
+      if (s.radio == job.image->version) { EndRadioUpdate(slot, now, RadioUpdateState::Done); return; }
+      if (job.left) {
+        // Back after going away, still on the old radio: the bootloader didn't install it. Only after a while
+        // back: the version it had just before it went can still be the one read first.
+        if (job.backT < 0) job.backT = now;
+        if (now - job.backT > 20) EndRadioUpdate(slot, now, RadioUpdateState::Failed, "the update didn't install; try again");
+      } else if (now - job.sentT > 20 && job.image->family != radio::Family::Tracker10) {
+        EndRadioUpdate(slot, now, RadioUpdateState::Failed, "it didn't restart into the new radio; turn it off and on");
+      } else if (job.image->family != radio::Family::Tracker10 && now - job.rebootT > 5) {
+        static const uint8_t reboot[] = {'P', 0x95, 0};   // not gone yet: the reboot again (a lost downlink)
+        Downlink(slot, reboot, sizeof reboot);
+        job.rebootT = now;
+      } else if (now - job.sentT > 20) {
+        // A 1.0 device's radio never restarts: it installs at the next power-on. Turned off, as the installer does.
+        const uint8_t off[] = {'P', 0x9f, 4, 'o', 'f', 'f', '!'};
+        Downlink(slot, off, sizeof off);
+        job.sentT = now;   // (again in 20 s if it's still on)
+        log_(LogLevel::Warn, std::string(s.serial) + ": radio update sent; turn the device on to finish it");
+      }
+      return;
+    default:
+      return;
+  }
+}
+
+void DoormanDongle::OnAirReply(int slot, double now, const uint8_t* f, int n) {
+  Slot& s = slots_[slot];
+  auto& job = s.job;
+  if (!s.havePairId || job.pairId != s.pairId || job.request.size() < 2 || job.request[1] != char(f[1])) return;   // not what's being waited for
+  const uint8_t status = f[2];
+  switch (f[1]) {
+    case 'Y':
+      if (status) { EndRadioUpdate(slot, now, RadioUpdateState::Failed, "the radio refused to open its update area"); return; }
+      break;
+    case 'Z': {
+      if (status || n < 7) {
+        EndRadioUpdate(slot, now, RadioUpdateState::Failed,
+                       "sending the firmware failed at byte " + std::to_string(job.offset) + "; its radio is unchanged");
+        return;
+      }
+      const uint32_t at = radio::Rd32(f + 3);
+      if (at <= job.offset) return;   // an answer to a block sent before
+      if (job.offset >= job.padded.size() || at != job.offset + std::min<size_t>(48, job.padded.size() - job.offset)) {
+        EndRadioUpdate(slot, now, RadioUpdateState::Failed, "the radio acknowledged an unexpected block offset");
+        return;
+      }
+      job.offset = at;
+      break;
+    }
+    case '[':
+      if (status) { EndRadioUpdate(slot, now, RadioUpdateState::Failed, "the radio's check of the firmware failed; its radio is unchanged"); return; }
+      if (job.image->family != radio::Family::Tracker10) {
+        // Valve's radios: the whole device restarts (host reboot 0x95), which installs the staged radio. A
+        // restart of the radio alone ('R') left the main MCU deaf to the new radio until a power cycle.
+        static const uint8_t reboot[] = {'P', 0x95, 0};
+        Downlink(slot, reboot, sizeof reboot);
+        job.state = RadioUpdateState::TurnOn;
+        job.request.clear();
+        job.sentT = job.rebootT = now;
+        job.left = false;
+        return;
+      }
+      job.state = RadioUpdateState::Restarting;
+      job.tries = 0;
+      AirSend(slot, now, std::string("\xF0R", 2));
+      return;
+    case 'R':
+      // It restarts in 0.3 s and rejoins on the new radio.
+      job.state = RadioUpdateState::TurnOn;
+      job.request.clear();
+      job.sentT = now;
+      job.left = false;
+      return;
+  }
+  job.tries = 0;
+  if (job.offset < job.padded.size()) {
+    job.state = RadioUpdateState::Sending;
+    const size_t len = std::min<size_t>(48, job.padded.size() - job.offset);
+    std::string req("\xF0Z", 2);
+    for (int b = 0; b < 4; ++b) req += char(job.offset >> (8 * b));
+    req += job.padded.substr(job.offset, len);
+    AirSend(slot, now, req);
+  } else {
+    job.state = RadioUpdateState::Checking;
+    AirSend(slot, now, std::string("\xF0[", 2) + radio::Signature(job.image->data));
+  }
 }
 
 }  // namespace lh::usb

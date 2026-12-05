@@ -10,8 +10,9 @@
 namespace openhouse::installer {
 
 // The new package's installer; throws with a message a user can act on. OPENHOUSE_UPDATE_PACKAGE
-// (testing): a local package instead of the download.
+// (offline): a local archive with an adjacent .sigstore.json and its expected OPENHOUSE_UPDATE_TAG.
 fs::path DownloadLatestPackage(const std::function<void(float, const std::string&)>& status, std::string* tag);
+void DiscardDownloadedPackage(const fs::path& package);
 // Starts it with `argument`, on its own (out of this process's job / session); false if it couldn't.
 bool StartDetached(const fs::path& exe, const std::string& argument);
 

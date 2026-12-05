@@ -1,6 +1,9 @@
 #include "drives.hpp"
+#include "common/nordic_dfu.hpp"
+#include "common/slimevr_flash.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -10,9 +13,15 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <initguid.h>
+#include <winioctl.h>
+#include <setupapi.h>
+#include <cfgmgr32.h>
+#include <devpkey.h>
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #include <cstdlib>
 #endif
@@ -111,6 +120,16 @@ void MountSmallRemovables() {
 }
 std::string Label(const Drive& d) {
   std::error_code ec;
+  // A by-label symlink can represent only one of two identical bootloader volumes.
+  struct stat st{};
+  if (stat(d.device.c_str(), &st) == 0 && S_ISBLK(st.st_mode)) {
+    std::ifstream udev("/run/udev/data/b" + std::to_string(major(st.st_rdev)) + ":" + std::to_string(minor(st.st_rdev)));
+    std::string line;
+    while (std::getline(udev, line)) {
+      if (line == R"(E:ID_FS_LABEL_ENC=CRP\x20DISABLD)" || line == "E:ID_FS_LABEL=CRP DISABLD")
+        return kBaseLabel;
+    }
+  }
   for (const auto& e : fs::directory_iterator("/dev/disk/by-label", ec)) {
     const fs::path target = fs::canonical(e.path(), ec);
     if (!ec && target == d.device) {
@@ -143,17 +162,128 @@ std::string Field(const std::string& info, const char* key) {
   const size_t end = info.find_first_of("\r\n", start);
   return info.substr(start, end == std::string::npos ? std::string::npos : end - start);
 }
+#ifdef _WIN32
+bool StorageNumber(const wchar_t* path, STORAGE_DEVICE_NUMBER* number) {
+  HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  DWORD bytes = 0;
+  const bool ok = DeviceIoControl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0,
+                                  number, sizeof(*number), &bytes, nullptr) && bytes == sizeof(*number);
+  CloseHandle(h);
+  return ok;
+}
+
+void ReadUsbNode(DEVINST node, Drive* drive) {
+  for (;;) {
+    wchar_t id[MAX_DEVICE_ID_LEN]{};
+    if (CM_Get_Device_IDW(node, id, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS) return;
+    const std::wstring instance(id);
+    if (instance.rfind(L"USB\\VID_", 0) == 0 && instance.find(L"&MI_") == std::wstring::npos) {
+      const auto serial = instance.substr(instance.rfind(L'\\') + 1);
+      // Without a USB serial Windows synthesizes a location-based ID containing '&'.
+      DWORD caps = 0;
+      ULONG capSize = sizeof(caps);
+      if (!serial.empty() && serial.find(L'&') == std::wstring::npos &&
+          CM_Get_DevNode_Registry_PropertyW(node, CM_DRP_CAPABILITIES, nullptr, &caps, &capSize, 0) == CR_SUCCESS &&
+          (caps & CM_DEVCAP_UNIQUEID)) drive->usbSerial = Utf8(serial);
+      wchar_t location[1024]{};
+      ULONG size = sizeof(location);
+      if (CM_Get_DevNode_Registry_PropertyW(node, CM_DRP_LOCATION_PATHS, nullptr, location, &size, 0) == CR_SUCCESS)
+        drive->usbPort = Utf8(location);
+      FILETIME arrival{};
+      DEVPROPTYPE type = 0;
+      size = sizeof(arrival);
+      if (CM_Get_DevNode_PropertyW(node, &DEVPKEY_Device_LastArrivalDate, &type,
+                                   reinterpret_cast<BYTE*>(&arrival), &size, 0) == CR_SUCCESS &&
+          type == DEVPROP_TYPE_FILETIME && size == sizeof(arrival) && (arrival.dwHighDateTime || arrival.dwLowDateTime))
+        drive->attachment = std::to_string(arrival.dwHighDateTime) + "-" + std::to_string(arrival.dwLowDateTime);
+      return;
+    }
+    DEVINST parent;
+    if (CM_Get_Parent(&parent, node, 0) != CR_SUCCESS) return;
+    node = parent;
+  }
+}
+
+void IdentifyDrive(Drive* drive) {
+  const auto volume = std::wstring(L"\\\\.\\") + drive->mount.root_name().wstring();
+  STORAGE_DEVICE_NUMBER wanted{};
+  if (!StorageNumber(volume.c_str(), &wanted)) return;
+  const auto devices = SetupDiGetClassDevsW(&GUID_DEVINTERFACE_DISK, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+  if (devices == INVALID_HANDLE_VALUE) return;
+  SP_DEVICE_INTERFACE_DATA iface{sizeof(iface)};
+  for (DWORD i = 0; SetupDiEnumDeviceInterfaces(devices, nullptr, &GUID_DEVINTERFACE_DISK, i, &iface); ++i) {
+    DWORD bytes = 0;
+    SetupDiGetDeviceInterfaceDetailW(devices, &iface, nullptr, 0, &bytes, nullptr);
+    if (bytes < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)) continue;
+    std::vector<BYTE> buf(bytes);
+    auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(buf.data());
+    detail->cbSize = sizeof(*detail);
+    SP_DEVINFO_DATA device{sizeof(device)};
+    if (!SetupDiGetDeviceInterfaceDetailW(devices, &iface, detail, bytes, nullptr, &device)) continue;
+    STORAGE_DEVICE_NUMBER disk{};
+    if (StorageNumber(detail->DevicePath, &disk) && disk.DeviceType == wanted.DeviceType && disk.DeviceNumber == wanted.DeviceNumber) {
+      ReadUsbNode(device.DevInst, drive);
+      break;
+    }
+  }
+  SetupDiDestroyDeviceInfoList(devices);
+}
+
+bool FileIsOnDrive(HANDLE file, const Drive& drive) {
+  wchar_t path[512]{}, volume[128]{};
+  const DWORD size = GetFinalPathNameByHandleW(file, path, DWORD(std::size(path)), VOLUME_NAME_GUID);
+  return size && size < std::size(path) &&
+         GetVolumeNameForVolumeMountPointW(drive.mount.c_str(), volume, DWORD(std::size(volume))) &&
+         _wcsnicmp(path, volume, std::wcslen(volume)) == 0;
+}
+#else
+void IdentifyDrive(Drive* drive) {
+  std::error_code ec;
+  const auto dev = fs::canonical(drive->device, ec);
+  if (ec) return;
+  auto node = fs::canonical(fs::path("/sys/class/block") / dev.filename(), ec);
+  for (; !ec && node.has_relative_path(); node = node.parent_path()) {
+    if (!fs::exists(node / "idVendor", ec)) continue;
+    drive->usbPort = node.string();
+    std::string serial, bus, address;
+    std::getline(std::ifstream(node / "serial"), serial);
+    drive->usbSerial = lh::slimevr_flash::Upper(lh::slimevr_flash::Trim(serial));
+    if (std::ifstream(node / "busnum") >> bus && std::ifstream(node / "devnum") >> address)
+      drive->attachment = bus + "-" + address;
+    break;
+  }
+}
+
+bool FileIsOnDrive(int fd, const Drive& drive) {
+  struct stat file{}, device{};
+  return fstat(fd, &file) == 0 && stat(drive.device.c_str(), &device) == 0 &&
+         S_ISBLK(device.st_mode) && S_ISREG(file.st_mode) && size_t(file.st_size) == kBaseFlash && file.st_dev == device.st_rdev;
+}
+#endif
+
+std::vector<Drive> MountedBaseStations(const std::vector<Drive>& volumes) {
+  std::vector<Drive> out;
+  std::error_code ec;
+  for (auto d : volumes) {
+    if (Label(d) != kBaseLabel || fs::file_size(d.mount / "firmware.bin", ec) != kBaseFlash || ec) continue;
+    IdentifyDrive(&d);
+    out.push_back(std::move(d));
+  }
+  return out;
+}
+
+bool BaseStillPresent(const Drive& drive) {
+#ifdef _WIN32
+  return MatchBaseStation(drive, MountedBaseStations(AllDrives())) != nullptr;
+#else
+  return MatchBaseStation(drive, MountedBaseStations(MountedDrives())) != nullptr;
+#endif
+}
 }  // namespace
 
 std::vector<Drive> FindBaseStations() {
-  std::vector<Drive> out;
-  std::error_code ec;
-  for (const auto& d : AllDrives()) {
-    if (Label(d) != kBaseLabel) continue;
-    const fs::path image = d.mount / "firmware.bin";
-    if (fs::exists(image, ec) && fs::file_size(image, ec) == kBaseFlash) out.push_back(d);
-  }
-  return out;
+  return MountedBaseStations(AllDrives());
 }
 
 bool ReadBaseStation(const Drive& d, std::string* image) {
@@ -164,14 +294,16 @@ bool ReadBaseStation(const Drive& d, std::string* image) {
   if (h == INVALID_HANDLE_VALUE) return false;
   void* buffer = VirtualAlloc(nullptr, kBaseFlash, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
   DWORD got = 0;
-  const bool ok = buffer && ::ReadFile(h, buffer, DWORD(kBaseFlash), &got, nullptr) && got == kBaseFlash;
+  const bool ok = buffer && FileIsOnDrive(h, d) && BaseStillPresent(d) && ::ReadFile(h, buffer, DWORD(kBaseFlash), &got, nullptr) && got == kBaseFlash;
   if (ok) image->assign(static_cast<const char*>(buffer), kBaseFlash);
   if (buffer) VirtualFree(buffer, 0, MEM_RELEASE);
   CloseHandle(h);
   return ok;
 #else
-  const int fd = open((d.mount / "firmware.bin").c_str(), O_RDONLY | O_DIRECT);
-  if (fd < 0) return ReadFile(d.mount / "firmware.bin", image) && image->size() == kBaseFlash;
+  int fd = open((d.mount / "firmware.bin").c_str(), O_RDONLY | O_NOFOLLOW | O_DIRECT);
+  if (fd < 0) fd = open((d.mount / "firmware.bin").c_str(), O_RDONLY | O_NOFOLLOW);
+  if (fd < 0) return false;
+  if (!FileIsOnDrive(fd, d) || !BaseStillPresent(d)) { close(fd); return false; }
   void* buffer = nullptr;
   if (posix_memalign(&buffer, 4096, kBaseFlash) != 0) { close(fd); return false; }
   size_t total = 0;
@@ -208,13 +340,20 @@ std::string CheckBaseStationImage(const std::string& image) {
 }
 
 bool WriteBaseStation(const Drive& d, const std::string& image, std::string* error, const std::function<void(float)>& progress) {
+  const auto invalid = CheckBaseStationImage(image);
+  if (!invalid.empty()) { *error = invalid; return false; }
+  if (!BaseStillPresent(d)) { *error = "base station identity changed or is ambiguous"; return false; }
   const size_t padded = (image.size() + 511) / 512 * 512;
   constexpr size_t kChunk = 4096;
 #ifdef _WIN32
-  HANDLE h = CreateFileW((d.mount / "firmware.bin").c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+  HANDLE h = CreateFileW((d.mount / "firmware.bin").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                          FILE_FLAG_WRITE_THROUGH | FILE_FLAG_NO_BUFFERING, nullptr);
   if (h == INVALID_HANDLE_VALUE) { *error = "couldn't open the base station's firmware.bin for writing"; return false; }
+  if (!FileIsOnDrive(h, d) || !BaseStillPresent(d)) {
+    CloseHandle(h); *error = "base station changed while opening its firmware"; return false;
+  }
   char* buffer = static_cast<char*>(VirtualAlloc(nullptr, padded, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+  if (!buffer) { CloseHandle(h); *error = "out of memory"; return false; }
   std::memset(buffer, 0xFF, padded);
   std::memcpy(buffer, image.data(), image.size());
   bool ok = true;
@@ -228,9 +367,12 @@ bool WriteBaseStation(const Drive& d, const std::string& image, std::string* err
   VirtualFree(buffer, 0, MEM_RELEASE);
   CloseHandle(h);
 #else
-  int fd = open((d.mount / "firmware.bin").c_str(), O_WRONLY | O_DIRECT);
-  if (fd < 0) fd = open((d.mount / "firmware.bin").c_str(), O_WRONLY);  // never O_TRUNC: written in place
+  int fd = open((d.mount / "firmware.bin").c_str(), O_WRONLY | O_NOFOLLOW | O_DIRECT);
+  if (fd < 0) fd = open((d.mount / "firmware.bin").c_str(), O_WRONLY | O_NOFOLLOW);  // never O_TRUNC: written in place
   if (fd < 0) { *error = "couldn't open the base station's firmware.bin for writing"; return false; }
+  if (!FileIsOnDrive(fd, d) || !BaseStillPresent(d)) {
+    close(fd); *error = "base station changed while opening its firmware"; return false;
+  }
   void* raw = nullptr;
   if (posix_memalign(&raw, 4096, padded) != 0) { close(fd); *error = "out of memory"; return false; }
   char* buffer = static_cast<char*>(raw);
@@ -247,7 +389,11 @@ bool WriteBaseStation(const Drive& d, const std::string& image, std::string* err
   close(fd);
   sync();
 #endif
-  if (!ok) *error = "writing to the base station failed";
+  if (ok) {
+    std::string check;
+    ok = ReadBaseStation(d, &check) && check.compare(0, image.size(), image) == 0;
+  }
+  if (!ok) *error = "base station write or read-back verification failed";
   return ok;
 }
 
@@ -260,40 +406,90 @@ std::vector<Uf2Drive> FindUf2Drives() {
     static_cast<Drive&>(u) = d;
     u.board = Field(info, "Board-ID");
     u.model = Field(info, "Model");
-    const std::string sd = Field(info, "SoftDevice");
-    u.softDeviceKnown = !sd.empty();
-    std::string lower = sd;
-    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-    u.softDevice = u.softDeviceKnown && lower.find("not") == std::string::npos && lower.find("none") == std::string::npos;
+    IdentifyDrive(&u);
+    u.softDevice = Field(info, "SoftDevice");
+    std::string idAll = u.board + " " + u.model;
+    std::transform(idAll.begin(), idAll.end(), idAll.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    u.is52833 = idAll.find("52833") != std::string::npos || idAll.find("pca10100") != std::string::npos ||
+                idAll.find("cheesecake") != std::string::npos || idAll.find("recv33") != std::string::npos;
+    u.is52840 = idAll.find("52840") != std::string::npos || idAll.find("promicro") != std::string::npos ||
+                idAll.find("nice!nano") != std::string::npos || idAll.find("xiao") != std::string::npos;
     out.push_back(u);
   }
   return out;
 }
 
-bool CopyUf2(const Uf2Drive& d, const fs::path& file, std::string* error, const std::function<void(float)>& progress) {
-  std::string data;
-  if (!ReadFile(file, &data) || data.size() < 512 || data.size() % 512) { *error = "the firmware file is missing or broken"; return false; }
-  const fs::path target = d.mount / "FIRMWARE.UF2";
-  std::ofstream out(target, std::ios::binary | std::ios::trunc);
-  if (!out) { *error = "couldn't write to the dongle's drive"; return false; }
-  // In 512-byte blocks, as UF2 is: the bootloader writes each block as it arrives and resets
-  // once the last one is in, so the end of the copy may report an error that isn't one.
-  for (size_t off = 0; off < data.size(); off += 512 * 16) {
-    const size_t n = std::min<size_t>(512 * 16, data.size() - off);
-    out.write(data.data() + off, std::streamsize(n));
-    out.flush();
-    if (progress) progress(float(off + n) / float(data.size()));
+bool CopyUf2(const Uf2Drive& d, const fs::path& boardZip, std::string* error, const std::function<void(float)>& progress) {
+  std::vector<uint8_t> data;
+  const std::string package = Utf8(boardZip);
+  if (!lh::dfu::ReadZipEntry(package, "install.uf2", &data)) {
+    *error = "couldn't read install.uf2 from " + package;
+    return false;
   }
-  out.close();
-#ifndef _WIN32
-  sync();
+  const auto& boards = lh::doorman_boards::kBoards;
+  const auto b = std::find_if(std::begin(boards), std::end(boards), [&](const auto& board) {
+    return boardZip.filename() == lh::doorman_boards::ZipName(board);
+  });
+  if (b == std::end(boards)) { *error = "unrecognized board package"; return false; }
+  return CopyUf2Image(d, *b, data, error, progress);
+}
+
+bool CopyUf2Image(const Uf2Drive& d, const lh::doorman_boards::Board& board, const std::vector<uint8_t>& data,
+                  std::string* error, const std::function<void(float)>& progress) {
+  const lh::doorman_boards::Board* layout = nullptr;
+  if (!lh::slimevr_flash::ValidateUf2Layout(board.id, d.softDevice, &layout, error)) return false;
+  if (layout->softdevice != board.softdevice || !lh::slimevr_flash::ValidInstallUf2(data, board)) {
+    *error = "invalid UF2 blocks for the selected board and flash layout"; return false;
+  }
+  const auto sameTarget = [&] {
+    const auto drives = FindUf2Drives();
+    if (d.usbSerial.empty() || std::count_if(drives.begin(), drives.end(), [&](const auto& now) {
+          return now.usbSerial == d.usbSerial;
+        }) != 1) return false;
+    return std::any_of(drives.begin(), drives.end(), [&](const auto& now) {
+      return now.mount == d.mount && now.usbSerial == d.usbSerial && now.usbPort == d.usbPort &&
+             now.attachment == d.attachment && now.board == d.board && now.model == d.model && now.softDevice == d.softDevice;
+    });
+  };
+  if (!sameTarget()) { *error = "UF2 receiver identity changed before writing"; return false; }
+  const auto path = d.mount / "FIRMWARE.UF2";
+#ifdef _WIN32
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_FLAG_WRITE_THROUGH, nullptr);
+  if (h == INVALID_HANDLE_VALUE) { *error = "couldn't open the dongle's UF2 file"; return false; }
+  const bool pinned = FileIsOnDrive(h, d) && sameTarget() && SetEndOfFile(h);
+#else
+  int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0) { *error = "couldn't open the dongle's UF2 file"; return false; }
+  struct stat file{}, device{};
+  const bool pinned = fstat(fd, &file) == 0 && S_ISREG(file.st_mode) && stat(d.device.c_str(), &device) == 0 &&
+                      S_ISBLK(device.st_mode) && file.st_dev == device.st_rdev && sameTarget() && ftruncate(fd, 0) == 0;
 #endif
-  return true;
+  bool complete = pinned;
+  for (size_t off = 0; complete && off < data.size(); off += 8192) {
+    const auto size = std::min<size_t>(8192, data.size() - off);
+#ifdef _WIN32
+    DWORD written = 0;
+    complete = WriteFile(h, data.data() + off, static_cast<DWORD>(size), &written, nullptr) && written == size;
+#else
+    complete = write(fd, data.data() + off, size) == static_cast<ssize_t>(size);
+    // Some bootloaders detach as the last complete block arrives. Only the caller's
+    // positive HID firmware/identity readback can then establish that it succeeded.
+    if (complete && fsync(fd) != 0 && off + size < data.size()) complete = false;
+#endif
+    if (complete && progress) progress(float(off + size) / float(data.size()));
+  }
+#ifdef _WIN32
+  CloseHandle(h);
+#else
+  close(fd);
+#endif
+  if (!complete) *error = "UF2 receiver changed or stopped accepting complete firmware blocks";
+  return complete;
 }
 
 void Eject(const Drive& d) {
 #ifndef _WIN32
-  if (!d.device.empty()) RunProcess({"udisksctl", "unmount", "--no-user-interaction", "-b", d.device}, nullptr);
+  if (!d.device.empty() && BaseStillPresent(d)) RunProcess({"udisksctl", "unmount", "--no-user-interaction", "-b", d.device}, nullptr);
 #else
   (void)d;
 #endif

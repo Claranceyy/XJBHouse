@@ -88,6 +88,17 @@ TEST(Version, AReleaseIsItsTag) {
   EXPECT_EQ(CompareBuilds("1.0.5-c88a7f7", "1.0.5", std::ref(g)), BuildOrder::Older);     // plain tag without leading 'v'
 }
 
+TEST(Version, InheritedTagUsesItsOriginalCommitOnlyWhenTagIsMissing) {
+  FakeGithub g;
+  const std::string release = "dc90aaa25cb8f78f7eb1192f8e666d501039cd71";
+  g.replies[Compare(release, "4d771af")] = Status("ahead");
+  g.replies[Compare("4d771af", release)] = Status("behind");
+  EXPECT_EQ(CompareBuilds("1.0.3", "1.0.3-4d771af", std::ref(g)), BuildOrder::Newer);
+  EXPECT_EQ(CompareBuilds("1.0.3-4d771af", "v1.0.3", std::ref(g)), BuildOrder::Older);
+  g.replies[Compare("v1.0.3", "4d771af")] = Status("diverged");
+  EXPECT_EQ(CompareBuilds("v1.0.3", "1.0.3-4d771af", std::ref(g)), BuildOrder::Unknown);
+}
+
 TEST(Version, AnythingUnclearIsUnknown) {
   FakeGithub g;   // no replies: offline, rate limited, or a commit GitHub doesn't have
   EXPECT_EQ(CompareBuilds("1.0.4-deadbee", "1.0.4-4d771af", std::ref(g)), BuildOrder::Unknown);

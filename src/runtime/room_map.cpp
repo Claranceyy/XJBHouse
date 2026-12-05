@@ -74,7 +74,16 @@ Eigen::Matrix3d Leveling(double pitch, double roll, int method) {
   return rows;
 }
 
+namespace {
+// A base's calibration comes with its OOTX, every few seconds while it is in view.
+constexpr double kVisibleFor = 20.0;
+double (*clockForTest)() = nullptr;
+}  // namespace
+
+void RoomMap::SetClockForTest(double (*clock)()) { clockForTest = clock; }
+
 double RoomMap::Now() {
+  if (clockForTest) return clockForTest();
   return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
@@ -154,7 +163,12 @@ bool RoomMap::Load(const std::string& path, std::string* error) {
         }
       }
     }
+    std::map<uint32_t, Bluetooth> bluetooth;
+    if (j.contains("bluetooth") && j.at("bluetooth").is_array())
+      for (const auto& b : j.at("bluetooth"))
+        if (b.is_object() && b.contains("serial")) bluetooth[b.at("serial").get<uint32_t>()] = {b.value("name", std::string()), b.value("id", std::string())};
     rooms_ = std::move(rooms);
+    bluetooth_ = std::move(bluetooth);
     for (auto& [serial, c] : configs) configs_[serial] = c;
     for (auto& [serial, f] : frames) frames_[serial] = std::move(f);
     active_ = -1;
@@ -200,7 +214,9 @@ bool RoomMap::Save(const std::string& path, std::string* error) const {
       }
       configs.push_back(jc);
     }
-    const json j = {{"version", 1}, {"rooms", rooms}, {"baseStations", configs}};
+    json bluetooth = json::array();
+    for (const auto& [serial, b] : bluetooth_) bluetooth.push_back({{"serial", serial}, {"name", b.name}, {"id", b.id}});
+    const json j = {{"version", 1}, {"rooms", rooms}, {"baseStations", configs}, {"bluetooth", bluetooth}};
     const std::filesystem::path target(path);
     if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path());
     const std::string temp = path + ".tmp";
@@ -358,11 +374,17 @@ void RoomMap::OnBaseSeen(const BaseConfig& config, const BaseDynamicState& dynam
   seenResetCount_[serial] = resetCount;
   CheckAccel(serial, dynamic, saved ? &*saved : nullptr);
 
-  if (!firstSighting) return;
-  // Choose the room: keep the active one if it has this base or other visible bases.
+  const double now = Now();
+  lastSeen_[serial] = now;
+  // Choose the room when a base first shows up, and whenever one the active room doesn't have
+  // is seen: walking from one room into another, the second room's bases are already known
+  // this session, and with first sightings alone the first room was kept for good.
+  if (!firstSighting && (active_ < 0 || rooms_[size_t(active_)].bases.count(serial))) return;
+  // Visible: seen in the last kVisibleFor seconds, not at any time this session (then a room
+  // once seen was "visible" forever and never left).
   auto visibleIn = [&](const Room& room) {
     int n = 0;
-    for (const auto& [s, c] : seenResetCount_) n += room.bases.count(s) != 0;
+    for (const auto& [s, t] : lastSeen_) n += room.bases.count(s) != 0 && now - t < kVisibleFor;
     return n;
   };
   if (active_ >= 0 && (rooms_[size_t(active_)].bases.count(serial) || visibleIn(rooms_[size_t(active_)]) > 0)) {
@@ -1066,6 +1088,7 @@ void RoomMap::ForgetAll() {
   rooms_.clear();
   active_ = -1;
   seenResetCount_.clear();
+  lastSeen_.clear();
   lastObservation_.clear();
   relearned_.clear();
   levelTarget_.reset();

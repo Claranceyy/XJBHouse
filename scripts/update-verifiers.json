@@ -1,0 +1,21 @@
+{
+  "windows": {
+    "name": "cosign.exe",
+    "url": "https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-windows-amd64.exe",
+    "sha256": "0a5abb35f16b18266d6f3991cb69f8933c4449c1eafb475ae57bde554b273ddf"
+  },
+  "linux": {
+    "name": "cosign",
+    "url": "https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64",
+    "sha256": "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6"
+  },
+  "root": {
+    "name": "sigstore-trusted-root.json",
+    "url": "https://raw.githubusercontent.com/sigstore/root-signing/c9bda74ad2221f938f7d2e0295ca3aad2da710a8/targets/trusted_root.json",
+    "sha256": "6494e21ea73fa7ee769f85f57d5a3e6a08725eae1e38c755fc3517c9e6bc0b66"
+  },
+  "license": {
+    "name": "cosign.txt",
+    "url": "https://raw.githubusercontent.com/sigstore/cosign/v3.1.6/LICENSE"
+  }
+}

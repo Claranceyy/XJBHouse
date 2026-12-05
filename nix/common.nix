@@ -3,7 +3,7 @@
 # as the Linux release: the installer, driver_lighthouse.so, apps/, firmwares/.
 { lib, makeDesktopItem, version }:
 {
-  apps = [ "lhtool" "lhcapture" "lhviz" "lhsession" "openhouse-viewer" "openhouse-overlay" "doorman-dongle-manager" ];
+  apps = lib.filter (name: name != "") (lib.splitString "\n" (builtins.readFile ../scripts/linux-apps.txt));
 
   # After share/openhouse is in place ($share), from the repository at $repo.
   installCommon = ''
@@ -12,7 +12,9 @@
     ln -s $share/openhouse-installer $out/bin/openhouse-installer
     ln -s $share/apps/openhouse-overlay $out/bin/openhouse
     for app in $share/apps/*; do
-      [ -x "$app" ] && [ -f "$app" ] && [[ "$app" != *.so ]] && ln -s "$app" $out/bin/$(basename "$app")
+      if [[ -f "$app" && -x "$app" && "$app" != *.so && ''${app##*/} != cosign ]]; then
+        ln -s "$app" "$out/bin/$(basename "$app")"
+      fi
     done
     # The device access rule (the NixOS module puts it in udev: services.udev.packages).
     install -Dm644 $repo/cmake/linux/60-openhouse.rules $out/lib/udev/rules.d/60-openhouse.rules
@@ -54,7 +56,7 @@
 
   meta = {
     description = "openhouse: an open lighthouse tracking driver for SteamVR and Monado";
-    homepage = "https://github.com/YusufOzmen01/openhouse";
+    homepage = "https://github.com/Claranceyy/XJBHouse";
     license = lib.licenses.mit;
     platforms = [ "x86_64-linux" ];
     mainProgram = "openhouse";

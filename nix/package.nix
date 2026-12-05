@@ -53,6 +53,10 @@ let
   ceres = ceres-solver.override { withBlas = false; };
   common = import ./common.nix { inherit lib makeDesktopItem version; };
   apps = common.apps;
+  verifiers = lib.importJSON ../scripts/update-verifiers.json;
+  fetchVerifier = spec: fetchurl { inherit (spec) url sha256; };
+  verifier = fetchVerifier verifiers.linux;
+  trustRoot = fetchVerifier verifiers.root;
 in
 stdenv.mkDerivation {
   pname = "openhouse";
@@ -88,6 +92,10 @@ stdenv.mkDerivation {
     mkdir -p $share/apps/icons
     install -m755 openhouse-installer $share/
     install -m755 openvr/lighthouse/bin/linux64/driver_lighthouse.so $share/
+    install -m755 libxjbhouse_bridge.so $share/
+    install -m755 ${verifier} $share/apps/${verifiers.linux.name}
+    install -m644 ${trustRoot} $share/apps/${verifiers.root.name}
+    install -m644 ../i18n/zh_CN.json $share/
     install -m644 VERSION.txt $share/
     install -m644 ../LICENSE $share/LICENSE.txt
     for app in ${lib.concatStringsSep " " apps}; do install -m755 $app $share/apps/; done

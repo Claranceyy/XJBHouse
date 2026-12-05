@@ -19,6 +19,7 @@
 #include "common/net.hpp"
 #include "lh/log_level.hpp"
 #include "lh/session.hpp"
+#include "openvr/face_tracking_types.hpp"
 #include "openvr/space_calibrator.hpp"
 
 namespace lh::openvr {
@@ -76,6 +77,7 @@ struct TelemetryExtra {
   std::optional<HmdTelemetry> hmd;
   std::vector<ExternalDeviceTelemetry> externalDevices;
   SpaceCalibTelemetry spaceCalib;
+  std::optional<lh::face::FaceTrackingTelemetry> faceTracking;
   std::set<std::string> hiddenSerials;
 };
 

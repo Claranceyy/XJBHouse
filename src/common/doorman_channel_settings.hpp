@@ -15,6 +15,7 @@
 
 #include "lh/session.hpp"
 #include "platform/platform.hpp"
+#include "common/driver_settings.hpp"
 
 namespace lh::doorman_channels {
 
@@ -148,33 +149,10 @@ inline DoormanChannelPolicy LoadPolicyFromSettings() {
 // Atomically updates "doormanChannels" inside settings.json without touching unrelated settings.
 inline bool SavePolicyToSettings(const DoormanChannelPolicy& policy, std::string* error = nullptr) {
   try {
-    const auto path = DriverSettingsPath();
-    nlohmann::json j = nlohmann::json::object();
-    {
-      std::ifstream in(path);
-      if (in) {
-        j = nlohmann::json::parse(in, nullptr, false);
-        if (!j.is_object()) {
-          if (error) *error = "settings.json isn't valid JSON";
-          return false;
-        }
-      }
-    }
-    WritePolicy(j, policy);
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    auto temp = path;
-    temp += ".tmp";
-    {
-      std::ofstream out(temp);
-      out << j.dump(2) << "\n";
-      out.close();
-      if (!out) {
-        if (error) *error = "couldn't write settings.json.tmp";
-        return false;
-      }
-    }
-    platform::ReplaceFile(temp, path);
+    settings::Update(DriverSettingsPath(), [&](nlohmann::json& j) {
+      WritePolicy(j, policy);
+      return true;
+    });
     return true;
   } catch (const std::exception& e) {
     if (error) *error = e.what();

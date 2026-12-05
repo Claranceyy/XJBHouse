@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -417,12 +418,16 @@ int RunProcess(const std::vector<std::string>& argv, const std::function<void(co
   close(fds[1]);
   if (rc != 0) { close(fds[0]); return -1; }
   char buffer[512];
-  ssize_t n;
-  while ((n = read(fds[0], buffer, sizeof buffer)) > 0) feed(buffer, size_t(n));
+  for (;;) {
+    const ssize_t n = read(fds[0], buffer, sizeof buffer);
+    if (n > 0) feed(buffer, size_t(n));
+    else if (n == 0 || errno != EINTR) break;
+  }
   close(fds[0]);
   int status = 0;
-  waitpid(pid, &status, 0);
-  const int code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+  pid_t waited;
+  do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+  const int code = waited == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 #endif
   if (!pending.empty() && line) line(pending);
   return int(code);

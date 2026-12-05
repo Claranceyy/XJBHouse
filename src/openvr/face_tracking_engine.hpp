@@ -1,0 +1,230 @@
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+
+#include <nlohmann/json.hpp>
+
+#include "openvr/face_tracking_osc.hpp"
+#include "openvr/face_tracking_types.hpp"
+
+namespace lh::face {
+
+// Adaptive 1€ (One-Euro) low-pass filter: jitter-free at rest, near-zero lag on fast saccades.
+class OneEuroFilter1D {
+ public:
+  void Reset();
+  float Filter(float x, double dtSec, float minCutoff, float beta, float dCutoff = 1.0f);
+
+ private:
+  bool initialized_ = false;
+  float xPrev_ = 0.0f;
+  float dxPrev_ = 0.0f;
+};
+
+struct EyeGazePair {
+  bool leftValid = false;
+  bool rightValid = false;
+  float leftX = 0.0f;      // [-1, 1], +X = right
+  float leftY = 0.0f;      // [-1, 1], +Y = up
+  float rightX = 0.0f;
+  float rightY = 0.0f;
+  bool hasOpenness = false;
+  float leftOpen = 1.0f;   // [0, 1], 1 = open, 0 = closed
+  float rightOpen = 1.0f;
+};
+
+// Binary-exact Virtual Desktop shared memory FaceState ("VirtualDesktop.BodyState").
+// Matches guygodin/VirtualDesktop.VRCFaceTracking FaceState.cs + Pose.cs + Quaternion.cs.
+struct VdQuaternion {
+  float x = 0.0f;
+  float y = 0.0f;
+  float z = 0.0f;
+  float w = 1.0f;
+};
+
+struct VdVector3 {
+  float x = 0.0f;
+  float y = 0.0f;
+  float z = 0.0f;
+};
+
+struct VdPose {
+  VdQuaternion orientation{};
+  VdVector3 position{};
+};
+
+struct VdFaceState {
+  uint8_t faceFlags = 0;
+  uint8_t isEyeFollowingBlendshapesValid = 0;
+  uint8_t pad0[2]{};
+  float expressionWeights[70]{};
+  float expressionConfidences[2]{};
+  uint8_t leftEyeIsValid = 0;
+  uint8_t rightEyeIsValid = 0;
+  uint8_t pad1[2]{};
+  VdPose leftEyePose{};
+  VdPose rightEyePose{};
+  float leftEyeConfidence = 0.0f;
+  float rightEyeConfidence = 0.0f;
+};
+
+static_assert(sizeof(VdPose) == 28, "VdPose must match 7 floats (28 bytes)");
+static_assert(sizeof(VdFaceState) == 360, "VdFaceState must match VirtualDesktop.BodyState layout (360 bytes)");
+
+// Converts a Virtual Desktop / OpenXR eye orientation quaternion to normalized Cartesian gaze [-1, 1].
+void VdQuaternionToGaze(const VdQuaternion& q, float* outGazeX, float* outGazeY);
+
+// Computes all derived/combined Unified Expressions v2 parameters from primary UE channels.
+void FinalizeDerivedUeParams(std::array<float, kUeCount>& out);
+
+// Maps 70 OpenXR XR_FB_face_tracking2 weights (Quest Pro / VD / Steam Link) + eye gaze to UE v2.
+void MapFbFace2ToUe(
+    const float fb[70],
+    uint8_t faceFlags,
+    const EyeGazePair& eye,
+    std::array<float, kUeCount>& out);
+
+// Maps 52 PICO wire-order blendshapes (PICO 4 Pro / PICO Space Pro / PICO Connect 29765) to UE v2.
+void MapPico52ToUe(
+    const float pico[52],
+    const EyeGazePair* nativeEye,
+    std::array<float, kUeCount>& out);
+
+// Decodes PICO Connect (Header16 >= 908 bytes) or headerless (BodyOnly == 892 bytes) UDP packets.
+bool DecodePicoUdpPacket(const uint8_t* data, size_t len, std::array<float, 52>& outShapes);
+
+// Main background engine hosted inside driver_lighthouse.
+// Zero blocking on OpenVR RunFrame/Main threads; all I/O and OSC emission happen on worker thread.
+class FaceTrackingEngine {
+ public:
+  FaceTrackingEngine();
+  ~FaceTrackingEngine();
+
+  FaceTrackingEngine(const FaceTrackingEngine&) = delete;
+  FaceTrackingEngine& operator=(const FaceTrackingEngine&) = delete;
+
+  void Start(const FaceTrackingConfig& initialConfig);
+  void Stop();
+
+  void UpdateConfig(const FaceTrackingConfig& cfg);
+  FaceTrackingConfig Config() const;
+
+  void SetHmdContext(
+      const std::string& model,
+      const std::string& trackingSystem,
+      const std::string& activity);
+
+  FaceTrackingTelemetry SnapshotTelemetry() const;
+
+  // Handles JSON telemetry commands (`cmd == "faceTracking"`).
+  // Returns true on success; sets *configDirtyOut = true if settings.json should be persisted.
+  bool HandleCommand(
+      const nlohmann::json& j,
+      std::string* errorOut,
+      bool* configDirtyOut);
+
+ private:
+  void WorkerLoop();
+  void EnsureSockets(const FaceTrackingConfig& cfg);
+  void CloseInputSockets();
+  void CloseOutSocket();
+  void TryOpenVirtualDesktop();
+  void CloseVirtualDesktop();
+  bool PollVirtualDesktop(
+      bool& outEyeValid,
+      bool& outFaceValid,
+      std::array<float, kUeCount>& outUe);
+  bool DrainSteamLinkUdp(
+      bool& outEyeValid,
+      bool& outFaceValid,
+      std::array<float, kUeCount>& outUe);
+  bool DrainPicoUdp(
+      bool& outEyeValid,
+      bool& outFaceValid,
+      std::array<float, kUeCount>& outUe);
+  bool DrainCustomOscUdp(
+      bool& outEyeValid,
+      bool& outFaceValid,
+      std::array<float, kUeCount>& outUe);
+  void ProcessAndSendFrame(
+      const FaceTrackingConfig& cfg,
+      const std::string& sourceTag,
+      bool eyeValid,
+      bool faceValid,
+      const std::array<float, kUeCount>& rawUe,
+      double dtSec,
+      double processStartUs);
+  void SendOscUdp(const std::string& host, int port, const uint8_t* data, size_t len);
+  void HandleAvatarChange(const std::string& avatarId);
+  bool CheckVrcftConflict();
+
+  mutable std::mutex cfgMu_;
+  FaceTrackingConfig cfg_{};
+  uint64_t cfgVersion_ = 1;
+  bool reloadAvatarRequested_ = false;
+  bool forceFullSyncRequested_ = false;
+
+  mutable std::mutex hmdMu_;
+  std::string hmdModel_;
+  std::string hmdTrackingSystem_;
+  std::string hmdActivity_ = "unknown";
+
+  mutable std::mutex telMu_;
+  FaceTrackingTelemetry tel_{};
+
+  std::atomic<bool> stop_{false};
+  std::atomic<bool> running_{false};
+  std::thread worker_;
+
+  // Worker-thread-only state (never accessed concurrently outside worker_)
+  OscQueryServer oscQuery_;
+  AvatarOscTable avatarTable_;
+  OscBundleWriter bundleWriter_;
+
+  std::array<OneEuroFilter1D, kUeCount> filters_{};
+  std::array<float, kUeCount> steamLinkUe_{};
+  std::array<float, 70> steamLinkFb_{};
+  EyeGazePair steamLinkEye_{};
+  bool steamLinkHasFb_ = false;
+  bool steamLinkHasEye_ = false;
+
+  std::array<float, kUeCount> customOscUe_{};
+  bool customHasEye_ = false;
+  bool customHasFace_ = false;
+  std::string customPluginName_;
+
+  intptr_t sockSteamLink_ = -1;
+  int boundSteamLinkPort_ = 0;
+  intptr_t sockPico_ = -1;
+  int boundPicoPort_ = 0;
+  intptr_t sockCustomOsc_ = -1;
+  int boundCustomOscPort_ = 0;
+  intptr_t sockOut_ = -1;
+
+  // Virtual Desktop MMF handles (Windows HANDLE stored as void* for cross-platform header)
+  void* vdMapHandle_ = nullptr;
+  const VdFaceState* vdView_ = nullptr;
+  void* vdEventHandle_ = nullptr;
+  uint64_t vdLastHash_ = 0;
+
+  // VRChat native eye delta state
+  float lastNativePitchL_ = -999.0f;
+  float lastNativeYawL_ = -999.0f;
+  float lastNativePitchR_ = -999.0f;
+  float lastNativeYawR_ = -999.0f;
+  float lastNativeClosed_ = -999.0f;
+  bool hasSentNativeEye_ = false;
+
+  // Pending avatar change from OscQueryServer thread
+  std::mutex pendingAvatarMu_;
+  std::string pendingAvatarId_;
+  bool hasPendingAvatar_ = false;
+};
+
+}  // namespace lh::face

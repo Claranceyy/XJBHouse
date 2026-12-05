@@ -44,6 +44,18 @@ inline uint16_t Version(const fs::path& dongleDir, const Board& b) {
   return q == std::string::npos ? 0 : uint16_t(std::strtoul(s.c_str() + q + 1, nullptr, 16));
 }
 
+// Previous release archives have no XJB extension field.
+inline unsigned ExtensionVersion(const fs::path& dir, const Board& b) {
+  std::vector<uint8_t> data;
+  if (!Read(dir, b, "board.json", &data)) return 0;
+  const std::string meta(data.begin(), data.end());
+  const auto key = meta.find("\"xjbExtension\"");
+  if (key == std::string::npos) return 0;
+  const auto colon = meta.find(':', key + 14);
+  if (colon == std::string::npos) return 0;
+  return static_cast<unsigned>(std::strtoul(meta.c_str() + colon + 1, nullptr, 10));
+}
+
 // The firmware version of the package: every board's zip comes from the same build.
 inline uint16_t PackageVersion(const fs::path& dongleDir) {
   for (const auto& b : doorman_boards::kBoards)
@@ -52,8 +64,7 @@ inline uint16_t PackageVersion(const fs::path& dongleDir) {
   return 0;
 }
 
-// Writes one file from the board's zip to `to`, for the steps that take a file (a UF2 drive copy, a
-// .hex loader).
+// Writes an entry to a file for the Nordic HEX loader or the Index radio updater.
 inline bool Extract(const fs::path& dongleDir, const Board& b, const std::string& entry, const fs::path& to) {
   std::vector<uint8_t> data;
   if (!Read(dongleDir, b, entry, &data)) return false;

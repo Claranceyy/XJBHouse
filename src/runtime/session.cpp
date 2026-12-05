@@ -1,6 +1,7 @@
 // lh::Session implementation: transport -> per-device trackers + shared room map.
 #include "lh/session.hpp"
 #include "platform/platform.hpp"
+#include "common/driver_settings.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -224,6 +225,8 @@ class SessionImpl final : public Session, public InputSinkBase {
         o.firmware = r.firmware; o.radio = r.radio; o.firmwareOld = r.firmwareOld; o.radioOld = r.radioOld;
         o.viaRepeaterPerSec = r.viaRepeaterPerSec; o.viaRepeaterPercent = r.viaRepeaterPercent;
         o.lossAlonePercent = r.lossAlonePercent;
+        o.radioIncompatible = r.radioIncompatible; o.update = r.update; o.updateProgress = r.updateProgress;
+        o.updateError = r.updateError;
         out.push_back(o);
       }
     return out;
@@ -253,6 +256,10 @@ class SessionImpl final : public Session, public InputSinkBase {
   bool SetReceiverName(const std::string& receiver, const std::string& name) override {
     return usb_ && usb_->SetReceiverName(receiver, name);
   }
+  bool StartRadioUpdate(const std::string& receiver) override { return usb_ && usb_->StartRadioUpdate(receiver); }
+  void HoldDoormanDongle(const std::string& serial, double seconds) override {
+    if (usb_) usb_->HoldDoormanDongle(serial, seconds);
+  }
   bool SetPairing(const std::string& receiver, double seconds) override {
     return usb_ && usb_->SetPairing(receiver, int(std::lround(seconds * 1000)));
   }
@@ -262,6 +269,28 @@ class SessionImpl final : public Session, public InputSinkBase {
   bool Haptic(const std::string& serial, double frequency, double amplitude, double duration) override;
   bool PowerOff(const std::string& serial) override;
   bool SaveRoom(std::string* error) override;
+  std::vector<KnownBase> KnownRoomBases() const override {
+    std::lock_guard lock(mutex_);
+    std::vector<KnownBase> out;
+    const auto& links = room_.BluetoothLinks();
+    for (const auto& [serial, lh2] : room_.LatestRoomBases()) {
+      KnownBase b;
+      b.serial = BaseName(serial);
+      b.lh2 = lh2;
+      if (const auto l = links.find(serial); l != links.end()) b.bluetoothName = l->second.name;
+      out.push_back(std::move(b));
+    }
+    return out;
+  }
+  void SetBaseBluetooth(const std::string& serial, const std::string& name, const std::string& id) override {
+    if (serial.size() != 12 || serial.rfind("LHB-", 0) != 0) return;
+    const uint32_t s = uint32_t(std::strtoul(serial.c_str() + 4, nullptr, 16));
+    std::lock_guard lock(mutex_);
+    if (room_.SetBluetooth(s, name, id) && persist_) {
+      std::string err;
+      if (room_.Save(roomPath_, &err)) room_.ClearDirty();
+    }
+  }
 
   // IInputSink (transport thread)
   void OnDeviceAttached(const DeviceId&, const std::string& configJson) override;
@@ -368,6 +397,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   std::set<std::string> scaleRoots_;
   void SaveSettings();
   void SetOutputTuning(double positionSmoothing, double rotationSmoothing, bool reportAcceleration) override;
+  void SetOutputTuning(const OutputTuning& tuning) override;
   void SetMixedLight(const MixedLightOptions& options) override;
   MixedLightOptions MixedLight() const override {
     std::lock_guard lock(mutex_);
@@ -418,8 +448,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   std::string leftController_, rightController_;
   std::set<std::string> disabled_;
   std::set<std::string> disableImuDevices_;
-  double smoothPosition_ = DeviceTracker::kDefaultSmoothing, smoothRotation_ = DeviceTracker::kDefaultSmoothing;
-  bool reportAcceleration_ = true;
+  OutputTuning outputTuning_{};
   std::map<std::string, std::string> roles_;  // settings.json "roles": serial -> tracked_controller_role
   bool persist_ = false;
   MixedLightOptions mixed_;  // SetMixedLight
@@ -530,6 +559,8 @@ bool SessionImpl::Start(std::string* error) {
     o.steamLighthouseConfigDir = options_.steamConfigDir;
     o.capturePath = options_.capturePath;
     o.recentCaptureDir = options_.replayPath.empty() ? options_.recentCaptureDir : std::string();
+    o.radioImageDir = options_.radioImageDir;
+    o.autoRadioUpdate = options_.autoRadioUpdate;
     o.onCommandResult = [this](const usb::DeviceCommandResult& result) {
       // A power-off is rare and worth seeing in the host log whatever happened to it.
       const bool routine = std::string(result.status) == "written" && !result.powerOff;
@@ -568,7 +599,7 @@ bool SessionImpl::Haptic(const std::string& serial, double frequency, double amp
   std::lock_guard lock(mutex_);
   const auto d = devices_.find(serial);
   if (!running_ || !usb_ || !Enabled(serial) || d == devices_.end() || !d->second.attached ||
-      (d->second.info.role != DeviceRole::Controller && (!d->second.input || d->second.info.IsTundraTracker())) ||
+      (d->second.info.role != DeviceRole::Controller && !d->second.input) ||
       !std::isfinite(frequency) || !std::isfinite(amplitude) || !std::isfinite(duration)) return false;
   usb_->Haptic(serial, frequency, amplitude, duration);
   return true;
@@ -581,8 +612,15 @@ bool SessionImpl::PowerOff(const std::string& serial) {
 #ifdef LH_RUNTIME_USB
   std::lock_guard lock(mutex_);
   const auto d = devices_.find(serial);
-  if (!running_ || !usb_ || !Enabled(serial) || d == devices_.end() || !d->second.attached ||
-      (d->second.info.role != DeviceRole::Controller && d->second.info.role != DeviceRole::Tracker)) return false;
+  // Why not, in the log: a refused power-off otherwise looks the same whatever the cause.
+  const char* why = !running_ ? "not running" : !usb_ ? "no USB (a replay)" : !Enabled(serial) ? "disabled"
+                    : d == devices_.end() ? "unknown device" : !d->second.attached ? "not attached"
+                    : d->second.info.role != DeviceRole::Controller && d->second.info.role != DeviceRole::Tracker ? "not a controller or tracker"
+                    : nullptr;
+  if (why) {
+    Emit(SessionEventType::Log, serial, "power-off " + serial + " refused: " + why, LogLevel::Info);
+    return false;
+  }
   usb_->PowerOff(serial);
   return true;
 #else
@@ -789,8 +827,7 @@ bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
     d.imuFromHead = objectFromImu.inverse() * objectFromHead;
     model.serial = id;
     d.tracker = std::make_unique<DeviceTracker>(id, model, &room_);
-    d.tracker->SetSmoothing(smoothPosition_, smoothRotation_);
-    d.tracker->SetReportAcceleration(reportAcceleration_);
+    d.tracker->SetOutputTuning(outputTuning_);
     d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
     if (disableImuDevices_.count(id)) {
       d.tracker->SetImuDisabled(true);
@@ -1934,20 +1971,54 @@ void SessionImpl::LoadSettings() {
 }
 
 void SessionImpl::SetOutputTuning(double positionSmoothing, double rotationSmoothing, bool reportAcceleration) {
+  OutputTuning next;
+  {
+    std::lock_guard lock(mutex_);
+    next = outputTuning_;
+  }
+  next.positionSmoothing = positionSmoothing;
+  next.rotationSmoothing = rotationSmoothing;
+  next.reportAcceleration = reportAcceleration;
+  SetOutputTuning(next);
+}
+
+void SessionImpl::SetOutputTuning(const OutputTuning& rawTuning) {
   std::lock_guard lock(mutex_);
-  const double position = std::clamp(positionSmoothing, 0.0, 1.0), rotation = std::clamp(rotationSmoothing, 0.0, 1.0);
-  if (position == smoothPosition_ && rotation == smoothRotation_ && reportAcceleration == reportAcceleration_) return;
-  smoothPosition_ = position;
-  smoothRotation_ = rotation;
-  reportAcceleration_ = reportAcceleration;
+  OutputTuning tuning = rawTuning;
+  const int modeInt = static_cast<int>(tuning.mode);
+  if (modeInt < 0 || modeInt > 3) tuning.mode = OutputSmoothingMode::Classic;
+  tuning.positionSmoothing = std::clamp(tuning.positionSmoothing, 0.0, 1.0);
+  tuning.rotationSmoothing = std::clamp(tuning.rotationSmoothing, 0.0, 1.0);
+  tuning.fastPosSmoothing = std::clamp(tuning.fastPosSmoothing, 0.0, 1.0);
+  tuning.fastRotSmoothing = std::clamp(tuning.fastRotSmoothing, 0.0, 1.0);
+  tuning.fastRecovery = std::clamp(tuning.fastRecovery, 0.0, 1.0);
+  tuning.antiOvershootPosSmoothing = std::clamp(tuning.antiOvershootPosSmoothing, 0.0, 1.0);
+  tuning.antiOvershootRotSmoothing = std::clamp(tuning.antiOvershootRotSmoothing, 0.0, 1.0);
+  tuning.antiOvershootRecovery = std::clamp(tuning.antiOvershootRecovery, 0.0, 1.0);
+  tuning.antiOvershootStrength = std::clamp(tuning.antiOvershootStrength, 0.0, 1.0);
+  if (tuning == outputTuning_) return;
+  outputTuning_ = tuning;
   for (auto& [id, d] : devices_) {
     if (!d.tracker) continue;
-    d.tracker->SetSmoothing(position, rotation);
-    d.tracker->SetReportAcceleration(reportAcceleration);
+    d.tracker->SetOutputTuning(outputTuning_);
   }
-  char text[160];
-  std::snprintf(text, sizeof text, "smoothing: position %.0f ms, rotation %.0f ms%s; acceleration %s", position * 1000,
-                rotation * 1000, position == 0 && rotation == 0 ? " (off)" : "", reportAcceleration ? "reported" : "not reported");
+  const char* modeName = "classic";
+  switch (outputTuning_.mode) {
+    case OutputSmoothingMode::Classic: modeName = "classic"; break;
+    case OutputSmoothingMode::FastRecovery: modeName = "fast_recovery"; break;
+    case OutputSmoothingMode::AntiOvershoot: modeName = "anti_overshoot"; break;
+    case OutputSmoothingMode::Off: modeName = "off"; break;
+  }
+  char text[280];
+  std::snprintf(text, sizeof text,
+                "output tuning [%s]: classic %.0f/%.0f ms, fast %.0f/%.0f/%.0f ms, anti %.0f/%.0f/%.0f ms (%.0f%%); acceleration %s; stock_filter %s",
+                modeName, outputTuning_.positionSmoothing * 1000, outputTuning_.rotationSmoothing * 1000,
+                outputTuning_.fastPosSmoothing * 1000, outputTuning_.fastRotSmoothing * 1000,
+                outputTuning_.fastRecovery * 1000, outputTuning_.antiOvershootPosSmoothing * 1000,
+                outputTuning_.antiOvershootRotSmoothing * 1000, outputTuning_.antiOvershootRecovery * 1000,
+                outputTuning_.antiOvershootStrength * 100,
+                outputTuning_.reportAcceleration ? "reported" : "not reported",
+                outputTuning_.stockFilter ? "on" : "off");
   Emit(SessionEventType::Log, "", text, LogLevel::Info);
 }
 
@@ -2053,25 +2124,12 @@ void SessionImpl::SetMixedLight(const MixedLightOptions& options) {
 void SessionImpl::SaveSettings() {
   if (settingsPath_.empty()) return;
   try {
-    json j = json::object();
-    {
-      std::ifstream in(platform::FsPath(settingsPath_));
-      if (in) j = json::parse(in);
-    }
-    j["disabledDevices"] = std::vector<std::string>(disabled_.begin(), disabled_.end());
-    if (!disableImuDevices_.empty() || j.contains("disableImuDevices"))
-      j["disableImuDevices"] = std::vector<std::string>(disableImuDevices_.begin(), disableImuDevices_.end());
-    const std::filesystem::path target(settingsPath_);
-    if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path());
-    const std::string temp = settingsPath_ + ".tmp";
-    {
-      std::ofstream out(platform::FsPath(temp));
-      out << j.dump(2) << "\n";
-      out.close();
-      // A failed write must not replace the good file: its controllers and roles were lost.
-      if (!out) throw std::runtime_error("cannot write " + temp);
-    }
-    platform::ReplaceFile(temp, target);
+    settings::Update(platform::FsPath(settingsPath_), [&](json& j) {
+      j["disabledDevices"] = std::vector<std::string>(disabled_.begin(), disabled_.end());
+      if (!disableImuDevices_.empty() || j.contains("disableImuDevices"))
+        j["disableImuDevices"] = std::vector<std::string>(disableImuDevices_.begin(), disableImuDevices_.end());
+      return true;
+    });
   } catch (const std::exception& e) {
     Emit(SessionEventType::Log, "", "saving settings " + settingsPath_ + ": " + e.what());
   }
@@ -2107,8 +2165,7 @@ void SessionImpl::SetDeviceEnabled(const std::string& serial, bool enabled) {
       ApplyLearnedImu(serial, d.info.configJson, &model);
       model.serial = serial;
       d.tracker = std::make_unique<DeviceTracker>(serial, model, &room_);
-      d.tracker->SetSmoothing(smoothPosition_, smoothRotation_);
-      d.tracker->SetReportAcceleration(reportAcceleration_);
+      d.tracker->SetOutputTuning(outputTuning_);
       d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
       if (disableImuDevices_.count(serial)) {
         d.tracker->SetImuDisabled(true);
@@ -2149,8 +2206,7 @@ void SessionImpl::ResetRoomLocked(const std::string& why) {
     ApplyLearnedImu(id, d.info.configJson, &model);
     model.serial = id;
     d.tracker = std::make_unique<DeviceTracker>(id, model, &room_);
-    d.tracker->SetSmoothing(smoothPosition_, smoothRotation_);
-    d.tracker->SetReportAcceleration(reportAcceleration_);
+    d.tracker->SetOutputTuning(outputTuning_);
     d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
     if (disableImuDevices_.count(id)) {
       d.tracker->SetImuDisabled(true);

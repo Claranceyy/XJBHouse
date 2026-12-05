@@ -31,7 +31,12 @@ static void addr_check(void);
 #endif
 
 #define STAGE_BASE   0x10000u
-#define STAGE_MAX    0xF800u           /* 0x10000-0x1F7FF (Index family: 0x1F800 = Valve's record page) */
+/* The last nRF52 erase page straddles Valve's record at 0x1F800; preserve the whole 4 KiB page. */
+#ifdef DML_IDX
+#define STAGE_MAX    0xF000u
+#else
+#define STAGE_MAX    0xF800u
+#endif
 #ifdef DML_IDX
 /* Valve nRF52 radio (Index controller, Vive Tracker 2018, Vive Pro controller, Tundra tracker), app at
  * 0x1000. Header in the Cortex-M4's reserved vector slots: +0x1C length, +0x20 marker, +0x24 version.
@@ -122,14 +127,14 @@ static struct { uint32_t magic, n, t_last; uint8_t e[TR_N][10]; } tr __attribute
 static void nvmc_wait(void) { while (!NRF_NVMC->READY) {} }
 static void flash_erase_page(uint32_t a)
 {
-  if (a < STAGE_BASE || a >= STAGE_BASE + STAGE_MAX) return;   /* never outside the staging bank */
+  if (a < STAGE_BASE || a > STAGE_BASE + STAGE_MAX - NRF_FICR->CODEPAGESIZE || (a & (NRF_FICR->CODEPAGESIZE - 1u))) return;   /* never outside the staging bank */
   NRF_NVMC->CONFIG = 2; nvmc_wait();
   NRF_NVMC->ERASEPAGE = a; nvmc_wait();
   NRF_NVMC->CONFIG = 0; nvmc_wait();
 }
 static void flash_write(uint32_t a, const uint32_t *w, uint32_t n)
 {
-  if (a < STAGE_BASE || a + 4 * n > STAGE_BASE + STAGE_MAX) return;
+  if (a < STAGE_BASE || a >= STAGE_BASE + STAGE_MAX || (a & 3u) || n > (STAGE_BASE + STAGE_MAX - a) / 4u) return;
   NRF_NVMC->CONFIG = 1; nvmc_wait();
   for (uint32_t i = 0; i < n; i++) { ((volatile uint32_t *)a)[i] = w[i]; nvmc_wait(); }
   NRF_NVMC->CONFIG = 0; nvmc_wait();
@@ -138,7 +143,15 @@ static void flash_write(uint32_t a, const uint32_t *w, uint32_t n)
 /* ---------------- updater: HTC's protocol, byte for byte ---------------- */
 static uint8_t stg_open;
 static uint8_t stg_air;                /* staging opened over the radio link: keep the link up */
-static uint32_t stg_off;
+static uint32_t stg_off, stg_last_us;
+
+static int stage_begin(uint8_t air)
+{
+  const uint32_t now = now_us();
+  if (stg_open && stg_air != air && now - stg_last_us < 30000000u) return 0;
+  stg_open = 1; stg_air = air; stg_off = 0; stg_last_us = now;
+  return 1;
+}
 
 static int page_blank(uint32_t a)
 {
@@ -174,8 +187,12 @@ static void staging_scrub(void)
 static int stage_write(const uint8_t *d, uint32_t n)       /* HTC FUN_000021c8 */
 {
   uint32_t page = NRF_FICR->CODEPAGESIZE;
-  if (!stg_open || stg_off > STAGE_MAX || n > 64 || (n & 3) || (stg_off & 3)) { stg_off += n; return 0; }
-  if (stg_off + n > STAGE_MAX) return 0;
+  if (!stg_open || !n || n > 64 || (n & 3u) || (stg_off & 3u) || stg_off > STAGE_MAX || n > STAGE_MAX - stg_off) return 0;
+  if (stg_off <= HDR_MARK && HDR_MARK - stg_off < n) {
+    uint32_t marker;
+    memcpy(&marker, d + (HDR_MARK - stg_off), sizeof marker);
+    if (marker != 0xFFFFFFFFu) return 0;   /* only the verified commit may set the install marker */
+  }
   uint32_t in_page = stg_off & (page - 1);
   if (in_page == 0) { if (!page_blank(STAGE_BASE + stg_off)) flash_erase_page(STAGE_BASE + stg_off); }
   else if (in_page + n > page && !page_blank(STAGE_BASE + stg_off - in_page + page))
@@ -184,14 +201,13 @@ static int stage_write(const uint8_t *d, uint32_t n)       /* HTC FUN_000021c8 *
   memcpy(w, d, n);
   flash_write(STAGE_BASE + stg_off, w, n / 4);
   stg_off += n;
+  stg_last_us = now_us();
   return 1;
 }
-static void signature(uint32_t s[4])                       /* HTC FUN_000020cc */
+static void signature(uint32_t s[4], uint32_t len)          /* HTC FUN_000020cc */
 {
-  uint32_t len = *(volatile uint32_t *)(STAGE_BASE + HDR_LEN);
   uint32_t end = (len + STAGE_BASE + 15) & ~15u;
   uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-  if (len > STAGE_MAX) end = STAGE_BASE;
   for (const volatile uint32_t *p = (const uint32_t *)STAGE_BASE; (uint32_t)p < end; p += 4) {
     uint32_t top = s1 << 31;
     uint32_t n1 = (s1 >> 1) ^ (s2 << 31) ^ p[1];
@@ -207,11 +223,15 @@ static int stage_commit(const uint8_t *sig, uint32_t marker)
 {
   if (!stg_open) return 0;
   stg_open = 0;
+  if (stg_off < HDR_MARK + 8u) return 0;
+  const uint32_t len = *(volatile uint32_t *)(STAGE_BASE + HDR_LEN);
+  if (len < HDR_MARK + 8u || len > STAGE_MAX || stg_off != ((len + 3u) & ~3u) ||
+      *(volatile uint32_t *)(STAGE_BASE + HDR_MARK) != 0xFFFFFFFFu) return 0;
   uint32_t s[4];
-  signature(s);
+  signature(s, len);
   if (memcmp(s, sig, 16) != 0) return 0;
   flash_write(STAGE_BASE + HDR_MARK, &marker, 1);
-  return 1;
+  return *(volatile uint32_t *)(STAGE_BASE + HDR_MARK) == marker;
 }
 
 /* ---------------- SPI slave link to the LPC ---------------- */
@@ -535,12 +555,13 @@ static void handle_lpc_frame(const uint8_t *f, uint32_t n)
   case 'Y':                                                /* drop pending replies: during staging only
                                                               2-byte updater replies are ever pending, so
                                                               they never stretch a Z frame with fill */
+    if (!stage_begin(0)) { reply2('Y', 1); return; }
     if (tx_loaded) { rq_head = (rq_head + tx_used) & (RQ_BYTES - 1); tx_loaded = 0; }
     rq_head = rq_tail;
-    stg_open = 1; stg_air = 0; stg_off = 0; reply2('Y', 0); return;
-  case 'Z': reply2('Z', stage_write(f + 1, n - 1) ? 0 : 1); return;
-  case '[': reply2('[', (n == 17 && stage_commit(f + 1, MARK_INSTALL)) ? 0 : 1); return;
-  case '!': reply2('!', (n == 17 && stage_commit(f + 1, MARK_BOOT)) ? 0 : 1); return;
+    reply2('Y', 0); return;
+  case 'Z': reply2('Z', !stg_air && stage_write(f + 1, n - 1) ? 0 : 1); return;
+  case '[': reply2('[', (n == 17 && !stg_air && stage_commit(f + 1, MARK_INSTALL)) ? 0 : 1); return;
+  case '!': reply2('!', (n == 17 && !stg_air && stage_commit(f + 1, MARK_BOOT)) ? 0 : 1); return;
   case 0x20: {                                             /* HTC: reboot into the bootloader to install */
     if (stg_open) { reply2(0x20, 1); return; }
     if (*(volatile uint32_t *)(STAGE_BASE + HDR_LEN) != 0xFFFFFFFFu &&
@@ -561,15 +582,17 @@ static void handle_lpc_frame(const uint8_t *f, uint32_t n)
   case 'l': reply2('l', n >= 2 ? f[1] : 0); lead0 = n >= 2 && f[1] != 0; return;   /* reply, then switch */
   case 0x81: reply2(0x82, 0x01); return;                   /* stock constant (0x9434) */
   case 'u': reply2('u', 0x03); return;                     /* stock constant (radio 1632527453, 0x8ae8): Shiftall's
-                                                              FlipVR main firmware asks it, and streams nothing until
-                                                              it's answered (Valve's and Tundra's never ask) */
+                                                              FlipVR and EOZ gloves' (Tundra-based) main firmware ask
+                                                              it and stream nothing until it's answered (Valve's never
+                                                              asks). From 3 on the gloves send their input as 't' [kind]
+                                                              [report] */
   case 0x83: gpio_request(f, (uint8_t)n); return;
   case 0xA0: case 'o': case 'W': case '^': case 'a': case 'b': case 'e': case 'k': case '_': case '`':
   case '"': case 0x90: case 'f': case 'd': case 'm':
     return;                                                /* Valve link key / pairing store / test mode */
 #endif
   default:
-    link_from_lpc(f, (uint8_t)n);                          /* p/q/s/r/Q/n/V/P data, S/R/T link control */
+    link_from_lpc(f, (uint8_t)n);                          /* p/q/s/r/Q/n/V/P/t data, S/R/T link control */
     return;
   }
 }
@@ -1433,18 +1456,19 @@ static void air_update(const uint8_t *f, uint8_t n)
   case 'U': fk_after = 1; r[2] = 0; air_reply(r, 3); return;   /* UF2 bootloader */
   case 'Y': r[2] = 1; air_reply(r, 3); return;             /* a test device: its flash holds its own image there */
 #else
-  case 'Y': stg_open = 1; stg_air = 1; stg_off = 0; r[2] = 0; air_reply(r, 3); return;
+  case 'Y': r[2] = stage_begin(1) ? 0 : 1; air_reply(r, 3); return;
 #endif
   case 'Z': {
-    uint32_t off; if (n < 6) return;
+    uint32_t off; if (n <= 6 || ((n - 6) & 3)) return;
     memcpy(&off, f + 2, 4);
     if (!stg_open || !stg_air) r[2] = 2;
-    else if (off + (n - 6) == stg_off) r[2] = 0;                     /* resend of the last block */
+    else if (off < stg_off && stg_off - off == (uint32_t)(n - 6))
+      r[2] = memcmp((const void *)(STAGE_BASE + off), f + 6, n - 6) == 0 ? 0 : 3;   /* identical retransmission */
     else if (off != stg_off) r[2] = 3;
     else r[2] = stage_write(f + 6, n - 6) ? 0 : 1;
     memcpy(r + 3, &stg_off, 4); air_reply(r, 7); return;
   }
-  case '[': r[2] = (n == 18 && stg_air && stage_commit(f + 2, MARK_INSTALL)) ? 0 : 1; stg_air = 0; air_reply(r, 3); return;
+  case '[': r[2] = (n == 18 && stg_air && stage_commit(f + 2, MARK_INSTALL)) ? 0 : 1; air_reply(r, 3); return;
   case 'R': r[2] = 0; air_reply(r, 3); air_reset_at = now_us() + 300000u; if (!air_reset_at) air_reset_at = 1; return;
   }
 }

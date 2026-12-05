@@ -4,6 +4,8 @@ import {
   DialogBackdrop,
   DialogPanel,
   DialogTitle,
+  Field,
+  Label,
   Listbox,
   ListboxButton,
   ListboxOption,
@@ -304,15 +306,21 @@ export function HButton({
 /* ---- Machined Spectral Precision Switch ---- */
 export function HSwitch({
   checked,
+  ariaLabel,
+  labelledBy,
   onChange,
   disabled = false,
 }: {
   checked: boolean;
+  ariaLabel?: string;
+  labelledBy?: string;
   onChange: (val: boolean) => void;
   disabled?: boolean;
-}) {
+} & ({ ariaLabel: string } | { labelledBy: string })) {
   return (
     <Switch
+      aria-label={ariaLabel}
+      aria-labelledby={labelledBy}
       checked={checked}
       onChange={onChange}
       disabled={disabled}
@@ -341,8 +349,9 @@ export function HSwitchRow({
   accent?: boolean;
   disabled?: boolean;
 }) {
+  const labelId = React.useId();
   return (
-    <div className={`flex items-center justify-between gap-3 py-1 ${disabled ? 'opacity-45' : ''}`}>
+    <Field as="div" className={`flex items-center justify-between gap-3 py-1 ${disabled ? 'opacity-45' : ''}`}>
       <span
         className={`inline-flex items-center gap-1.5 text-[13px] ${
           accent
@@ -350,11 +359,11 @@ export function HSwitchRow({
             : 'font-medium text-zinc-700 dark:text-zinc-200'
         }`}
       >
-        <span>{label}</span>
+        <Label id={labelId}>{label}</Label>
         {badge}
       </span>
-      <HSwitch checked={checked} onChange={onChange} disabled={disabled} />
-    </div>
+      <HSwitch labelledBy={labelId} checked={checked} onChange={onChange} disabled={disabled} />
+    </Field>
   );
 }
 
@@ -1154,6 +1163,7 @@ export function HSlider({
         </div>
         <input
           type="range"
+          aria-label={label}
           min={min}
           max={max}
           step={step}
@@ -1176,6 +1186,7 @@ export function HSlider({
 
 /* ---- Crisp Frosted Input ---- */
 export function HInput({
+  id,
   value,
   onChange,
   placeholder,
@@ -1184,6 +1195,7 @@ export function HInput({
   mono = false,
   disabled = false,
 }: {
+  id?: string;
   value: string | number;
   onChange: (val: string) => void;
   placeholder?: string;
@@ -1194,6 +1206,7 @@ export function HInput({
 }) {
   return (
     <input
+      id={id}
       type={type}
       value={value}
       disabled={disabled}

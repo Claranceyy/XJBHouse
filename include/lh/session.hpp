@@ -278,11 +278,40 @@ struct SessionOptions {
   std::string capturePath;
   // Live USB: always keep the last few minutes of raw reports here (SaveRecentCapture); empty: off.
   std::string recentCaptureDir;
+  // Live USB, Doorman Dongles: where the device radio images are (a package's firmwares/radio) for
+  // over-the-air updates (empty: none), and whether a radio too old to track with is updated on its own.
+  std::string radioImageDir;
+  bool autoRadioUpdate = false;
   // 1.0 and 2.0 base stations together, from the start (SetMixedLight changes it). In a replay
   // it sorts the recorded LH1 pulses; the light modes are the recording's.
   MixedLightOptions mixedLight;
   // Replay: capture times (s, as replayFrom) at which that switch flips, as it did live.
   std::vector<double> replayMixedSwitch;
+};
+
+enum class OutputSmoothingMode : int {
+  Classic = 0,        // 经典平滑（原版 OpenHouse 行为）
+  FastRecovery = 1,   // 快速归位（Beta：解耦微抖与确定性有限时间收口）
+  AntiOvershoot = 2,  // 抑过冲+快回（Beta：非 HMD 去程软阻尼/IMU 刹车 + 快速归位）
+  Off = 3,            // 关闭（完全保持原始输出，零平滑/零滑行/零静止锁）
+};
+
+struct OutputTuning {
+  OutputSmoothingMode mode = OutputSmoothingMode::Classic;
+  double positionSmoothing = 0.06;          // Classic: s
+  double rotationSmoothing = 0.06;          // Classic: s
+  double fastPosSmoothing = 0.035;          // FastRecovery: s
+  double fastRotSmoothing = 0.035;          // FastRecovery: s
+  double fastRecovery = 0.045;              // FastRecovery: s
+  double antiOvershootPosSmoothing = 0.035; // AntiOvershoot: s
+  double antiOvershootRotSmoothing = 0.035; // AntiOvershoot: s
+  double antiOvershootRecovery = 0.045;     // AntiOvershoot: s
+  double antiOvershootStrength = 0.60;      // AntiOvershoot: 0..1
+  bool reportAcceleration = true;
+  // 原版滤波热开关：关闭非原版 EKF 补丁（剧烈运动/震动/饱和/门控）与输出平滑，但保留 120 ms 2.0 收光等待。
+  bool stockFilter = false;
+
+  bool operator==(const OutputTuning& o) const = default;
 };
 
 class Session {
@@ -311,6 +340,10 @@ class Session {
   // (glide time constants, s; 0 = at once) and whether poses carry the acceleration for
   // the host to predict with. Defaults 0.06 s, 0.06 s, true.
   virtual void SetOutputTuning(double positionSmoothing, double rotationSmoothing, bool reportAcceleration) = 0;
+  // Extended output tuning with hot-switchable smoothing/anti-overshoot modes.
+  virtual void SetOutputTuning(const OutputTuning& tuning) {
+    SetOutputTuning(tuning.positionSmoothing, tuning.rotationSmoothing, tuning.reportAcceleration);
+  }
   // Applied at once: devices that stop reading both kinds of base station go back to the
   // usual choice of light mode, and those that start go to LH2 mode to time the 2.0 stations.
   virtual void SetMixedLight(const MixedLightOptions& options) = 0;
@@ -347,8 +380,20 @@ class Session {
     // openhouse, on a main with repeaters in use (else -1): answers per second taken from a repeater, their
     // share of the slot's answers, and the loss there would be without them (lossPercent is with them)
     double viaRepeaterPerSec = -1, viaRepeaterPercent = -1, lossAlonePercent = -1;
+    bool radioIncompatible = false;   // openhouse: its radio is too old to track with until it's updated
+    // openhouse: its radio's update: "none", "waiting" (for the device to be on), "sending", "checking",
+    // "restarting", "turnOn" (turn the device on to finish), "done", "failed" (updateError says why)
+    std::string update = "none";
+    float updateProgress = 0;         // 0..1 while sending
+    std::string updateError;
   };
   virtual std::vector<Receiver> Receivers() const = 0;
+  // openhouse: updates the radio of the device in a slot ("OHDG-.../3") over the air (once it's on);
+  // false if there's no such slot.
+  virtual bool StartRadioUpdate(const std::string& receiver) { (void)receiver; return false; }
+  // openhouse: lets go of a Doorman Dongle ("OHDG-...") for `seconds` so another program has it to itself
+  // (openhouse-updater writing its firmware); 0 takes it back.
+  virtual void HoldDoormanDongle(const std::string& serial, double seconds) { (void)serial; (void)seconds; }
   // openhouse: the role and repeater status of each Doorman Dongle whose firmware has repeaters.
   virtual std::vector<DoormanRepeaterStatus> DoormanDongles() const { return {}; }
   // Stores a name on an openhouse slot ("OHDG-.../3"); false if there's no such slot.
@@ -384,6 +429,18 @@ class Session {
   // Bumps on every ResetRoom (readers that hold anything room-relative drop it).
   virtual uint64_t RoomResets() const = 0;
   virtual bool SaveRoom(std::string* error = nullptr) = 0;
+
+  // Base station management over Bluetooth: the latest room's stations (known even while dark), with the
+  // Bluetooth name each was linked to before ("" none), and a new link, kept in the room map.
+  struct KnownBase {
+    std::string serial;          // "LHB-XXXXXXXX"
+    bool lh2 = false;            // false: 1.0, or not known yet
+    std::string bluetoothName;
+  };
+  virtual std::vector<KnownBase> KnownRoomBases() const { return {}; }
+  virtual void SetBaseBluetooth(const std::string& serial, const std::string& name, const std::string& id) {
+    (void)serial; (void)name; (void)id;
+  }
 };
 
 }  // namespace lh

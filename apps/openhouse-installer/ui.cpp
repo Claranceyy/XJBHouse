@@ -1,4 +1,5 @@
 #include "ui.hpp"
+#include "receiver_update.hpp"
 #include "self_update.hpp"
 #include "lh/build_time.h"
 
@@ -19,6 +20,7 @@
 
 #include "common/dongle_bank.hpp"
 #include "common/dongle_firmware.hpp"
+#include "common/slimevr_flash.hpp"
 #include "common/nordic_dfu.hpp"
 #include "common/ui_scale.hpp"
 #include "common/ui_theme.hpp"
@@ -731,13 +733,18 @@ fs::path IndexImage() {
   return {};
 }
 
+bool MatchesPackagedFirmware(const DoormanDongleInfo& d, uint16_t version) {
+  return version && d.Board() && d.firmware == version &&
+         d.xjbExtension >= lh::dongle_firmware::ExtensionVersion(DongleFolder(), *d.Board());
+}
+
 // A device's radio is ours but not the packaged one.
 bool RadioNeedsUpdate(const DongleSlot& s) {
   if (!s.answered || !s.device.model.known || !IsDoormanRadio(s.device.radioVersion)) return false;
   static std::map<RadioFamily, uint32_t> ours;
   if (!ours.count(s.device.model.family)) ours[s.device.model.family] = OurRadioVersion(s.device.model.family);
   const uint32_t v = ours[s.device.model.family];
-  return v && s.device.radioVersion != v;
+  return v && s.device.radioVersion < v;
 }
 
 // An off device's remembered radio is ours and differs from this package's.
@@ -745,7 +752,7 @@ bool StoredRadioNeedsUpdate(const DongleSlot& s) {
   if (!s.paired || s.answered || !IsDoormanRadio(s.storedRadio)) return false;
   const RadioFamily family = s.storedRadio >> 24 == 0x6A ? RadioFamily::Newer : RadioFamily::Tracker10;
   const uint32_t v = OurRadioVersion(family);
-  return v && s.storedRadio != v;
+  return v && s.storedRadio < v;
 }
 
 // The dongles, each with how many of its connected devices' radios have an update (Home, the pick page).
@@ -771,7 +778,7 @@ std::vector<DoormanDongleInfo> FindDongleUpdates() {
 // The dongle's firmware or one of its devices' radios differs from this package's.
 bool HasUpdate(const DoormanDongleInfo& d) {
   const uint16_t packaged = PackagedDongleVersion();
-  return (packaged && d.firmware != packaged) || d.oldRadios > 0;
+  return (packaged && d.firmware <= packaged && !MatchesPackagedFirmware(d, packaged)) || d.oldRadios > 0;
 }
 
 
@@ -785,7 +792,9 @@ void Job::Start(std::function<bool(Job&)> work, bool devices) {
     std::unique_lock lock(g_deviceMutex, std::defer_lock);
     if (devices) lock.lock();  // a stopped scan may still be finishing
     try {
-      ok = work(*this);
+      lh::platform::FirmwareActivity activity;
+      if (devices && !activity.Acquire()) Fail("desktop update in progress");
+      else ok = work(*this);
     } catch (const std::exception& e) {
       Fail(e.what());
     }
@@ -1682,6 +1691,9 @@ void Ui::BaseStationPage(bool restore) {
         Step(3, "Plug the micro-USB cable to your PC, then plug the power cable and let go of the button");
         ImGui::Spacing();
         ImGui::TextColored(kMuted, "Waiting for the base station...");
+      } else if (drives.size() != 1 || !MatchBaseStation(drives.front(), drives)) {
+        baseStep_ = BaseStep::Waiting;
+        ImGui::TextWrapped("Connect one identifiable 1.0 base station on its own USB port to continue.");
       } else {
         baseStep_ = BaseStep::Ready;
         baseDrive_ = drives.front();
@@ -1714,7 +1726,7 @@ void Ui::BaseStationPage(bool restore) {
     case BaseStep::Writing: {
       JobLog(job_);
       if (job_.Running()) { ProgressBar(job_); return; }
-      if (!job_.Ok() || alreadyInstalled_) { baseStep_ = BaseStep::Done; return; }
+      if (!job_.Ok() || alreadyInstalled_ || baseDrive_.usbSerial.empty()) { baseStep_ = BaseStep::Done; return; }
       baseStep_ = BaseStep::Replug;
       sawUnplug_ = false;
       baseDrives_.Start(FindBaseStations, 1.0);
@@ -1727,11 +1739,14 @@ void Ui::BaseStationPage(bool restore) {
       Step(1, "Unplug the base station's power cable");
       Step(2, "Hold the button again and plug the power cable back in");
       const auto drives = baseDrives_.Value();
-      if (drives.empty()) sawUnplug_ = true;
-      if (sawUnplug_ && !drives.empty() && baseDrives_.Have()) {
+      // The watcher's initial empty value is not an observed disconnect.
+      if (baseDrives_.Have() && !MatchBaseStation(baseDrive_, drives)) sawUnplug_ = true;
+      const auto* reconnected = MatchBaseStation(baseDrive_, drives, true);
+      if (reconnected && (sawUnplug_ || (!baseDrive_.attachment.empty() &&
+          !reconnected->attachment.empty() && reconnected->attachment != baseDrive_.attachment))) {
+        const Drive drive = *reconnected;
         baseDrives_.Stop();
         baseStep_ = BaseStep::Verifying;
-        const Drive drive = drives.front();
         const std::string image = baseImage_;
         job_.Start([drive, image](Job& j) {
           j.Status(0.5f, "Verifying");
@@ -1760,6 +1775,8 @@ void Ui::BaseStationPage(bool restore) {
         ImGui::PushFont(g_title);
         ImGui::TextColored(kGood, alreadyInstalled_ ? "This firmware is already installed" : restore ? "Stock firmware has been restored" : "lhbs has been installed");
         ImGui::PopFont();
+        if (!alreadyInstalled_ && baseDrive_.usbSerial.empty())
+          ImGui::TextWrapped("Verified on the original USB connection. This bootloader has no unique serial for a post-replug identity check.");
         ImGui::TextUnformatted("Unplug the USB cable and power cycle the base station");
       } else {
         ImGui::TextColored(kBad, "Failed: %s", job_.Error().c_str());
@@ -1786,7 +1803,7 @@ void Ui::WatchDongles(int board) {
       s.indexRadios = FindIndexRadios();
       for (const auto& p : lh::dfu::FindValveBootloaders()) s.indexBootloaders.push_back(p.serial);
     } else if (b && std::strcmp(b->bootloader, "nordic_dfu") == 0) {
-      s.ports = lh::dfu::FindBootloaderPorts();
+      s.ports = lh::dfu::FindBootloaderPortsWithIdentity();
     } else {
       s.drives = FindUf2Drives();
     }
@@ -1959,7 +1976,12 @@ void Ui::DonglePage() {
       // It restarts as a Doorman Dongle: check it answers.
       // A wall-clock deadline, not a pass count: a dongle that shows up but doesn't answer makes each
       // write block ~5 s in the kernel (Linux hidraw), so 200 passes took ~17 minutes.
-      static const auto verify = [](Job& j) {
+      static const auto verify = [](Job& j, const std::string& serial, const std::string& location, int board, bool sd,
+                                    const std::set<std::string>& before = {}) {
+        const auto* b = lh::doorman_boards::FindExact(board, sd);
+        if (!b || (serial.empty() && location.empty())) { j.Fail("receiver identity unavailable"); return false; }
+        const auto version = lh::dongle_firmware::Version(DongleFolder(), *b);
+        const auto extension = lh::dongle_firmware::ExtensionVersion(DongleFolder(), *b);
         const auto start = std::chrono::steady_clock::now();
         const auto limit = std::chrono::seconds(20);
         bool seen = false;
@@ -1968,8 +1990,11 @@ void Ui::DonglePage() {
           if (elapsed >= limit) break;
           j.Status(0.8f + 0.2f * std::chrono::duration<float>(elapsed) / std::chrono::duration<float>(limit), "Verifying");
           for (const auto& d : FindDoormanDongles()) {
+            if (d.board != board || d.softDeviceBuild != sd) continue;
             seen = true;
-            if (d.firmware) {
+            const auto loc = location.empty() ? std::string{} : lh::dfu::DoormanUsbLocation(d.serial);
+            if (version && d.xjbExtension >= extension &&
+                lh::slimevr_flash::MatchesExpectedDoorman({d.serial, d.board, d.firmware}, serial, board, version, before, location, loc)) {
               char text[96];
               std::snprintf(text, sizeof text, "%s is working (firmware %04X)", DongleLabel(d).c_str(), d.firmware);
               j.Log(text);
@@ -1984,25 +2009,37 @@ void Ui::DonglePage() {
         return false;
       };
       static const auto flashUf2 = [](Job& j, const Uf2Drive& drive, int board) {
-        const fs::path image = InstallImage(board, drive.softDevice);
-        if (image.empty()) { j.Fail("firmware not found in the firmwares folder"); return false; }
-        j.Log("Firmware: " + lh::doorman_boards::ZipName(*lh::doorman_boards::Find(board, drive.softDevice)));
+        const lh::doorman_boards::Board* b = nullptr;
         std::string error;
-        if (!CopyUf2(drive, image, &error, [&](float f) { j.Status(f * 0.8f, "Flashing"); })) { j.Fail(error); return false; }
-        return verify(j);
+        if (!lh::slimevr_flash::ValidateUf2Layout(board, drive.softDevice, &b, &error)) { j.Fail(error); return false; }
+        if (drive.usbSerial.empty() || (drive.is52833 && std::string(b->soc) != "nrf52833") ||
+            (drive.is52840 && std::string(b->soc) != "nrf52840")) { j.Fail("UF2 drive identity or chip mismatch"); return false; }
+        const fs::path boardZip = DongleFolder() / lh::doorman_boards::ZipName(*b);
+        if (!fs::is_regular_file(boardZip)) { j.Fail("firmware not found in the firmwares folder"); return false; }
+        j.Log("Firmware: " + lh::doorman_boards::ZipName(*b));
+        if (!CopyUf2(drive, boardZip, &error, [&](float f) { j.Status(f * 0.8f, "Flashing"); })) { j.Fail(error); return false; }
+        return verify(j, drive.usbSerial, drive.usbPort, board, b->softdevice);
       };
-      static const auto flashDfu = [](Job& j, const std::string& port, int board) {
+      static const auto flashDfu = [](Job& j, const lh::dfu::BootloaderPort& boot, int board, std::string serial = {}) {
+        const auto* b = lh::doorman_boards::FindExact(board, false);
+        if (!b || std::string(b->bootloader) != "nordic_dfu") { j.Fail("wrong DFU board"); return false; }
+        if (serial.empty() && lh::slimevr_flash::NormalizeSerial(boot.serial).size() != 12) serial = boot.serial;
+        if (serial.empty() && boot.location.empty()) { j.Fail("missing receiver identity"); return false; }
+        std::set<std::string> before;
+        for (const auto& d : FindDoormanDongles()) before.insert(lh::slimevr_flash::NormalizeSerial(d.serial));
         const fs::path file = InstallImage(board, false);
         if (file.empty()) { j.Fail("firmware not found in the firmwares folder"); return false; }
-        j.Log("Firmware: " + lh::doorman_boards::ZipName(*lh::doorman_boards::Find(board, false)));
+        j.Log("Firmware: " + lh::doorman_boards::ZipName(*b));
         lh::dfu::Image image;
         std::string error;
-        // App space of Nordic's open bootloader: after the MBR, below the pairing page and the bootloader.
-        if (!lh::dfu::LoadHex(Utf8(file), 0x1000, 0xDA000, &image, &error)) { j.Fail(error); return false; }
+        if (!lh::dfu::LoadHex(Utf8(file), 0x1000, 0x10000, &image, &error)) { j.Fail(error); return false; }
         if (image.base != 0x1000) { j.Fail("this firmware isn't built for this bootloader"); return false; }
-        j.Log("Bootloader on " + port);
-        if (!lh::dfu::Flash(port, image, [&](float f) { j.Status(f * 0.8f, "Flashing"); }, &error)) { j.Fail(error); return false; }
-        return verify(j);
+        j.Log("Bootloader on " + boot.port);
+        const auto samePort = [&] { return DfuPortStillConnected(boot); };
+        if (!lh::dfu::Flash(boot.port, image, [&](float f) { j.Status(f * 0.8f, "Flashing"); }, &error, nullptr, samePort)) {
+          j.Fail(error); return false;
+        }
+        return verify(j, serial, boot.location, board, false, before);
       };
       const auto start = [this](std::function<bool(Job&)> work) {
         dongleSeen_.Stop();
@@ -2036,21 +2073,21 @@ void Ui::DonglePage() {
             const fs::path image = IndexImage();
             j.Log("Firmware: " + (restore ? "stock, from " + package.substr(package.find_last_of("/\\") + 1) : Utf8(image.filename())));
             if (!serial.empty()) j.Log("Radio: " + serial);
-            const size_t stockBefore = FindIndexRadios().size();
-            std::string error;
+            if (!restore) { j.Fail("a matching vendor-signed package is required"); return false; }
+            std::string error, chip;
             if (!FlashIndexRadio(serial, enter, restore ? std::string() : Utf8(image), package,
-                                 [&](float f, const std::string& what) { j.Status(f * 0.8f, what); }, &error)) {
+                                 [&](float f, const std::string& what) { j.Status(f * 0.8f, what); }, &error, &chip)) {
               j.Fail(error);
               return false;
             }
-            if (!restore) return verify(j);
-            // Back as a stock radio: one more 28DE:2102 than before, and no Doorman Index radio.
+            // Only the same radio that accepted the signed application can confirm recovery.
             for (int i = 0; i < 100; ++i) {
               j.Status(0.8f + 0.2f * float(i) / 100.f, "Verifying");
               std::this_thread::sleep_for(std::chrono::milliseconds(200));
-              const auto ours = FindDoormanDongles();
-              if (FindIndexRadios().size() > stockBefore &&
-                  std::none_of(ours.begin(), ours.end(), [](const DoormanDongleInfo& d) { return d.IndexRadio(); })) {
+              const auto radios = FindIndexRadios();
+              if (!chip.empty() && std::any_of(radios.begin(), radios.end(), [&](const auto& r) {
+                return r.substr(0, r.find('-')) == chip;
+              })) {
                 j.Log("The radio is back on SteamVR's firmware");
                 j.Status(1, "Done");
                 return true;
@@ -2068,8 +2105,8 @@ void Ui::DonglePage() {
           ours = true;   // one radio already runs Doorman: never a second one
           const std::string label = DongleLabel(d);
           ImGui::PushID(d.path.c_str());
-          if (!indexRestoreOnly_ && BigButton(label.c_str(), bw)) ask("", [d] { return RebootToBootloader(d); }, false);
-          if (BigButton("Restore SteamVR's radio firmware", bw)) ask("", [d] { return RebootToBootloader(d); }, true);
+          if (!indexRestoreOnly_ && BigButton(label.c_str(), bw)) ask(d.serial, [d] { return RebootToBootloader(d); }, false);
+          if (BigButton("Restore SteamVR's radio firmware", bw)) ask(d.serial, [d] { return RebootToBootloader(d); }, true);
           ImGui::PopID();
         }
         // A radio in its bootloader is the one to recover: offer no other until it's back.
@@ -2114,7 +2151,7 @@ void Ui::DonglePage() {
         if (BigButton(label.c_str(), ImGui::GetFontSize() * 34)) start([d, board = dongleBoard_](Job& j) { return flashUf2(j, d, board); });
       }
       for (const auto& port : seen.ports) {
-        const std::string label = "Nordic DFU bootloader (" + port + ")";
+        const std::string label = "Nordic DFU bootloader (" + port.port + ")";
         if (BigButton(label.c_str(), ImGui::GetFontSize() * 34)) start([port, board = dongleBoard_](Job& j) { return flashDfu(j, port, board); });
       }
       for (const auto& d : seen.dongles) {
@@ -2129,33 +2166,27 @@ void Ui::DonglePage() {
             std::string error;
             if (!BankUpdate(dongle, std::move(image), [&](float f) { j.Status(f * 0.8f, "Flashing"); }, &error)) { j.Fail(error); return false; }
             std::this_thread::sleep_for(std::chrono::milliseconds(1500));   // it restarts into the new bank
-            return verify(j);
+            return verify(j, dongle.serial, {}, dongle.board, dongle.softDeviceBuild);
           });
           continue;
         }
         // Older firmware: restarts it in its update mode, then flashes what appears.
         start([dongle](Job& j) {
-          const auto drivesBefore = FindUf2Drives();
-          const auto portsBefore = lh::dfu::FindBootloaderPorts();
+          const auto* board = dongle.Board();
+          if (!board || dongle.serial.empty()) { j.Fail("missing receiver identity or board"); return false; }
+          const auto location = lh::dfu::DoormanUsbLocation(dongle.serial);
           j.Status(0, "Rebooting into DFU mode");
-          if (!RebootToBootloader(dongle)) { j.Fail("couldn't open the dongle, close SteamVR and doorman-dongle-manager"); return false; }
-          for (int i = 0; i < 150; ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            if (dongle.NordicDfu()) {
-              for (const auto& port : lh::dfu::FindBootloaderPorts())
-                if (std::find(portsBefore.begin(), portsBefore.end(), port) == portsBefore.end()) {
-                  std::this_thread::sleep_for(std::chrono::milliseconds(500));  // let the port settle
-                  return flashDfu(j, port, dongle.board);
-                }
-            } else {
-              for (const auto& drive : FindUf2Drives())
-                if (std::none_of(drivesBefore.begin(), drivesBefore.end(), [&](const Uf2Drive& b) { return b.mount == drive.mount; }))
-                  return flashUf2(j, drive, dongle.board);
-            }
+          ReceiverBootloader target;
+          std::string error;
+          const auto enter = [&](std::string* reason) {
+            if (RebootToBootloader(dongle)) return true;
+            *reason = "couldn't reboot the selected dongle"; return false;
+          };
+          if (!EnterReceiverBootloader(dongle.NordicDfu(), board->soc, dongle.serial, location, enter, &target, &error)) {
+            j.Fail(error); return false;
           }
-          j.Fail(dongle.NordicDfu() ? "the dongle didn't enter DFU mode, press its RESET button and try again"
-                                : "the dongle didn't enter DFU mode, short RST and GND twice and try again");
-          return false;
+          if (const auto* port = std::get_if<lh::dfu::BootloaderPort>(&target)) return flashDfu(j, *port, dongle.board, dongle.serial);
+          return flashUf2(j, std::get<Uf2Drive>(target), dongle.board);
         });
       }
       back();
@@ -2435,6 +2466,10 @@ void Ui::StartDongleUpdate(const std::vector<DongleSlot>& slots) {
   const DoormanDongleInfo dongle = updateDongle_;
   const uint16_t packaged = PackagedDongleVersion();
   job_.Start([this, dongle, slots, packaged](Job& j) {
+    if (!packaged || !dongle.Board() || dongle.firmware > packaged) {
+      j.Fail("the packaged firmware is missing or older than the selected dongle");
+      return false;
+    }
     auto set = [this](int slot, int state, const std::string& text) {
       std::lock_guard l(updateMutex_);
       updateResults_[slot] = {state, text};
@@ -2445,21 +2480,13 @@ void Ui::StartDongleUpdate(const std::vector<DongleSlot>& slots) {
       if (RadioNeedsUpdate(s)) todo.push_back(&s);
     int step = 0;
     const int steps = int(todo.size()) + 1;
-    // The versions just installed, told to the dongle again once it's done: a dongle before 0x002D
-    // couldn't take them during the radio updates, and keeps the old ones over its own update.
-    std::vector<std::pair<int, uint32_t>> updated;
-    auto remember = [&] {
-      for (const auto& d : FindDoormanDongles())
-        if (d.serial == dongle.serial)
-          for (const auto& [slot, version] : updated) SetRememberedRadio(d.path, slot, version);
-    };
     for (const DongleSlot* s : todo) {
       RadioImage image;
       std::string error;
       if (!LoadRadioImage(OurRadioImage(s->device.model.family), &image, &error)) {
         set(s->slot, 3, "Firmware not found in the firmwares folder");
-        ++step;
-        continue;
+        j.Fail("the selected slot's radio firmware could not be read");
+        return false;
       }
       bool ok = false;
       constexpr int kTries = 3;
@@ -2472,22 +2499,26 @@ void Ui::StartDongleUpdate(const std::vector<DongleSlot>& slots) {
           std::this_thread::sleep_for(std::chrono::seconds(3));   // let it reconnect
         }
       }
-      if (ok) { set(s->slot, 2, "Updated, turned off"); updated.emplace_back(s->slot, image.version); }
-      else set(s->slot, 3, "Failed. Connect it with a cable and flash it from Install or Update Firmware");
+      if (!ok) {
+        set(s->slot, 3, "Failed. Connect it with a cable and flash it from Install or Update Firmware");
+        j.Fail("the selected slot's radio update did not complete");
+        return false;
+      }
+      set(s->slot, 2, "Firmware staged; verify after the next power-on");
       ++step;
     }
     // Then the dongle.
-    if (packaged && dongle.firmware == packaged) { set(-1, 2, "Up to date"); remember(); return true; }
+    if (MatchesPackagedFirmware(dongle, packaged)) { set(-1, 2, "Up to date"); return true; }
     if (dongle.IndexRadio()) {   // through Valve's bootloader, with SteamVR's package as the reference
       set(-1, 1, "Updating");
       std::string error;
       const fs::path image = IndexImage();
-      if (FlashIndexRadio("", [dongle] { return RebootToBootloader(dongle); }, Utf8(image), IndexRadioPackage(Utf8(steamvr_.root)),
+      if (FlashIndexRadio(dongle.serial, [dongle] { return RebootToBootloader(dongle); }, Utf8(image), IndexRadioPackage(Utf8(steamvr_.root)),
                           [&](float p, const std::string&) { j.Status((float(step) + p) / float(steps), "Updating the radio"); }, &error)) {
         for (int i = 0; i < 100; ++i) {
           std::this_thread::sleep_for(std::chrono::milliseconds(200));
           for (const auto& d : FindDoormanDongles())
-            if (d.IndexRadio() && d.firmware == packaged) { set(-1, 2, "Updated"); j.Status(1, "Done"); remember(); return true; }
+            if (d.IndexRadio() && d.serial == dongle.serial && MatchesPackagedFirmware(d, packaged)) { set(-1, 2, "Updated"); j.Status(1, "Done"); return true; }
         }
         error = "it didn't come back with the new firmware";
       }
@@ -2508,14 +2539,14 @@ void Ui::StartDongleUpdate(const std::vector<DongleSlot>& slots) {
       DoormanDongleInfo now = dongle;
       for (const auto& d : FindDoormanDongles())
         if (d.serial == dongle.serial) now = d;
-      if (now.firmware == packaged) { set(-1, 2, "Updated"); remember(); return true; }
+      if (MatchesPackagedFirmware(now, packaged)) { set(-1, 2, "Updated"); return true; }
       std::string error;
       std::vector<uint8_t> img = BankImage(now);
       if (BankUpdate(now, std::move(img), [&](float p) { j.Status((float(step) + p) / float(steps), "Updating the dongle"); }, &error)) {
         for (int i = 0; i < 100; ++i) {   // it restarts into the new bank
           std::this_thread::sleep_for(std::chrono::milliseconds(200));
           for (const auto& d : FindDoormanDongles())
-            if (d.serial == dongle.serial && d.firmware == packaged) { set(-1, 2, "Updated"); j.Status(1, "Done"); remember(); return true; }
+            if (d.serial == dongle.serial && MatchesPackagedFirmware(d, packaged)) { set(-1, 2, "Updated"); j.Status(1, "Done"); return true; }
         }
         error = "it didn't come back with the new firmware";
       }
@@ -2613,7 +2644,7 @@ void Ui::DongleUpdatePage() {
       char fw[64];
       const uint16_t packagedFw = PackagedDongleVersion();
       std::snprintf(fw, sizeof fw, "Firmware %04X, updates to %04X", updateDongle_.firmware, packagedFw);
-      const bool current = updateDongle_.firmware == packagedFw;
+      const bool current = MatchesPackagedFirmware(updateDongle_, packagedFw) || updateDongle_.firmware > packagedFw;
       const ImVec4 c = r == results.end() ? (!packagedFw ? kBad : current ? kGood : kWarn) : r->second.state == 2 ? kGood : r->second.state == 3 ? kBad : kWarn;
       // No version file: this installer was started without its package's firmwares folder.
       const std::string text = r != results.end() ? r->second.text

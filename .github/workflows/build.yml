@@ -226,7 +226,11 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Download Windows app package
         uses: actions/download-artifact@v4
         with:
@@ -239,6 +243,19 @@ jobs:
         with:
           name: xjbhouse-linux-x64
           path: release-assets
+      - name: Sign and verify each final release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          verifier="$RUNNER_TEMP/release-verifier"
+          python3 scripts/stage-update-verifier.py linux "$verifier"
+          tool="$verifier/apps/cosign"
+          root="$verifier/apps/sigstore-trusted-root.json"
+          shopt -s nullglob
+          for archive in release-assets/*.zip release-assets/*.tar.gz; do
+            "$tool" sign-blob --yes --bundle "$archive.sigstore.json" "$archive"
+            "$tool" verify-blob --trusted-root "$root" --bundle "$archive.sigstore.json" --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/build.yml@$GITHUB_REF" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$archive"
+          done
       - name: Generate SHA256SUMS.txt
         run: |
           set -euo pipefail
@@ -275,7 +292,7 @@ jobs:
           EOF
 
           shopt -s nullglob
-          assets=(release-assets/*.zip release-assets/*.tar.gz release-assets/SHA256SUMS.txt)
+          assets=(release-assets/*.zip release-assets/*.tar.gz release-assets/SHA256SUMS.txt release-assets/*.sigstore.json)
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release edit "$TAG" --repo "$REPO" --title "XJBHouse $TAG" --notes-file release-notes.md --latest
             gh release upload "$TAG" "${assets[@]}" --repo "$REPO" --clobber

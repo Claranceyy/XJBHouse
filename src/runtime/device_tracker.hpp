@@ -57,7 +57,10 @@ class DeviceTracker {
   // motion, more visible steps).
   // Whether the output carries the acceleration (hosts predict with it; settings.json
   // "acceleration").
-  void SetReportAcceleration(bool on) { reportAcceleration_ = on; }
+  void SetReportAcceleration(bool on) {
+    reportAcceleration_ = on;
+    tuning_.reportAcceleration = on;
+  }
   // Disable IMU integration for this device (optical-only tracking for a defective IMU).
   void SetImuDisabled(bool on);
   void Restart() { ResetFilter(); }   // a fresh filter (bootstraps again from light)
@@ -72,7 +75,45 @@ class DeviceTracker {
   void SetSmoothing(double position, double rotation) {
     smoothPosition_ = std::max(0.0, position);
     smoothRotation_ = std::max(0.0, rotation);
+    tuning_.positionSmoothing = smoothPosition_;
+    tuning_.rotationSmoothing = smoothRotation_;
   }
+  void SetOutputTuning(const OutputTuning& tuning) {
+    const auto prevMode = tuning_.mode;
+    const bool prevStock = tuning_.stockFilter;
+    tuning_ = tuning;
+    tuning_.positionSmoothing = std::clamp(tuning_.positionSmoothing, 0.0, 1.0);
+    tuning_.rotationSmoothing = std::clamp(tuning_.rotationSmoothing, 0.0, 1.0);
+    tuning_.fastPosSmoothing = std::clamp(tuning_.fastPosSmoothing, 0.0, 1.0);
+    tuning_.fastRotSmoothing = std::clamp(tuning_.fastRotSmoothing, 0.0, 1.0);
+    tuning_.fastRecovery = std::clamp(tuning_.fastRecovery, 0.0, 1.0);
+    tuning_.antiOvershootPosSmoothing = std::clamp(tuning_.antiOvershootPosSmoothing, 0.0, 1.0);
+    tuning_.antiOvershootRotSmoothing = std::clamp(tuning_.antiOvershootRotSmoothing, 0.0, 1.0);
+    tuning_.antiOvershootRecovery = std::clamp(tuning_.antiOvershootRecovery, 0.0, 1.0);
+    tuning_.antiOvershootStrength = std::clamp(tuning_.antiOvershootStrength, 0.0, 1.0);
+    smoothPosition_ = tuning_.positionSmoothing;
+    smoothRotation_ = tuning_.rotationSmoothing;
+    reportAcceleration_ = tuning_.reportAcceleration;
+    if (prevStock != tuning_.stockFilter) ApplyFilterMode();
+    if (tuning_.mode == OutputSmoothingMode::Off || tuning_.stockFilter) {
+      haveSmooth_ = false;
+      offsetP_.setZero();
+      offsetQ_.setIdentity();
+      recoverySpanP_ = 0.0;
+      recoverySpanQ_ = 0.0;
+      coastAnchor_.reset();
+      heldPose_.reset();
+    } else if (prevMode != tuning_.mode) {
+      recoverySpanP_ = 0.0;
+      recoverySpanQ_ = 0.0;
+    }
+  }
+  void SetStockFilter(bool on) {
+    if (tuning_.stockFilter == on) return;
+    tuning_.stockFilter = on;
+    ApplyFilterMode();
+  }
+  const OutputTuning& CurrentOutputTuning() const { return tuning_; }
   // LighthouseDirect::SetMixedLightScatter, kept for every filter this tracker starts.
   void SetMixedLightScatter(double sortedSeconds, double lh1Radians, double wobbleRadians = 0, double wobbleSeconds = 0) {
     mixedScatter_ = {sortedSeconds, lh1Radians, wobbleRadians, wobbleSeconds};
@@ -125,11 +166,12 @@ class DeviceTracker {
  private:
   friend struct DeviceTrackerTestAccess;  // deterministic health/recovery fault injection
   void ResetFilter();
+  void ApplyFilterMode();
   void HandleFrame(const OpticalFrame& frame);
   void OnAcquired();
   void SyncRoom();
   void CheckHealth();
-  TrackerOutput RawOutput() const;
+  TrackerOutput RawOutput(Eigen::Vector3d* rawWorldAccel = nullptr) const;
   void TrackStillness(const ImuSample&);
   void UpdateOutput();
   void CollectKeyframe(const OpticalFrame& frame);
@@ -213,6 +255,7 @@ class DeviceTracker {
   // Output glide time constants in s (settings.json "smoothing"; 0 = corrections show at once).
   double smoothPosition_ = kDefaultSmoothing, smoothRotation_ = kDefaultSmoothing;
   bool reportAcceleration_ = true;
+  OutputTuning tuning_{};
   bool imuDisabled_ = false;
   std::map<uint32_t, double> lastUsed_;
   // consecutive well-lit frames of a base the filter rejected, per sweep axis: a view of
@@ -250,7 +293,14 @@ class DeviceTracker {
   bool haveSmooth_ = false;
   Eigen::Vector3d offsetP_ = Eigen::Vector3d::Zero();
   Eigen::Quaterniond offsetQ_ = Eigen::Quaterniond::Identity();
-  struct CoastAnchor { Eigen::Vector3d position, velocity; double time; };
+  double recoverySpanP_ = 0.0, recoverySpanQ_ = 0.0;
+  struct CoastAnchor {
+    Eigen::Vector3d position, velocity;
+    double time = 0;
+    Eigen::Vector3d lastPos = Eigen::Vector3d::Zero();
+    Eigen::Vector3d lastVel = Eigen::Vector3d::Zero();
+    double lastTime = 0;
+  };
   std::optional<CoastAnchor> coastAnchor_;
   // When the filter last took light, in IMU time (Now()). Not the light's own time: LH2
   // frames reach the filter ~50-100 ms after their sweep (a revolution closes on the

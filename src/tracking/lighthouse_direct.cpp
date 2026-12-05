@@ -645,7 +645,7 @@ std::optional<TrackedPose> LighthouseDirect::Pose() const {
   return pose;
 }
 
-LighthouseDirect::Predicted LighthouseDirect::PredictNow() const {
+LighthouseDirect::Predicted LighthouseDirect::PredictNow(double antiOvershootStrength) const {
   const double* x = filter_.x;
   Predicted out;
   out.time = time_;
@@ -675,6 +675,7 @@ LighthouseDirect::Predicted LighthouseDirect::PredictNow() const {
     out.q[0] = q.w(); out.q[1] = q.x(); out.q[2] = q.y(); out.q[3] = q.z();
     return out;
   }
+  const double antiStrength = std::clamp(antiOvershootStrength, 0.0, 1.0);
   // IMU frame -> body (inverse of the angle-axis x[28..30]), biases, scales, gravity.
   const Eigen::Vector3d imuAA(x[28], x[29], x[30]);
   const Eigen::Matrix3d imuRot = imuAA.norm() > 1e-12 ? Eigen::AngleAxisd(imuAA.norm(), imuAA.normalized()).toRotationMatrix()
@@ -685,6 +686,13 @@ LighthouseDirect::Predicted LighthouseDirect::PredictNow() const {
   const Eigen::Vector3d gravity = tiltRot * Eigen::Vector3d(0, x[18], 0);
   double t = time_;
   Eigen::Vector3d lastA(x[6], x[7], x[8]);
+  bool clippedOrSpike = false;
+  bool hasTether = false;
+  Eigen::Vector3d tetherPos = p;
+  const double maxSpeed = 8.0 - 4.8 * antiStrength;       // m/s: 8.0 -> 3.2
+  const double clipTau = 0.24 - 0.185 * antiStrength;     // s: 0.24 -> 0.055
+  const double lagTau = 0.36 - 0.28 * antiStrength;       // s: 0.36 -> 0.08
+  const double maxRadius = 0.20 - 0.155 * antiStrength;   // m: 0.20 -> 0.045
   for (const auto& s : imu_) {
     const double dt = s.time - t;
     if (dt <= 0) continue;
@@ -703,8 +711,46 @@ LighthouseDirect::Predicted LighthouseDirect::PredictNow() const {
       const Eigen::Vector3d scaled((meas[0] - x[22]) * x[25], (meas[1] - x[23]) * x[26], (meas[2] - x[24]) * x[27]);
       a = q * (imuRot.transpose() * scaled) - gravity;
     }
+    const double elapsed = s.time - time_;
+    if (antiStrength > 0.0) {
+      const bool sampleClipped = (s.saturated & 0x7) != 0;
+      if (sampleClipped || a.norm() > 45.0) clippedOrSpike = true;
+      if (!hasTether && (clippedOrSpike || elapsed > 0.030)) {
+        hasTether = true;
+        tetherPos = p;
+      }
+      if (sampleClipped || (clippedOrSpike && elapsed > 0.015)) {
+        v *= std::exp(-dt / clipTau);
+      } else if (elapsed > 0.030) {
+        v *= std::exp(-dt / lagTau);
+      }
+      if (clippedOrSpike || elapsed > 0.030) {
+        const double sp = v.norm();
+        if (sp > maxSpeed) v *= (maxSpeed / sp);
+      }
+    }
     p += v * dt + 0.5 * a * dt * dt;
     v += a * dt;
+    if (antiStrength > 0.0 && hasTether) {
+      const double sp = v.norm();
+      if (sp > maxSpeed) v *= (maxSpeed / sp);
+      // C1 soft radial tether: 1:1 untouched within 0.5 * maxRadius, smoothly saturating toward maxRadius.
+      const Eigen::Vector3d delta = p - tetherPos;
+      const double dist = delta.norm();
+      const double softStart = 0.5 * maxRadius;
+      if (dist > softStart && softStart > 1e-6) {
+        const double excess = (dist - softStart) / softStart;
+        const double th = std::tanh(excess);
+        const double clampedDist = softStart + softStart * th;
+        const Eigen::Vector3d dir = delta / dist;
+        p = tetherPos + dir * clampedDist;
+        const double radialVel = v.dot(dir);
+        if (radialVel > 0.0) {
+          const double sech2 = 1.0 - th * th;
+          v -= dir * (radialVel * (1.0 - sech2));
+        }
+      }
+    }
     lastA = a;
     const Eigen::Vector3d half = 0.5 * dt * w;
     const double angle = half.norm();

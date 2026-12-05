@@ -233,6 +233,13 @@ pub fn prepare_overlay_window(app: &AppHandle) {
     let _ = win.set_skip_taskbar(true);
     let _ = win.set_resizable(false);
     let _ = win.set_size(tauri::PhysicalSize::new(OVERLAY_WIDTH, OVERLAY_HEIGHT));
+    // 抵消宿主显示器 Windows DPI 缩放，保证 1280x800 物理采集纹理内 CSS 视口恒为 1:1 1280x800，
+    // 防止高分屏（125%/150%/200%）下 SteamVR 悬浮 UI 被放大挤出导致裁切或上下滚动
+    if let Ok(sf) = win.scale_factor() {
+        if sf.is_finite() && sf > 0.5 && (sf - 1.0).abs() > 1e-3 {
+            let _ = win.set_zoom(1.0 / sf);
+        }
+    }
 
     #[cfg(target_os = "windows")]
     {

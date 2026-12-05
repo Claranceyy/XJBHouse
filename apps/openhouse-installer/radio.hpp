@@ -8,6 +8,7 @@
 // with -rnt, the Vive wand (nRF51 too) with -rn from its bootloader. Anything else (headsets,
 // base stations) is never flashed here.
 #pragma once
+#include <array>
 #include <cstring>
 #include "common/doorman_boards.hpp"
 #include <atomic>
@@ -86,7 +87,16 @@ struct WirelessDevice {
   std::string serial;      // the device's (LHR-...), when known
   RadioModel model;
   uint32_t radioVersion = 0;
-  std::string Key() const { return dongle + "/" + std::to_string(slot) + "/" + serial; }
+  std::array<uint8_t, 8> pairId{};
+  std::string Key() const {
+    std::string key = dongle + "/" + std::to_string(slot) + "/" + serial;
+    if (route == Route::Doorman) {
+      static constexpr char hex[] = "0123456789abcdef";
+      key += '/';
+      for (uint8_t b : pairId) { key += hex[b >> 4]; key += hex[b & 15]; }
+    }
+    return key;
+  }
 };
 std::vector<WirelessDevice> FindWirelessDevices();
 // Sends the image, has the radio check and keep it, then powers the device off: it installs the
@@ -97,6 +107,7 @@ bool FlashWireless(const WirelessDevice& device, const RadioImage& image, const 
 struct DoormanDongleInfo {
   std::string serial, path;
   uint16_t firmware = 0;
+  unsigned xjbExtension = 0;
   bool softDeviceBuild = false;  // running the "_sd" build
   int board = 0;                 // 0 UF2 (Pro Micro style), 1 Holyiot 21017, 2 PCA10059, 3 Kuroshin (Nordic DFU),
                                  // 4 Valve Index HMD radio (Valve's bootloader)
@@ -125,8 +136,6 @@ void ReleaseDeviceHandles();
 // Closes every pooled HID handle including Doorman Dongles (before launching doorman-dongle-manager
 // so Windows doesn't stall opening handles the installer still holds).
 void ReleaseAllDeviceHandles();
-// The radio version a Doorman Dongle remembers for a slot (firmware 0x002D+; false before).
-bool SetRememberedRadio(const std::string& donglePath, int slot, uint32_t version);
 // Turns a device on a Doorman Dongle off (its main MCU's power-off command, as the driver sends it).
 void PowerOffDevice(const WirelessDevice& device);
 
@@ -136,11 +145,10 @@ std::vector<std::string> FindIndexRadios();               // stock radios' USB s
 std::string PickIndexRadio(const std::vector<std::string>& serials);   // the one to flash ("" none)
 // SteamVR's newest Index radio package (its signed init packet is the reference), "" none.
 std::string IndexRadioPackage(const std::string& steamvrRoot);
-// Flashes Doorman onto an Index radio (image "": SteamVR's stock radio firmware out of the package,
-// for a restore; either way signed at the version the bootloader holds). enterDfu puts it in Valve's bootloader (a stock radio: the
-// HID request; ours: cmd 0x10); serial: its USB serial, "" to take the bootloader that appears.
+// Requires an Index init packet signed for the exact application. An empty image selects the
+// stock application from the package. On success flashedChip identifies the bootloader that accepted it.
 bool FlashIndexRadio(const std::string& serial, const std::function<bool()>& enterDfu, const std::string& image,
-                     const std::string& package, const Progress& progress, std::string* error);
+                     const std::string& package, const Progress& progress, std::string* error, std::string* flashedChip = nullptr);
 bool TriggerIndexRadioDfu(const std::string& serial);    // a stock radio into its bootloader
 
 // A banked dongle writes `image` (the firmware for the bank it isn't running) and restarts into it.

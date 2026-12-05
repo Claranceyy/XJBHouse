@@ -303,10 +303,10 @@ void HandSkeleton::Update(const ControllerInput& in, double seconds) {
   // A deflected stick has the thumb on it too, as in ThumbState: a stick whose touch sensor
   // fails still moves the thumb.
   if (in.thumbstickTouch || in.thumbstickClick || in.thumbstickX != 0 || in.thumbstickY != 0) {
-    // The stick's x runs the other way to the pad's on the thumb's clips: pushed left, the thumb went right.
+    // Pushed left, the thumb goes left (the clips' x runs the other way to the stick's, as for the pad below).
     tx = Remap(side * float(in.thumbstickX), -1, 1, 0.2f, 1.f); ty = float(in.thumbstickY);
   } else if (in.trackpadTouch) {
-    tx = Remap(-side * float(in.trackpadX), -1, 1, -0.2f, 0.2f); ty = float(in.trackpadY);
+    tx = Remap(side * float(in.trackpadX), -1, 1, -0.2f, 0.2f); ty = float(in.trackpadY);
   } else if (in.aTouch || in.bTouch || in.aClick || in.bClick) {
     tx = -1; ty = 0;
   } else {
@@ -324,7 +324,7 @@ void HandSkeleton::Update(const ControllerInput& in, double seconds) {
   // WithController thumb state machine, cross-faded in 0.2 s. Stock takes 0.9 s back to rest
   // (nothing touched): the thumb looked slow to lift off the buttons.
   const int state = ThumbState(in);
-  s.padX = -side * float(std::isfinite(in.trackpadX) ? in.trackpadX : 0);
+  s.padX = side * float(std::isfinite(in.trackpadX) ? in.trackpadX : 0);
   s.padY = float(std::isfinite(in.trackpadY) ? in.trackpadY : 0);
   s.stickX = side * float(std::isfinite(in.thumbstickX) ? in.thumbstickX : 0);
   s.stickY = float(std::isfinite(in.thumbstickY) ? in.thumbstickY : 0);

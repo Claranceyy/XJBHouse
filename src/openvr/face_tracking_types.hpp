@@ -1,0 +1,668 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+namespace lh::face {
+
+// Anatomical group for per-region mute/enable toggles in UI.
+enum class UeRegion : uint8_t {
+  EyeGaze = 0,
+  EyeLid = 1,
+  Brow = 2,
+  Cheek = 3,
+  Mouth = 4,
+  Tongue = 5,
+};
+
+// VRCFT Unified Expressions v2 canonical parameter table.
+// Covers standard VRChat FT v2 avatars (FT/v2/* and v2/*) as well as combined signed axes.
+enum class UeParam : uint16_t {
+  // Eye gaze (-1..1)
+  EyeX = 0,
+  EyeY,
+  EyeLeftX,
+  EyeLeftY,
+  EyeRightX,
+  EyeRightY,
+
+  // Eye lids & squint
+  EyeClosedLeft,
+  EyeClosedRight,
+  EyeOpennessLeft,
+  EyeOpennessRight,
+  EyeWideLeft,
+  EyeWideRight,
+  EyeSquintLeft,
+  EyeSquintRight,
+  EyeLidLeft,
+  EyeLidRight,
+  EyeLidExpandedLeft,
+  EyeLidExpandedRight,
+  EyeLidExpandedSqueezeLeft,
+  EyeLidExpandedSqueezeRight,
+  EyeDilation,
+
+  // Brows
+  BrowPinchLeft,
+  BrowPinchRight,
+  BrowLowererLeft,
+  BrowLowererRight,
+  BrowInnerUpLeft,
+  BrowInnerUpRight,
+  BrowOuterUpLeft,
+  BrowOuterUpRight,
+  BrowDownLeft,
+  BrowDownRight,
+  BrowExpressionLeft,
+  BrowExpressionRight,
+
+  // Nose & Cheeks
+  NoseSneerLeft,
+  NoseSneerRight,
+  CheekSquintLeft,
+  CheekSquintRight,
+  CheekPuffLeft,
+  CheekPuffRight,
+  CheekSuckLeft,
+  CheekSuckRight,
+  CheekPuffSuckLeft,
+  CheekPuffSuckRight,
+
+  // Jaw
+  JawOpen,
+  JawLeft,
+  JawRight,
+  JawX,
+  JawForward,
+  JawZ,
+  MouthClosed,
+  JawOpenApe,
+
+  // Lips & Mouth
+  LipSuckUpperLeft,
+  LipSuckUpperRight,
+  LipSuckLowerLeft,
+  LipSuckLowerRight,
+  LipSuckUpper,
+  LipSuckLower,
+  LipFunnelUpperLeft,
+  LipFunnelUpperRight,
+  LipFunnelLowerLeft,
+  LipFunnelLowerRight,
+  LipFunnelUpper,
+  LipFunnelLower,
+  LipPuckerUpperLeft,
+  LipPuckerUpperRight,
+  LipPuckerLowerLeft,
+  LipPuckerLowerRight,
+  LipPucker,
+  MouthUpperUpLeft,
+  MouthUpperUpRight,
+  MouthLowerDownLeft,
+  MouthLowerDownRight,
+  MouthUpperUp,
+  MouthLowerDown,
+  MouthUpperDeepenLeft,
+  MouthUpperDeepenRight,
+  MouthUpperLeft,
+  MouthUpperRight,
+  MouthLowerLeft,
+  MouthLowerRight,
+  MouthUpperX,
+  MouthLowerX,
+  MouthX,
+  MouthCornerPullLeft,
+  MouthCornerPullRight,
+  MouthCornerSlantLeft,
+  MouthCornerSlantRight,
+  MouthFrownLeft,
+  MouthFrownRight,
+  MouthStretchLeft,
+  MouthStretchRight,
+  MouthDimpleLeft,
+  MouthDimpleRight,
+  MouthRaiserUpper,
+  MouthRaiserLower,
+  MouthPressLeft,
+  MouthPressRight,
+  MouthTightenerLeft,
+  MouthTightenerRight,
+  SmileFrownLeft,
+  SmileFrownRight,
+  SmileSadLeft,
+  SmileSadRight,
+
+  // Tongue
+  TongueOut,
+  TongueX,
+  TongueY,
+  TongueRoll,
+  TongueArchY,
+  TongueShape,
+  TongueTwistLeft,
+  TongueTwistRight,
+
+  Count
+};
+
+inline constexpr size_t kUeCount = static_cast<size_t>(UeParam::Count);
+
+struct UeParamMeta {
+  UeParam id;
+  const char* name;      // Canonical VRCFT v2 suffix (e.g. "EyeLidExpandedSqueezeLeft")
+  const char* alias1;    // Optional secondary alias (e.g. legacy v1 or alternate spelling)
+  const char* alias2;    // Optional third alias
+  UeRegion region;
+  bool isSigned;         // true -> [-1, 1], false -> [0, 1]
+};
+
+inline constexpr std::array<UeParamMeta, kUeCount> kUeMeta = {{
+  {UeParam::EyeX, "EyeX", "RightEyeX", nullptr, UeRegion::EyeGaze, true},
+  {UeParam::EyeY, "EyeY", "EyesY", nullptr, UeRegion::EyeGaze, true},
+  {UeParam::EyeLeftX, "EyeLeftX", "LeftEyeX", nullptr, UeRegion::EyeGaze, true},
+  {UeParam::EyeLeftY, "EyeLeftY", "LeftEyeY", nullptr, UeRegion::EyeGaze, true},
+  {UeParam::EyeRightX, "EyeRightX", "RightEyeX", nullptr, UeRegion::EyeGaze, true},
+  {UeParam::EyeRightY, "EyeRightY", "RightEyeY", nullptr, UeRegion::EyeGaze, true},
+
+  {UeParam::EyeClosedLeft, "EyeClosedLeft", "LeftEyeClosed", nullptr, UeRegion::EyeLid, false},
+  {UeParam::EyeClosedRight, "EyeClosedRight", "RightEyeClosed", nullptr, UeRegion::EyeLid, false},
+  {UeParam::EyeOpennessLeft, "EyeOpennessLeft", "LeftEyeOpenness", nullptr, UeRegion::EyeLid, false},
+  {UeParam::EyeOpennessRight, "EyeOpennessRight", "RightEyeOpenness", nullptr, UeRegion::EyeLid, false},
+  {UeParam::EyeWideLeft, "EyeWideLeft", "LeftEyeWiden", nullptr, UeRegion::EyeLid, false},
+  {UeParam::EyeWideRight, "EyeWideRight", "RightEyeWiden", nullptr, UeRegion::EyeLid, false},
+  {UeParam::EyeSquintLeft, "EyeSquintLeft", "LeftEyeSqueeze", nullptr, UeRegion::EyeLid, false},
+  {UeParam::EyeSquintRight, "EyeSquintRight", "RightEyeSqueeze", nullptr, UeRegion::EyeLid, false},
+  {UeParam::EyeLidLeft, "EyeLidLeft", "LeftEyeLid", nullptr, UeRegion::EyeLid, false},
+  {UeParam::EyeLidRight, "EyeLidRight", "RightEyeLid", nullptr, UeRegion::EyeLid, false},
+  {UeParam::EyeLidExpandedLeft, "EyeLidExpandedLeft", "LeftEyeLidExpanded", nullptr, UeRegion::EyeLid, false},
+  {UeParam::EyeLidExpandedRight, "EyeLidExpandedRight", "RightEyeLidExpanded", nullptr, UeRegion::EyeLid, false},
+  {UeParam::EyeLidExpandedSqueezeLeft, "EyeLidExpandedSqueezeLeft", "LeftEyeLidExpandedSqueeze", nullptr, UeRegion::EyeLid, true},
+  {UeParam::EyeLidExpandedSqueezeRight, "EyeLidExpandedSqueezeRight", "RightEyeLidExpandedSqueeze", nullptr, UeRegion::EyeLid, true},
+  {UeParam::EyeDilation, "EyeDilation", "EyesDilation", nullptr, UeRegion::EyeGaze, false},
+
+  {UeParam::BrowPinchLeft, "BrowPinchLeft", nullptr, nullptr, UeRegion::Brow, false},
+  {UeParam::BrowPinchRight, "BrowPinchRight", nullptr, nullptr, UeRegion::Brow, false},
+  {UeParam::BrowLowererLeft, "BrowLowererLeft", nullptr, nullptr, UeRegion::Brow, false},
+  {UeParam::BrowLowererRight, "BrowLowererRight", nullptr, nullptr, UeRegion::Brow, false},
+  {UeParam::BrowInnerUpLeft, "BrowInnerUpLeft", nullptr, nullptr, UeRegion::Brow, false},
+  {UeParam::BrowInnerUpRight, "BrowInnerUpRight", nullptr, nullptr, UeRegion::Brow, false},
+  {UeParam::BrowOuterUpLeft, "BrowOuterUpLeft", nullptr, nullptr, UeRegion::Brow, false},
+  {UeParam::BrowOuterUpRight, "BrowOuterUpRight", nullptr, nullptr, UeRegion::Brow, false},
+  {UeParam::BrowDownLeft, "BrowDownLeft", nullptr, nullptr, UeRegion::Brow, false},
+  {UeParam::BrowDownRight, "BrowDownRight", nullptr, nullptr, UeRegion::Brow, false},
+  {UeParam::BrowExpressionLeft, "BrowExpressionLeft", nullptr, nullptr, UeRegion::Brow, true},
+  {UeParam::BrowExpressionRight, "BrowExpressionRight", nullptr, nullptr, UeRegion::Brow, true},
+
+  {UeParam::NoseSneerLeft, "NoseSneerLeft", nullptr, nullptr, UeRegion::Cheek, false},
+  {UeParam::NoseSneerRight, "NoseSneerRight", nullptr, nullptr, UeRegion::Cheek, false},
+  {UeParam::CheekSquintLeft, "CheekSquintLeft", nullptr, nullptr, UeRegion::Cheek, false},
+  {UeParam::CheekSquintRight, "CheekSquintRight", nullptr, nullptr, UeRegion::Cheek, false},
+  {UeParam::CheekPuffLeft, "CheekPuffLeft", nullptr, nullptr, UeRegion::Cheek, false},
+  {UeParam::CheekPuffRight, "CheekPuffRight", nullptr, nullptr, UeRegion::Cheek, false},
+  {UeParam::CheekSuckLeft, "CheekSuckLeft", nullptr, nullptr, UeRegion::Cheek, false},
+  {UeParam::CheekSuckRight, "CheekSuckRight", nullptr, nullptr, UeRegion::Cheek, false},
+  {UeParam::CheekPuffSuckLeft, "CheekPuffSuckLeft", nullptr, nullptr, UeRegion::Cheek, true},
+  {UeParam::CheekPuffSuckRight, "CheekPuffSuckRight", nullptr, nullptr, UeRegion::Cheek, true},
+
+  {UeParam::JawOpen, "JawOpen", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::JawLeft, "JawLeft", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::JawRight, "JawRight", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::JawX, "JawX", nullptr, nullptr, UeRegion::Mouth, true},
+  {UeParam::JawForward, "JawForward", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::JawZ, "JawZ", nullptr, nullptr, UeRegion::Mouth, true},
+  {UeParam::MouthClosed, "MouthClosed", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::JawOpenApe, "JawOpenApe", "MouthApeShape", nullptr, UeRegion::Mouth, false},
+
+  {UeParam::LipSuckUpperLeft, "LipSuckUpperLeft", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::LipSuckUpperRight, "LipSuckUpperRight", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::LipSuckLowerLeft, "LipSuckLowerLeft", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::LipSuckLowerRight, "LipSuckLowerRight", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::LipSuckUpper, "LipSuckUpper", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::LipSuckLower, "LipSuckLower", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::LipFunnelUpperLeft, "LipFunnelUpperLeft", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::LipFunnelUpperRight, "LipFunnelUpperRight", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::LipFunnelLowerLeft, "LipFunnelLowerLeft", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::LipFunnelLowerRight, "LipFunnelLowerRight", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::LipFunnelUpper, "LipFunnelUpper", "MouthFunnel", nullptr, UeRegion::Mouth, false},
+  {UeParam::LipFunnelLower, "LipFunnelLower", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::LipPuckerUpperLeft, "LipPuckerUpperLeft", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::LipPuckerUpperRight, "LipPuckerUpperRight", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::LipPuckerLowerLeft, "LipPuckerLowerLeft", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::LipPuckerLowerRight, "LipPuckerLowerRight", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::LipPucker, "LipPucker", "MouthPucker", nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthUpperUpLeft, "MouthUpperUpLeft", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthUpperUpRight, "MouthUpperUpRight", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthLowerDownLeft, "MouthLowerDownLeft", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthLowerDownRight, "MouthLowerDownRight", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthUpperUp, "MouthUpperUp", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthLowerDown, "MouthLowerDown", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthUpperDeepenLeft, "MouthUpperDeepenLeft", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthUpperDeepenRight, "MouthUpperDeepenRight", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthUpperLeft, "MouthUpperLeft", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthUpperRight, "MouthUpperRight", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthLowerLeft, "MouthLowerLeft", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthLowerRight, "MouthLowerRight", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthUpperX, "MouthUpperX", nullptr, nullptr, UeRegion::Mouth, true},
+  {UeParam::MouthLowerX, "MouthLowerX", nullptr, nullptr, UeRegion::Mouth, true},
+  {UeParam::MouthX, "MouthX", nullptr, nullptr, UeRegion::Mouth, true},
+  {UeParam::MouthCornerPullLeft, "MouthCornerPullLeft", "MouthSmileLeft", nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthCornerPullRight, "MouthCornerPullRight", "MouthSmileRight", nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthCornerSlantLeft, "MouthCornerSlantLeft", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthCornerSlantRight, "MouthCornerSlantRight", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthFrownLeft, "MouthFrownLeft", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthFrownRight, "MouthFrownRight", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthStretchLeft, "MouthStretchLeft", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthStretchRight, "MouthStretchRight", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthDimpleLeft, "MouthDimpleLeft", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthDimpleRight, "MouthDimpleRight", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthRaiserUpper, "MouthRaiserUpper", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthRaiserLower, "MouthRaiserLower", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthPressLeft, "MouthPressLeft", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthPressRight, "MouthPressRight", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthTightenerLeft, "MouthTightenerLeft", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthTightenerRight, "MouthTightenerRight", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::SmileFrownLeft, "SmileFrownLeft", nullptr, nullptr, UeRegion::Mouth, true},
+  {UeParam::SmileFrownRight, "SmileFrownRight", nullptr, nullptr, UeRegion::Mouth, true},
+  {UeParam::SmileSadLeft, "SmileSadLeft", nullptr, nullptr, UeRegion::Mouth, true},
+  {UeParam::SmileSadRight, "SmileSadRight", nullptr, nullptr, UeRegion::Mouth, true},
+
+  {UeParam::TongueOut, "TongueOut", "TongueLongStep1", nullptr, UeRegion::Tongue, false},
+  {UeParam::TongueX, "TongueX", nullptr, nullptr, UeRegion::Tongue, true},
+  {UeParam::TongueY, "TongueY", nullptr, nullptr, UeRegion::Tongue, true},
+  {UeParam::TongueRoll, "TongueRoll", nullptr, nullptr, UeRegion::Tongue, false},
+  {UeParam::TongueArchY, "TongueArchY", nullptr, nullptr, UeRegion::Tongue, true},
+  {UeParam::TongueShape, "TongueShape", nullptr, nullptr, UeRegion::Tongue, false},
+  {UeParam::TongueTwistLeft, "TongueTwistLeft", nullptr, nullptr, UeRegion::Tongue, false},
+  {UeParam::TongueTwistRight, "TongueTwistRight", nullptr, nullptr, UeRegion::Tongue, false},
+}};
+
+inline bool FindUeParamByName(const std::string& name, UeParam* outParam) {
+  for (const auto& m : kUeMeta) {
+    if (name == m.name ||
+        (m.alias1 && name == m.alias1) ||
+        (m.alias2 && name == m.alias2)) {
+      if (outParam) *outParam = m.id;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Per-tuning profile (used both for global defaults and per-avatar overrides).
+struct FaceTuningParams {
+  float eyeSmoothing = 0.25f;         // 0..1 One-Euro smoothing for gaze
+  float faceSmoothing = 0.12f;        // 0..1 One-Euro smoothing for face weights
+  float blinkSensitivity = 1.0f;      // 0.5..2.0
+  float gazeScaleX = 1.0f;            // 0.5..2.0
+  float gazeScaleY = 1.0f;            // 0.5..2.0
+  float gazeOffsetY = 0.0f;           // -0.4..0.4
+  float jawGain = 1.0f;               // 0.5..2.0
+  float mouthGain = 1.0f;             // 0.5..2.0
+  float browGain = 1.0f;              // 0.5..2.0
+  float cheekGain = 1.0f;             // 0.5..2.0
+  float tongueGain = 1.0f;            // 0.5..2.0
+  float deadband = 0.005f;            // 0..0.05 delta quantization threshold
+  bool regionEyeGaze = true;
+  bool regionEyeLid = true;
+  bool regionBrow = true;
+  bool regionCheek = true;
+  bool regionMouth = true;
+  bool regionTongue = true;
+};
+
+// Declarative zero-crash custom mapping rule (loaded from imported JSON rule packs).
+struct FaceCustomRule {
+  std::string id;
+  std::string packName;
+  std::string sourceParam;     // UE v2 name (e.g. "JawOpen", "EyeClosedLeft")
+  std::string targetAddress;   // Full OSC path (e.g. "/avatar/parameters/MyMouth")
+  float scale = 1.0f;
+  float offset = 0.0f;
+  float clampMin = -1.0f;
+  float clampMax = 1.0f;
+  bool invert = false;
+  bool asBool = false;
+  float boolThreshold = 0.5f;
+  bool enabled = true;
+};
+
+// Persistent face tracking configuration stored in %APPDATA%/lh/settings.json["faceTracking"].
+struct FaceTrackingConfig {
+  bool enabled = false;
+  bool eyeEnabled = true;
+  bool faceEnabled = true;
+  std::string sourceMode = "auto";    // "auto" | "vd" | "steamlink" | "pico" | "osc"
+  std::string oscOutHost = "127.0.0.1";
+  int oscOutPort = 9000;
+  int steamLinkPort = 9015;
+  int picoPort = 29765;
+  int customOscInPort = 9025;
+  bool sendVrcNativeEye = true;
+  bool autoCloseOnOffHead = true;
+  bool binaryEncoding = true;
+  bool usePerAvatarConfig = true;
+  bool paused = false;
+  int maxSendHz = 90;
+  FaceTuningParams globalTuning{};
+  std::unordered_map<std::string, FaceTuningParams> avatarOverrides;
+  std::vector<FaceCustomRule> customRules;
+};
+
+// Live telemetry snapshot pushed to xjbhouse-ui at ~20 Hz (zero re-render canvas feed).
+struct FaceTrackingTelemetry {
+  bool enabled = false;
+  bool paused = false;
+  bool running = false;
+  bool eyeValid = false;
+  bool faceValid = false;
+  bool offHeadMuted = false;
+  bool vrcftConflict = false;
+  std::string sourceMode = "auto";
+  std::string activeSource = "none";   // "none"|"vd"|"steamlink"|"pico"|"osc"
+  std::string activePluginName;
+  std::string avatarId;
+  std::string avatarName;
+  int matchedParams = 0;
+  int totalAvatarParams = 0;
+  int binaryParams = 0;
+  int oscQueryHttpPort = 0;
+  int oscQueryUdpPort = 0;
+  double inputHz = 0.0;
+  double oscOutHz = 0.0;
+  double processLatencyMs = 0.0;
+  uint64_t packetsSent = 0;
+  uint64_t packetsIn = 0;
+  std::string lastError;
+
+  // Compact live preview values for the FaceView 2D canvas
+  float leftEyeX = 0.0f;
+  float leftEyeY = 0.0f;
+  float rightEyeX = 0.0f;
+  float rightEyeY = 0.0f;
+  float leftEyeOpen = 1.0f;
+  float rightEyeOpen = 1.0f;
+  float leftEyeWide = 0.0f;
+  float rightEyeWide = 0.0f;
+  float jawOpen = 0.0f;
+  float mouthSmile = 0.0f;
+  float mouthFrown = 0.0f;
+  float mouthPucker = 0.0f;
+  float cheekPuff = 0.0f;
+  float browUp = 0.0f;
+  float browDown = 0.0f;
+  float tongueOut = 0.0f;
+
+  // Active config snapshot (resolved tuning for current avatar or global)
+  bool usingAvatarOverride = false;
+  FaceTrackingConfig config{};
+};
+
+inline float ClampF(float v, float lo, float hi) {
+  return v < lo ? lo : (v > hi ? hi : v);
+}
+
+inline nlohmann::json TuningToJson(const FaceTuningParams& t) {
+  return nlohmann::json{
+    {"eyeSmoothing", t.eyeSmoothing},
+    {"faceSmoothing", t.faceSmoothing},
+    {"blinkSensitivity", t.blinkSensitivity},
+    {"gazeScaleX", t.gazeScaleX},
+    {"gazeScaleY", t.gazeScaleY},
+    {"gazeOffsetY", t.gazeOffsetY},
+    {"jawGain", t.jawGain},
+    {"mouthGain", t.mouthGain},
+    {"browGain", t.browGain},
+    {"cheekGain", t.cheekGain},
+    {"tongueGain", t.tongueGain},
+    {"deadband", t.deadband},
+    {"regionEyeGaze", t.regionEyeGaze},
+    {"regionEyeLid", t.regionEyeLid},
+    {"regionBrow", t.regionBrow},
+    {"regionCheek", t.regionCheek},
+    {"regionMouth", t.regionMouth},
+    {"regionTongue", t.regionTongue},
+  };
+}
+
+inline void TuningFromJson(const nlohmann::json& j, FaceTuningParams& t) {
+  if (!j.is_object()) return;
+  auto num = [&](const char* k, float& dst, float lo, float hi) {
+    if (auto it = j.find(k); it != j.end() && it->is_number()) {
+      dst = ClampF(it->get<float>(), lo, hi);
+    }
+  };
+  auto flag = [&](const char* k, bool& dst) {
+    if (auto it = j.find(k); it != j.end() && it->is_boolean()) {
+      dst = it->get<bool>();
+    }
+  };
+  num("eyeSmoothing", t.eyeSmoothing, 0.0f, 1.0f);
+  num("faceSmoothing", t.faceSmoothing, 0.0f, 1.0f);
+  num("blinkSensitivity", t.blinkSensitivity, 0.5f, 2.0f);
+  num("gazeScaleX", t.gazeScaleX, 0.5f, 2.0f);
+  num("gazeScaleY", t.gazeScaleY, 0.5f, 2.0f);
+  num("gazeOffsetY", t.gazeOffsetY, -0.4f, 0.4f);
+  num("jawGain", t.jawGain, 0.5f, 2.0f);
+  num("mouthGain", t.mouthGain, 0.5f, 2.0f);
+  num("browGain", t.browGain, 0.5f, 2.0f);
+  num("cheekGain", t.cheekGain, 0.5f, 2.0f);
+  num("tongueGain", t.tongueGain, 0.5f, 2.0f);
+  num("deadband", t.deadband, 0.0f, 0.05f);
+  flag("regionEyeGaze", t.regionEyeGaze);
+  flag("regionEyeLid", t.regionEyeLid);
+  flag("regionBrow", t.regionBrow);
+  flag("regionCheek", t.regionCheek);
+  flag("regionMouth", t.regionMouth);
+  flag("regionTongue", t.regionTongue);
+}
+
+inline nlohmann::json CustomRuleToJson(const FaceCustomRule& r) {
+  return nlohmann::json{
+    {"id", r.id},
+    {"packName", r.packName},
+    {"sourceParam", r.sourceParam},
+    {"targetAddress", r.targetAddress},
+    {"scale", r.scale},
+    {"offset", r.offset},
+    {"clampMin", r.clampMin},
+    {"clampMax", r.clampMax},
+    {"invert", r.invert},
+    {"asBool", r.asBool},
+    {"boolThreshold", r.boolThreshold},
+    {"enabled", r.enabled},
+  };
+}
+
+inline bool CustomRuleFromJson(const nlohmann::json& j, FaceCustomRule& r) {
+  if (!j.is_object()) return false;
+  for (const auto key : {"id", "packName", "sourceParam", "targetAddress"})
+    if (j.contains(key) && !j[key].is_string()) return false;
+  for (const auto key : {"scale", "offset", "clampMin", "clampMax", "boolThreshold"})
+    if (j.contains(key) && !j[key].is_number()) return false;
+  for (const auto key : {"invert", "asBool", "enabled"})
+    if (j.contains(key) && !j[key].is_boolean()) return false;
+  r.id = j.value("id", "");
+  r.packName = j.value("packName", "");
+  r.sourceParam = j.value("sourceParam", "");
+  r.targetAddress = j.value("targetAddress", "");
+  if (r.sourceParam.empty() || r.targetAddress.empty() || r.targetAddress[0] != '/') {
+    return false;
+  }
+  r.scale = ClampF(j.value("scale", 1.0f), -10.0f, 10.0f);
+  r.offset = ClampF(j.value("offset", 0.0f), -5.0f, 5.0f);
+  r.clampMin = ClampF(j.value("clampMin", -1.0f), -10.0f, 10.0f);
+  r.clampMax = ClampF(j.value("clampMax", 1.0f), -10.0f, 10.0f);
+  if (r.clampMin > r.clampMax) std::swap(r.clampMin, r.clampMax);
+  r.invert = j.value("invert", false);
+  r.asBool = j.value("asBool", false);
+  r.boolThreshold = ClampF(j.value("boolThreshold", 0.5f), -1.0f, 1.0f);
+  r.enabled = j.value("enabled", true);
+  return true;
+}
+
+inline nlohmann::json ConfigToJson(const FaceTrackingConfig& c) {
+  nlohmann::json overrides = nlohmann::json::object();
+  for (const auto& [k, v] : c.avatarOverrides) {
+    if (!k.empty()) overrides[k] = TuningToJson(v);
+  }
+  nlohmann::json rules = nlohmann::json::array();
+  for (const auto& r : c.customRules) {
+    rules.push_back(CustomRuleToJson(r));
+  }
+  return nlohmann::json{
+    {"enabled", c.enabled},
+    {"eyeEnabled", c.eyeEnabled},
+    {"faceEnabled", c.faceEnabled},
+    {"sourceMode", c.sourceMode},
+    {"oscOutHost", c.oscOutHost},
+    {"oscOutPort", c.oscOutPort},
+    {"steamLinkPort", c.steamLinkPort},
+    {"picoPort", c.picoPort},
+    {"customOscInPort", c.customOscInPort},
+    {"sendVrcNativeEye", c.sendVrcNativeEye},
+    {"autoCloseOnOffHead", c.autoCloseOnOffHead},
+    {"binaryEncoding", c.binaryEncoding},
+    {"usePerAvatarConfig", c.usePerAvatarConfig},
+    {"paused", c.paused},
+    {"maxSendHz", c.maxSendHz},
+    {"globalTuning", TuningToJson(c.globalTuning)},
+    {"avatarOverrides", std::move(overrides)},
+    {"customRules", std::move(rules)},
+  };
+}
+
+inline void ConfigFromJson(const nlohmann::json& j, FaceTrackingConfig& c) {
+  if (!j.is_object()) return;
+  auto flag = [&](const char* k, bool& dst) {
+    if (auto it = j.find(k); it != j.end() && it->is_boolean()) dst = it->get<bool>();
+  };
+  auto port = [&](const char* k, int& dst) {
+    if (auto it = j.find(k); it != j.end() && it->is_number_integer()) {
+      const int v = it->get<int>();
+      if (v >= 1024 && v <= 65535) dst = v;
+    }
+  };
+  flag("enabled", c.enabled);
+  flag("eyeEnabled", c.eyeEnabled);
+  flag("faceEnabled", c.faceEnabled);
+  if (auto it = j.find("sourceMode"); it != j.end() && it->is_string()) {
+    const std::string m = it->get<std::string>();
+    if (m == "auto" || m == "vd" || m == "steamlink" || m == "pico" || m == "osc") {
+      c.sourceMode = m;
+    }
+  }
+  if (auto it = j.find("oscOutHost"); it != j.end() && it->is_string()) {
+    const std::string h = it->get<std::string>();
+    if (!h.empty() && h.size() <= 64) c.oscOutHost = h;
+  }
+  port("oscOutPort", c.oscOutPort);
+  port("steamLinkPort", c.steamLinkPort);
+  port("picoPort", c.picoPort);
+  port("customOscInPort", c.customOscInPort);
+  flag("sendVrcNativeEye", c.sendVrcNativeEye);
+  flag("autoCloseOnOffHead", c.autoCloseOnOffHead);
+  flag("binaryEncoding", c.binaryEncoding);
+  flag("usePerAvatarConfig", c.usePerAvatarConfig);
+  flag("paused", c.paused);
+  if (auto it = j.find("maxSendHz"); it != j.end() && it->is_number_integer()) {
+    const int hz = it->get<int>();
+    c.maxSendHz = hz < 30 ? 30 : (hz > 120 ? 120 : hz);
+  }
+  if (auto it = j.find("globalTuning"); it != j.end() && it->is_object()) {
+    TuningFromJson(*it, c.globalTuning);
+  }
+  if (auto it = j.find("avatarOverrides"); it != j.end() && it->is_object()) {
+    c.avatarOverrides.clear();
+    for (auto oit = it->begin(); oit != it->end(); ++oit) {
+      if (oit.key().empty() || !oit.value().is_object()) continue;
+      FaceTuningParams tp = c.globalTuning;
+      TuningFromJson(oit.value(), tp);
+      c.avatarOverrides[oit.key()] = tp;
+    }
+  }
+  if (auto it = j.find("customRules"); it != j.end() && it->is_array()) {
+    c.customRules.clear();
+    for (const auto& item : *it) {
+      FaceCustomRule r;
+      if (CustomRuleFromJson(item, r)) {
+        c.customRules.push_back(std::move(r));
+      }
+    }
+  }
+}
+
+// Validate edits strictly. ConfigFromJson still accepts older persisted settings.
+inline bool ApplyConfigPatch(const nlohmann::json& patch, FaceTrackingConfig& config, std::string* error) {
+  auto reject = [&](const char* why) { if (error) *error = why; return false; };
+  for (const char* field : {"oscOutPort", "steamLinkPort", "picoPort", "customOscInPort", "maxSendHz"}) {
+    const auto it = patch.find(field);
+    if (it == patch.end()) continue;
+    const bool hz = std::string_view(field) == "maxSendHz";
+    if (!it->is_number_integer() || it->get<double>() < (hz ? 30 : 1024) || it->get<double>() > (hz ? 120 : 65535))
+      return reject(hz ? "帧率必须在 30 至 120 之间" : "端口必须在 1024 至 65535 之间");
+  }
+  FaceTrackingConfig next = config;
+  ConfigFromJson(patch, next);
+  if ((patch.contains("steamLinkPort") || patch.contains("picoPort") || patch.contains("customOscInPort")) &&
+      (next.steamLinkPort == next.picoPort || next.steamLinkPort == next.customOscInPort || next.picoPort == next.customOscInPort))
+    return reject("三个输入端口必须各不相同");
+  config = std::move(next);
+  return true;
+}
+
+inline nlohmann::json TelemetryToJson(const FaceTrackingTelemetry& t) {
+  return nlohmann::json{
+    {"enabled", t.enabled},
+    {"paused", t.paused},
+    {"running", t.running},
+    {"eyeValid", t.eyeValid},
+    {"faceValid", t.faceValid},
+    {"offHeadMuted", t.offHeadMuted},
+    {"vrcftConflict", t.vrcftConflict},
+    {"sourceMode", t.sourceMode},
+    {"activeSource", t.activeSource},
+    {"activePluginName", t.activePluginName},
+    {"avatarId", t.avatarId},
+    {"avatarName", t.avatarName},
+    {"matchedParams", t.matchedParams},
+    {"totalAvatarParams", t.totalAvatarParams},
+    {"binaryParams", t.binaryParams},
+    {"oscQueryHttpPort", t.oscQueryHttpPort},
+    {"oscQueryUdpPort", t.oscQueryUdpPort},
+    {"inputHz", t.inputHz},
+    {"oscOutHz", t.oscOutHz},
+    {"processLatencyMs", t.processLatencyMs},
+    {"packetsSent", t.packetsSent},
+    {"packetsIn", t.packetsIn},
+    {"lastError", t.lastError},
+    {"preview", {
+      {"leftEyeX", t.leftEyeX},
+      {"leftEyeY", t.leftEyeY},
+      {"rightEyeX", t.rightEyeX},
+      {"rightEyeY", t.rightEyeY},
+      {"leftEyeOpen", t.leftEyeOpen},
+      {"rightEyeOpen", t.rightEyeOpen},
+      {"leftEyeWide", t.leftEyeWide},
+      {"rightEyeWide", t.rightEyeWide},
+      {"jawOpen", t.jawOpen},
+      {"mouthSmile", t.mouthSmile},
+      {"mouthFrown", t.mouthFrown},
+      {"mouthPucker", t.mouthPucker},
+      {"cheekPuff", t.cheekPuff},
+      {"browUp", t.browUp},
+      {"browDown", t.browDown},
+      {"tongueOut", t.tongueOut},
+    }},
+    {"usingAvatarOverride", t.usingAvatarOverride},
+    {"config", ConfigToJson(t.config)},
+  };
+}
+
+}  // namespace lh::face

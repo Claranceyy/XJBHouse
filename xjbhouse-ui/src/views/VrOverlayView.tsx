@@ -1,3 +1,6 @@
+import { UnassignedDevices } from '../components/UnassignedDevices';
+import { calibrationCommand, saveCalibration } from '../calibration';
+import { loadSharedBodyMap } from '../bodyMap';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowPathIcon,
@@ -6,11 +9,9 @@ import {
   EyeSlashIcon,
   PlayIcon,
   StopIcon,
-  ViewfinderCircleIcon,
 } from '@heroicons/react/20/solid';
 import {
   callBridge,
-  loadSharedBodyMap,
   onEvent,
   sendTelemetryCmd,
   showVrKeyboard,
@@ -19,12 +20,14 @@ import {
   TARKOV_BODY_SLOTS,
   TARKOV_SLOT_BY_ID,
   TarkovBodyHud,
+  applyTarkovHudSkinLocal,
   matchSlotByNickname,
   type TarkovBodySlotId,
   type TarkovHudSlotKey,
   type TarkovSlotStatus,
 } from '../components/TarkovBodyHud';
-import { PixelBrandMark } from '../components/ui';
+import { PixelAuroraBackdrop } from '../components/PointerEffects';
+import { HBadge, PixelBrandMark } from '../components/ui';
 import { useBaseNames } from '../lib/baseNames';
 import type {
   SavedSpaceCalibConfig,
@@ -133,12 +136,16 @@ export function VrOverlayView({
   telemetryConnected,
   initialVisible,
   isUrlPreview,
+  accentRgb = null,
+  appVersion = '1.3.2',
   liveStateRef,
   subscribeTelemetry,
 }: {
   telemetryConnected: boolean;
   initialVisible: boolean;
   isUrlPreview: boolean;
+  accentRgb?: [number, number, number] | null;
+  appVersion?: string;
   liveStateRef: React.RefObject<TelemetryState | null>;
   subscribeTelemetry: (cb: () => void) => () => void;
 }) {
@@ -154,10 +161,16 @@ export function VrOverlayView({
   const [savedConfig, setSavedConfig] = useState<SavedSpaceCalibConfig>(DEFAULT_SAVED_CALIB);
   const [sharedBodyMap, setSharedBodyMap] = useState<SharedBodyMapPayload | null>(null);
   const [selectedSlot, setSelectedSlot] = useState<TarkovHudSlotKey | null>(null);
+  const [selectedUnassignedKey, setSelectedUnassignedKey] = useState<string | null>(null);
   const [hudNotice, setHudNotice] = useState<{ text: string; err: boolean } | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const [vrPrepCountdown, setVrPrepCountdown] = useState<number>(0);
+  const pendingVrStaticRef = useRef<{
+    refSerial: string;
+    targetSerial: string;
+    speed: 'fast' | 'normal' | 'slow';
+  } | null>(null);
 
-  const scrollRef = useRef<HTMLDivElement | null>(null);
   const cursorRef = useRef<HTMLDivElement | null>(null);
   const cursorRingRef = useRef<HTMLDivElement | null>(null);
 
@@ -187,6 +200,9 @@ export function VrOverlayView({
     try {
       const map = await loadSharedBodyMap();
       setSharedBodyMap(map);
+      if (map?.skin === 'tarkov' || map?.skin === 'girl' || map?.skin === 'cat') {
+        applyTarkovHudSkinLocal(map.skin);
+      }
     } catch {
       // Ignore if unavailable
     }
@@ -201,14 +217,27 @@ export function VrOverlayView({
     };
   }, [refreshSavedConfig, refreshSharedBodyMap]);
 
-  // Sync telemetry & shared body map ONLY while visible in VR (0 React re-renders while hidden)
+  // Sync telemetry & shared body map/skin ONLY while visible in VR (0 React re-renders while hidden)
   useEffect(() => {
-    if (effectiveVisible) {
-      setRenderState(liveStateRef.current);
-      void refreshSavedConfig();
+    if (!effectiveVisible) return;
+    setRenderState(liveStateRef.current);
+    void refreshSavedConfig();
+    void refreshSharedBodyMap();
+    if (isUrlPreview) return;
+    const syncId = window.setInterval(() => {
       void refreshSharedBodyMap();
-    }
-  }, [effectiveVisible, telemetryConnected, liveStateRef, refreshSavedConfig, refreshSharedBodyMap]);
+    }, 2500);
+    return () => {
+      window.clearInterval(syncId);
+    };
+  }, [
+    effectiveVisible,
+    isUrlPreview,
+    telemetryConnected,
+    liveStateRef,
+    refreshSavedConfig,
+    refreshSharedBodyMap,
+  ]);
 
   useEffect(() => {
     const flushNow = () => {
@@ -236,7 +265,9 @@ export function VrOverlayView({
           prev.spaceCalib?.continuous !== next.spaceCalib?.continuous ||
           prev.spaceCalib?.hideHeadTracker !== next.spaceCalib?.hideHeadTracker ||
           prev.spaceCalib?.qualityGrade !== next.spaceCalib?.qualityGrade ||
-          prev.spaceCalib?.needsMultiAxisHint !== next.spaceCalib?.needsMultiAxisHint;
+          prev.spaceCalib?.needsMultiAxisHint !== next.spaceCalib?.needsMultiAxisHint ||
+          prev.spaceCalib?.qualityHint !== next.spaceCalib?.qualityHint ||
+          prev.spaceCalib?.lastError !== next.spaceCalib?.lastError;
 
         if (discreteChanged || elapsed >= 125) {
           lastRenderAtRef.current = now;
@@ -367,10 +398,7 @@ export function VrOverlayView({
       }
 
       if (ev.kind === 'scroll') {
-        scrollRef.current?.scrollBy({
-          top: (ev.dy ?? 0) * -140,
-          behavior: 'smooth',
-        });
+        // 单屏无滚动布局：忽略滚轮/摇杆上下滑动事件
         return;
       }
 
@@ -463,33 +491,16 @@ export function VrOverlayView({
   const state = telemetryConnected ? renderState : null;
   const sc = state?.spaceCalib;
 
-  // Optimistic local overrides for crisp instant VR trigger response
-  const [optPatch, setOptPatch] = useState<Partial<SavedSpaceCalibConfig>>({});
-  const optTimerRef = useRef<number | null>(null);
+  const spaceEnabled = sc?.enabled ?? savedConfig.enabled;
+  const autoApply = sc?.autoApply ?? savedConfig.autoApply;
+  const isContinuousOn = sc?.continuous ?? savedConfig.continuous;
+  const hideHeadTracker = sc?.hideHeadTracker ?? savedConfig.hideHeadTracker;
+  const activeContSerial = sc?.contTrackerSerial ?? savedConfig.contTrackerSerial;
 
-  const commitOptimistic = (patch: Partial<SavedSpaceCalibConfig>) => {
-    setOptPatch((prev) => ({ ...prev, ...patch }));
-    setSavedConfig((prev) => ({ ...prev, ...patch }));
-    if (optTimerRef.current !== null) window.clearTimeout(optTimerRef.current);
-    optTimerRef.current = window.setTimeout(() => {
-      optTimerRef.current = null;
-      setOptPatch({});
-    }, 1200);
+  const persistCalibration = async (patch: Partial<SavedSpaceCalibConfig>) => {
+    const saved = await saveCalibration(telemetryConnected, patch);
+    setSavedConfig((prev) => ({ ...prev, ...saved }));
   };
-
-  useEffect(() => {
-    return () => {
-      if (optTimerRef.current !== null) window.clearTimeout(optTimerRef.current);
-    };
-  }, []);
-
-  const spaceEnabled = optPatch.enabled ?? sc?.enabled ?? savedConfig.enabled;
-  const autoApply = optPatch.autoApply ?? sc?.autoApply ?? savedConfig.autoApply;
-  const isContinuousOn = optPatch.continuous ?? sc?.continuous ?? savedConfig.continuous;
-  const hideHeadTracker =
-    optPatch.hideHeadTracker ?? sc?.hideHeadTracker ?? savedConfig.hideHeadTracker;
-  const activeContSerial =
-    optPatch.contTrackerSerial ?? sc?.contTrackerSerial ?? savedConfig.contTrackerSerial;
 
   // Resolve HMD (streaming or native Lighthouse fallback)
   const resolvedHmd = useMemo<TelemetryHmd | null>(() => {
@@ -819,20 +830,57 @@ export function VrOverlayView({
     return firstAny?.serial ?? activeContSerial ?? '';
   }, [activeContSerial, lhDevices]);
 
+  // 单次校准配对解析：尊重用户已选/已保存的参考设备（含串流左右手柄），不再强行覆盖为头显
+  const effectiveStaticRefSerial = useMemo(() => {
+    const preferred = sc?.refSerial || savedConfig.refSerial;
+    if (preferred && preferred !== 'hmd') {
+      if (resolvedHmd?.serial && preferred === resolvedHmd.serial) return preferred;
+      const extMatch = extDevices.find((ed) => ed.connected && ed.serial === preferred);
+      if (extMatch) return extMatch.serial;
+    }
+    return resolvedHmd?.serial || 'hmd';
+  }, [sc?.refSerial, savedConfig.refSerial, resolvedHmd?.serial, extDevices]);
+
+  const isStaticRefHmd =
+    effectiveStaticRefSerial === 'hmd' ||
+    (Boolean(resolvedHmd?.serial) && effectiveStaticRefSerial === resolvedHmd?.serial);
+
+  const effectiveStaticTargetSerial = useMemo(() => {
+    const preferred = sc?.targetSerial || savedConfig.targetSerial;
+    if (preferred && lhDevices.some((d) => d.connected && d.serial === preferred)) {
+      return preferred;
+    }
+    return pickDefaultTrackerSerial();
+  }, [sc?.targetSerial, savedConfig.targetSerial, lhDevices, pickDefaultTrackerSerial]);
+
+  const staticRefLabel = useMemo(() => {
+    if (isStaticRefHmd) {
+      return resolvedHmd?.model ? `头显 · ${resolvedHmd.model}` : '当前头显';
+    }
+    const ed = extDevices.find((e) => e.serial === effectiveStaticRefSerial);
+    if (!ed) return effectiveStaticRefSerial;
+    const handTxt = ed.hand === 'left' ? '左手手柄' : ed.hand === 'right' ? '右手手柄' : ed.role === 'controller' ? '手柄' : '追踪器';
+    return ed.model ? `${handTxt} · ${ed.model}` : handTxt;
+  }, [isStaticRefHmd, resolvedHmd?.model, extDevices, effectiveStaticRefSerial]);
+
+  const staticTargetLabel = useMemo(() => {
+    if (!effectiveStaticTargetSerial) return '未就绪';
+    const remark = trackerNames[effectiveStaticTargetSerial];
+    if (remark) return remark;
+    const d = lhDevices.find((x) => x.serial === effectiveStaticTargetSerial);
+    if (!d) return effectiveStaticTargetSerial;
+    return d.model || (d.role === 'controller' ? '基站手柄' : '追踪器');
+  }, [effectiveStaticTargetSerial, trackerNames, lhDevices]);
+
   // Top Control Deck Actions
   const handleToggleMasterEnabled = async () => {
     const next = !spaceEnabled;
-    commitOptimistic({ enabled: next });
+    if (!next && vrPrepCountdown > 0) {
+      setVrPrepCountdown(0);
+      pendingVrStaticRef.current = null;
+    }
     try {
-      await callBridge('spacecalib.update_saved_config', { enabled: next, autoApply });
-      if (telemetryConnected) {
-        await sendTelemetryCmd({
-          cmd: 'spaceCalib',
-          action: 'setEnabled',
-          enabled: next,
-          autoApply,
-        });
-      }
+      await persistCalibration({ enabled: next, autoApply });
     } catch (e) {
       showNotice(String(e), true);
     }
@@ -840,34 +888,50 @@ export function VrOverlayView({
 
   const isSampling = sc?.state === 'sampling' || sc?.state === 'computing';
 
+  useEffect(() => {
+    if (vrPrepCountdown <= 0) return;
+    const timer = window.setTimeout(() => {
+      if (vrPrepCountdown === 1) {
+        setVrPrepCountdown(0);
+        const params = pendingVrStaticRef.current;
+        pendingVrStaticRef.current = null;
+        if (!params) return;
+        void calibrationCommand('startStatic', params).then(() => {
+          setSavedConfig((prev) => ({ ...prev, ...params, enabled: true, continuous: false }));
+        }).catch((e) => showNotice(String(e), true));
+      } else {
+        setVrPrepCountdown((prev) => Math.max(0, prev - 1));
+      }
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [vrPrepCountdown, showNotice]);
+
   const handleRecalibrate = async () => {
     if (!telemetryConnected || !spaceEnabled) return;
     try {
+      if (vrPrepCountdown > 0) {
+        setVrPrepCountdown(0);
+        pendingVrStaticRef.current = null;
+        return;
+      }
       if (isSampling) {
-        await sendTelemetryCmd({ cmd: 'spaceCalib', action: 'cancel' });
+        await calibrationCommand('cancel');
         return;
       }
       if (isContinuousOn) {
-        await sendTelemetryCmd({ cmd: 'spaceCalib', action: 'resetMount' });
+        await calibrationCommand('resetMount');
         return;
       }
-      const targetSer = sc?.targetSerial || pickDefaultTrackerSerial();
-      if (!targetSer) {
+      if (!effectiveStaticTargetSerial) {
         showNotice('未检测到在线基站追踪器或手柄', true);
         return;
       }
-      const refSer = resolvedHmd?.serial || 'hmd';
-      await callBridge('spacecalib.update_saved_config', {
-        refSerial: refSer,
-        targetSerial: targetSer,
-      });
-      await sendTelemetryCmd({
-        cmd: 'spaceCalib',
-        action: 'startStatic',
-        refSerial: refSer,
-        targetSerial: targetSer,
+      pendingVrStaticRef.current = {
+        refSerial: effectiveStaticRefSerial,
+        targetSerial: effectiveStaticTargetSerial,
         speed: sc?.speed || savedConfig.speed || 'normal',
-      });
+      };
+      setVrPrepCountdown(3);
     } catch (e) {
       showNotice(String(e), true);
     }
@@ -875,41 +939,22 @@ export function VrOverlayView({
 
   const handleSetContinuousMode = async (nextCont: boolean) => {
     if (nextCont === isContinuousOn && spaceEnabled) return;
+    if (vrPrepCountdown > 0) {
+      setVrPrepCountdown(0);
+      pendingVrStaticRef.current = null;
+    }
     const chosenSer = pickDefaultTrackerSerial();
     if (nextCont && !chosenSer) {
       showNotice('未找到可绑定的在线追踪器', true);
       return;
     }
-    commitOptimistic({
-      enabled: true,
-      continuous: nextCont,
-      contTrackerSerial: chosenSer || activeContSerial,
-    });
     try {
-      await callBridge('spacecalib.update_saved_config', {
+      await persistCalibration({
         enabled: true,
         continuous: nextCont,
         contTrackerSerial: chosenSer || activeContSerial,
         hideHeadTracker,
       });
-      if (telemetryConnected) {
-        if (!spaceEnabled) {
-          await sendTelemetryCmd({
-            cmd: 'spaceCalib',
-            action: 'setEnabled',
-            enabled: true,
-            autoApply,
-          });
-        }
-        await sendTelemetryCmd({
-          cmd: 'spaceCalib',
-          action: 'setContinuous',
-          enabled: nextCont,
-          trackerSerial: chosenSer || activeContSerial,
-          hideTracker: hideHeadTracker,
-          hideHeadTracker,
-        });
-      }
       showNotice(nextCont ? '已切换至连续校准' : '已切换至单次校准');
     } catch (e) {
       showNotice(String(e), true);
@@ -919,52 +964,16 @@ export function VrOverlayView({
   const handleToggleHideHeadTracker = async () => {
     if (!spaceEnabled) return;
     const nextHide = !hideHeadTracker;
-    const chosenSer = pickDefaultTrackerSerial();
-    commitOptimistic({ hideHeadTracker: nextHide });
     try {
-      await callBridge('spacecalib.update_saved_config', { hideHeadTracker: nextHide });
-      if (telemetryConnected && isContinuousOn && chosenSer) {
-        await sendTelemetryCmd({
-          cmd: 'spaceCalib',
-          action: 'setContinuous',
-          enabled: true,
-          trackerSerial: chosenSer,
-          hideTracker: nextHide,
-          hideHeadTracker: nextHide,
-        });
-      }
+      await persistCalibration({ hideHeadTracker: nextHide });
     } catch (e) {
       showNotice(String(e), true);
     }
   };
 
   const handleBindHeadTracker = async (serial: string) => {
-    commitOptimistic({ enabled: true, continuous: true, contTrackerSerial: serial });
     try {
-      await callBridge('spacecalib.update_saved_config', {
-        enabled: true,
-        continuous: true,
-        contTrackerSerial: serial,
-        hideHeadTracker,
-      });
-      if (telemetryConnected) {
-        if (!spaceEnabled) {
-          await sendTelemetryCmd({
-            cmd: 'spaceCalib',
-            action: 'setEnabled',
-            enabled: true,
-            autoApply,
-          });
-        }
-        await sendTelemetryCmd({
-          cmd: 'spaceCalib',
-          action: 'setContinuous',
-          enabled: true,
-          trackerSerial: serial,
-          hideTracker: hideHeadTracker,
-          hideHeadTracker,
-        });
-      }
+      await persistCalibration({ enabled: true, continuous: true, contTrackerSerial: serial, hideHeadTracker });
       showNotice(`已将 ${shortSerial(serial)} 设为连续校准头追`);
     } catch (e) {
       showNotice(String(e), true);
@@ -974,7 +983,7 @@ export function VrOverlayView({
   const handleIdentify = async (serial: string) => {
     if (!telemetryConnected) return;
     try {
-      await sendTelemetryCmd({ cmd: 'identify', serial });
+      await sendTelemetryCmd({ cmd: 'identify', serial }, true);
       showNotice(`已向 ${shortSerial(serial)} 发送闪灯/震动识别`);
     } catch (e) {
       showNotice(String(e), true);
@@ -995,9 +1004,18 @@ export function VrOverlayView({
 
   const vrQualityBadge = useMemo<{ label: string; cls: string; dotCls: string } | null>(() => {
     if (!spaceEnabled || !telemetryConnected || !sc) return null;
-    if ((sc.state === 'sampling' || sc.state === 'learning_mount') && sc.needsMultiAxisHint) {
+    if (sc.state === 'sampling' || sc.state === 'computing' || sc.state === 'learning_mount') {
+      if (!sc.needsMultiAxisHint) return null;
+      const hint = sc.qualityHint || '';
+      const shortLabel = hint.includes('过快')
+        ? '请放慢速度'
+        : hint.includes('遮挡') || hint.includes('未就绪')
+          ? '保持视野可见'
+          : hint.includes('未同步')
+            ? '请紧贴固定'
+            : '请多轴转动';
       return {
-        label: '请多轴转动',
+        label: shortLabel,
         cls: 'bg-amber-500/12 text-amber-200 ring-amber-400/35',
         dotCls: 'bg-amber-400',
       };
@@ -1013,14 +1031,14 @@ export function VrOverlayView({
       case 'excellent':
         return {
           label: '数据极佳',
-          cls: 'bg-white/[0.06] text-zinc-100 ring-white/12',
+          cls: 'bg-emerald-500/12 text-emerald-200 ring-emerald-400/30',
           dotCls: 'bg-emerald-400',
         };
       case 'good':
         return {
           label: '数据良好',
-          cls: 'bg-white/[0.06] text-zinc-100 ring-white/12',
-          dotCls: 'bg-sky-400',
+          cls: 'xjb-accent-chip ring-0',
+          dotCls: 'bg-[var(--xjb-accent)]',
         };
       case 'fair':
         return {
@@ -1040,6 +1058,7 @@ export function VrOverlayView({
   }, [spaceEnabled, telemetryConnected, sc]);
 
   const seenBasesCount = knownBases.filter((b) => b.seen).length;
+  const connectedDevicesCount = state ? state.devices.filter((d) => d.connected).length : 0;
   const equippedCount = Object.values(slotStatuses).filter((s) => s?.bound).length;
   const batterySamples = [
     ...(hmdHudStatus.online && hmdHudStatus.battery !== null ? [hmdHudStatus.battery] : []),
@@ -1060,222 +1079,385 @@ export function VrOverlayView({
       : resolvedHmd.model || 'SteamVR 头显'
     : '未连接头显';
 
+  const selectedUnassigned = useMemo<{
+    key: string;
+    title: string;
+    binding: ResolvedBodyBinding;
+  } | null>(() => {
+    if (!selectedUnassignedKey) return null;
+    const lhHit = unassignedLh.find((dv) => `lh:${dv.serial}` === selectedUnassignedKey);
+    if (lhHit) {
+      const bat = normalizeBatteryPct(lhHit.battery);
+      const seeingSet = getDeviceSeeingBases(lhHit);
+      const seeingCount = seeingSet.size > 0 ? seeingSet.size : lhHit.basesSeen;
+      const litOk = isDeviceLitOk(lhHit, seeingCount);
+      const coasting = lhHit.connected && lhHit.state === 'coasting';
+      const rx = receiverBySerial.get(lhHit.serial);
+      const isHeadRef = Boolean(spaceEnabled && activeContSerial === lhHit.serial);
+      const displayName = trackerNames[lhHit.serial] || roleFallbackName(lhHit);
+      const status: TarkovSlotStatus = {
+        bound: true,
+        online: lhHit.connected,
+        battery: bat,
+        charging: Boolean(lhHit.charging),
+        lossPercent: lhHit.connected && typeof rx?.loss === 'number' ? rx.loss : null,
+        rssiDbm: lhHit.connected && Array.isArray(rx?.rssi) && rx.rssi[0] < 0 ? rx.rssi[0] : null,
+        fps: lhHit.connected && typeof rx?.framesPerSec === 'number' ? rx.framesPerSec : null,
+        badgeText:
+          typeof rx?.slot === 'number'
+            ? `S${rx.slot}`
+            : isHeadRef
+              ? '头追'
+              : lhHit.role === 'controller'
+                ? '手柄'
+                : '在线',
+        subText: lhHit.serial,
+        opticalState: lhHit.connected ? (litOk ? 'ok' : coasting ? 'coasting' : 'lost') : undefined,
+        seeingBases: lhHit.connected ? seeingCount : null,
+      };
+      return {
+        key: selectedUnassignedKey,
+        title: lhHit.role === 'controller' ? '未装备手柄' : '未装备追踪器',
+        binding: {
+          slotId: 'head_tk',
+          kind: 'lh',
+          displayName,
+          status,
+          lhDevice: lhHit,
+          receiver: rx,
+        },
+      };
+    }
+    const extHit = unassignedExt.find((ed) => `ext:${ed.id}-${ed.serial}` === selectedUnassignedKey);
+    if (extHit) {
+      const bat = normalizeBatteryPct(extHit.battery);
+      const displayName = extControllerTitle(extHit);
+      const status: TarkovSlotStatus = {
+        bound: true,
+        online: extHit.connected,
+        battery: bat,
+        charging: Boolean(extHit.charging),
+        badgeText: '串流',
+        subText: extHit.serial,
+        opticalState: extHit.valid ? 'ok' : 'standby',
+        detailLeft: extHit.valid ? '定位正常' : '待机',
+        detailRight: extHit.model ? extHit.model.slice(0, 12) : '串流手柄',
+      };
+      return {
+        key: selectedUnassignedKey,
+        title: '未装备串流设备',
+        binding: {
+          slotId: 'right_hand',
+          kind: 'ext',
+          displayName,
+          status,
+          extDevice: extHit,
+        },
+      };
+    }
+    return null;
+  }, [
+    selectedUnassignedKey,
+    unassignedLh,
+    unassignedExt,
+    receiverBySerial,
+    spaceEnabled,
+    activeContSerial,
+    trackerNames,
+  ]);
+
   const selectedBinding =
     effectiveSelectedSlot === 'hmd' ? null : (slotBindings[effectiveSelectedSlot] ?? null);
-  const hasUnassigned = unassignedLh.length > 0 || unassignedExt.length > 0;
+
   const isLearningOrSampling =
     sc?.state === 'sampling' || sc?.state === 'computing' || sc?.state === 'learning_mount';
 
   return (
-    <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-[#0a0b0e] p-4 text-zinc-100 select-none">
-      {/* Crisp Monochrome VR Laser Hover/Press Rules */}
+    <div className="dark glass-scene relative flex h-screen w-screen flex-col overflow-hidden px-4 pt-2.5 pb-3 text-zinc-100 select-none">
+      {/* Main-Page Synced Neon Aurora Backdrop (Micro-Pixel Grid + Breathing Glow + Top Pixel Stream) */}
+      <PixelAuroraBackdrop isDark={true} accentRgb={accentRgb} paused={!effectiveVisible} />
+
+      {/* Neon Aurora HMD-Synced VR Laser Hover/Press Rules + Strict Single-Screen No-Scroll Lock */}
       <style>{`
+        html, body, #app {
+          overflow: hidden !important;
+          height: 100% !important;
+          width: 100% !important;
+        }
         button[data-vr-hover="true"], div[data-vr-hover="true"] {
-          box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.72) !important;
+          box-shadow: inset 0 0 0 1.5px rgba(var(--xjb-accent-rgb), 0.9), 0 0 16px -4px rgba(var(--xjb-accent-rgb), 0.65) !important;
         }
         button[data-vr-active="true"], div[data-vr-active="true"] {
           transform: scale(0.98);
-          box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.96) !important;
+          box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.92), 0 0 18px -2px rgba(var(--xjb-accent-rgb), 0.85) !important;
         }
         g[data-vr-hover="true"] > rect {
-          stroke: rgba(255, 255, 255, 0.9) !important;
+          stroke: var(--xjb-accent) !important;
           stroke-width: 2 !important;
         }
         g[data-vr-hover="true"] > path {
-          stroke: #ffffff !important;
+          stroke: var(--xjb-accent) !important;
         }
       `}</style>
 
-      {/* ZONE 1: Single Slim Status Bar (Brand + Base Stations | Calibration Status + Quality Badge) */}
-      <header className="flex shrink-0 items-center justify-between gap-4 rounded-2xl bg-[#13151a] px-4 py-3 ring-1 ring-inset ring-white/[0.08]">
-        {/* Left: Brand + Driver Status + Integrated Base Stations */}
-        <div className="flex min-w-0 items-center gap-3.5">
-          <div className="flex items-center gap-2.5">
-            <PixelBrandMark className="size-8 shrink-0" />
-            <span className="text-lg font-bold tracking-tight text-white">XJBHouse VR</span>
-            <span
-              className={`size-2.5 rounded-full ${
-                telemetryConnected ? 'bg-emerald-400' : 'bg-amber-400'
-              }`}
-              title={telemetryConnected ? '定位驱动在线' : '等待定位驱动'}
-            />
+      {/* ZONE 1: Open Main-Page Hero Brand Band (Transparent over Top Aurora Glow + Tree-Branch KPIs + 4-Bar Spectral Rule) */}
+      <header className="relative z-10 flex shrink-0 flex-col gap-2">
+        <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-4">
+          {/* Left: Pixelated Tri-Beacon Logo + Stacked XJBHouse VR & Version + Online Pill */}
+          <div className="flex shrink-0 items-center gap-3 whitespace-nowrap">
+            <PixelBrandMark className="size-11 shrink-0" />
+            <div className="flex flex-col items-start gap-1">
+              <span className="text-[19px] leading-none font-bold tracking-tight text-white">
+                XJBHouse VR
+              </span>
+              <div className="flex items-center gap-1.5">
+                <span className="xjb-val-pill rounded-md px-1.5 py-0.5 font-mono text-[10.5px] font-semibold">
+                  v{appVersion}
+                </span>
+                <HBadge
+                  tone={telemetryConnected ? 'emerald' : 'amber'}
+                  dot={telemetryConnected}
+                  className="px-2 py-0.5 text-[11px]"
+                >
+                  {telemetryConnected ? '定位在线' : '等待驱动'}
+                </HBadge>
+              </div>
+            </div>
           </div>
 
-          <span className="h-5 w-px bg-white/10" aria-hidden="true" />
-
-          <div className="flex items-center gap-2 rounded-xl bg-white/[0.04] px-3 py-1.5 ring-1 ring-inset ring-white/[0.07]">
-            <ViewfinderCircleIcon className="size-4 shrink-0 text-zinc-400" />
-            <span className="text-sm font-semibold text-zinc-300">基站 {seenBasesCount}</span>
-            {knownBases.length > 0 && (
-              <div className="flex items-center gap-2 pl-1">
-                {knownBases.map((b) => (
-                  <span
-                    key={b.serial}
-                    className={`inline-flex items-center gap-1.5 font-mono text-sm font-semibold ${
-                      b.seen ? 'text-zinc-100' : 'text-zinc-500'
-                    }`}
-                  >
-                    <span
-                      className={`size-2 rounded-full ${
-                        b.seen ? 'bg-emerald-400' : 'bg-zinc-600'
-                      }`}
-                    />
-                    {baseNames[b.serial]
-                      ? `${baseNames[b.serial]} · Ch${b.channel || '?'}`
-                      : `Ch${b.channel || '?'}`}
-                  </span>
-                ))}
+          {/* Center: Main-Page Signature Tree-Branch (└) Telemetry Strip */}
+          <div className="flex items-center justify-center gap-7">
+            {/* Base Stations */}
+            <div className="flex shrink-0 flex-col gap-0.5">
+              <span className="text-[11px] font-medium text-zinc-400">在线基站</span>
+              <div className="flex items-center gap-2 whitespace-nowrap">
+                <span aria-hidden="true" className="font-mono text-sm leading-none text-zinc-500">
+                  └
+                </span>
+                <span className="font-mono text-[15px] font-bold tabular-nums text-white">
+                  {seenBasesCount} / {knownBases.length}
+                </span>
+                {knownBases.length > 0 && (
+                  <div className="flex items-center gap-1.5">
+                    {knownBases.slice(0, 4).map((b) => (
+                      <span
+                        key={b.serial}
+                        className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11px] font-semibold ring-1 ring-inset ${
+                          b.seen
+                            ? 'bg-emerald-500/12 text-emerald-200 ring-emerald-400/25'
+                            : 'bg-white/[0.04] text-zinc-500 ring-white/[0.08]'
+                        }`}
+                      >
+                        <span
+                          className={`size-1.5 rounded-full ${
+                            b.seen ? 'bg-emerald-400' : 'bg-zinc-600'
+                          }`}
+                        />
+                        {baseNames[b.serial]
+                          ? `${baseNames[b.serial]}·Ch${b.channel || '?'}`
+                          : `Ch${b.channel || '?'}`}
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
-            )}
+            </div>
+
+            {/* Calibration State + Quality Badge */}
+            <div className="flex shrink-0 flex-col gap-0.5">
+              <span className="text-[11px] font-medium text-zinc-400">空间校准</span>
+              <div className="flex items-center gap-2 whitespace-nowrap">
+                <span aria-hidden="true" className="font-mono text-sm leading-none text-zinc-500">
+                  └
+                </span>
+                {!telemetryConnected ? (
+                  <HBadge tone="amber" className="px-2 py-0.5 text-xs font-bold">
+                    等待驱动
+                  </HBadge>
+                ) : !spaceEnabled ? (
+                  <span className="font-mono text-[15px] font-bold text-zinc-300">纯净直通</span>
+                ) : isLearningOrSampling ? (
+                  <div className="inline-flex items-center gap-2">
+                    <span className="text-[14px] font-bold text-white">
+                      {sc?.state === 'learning_mount'
+                        ? '学习偏移'
+                        : sc?.state === 'computing'
+                          ? '解算中'
+                          : '采样中'}
+                    </span>
+                    <div className="relative h-2 w-20 overflow-hidden rounded-full bg-white/12">
+                      <div
+                        className="xjb-progress-fill h-full w-full origin-left"
+                        style={{ transform: `scaleX(${samplePct / 100})` }}
+                      />
+                      <div className="pixel-segment-overlay absolute inset-0" />
+                    </div>
+                    <span className="font-mono text-xs font-bold tabular-nums text-zinc-200">
+                      {Math.round(samplePct)}%
+                    </span>
+                  </div>
+                ) : sc?.state === 'frozen_coasting' || sc?.coastingFrozen ? (
+                  <HBadge tone="amber" dot className="px-2 py-0.5 text-xs font-bold">
+                    遮挡锁定
+                  </HBadge>
+                ) : sc?.state === 'aligned' || sc?.active || (isContinuousOn && sc?.mountLearned) ? (
+                  <HBadge tone="emerald" dot className="px-2 py-0.5 text-xs font-bold">
+                    空间已对齐
+                  </HBadge>
+                ) : (
+                  <span className="font-mono text-[15px] font-bold text-zinc-300">待校准</span>
+                )}
+
+                {vrQualityBadge && (
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-bold ring-1 ring-inset ${vrQualityBadge.cls}`}
+                  >
+                    <span className={`size-1.5 rounded-full ${vrQualityBadge.dotCls}`} />
+                    <span>{vrQualityBadge.label}</span>
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* Connected Tracking Devices (Matches Main-Page Hero Band Naming) */}
+            <div className="flex shrink-0 flex-col gap-0.5">
+              <span className="text-[11px] font-medium text-zinc-400">追踪设备</span>
+              <div className="flex items-center gap-2 whitespace-nowrap">
+                <span aria-hidden="true" className="font-mono text-sm leading-none text-zinc-500">
+                  └
+                </span>
+                <span className="font-mono text-[15px] font-bold tabular-nums text-white">
+                  {connectedDevicesCount}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Right: Transient Action Notice (or Subtle HMD Brand Pill) */}
+          <div className="flex min-w-0 items-center justify-end gap-2">
+            {hudNotice ? (
+              <div
+                className={`truncate rounded-xl px-3 py-1 text-xs font-bold ${
+                  hudNotice.err ? 'bg-rose-600 text-white' : 'xjb-accent-pill xjb-accent-fg'
+                }`}
+              >
+                {hudNotice.text}
+              </div>
+            ) : resolvedHmd ? (
+              <span className="glass-well truncate rounded-xl px-2.5 py-1 font-mono text-xs font-semibold text-zinc-300">
+                {hmdFullTitle}
+              </span>
+            ) : null}
           </div>
         </div>
 
-        {/* Right: Transient Notice + Calibration Alignment Status + Single Quality Badge */}
-        <div className="flex shrink-0 items-center gap-2.5">
-          {hudNotice && (
-            <div
-              className={`rounded-xl px-3.5 py-1.5 text-sm font-bold ${
-                hudNotice.err ? 'bg-rose-600 text-white' : 'bg-white text-zinc-950'
-              }`}
-            >
-              {hudNotice.text}
-            </div>
-          )}
-
-          {!telemetryConnected ? (
-            <div className="inline-flex items-center gap-2 rounded-xl bg-amber-500/12 px-3.5 py-1.5 text-sm font-bold text-amber-200 ring-1 ring-inset ring-amber-400/35">
-              <span className="size-2 rounded-full bg-amber-400" />
-              <span>等待驱动</span>
-            </div>
-          ) : !spaceEnabled ? (
-            <div className="inline-flex items-center gap-2 rounded-xl bg-white/[0.05] px-3.5 py-1.5 text-sm font-bold text-zinc-300 ring-1 ring-inset ring-white/10">
-              <span className="size-2 rounded-full bg-zinc-400" />
-              <span>纯净直通</span>
-            </div>
-          ) : isLearningOrSampling ? (
-            <div className="inline-flex items-center gap-3 rounded-xl bg-white/[0.08] px-3.5 py-1.5 text-sm font-bold text-white ring-1 ring-inset ring-white/15">
-              <span className="size-2 rounded-full bg-amber-400" />
-              <span>
-                {sc?.state === 'learning_mount'
-                  ? '学习偏移'
-                  : sc?.state === 'computing'
-                    ? '解算中'
-                    : '采样中'}
-              </span>
-              <div className="h-2 w-24 overflow-hidden rounded-full bg-black/60 ring-1 ring-inset ring-white/10">
-                <div
-                  className="h-full w-full origin-left bg-white"
-                  style={{ transform: `scaleX(${samplePct / 100})` }}
-                />
-              </div>
-              <span className="font-mono tabular-nums">{Math.round(samplePct)}%</span>
-            </div>
-          ) : sc?.state === 'frozen_coasting' || sc?.coastingFrozen ? (
-            <div className="inline-flex items-center gap-2 rounded-xl bg-amber-500/12 px-3.5 py-1.5 text-sm font-bold text-amber-200 ring-1 ring-inset ring-amber-400/35">
-              <span className="size-2 rounded-full bg-amber-400" />
-              <span>遮挡锁定</span>
-            </div>
-          ) : sc?.state === 'aligned' || sc?.active || (isContinuousOn && sc?.mountLearned) ? (
-            <div className="inline-flex items-center gap-2 rounded-xl bg-white/[0.06] px-3.5 py-1.5 text-sm font-bold text-zinc-100 ring-1 ring-inset ring-white/12">
-              <span className="size-2 rounded-full bg-emerald-400" />
-              <span>空间已对齐</span>
-            </div>
-          ) : (
-            <div className="inline-flex items-center gap-2 rounded-xl bg-white/[0.05] px-3.5 py-1.5 text-sm font-bold text-zinc-300 ring-1 ring-inset ring-white/10">
-              <span className="size-2 rounded-full bg-zinc-400" />
-              <span>待校准</span>
-            </div>
-          )}
-
-          {vrQualityBadge && (
-            <div
-              className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-1.5 text-sm font-bold ring-1 ring-inset ${vrQualityBadge.cls}`}
-            >
-              <span className={`size-2 rounded-full ${vrQualityBadge.dotCls}`} />
-              <span>{vrQualityBadge.label}</span>
-            </div>
-          )}
+        {/* Signature Main-Page Hairline Section Rule + 4-Segment Spectral Accent Bar */}
+        <div className="mb-2 flex items-center gap-3" aria-hidden="true">
+          <div className="xjb-rule-line flex-1" />
+          <div className="flex items-center gap-1.5">
+            <span className="xjb-spectral-bar xjb-spectral-b1" />
+            <span className="xjb-spectral-bar xjb-spectral-b2" />
+            <span className="xjb-spectral-bar xjb-spectral-b3" />
+            <span className="xjb-spectral-bar xjb-spectral-b4" />
+          </div>
         </div>
       </header>
 
-      {/* ZONE 2: Clean Two-Column Workspace (Body HUD Hero + Control & Inspector Sidebar) */}
-      <main className="mt-3 min-h-0 flex-1 overflow-hidden">
+      {/* ZONE 2: Clean Two-Column Single-Screen Workspace (Zero Vertical Scrolling) */}
+      <main className="relative z-10 min-h-0 flex-1 overflow-hidden">
         {!telemetryConnected ||
         (!resolvedHmd && lhDevices.length === 0 && extDevices.length === 0 && equippedCount === 0) ? (
-          <div className="flex h-full flex-col items-center justify-center gap-3 rounded-2xl bg-[#13151a] p-8 ring-1 ring-inset ring-white/[0.08]">
-            <CpuChipIcon className="size-12 text-zinc-500" />
+          <div className="glass-card flex h-full flex-col items-center justify-center gap-3 rounded-2xl p-8">
+            <CpuChipIcon className="size-12 text-[var(--xjb-accent)] opacity-75" />
             <div className="text-xl font-bold text-zinc-100">
               {!telemetryConnected ? '正在等待 SteamVR 定位驱动连接' : '暂未检测到在线追踪设备'}
             </div>
           </div>
         ) : (
-          <div className="grid h-full grid-cols-[minmax(0,1fr)_384px] gap-3">
-            {/* Left Primary Canvas: Clean Big-Font Tarkov Body HUD */}
-            <section className="flex min-h-0 flex-col rounded-2xl bg-[#13151a] p-4 ring-1 ring-inset ring-white/[0.08]">
-              <div className="mb-3 flex shrink-0 items-center justify-between gap-3 px-1">
-                <div className="flex items-center gap-3">
-                  <span className="text-base font-bold text-white">全身装备</span>
-                  <span className="font-mono text-sm font-semibold tabular-nums text-zinc-400">
-                    {equippedCount} / 11
-                  </span>
+          <div className="grid h-full grid-cols-[minmax(0,1fr)_380px] gap-2.5 overflow-hidden">
+            {/* Left Primary Canvas: Neon Aurora Glass Card + Tarkov Body HUD + Inline Unassigned Chips */}
+            <section className="glass-card flex min-h-0 flex-col overflow-hidden rounded-2xl p-3.5">
+              <div className="mb-2 flex shrink-0 items-center justify-between gap-3 px-1">
+                <div className="flex items-center gap-2">
+                  <span className="text-base font-bold text-white">设备状态</span>
+                  <HBadge tone="zinc" className="font-mono tabular-nums">
+                    已装备 {equippedCount} / 11
+                  </HBadge>
+                  {avgBattery !== null && (
+                    <HBadge
+                      tone={avgBattery >= 50 ? 'emerald' : avgBattery >= 20 ? 'amber' : 'rose'}
+                      dot
+                      className="font-mono tabular-nums"
+                    >
+                      均值 {avgBattery}%
+                    </HBadge>
+                  )}
                 </div>
-
-                {avgBattery !== null && (
-                  <div className="inline-flex items-center gap-2 rounded-xl bg-white/[0.05] px-3 py-1 font-mono text-sm font-bold tabular-nums text-zinc-100 ring-1 ring-inset ring-white/[0.08]">
-                    <span
-                      className={`size-2 rounded-full ${
-                        avgBattery >= 50
-                          ? 'bg-emerald-400'
-                          : avgBattery >= 20
-                            ? 'bg-amber-400'
-                            : 'bg-rose-400'
-                      }`}
-                    />
-                    <span>平均电量 {avgBattery}%</span>
-                  </div>
-                )}
               </div>
 
               <TarkovBodyHud
                 isDark={true}
-                vrClean={true}
+                showSkinToggle
                 hmdStatus={hmdHudStatus}
                 slotStatuses={slotStatuses}
-                selectedSlot={effectiveSelectedSlot}
-                onSelectSlot={(slot) => setSelectedSlot(slot)}
-                className="min-h-0 bg-[#0d0f13]"
+                selectedSlot={selectedUnassigned ? null : effectiveSelectedSlot}
+                onSelectSlot={(slot) => {
+                  setSelectedUnassignedKey(null);
+                  setSelectedSlot(slot);
+                }}
+                className="glass-well min-h-0 flex-1"
                 svgClassName="h-full w-full"
+              />
+
+              <UnassignedDevices
+                selected={selectedUnassigned?.key}
+                onSelect={setSelectedUnassignedKey}
+                items={[
+                  ...unassignedLh.map((dv) => ({
+                    key: `lh:${dv.serial}`, label: trackerNames[dv.serial] || roleFallbackName(dv),
+                    battery: normalizeBatteryPct(dv.battery),
+                  })),
+                  ...unassignedExt.map((ed) => ({
+                    key: `ext:${ed.id}-${ed.serial}`, label: extControllerTitle(ed),
+                    battery: normalizeBatteryPct(ed.battery),
+                  })),
+                ]}
               />
             </section>
 
-            {/* Right Sidebar: Calibration Controls (Top) + Selected Slot Inspector (Bottom) */}
-            <aside className="flex min-h-0 flex-col gap-3 overflow-hidden">
-              {/* Card 1: Clean Spatial Calibration Control Panel */}
-              <section className="flex shrink-0 flex-col gap-3 rounded-2xl bg-[#13151a] p-4 ring-1 ring-inset ring-white/[0.08]">
+            {/* Right Sidebar: Always Strictly 2 Neon Aurora Glass Cards, Zero Vertical Scroll */}
+            <aside className="flex min-h-0 flex-col gap-2.5 overflow-hidden">
+              {/* Card 1: Neon Aurora Spatial Calibration Control Panel */}
+              <section className="glass-card flex shrink-0 flex-col gap-2.5 rounded-2xl p-3.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-base font-bold text-white">空间校准</span>
-                  <span className="font-mono text-sm font-semibold tabular-nums text-zinc-400">
+                  <div className="flex items-center gap-2">
+                    <span className="text-base font-bold text-white">空间校准</span>
+                    <span className="rounded bg-amber-400/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-300 ring-1 ring-inset ring-amber-300/30">
+                      BETA
+                    </span>
+                  </div>
+                  <span className="font-mono text-xs font-semibold tabular-nums text-zinc-300">
                     {sc && (sc.active || sc.rmsErrorMm > 0)
                       ? `残差 ${sc.rmsErrorMm.toFixed(2)} mm`
                       : '未校准'}
                   </span>
                 </div>
 
-                {/* Clean Monochrome Segmented Mode Switcher */}
+                {/* HMD-Brand Accented Segmented Mode Switcher */}
                 <div
                   role="tablist"
                   aria-label="校准模式"
-                  className="grid grid-cols-2 gap-1.5 rounded-xl bg-[#0b0d11] p-1 ring-1 ring-inset ring-white/[0.07]"
+                  className="glass-well grid grid-cols-2 gap-1.5 rounded-xl p-1"
                 >
                   <button
                     type="button"
                     role="tab"
                     aria-selected={spaceEnabled && isContinuousOn}
-                    disabled={isSampling}
+                    disabled={isSampling || vrPrepCountdown > 0}
                     onClick={() => void handleSetContinuousMode(true)}
-                    className={`min-h-[46px] cursor-pointer rounded-lg text-[15px] font-bold transition-colors disabled:pointer-events-none disabled:opacity-40 ${
+                    className={`min-h-[38px] cursor-pointer rounded-lg text-sm font-bold transition-colors disabled:pointer-events-none disabled:opacity-40 ${
                       spaceEnabled && isContinuousOn
-                        ? 'bg-zinc-700/90 text-white shadow-sm ring-1 ring-inset ring-white/20'
+                        ? 'xjb-accent-pill xjb-accent-fg'
                         : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
                     }`}
                   >
@@ -1285,11 +1467,11 @@ export function VrOverlayView({
                     type="button"
                     role="tab"
                     aria-selected={spaceEnabled && !isContinuousOn}
-                    disabled={isSampling}
+                    disabled={isSampling || vrPrepCountdown > 0}
                     onClick={() => void handleSetContinuousMode(false)}
-                    className={`min-h-[46px] cursor-pointer rounded-lg text-[15px] font-bold transition-colors disabled:pointer-events-none disabled:opacity-40 ${
+                    className={`min-h-[38px] cursor-pointer rounded-lg text-sm font-bold transition-colors disabled:pointer-events-none disabled:opacity-40 ${
                       spaceEnabled && !isContinuousOn
-                        ? 'bg-zinc-700/90 text-white shadow-sm ring-1 ring-inset ring-white/20'
+                        ? 'xjb-accent-pill xjb-accent-fg'
                         : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
                     }`}
                   >
@@ -1297,12 +1479,12 @@ export function VrOverlayView({
                   </button>
                 </div>
 
-                {/* Sole High-Contrast Primary CTA */}
+                {/* HMD-Brand Accented Primary CTA (Matches Desktop HButton Primary) */}
                 {!spaceEnabled ? (
                   <button
                     type="button"
                     onClick={() => void handleToggleMasterEnabled()}
-                    className="inline-flex min-h-[52px] w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-white px-4 text-[15px] font-bold text-zinc-950 transition-colors hover:bg-zinc-200"
+                    className="xjb-btn-primary inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-2 rounded-xl px-4 text-[15px] font-bold"
                   >
                     <PlayIcon className="size-5 shrink-0" />
                     <span>开启内置校准</span>
@@ -1312,13 +1494,13 @@ export function VrOverlayView({
                     type="button"
                     disabled={!telemetryConnected}
                     onClick={() => void handleRecalibrate()}
-                    className={`inline-flex min-h-[52px] w-full cursor-pointer items-center justify-center gap-2 rounded-xl px-4 text-[15px] font-bold transition-colors disabled:pointer-events-none disabled:opacity-35 ${
-                      isSampling
-                        ? 'bg-rose-600 text-white hover:bg-rose-500'
-                        : 'bg-white text-zinc-950 hover:bg-zinc-200'
+                    className={`inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-2 rounded-xl px-4 text-[15px] font-bold transition-colors disabled:pointer-events-none disabled:opacity-35 ${
+                      isSampling || vrPrepCountdown > 0
+                        ? 'bg-rose-600 text-white shadow-[0_4px_16px_-4px_rgba(225,29,72,0.55)] hover:bg-rose-500'
+                        : 'xjb-btn-primary'
                     }`}
                   >
-                    {isSampling ? (
+                    {isSampling || vrPrepCountdown > 0 ? (
                       <StopIcon className="size-5 shrink-0" />
                     ) : isContinuousOn ? (
                       <ArrowPathIcon className="size-5 shrink-0" />
@@ -1326,32 +1508,36 @@ export function VrOverlayView({
                       <PlayIcon className="size-5 shrink-0" />
                     )}
                     <span>
-                      {isSampling
-                        ? '取消校准'
-                        : isContinuousOn
-                          ? '重新学习偏移'
-                          : sc?.active
-                            ? '重新 8 字校准'
-                            : '开始 8 字校准'}
+                      {vrPrepCountdown > 0
+                        ? `取消倒计时 (${vrPrepCountdown}s)`
+                        : isSampling
+                          ? '取消校准'
+                          : isContinuousOn
+                            ? '重新学习偏移'
+                            : sc?.active
+                              ? '重新单次校准'
+                              : '开始单次校准'}
                     </span>
                   </button>
                 )}
 
-                {/* Hide Head Tracker Clean Switch Row (Continuous Mode) */}
+                {/* Hide Head Tracker Neon Switch Row (Continuous Mode) */}
                 {spaceEnabled && isContinuousOn && (
                   <button
                     type="button"
                     onClick={() => void handleToggleHideHeadTracker()}
-                    className="flex min-h-[48px] w-full cursor-pointer items-center justify-between rounded-xl bg-white/[0.04] px-3.5 text-left ring-1 ring-inset ring-white/[0.07] transition-colors hover:bg-white/[0.07]"
+                    className="glass-well flex min-h-[40px] w-full cursor-pointer items-center justify-between rounded-xl px-3.5 text-left transition-colors hover:border-white/20"
                   >
                     <span className="inline-flex items-center gap-2.5 text-sm font-semibold text-zinc-200">
-                      <EyeSlashIcon className="size-4 text-zinc-400" />
+                      <EyeSlashIcon className="size-4 text-[var(--xjb-accent)]" />
                       <span>游戏中隐藏头追</span>
                     </span>
                     <span
                       aria-hidden="true"
-                      className={`inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition-colors ${
-                        hideHeadTracker ? 'bg-emerald-500' : 'bg-zinc-700'
+                      className={`inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition-all ${
+                        hideHeadTracker
+                          ? 'bg-[var(--xjb-accent)] shadow-[0_0_12px_-2px_rgba(var(--xjb-accent-rgb),0.7)]'
+                          : 'bg-zinc-700'
                       }`}
                     >
                       <span
@@ -1362,11 +1548,74 @@ export function VrOverlayView({
                     </span>
                   </button>
                 )}
+
+                {/* Continuous Mount Learning Live Motion Cue */}
+                {spaceEnabled && isContinuousOn && sc?.state === 'learning_mount' && (
+                  <div
+                    className={`line-clamp-2 rounded-xl px-3 py-1.5 text-xs font-medium leading-snug ring-1 ring-inset ${
+                      sc.needsMultiAxisHint
+                        ? 'bg-amber-500/12 text-amber-200 ring-amber-400/35'
+                        : 'bg-sky-500/12 text-sky-100 ring-sky-400/30'
+                    }`}
+                  >
+                    {sc.qualityHint || '缓慢左右转头、抬头低头与左右歪头以完成支架学习'}
+                  </div>
+                )}
+
+                {/* Static Mode Paired Devices + Active Countdown/Sampling/Error Cue Only */}
+                {spaceEnabled && !isContinuousOn && (
+                  <div className="flex flex-col gap-1.5">
+                    <div className="glass-well flex items-center justify-between gap-2 rounded-xl px-3 py-1.5 text-xs">
+                      <span className="truncate text-zinc-300" title={`参考：${staticRefLabel}`}>
+                        <span className="text-zinc-500">参考 </span>
+                        <span className="font-semibold text-zinc-100">{staticRefLabel}</span>
+                      </span>
+                      <span className="shrink-0 text-[var(--xjb-accent)]">↔</span>
+                      <span className="truncate text-zinc-300" title={`目标：${staticTargetLabel}`}>
+                        <span className="text-zinc-500">目标 </span>
+                        <span className="font-semibold text-zinc-100">{staticTargetLabel}</span>
+                      </span>
+                    </div>
+                    {((sc?.state === 'error' && sc.lastError) ||
+                      vrPrepCountdown > 0 ||
+                      isSampling) && (
+                      <div
+                        className={`line-clamp-2 rounded-xl px-3 py-1.5 text-xs font-medium leading-snug ring-1 ring-inset ${
+                          sc?.state === 'error' && sc.lastError
+                            ? 'bg-rose-500/12 text-rose-200 ring-rose-400/35'
+                            : vrPrepCountdown > 0 || (isSampling && sc?.needsMultiAxisHint)
+                              ? 'bg-amber-500/12 text-amber-200 ring-amber-400/35'
+                              : 'bg-sky-500/12 text-sky-100 ring-sky-400/30'
+                        }`}
+                      >
+                        {sc?.state === 'error' && sc.lastError
+                          ? sc.lastError
+                          : vrPrepCountdown > 0
+                            ? `倒计时 ${vrPrepCountdown}s：将参考与目标设备紧贴捏牢，准备缓慢三轴转动`
+                            : sc?.qualityHint ||
+                              (isStaticRefHmd
+                                ? '紧贴头显，缓慢做左右转头、抬头低头与左右歪头'
+                                : '捏牢手柄与追踪器，在胸前小范围缓慢三轴翻腕')}
+                      </div>
+                    )}
+                  </div>
+                )}
               </section>
 
-              {/* Card 2: Selected Body Slot Big-Text Inspector (No Duplicate Device List) */}
-              <section className="flex min-h-0 flex-1 flex-col justify-between rounded-2xl bg-[#13151a] p-4 ring-1 ring-inset ring-white/[0.08]">
-                {effectiveSelectedSlot === 'hmd' ? (
+              {/* Card 2: Selected Body Slot / Unassigned Device Neon Aurora Glass Card */}
+              <section className="glass-card flex min-h-0 flex-1 flex-col justify-between overflow-hidden rounded-2xl p-3.5">
+                {selectedUnassigned ? (
+                  <BodySlotInspectorCard
+                    binding={selectedUnassigned.binding}
+                    customBadgeTitle={selectedUnassigned.title}
+                    spaceEnabled={spaceEnabled}
+                    isContinuousOn={isContinuousOn}
+                    activeContSerial={activeContSerial}
+                    telemetryConnected={telemetryConnected}
+                    onBindHeadTracker={(ser) => void handleBindHeadTracker(ser)}
+                    onIdentify={(ser) => void handleIdentify(ser)}
+                  />
+                ) : effectiveSelectedSlot === 'hmd' ? (
                   <HmdInspectorCard
                     resolvedHmd={resolvedHmd}
                     hmdFullTitle={hmdFullTitle}
@@ -1374,8 +1623,6 @@ export function VrOverlayView({
                 ) : selectedBinding ? (
                   <BodySlotInspectorCard
                     binding={selectedBinding}
-                    knownBases={knownBases}
-                    baseNames={baseNames}
                     spaceEnabled={spaceEnabled}
                     isContinuousOn={isContinuousOn}
                     activeContSerial={activeContSerial}
@@ -1384,7 +1631,7 @@ export function VrOverlayView({
                     onIdentify={(ser) => void handleIdentify(ser)}
                   />
                 ) : (
-                  <div className="flex flex-1 flex-col items-center justify-center gap-2 py-6 text-center">
+                  <div className="flex flex-1 flex-col items-center justify-center gap-2 py-4 text-center">
                     <div className="text-lg font-bold text-zinc-100">
                       {TARKOV_SLOT_BY_ID[effectiveSelectedSlot].hudTitle} · 未装备
                     </div>
@@ -1394,73 +1641,6 @@ export function VrOverlayView({
                   </div>
                 )}
               </section>
-
-              {/* Optional Compact Strip ONLY when Unassigned Online Devices Exist */}
-              {hasUnassigned && (
-                <section className="flex max-h-[210px] shrink-0 flex-col rounded-2xl bg-[#13151a] p-3.5 ring-1 ring-inset ring-amber-400/25">
-                  <div className="mb-2 flex shrink-0 items-center justify-between">
-                    <span className="text-sm font-bold text-zinc-100">
-                      未装备在线 ({unassignedLh.length + unassignedExt.length})
-                    </span>
-                  </div>
-                  <div ref={scrollRef} className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-0.5">
-                    {unassignedLh.map((dv) => {
-                      const batPct = normalizeBatteryPct(dv.battery);
-                      const isHeadRef = Boolean(spaceEnabled && activeContSerial === dv.serial);
-                      return (
-                        <div
-                          key={dv.serial}
-                          className="flex items-center justify-between gap-2 rounded-xl bg-white/[0.04] px-3 py-2 ring-1 ring-inset ring-white/[0.07]"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate text-sm font-bold text-white">
-                              {trackerNames[dv.serial] || roleFallbackName(dv)}
-                            </div>
-                            <div className="font-mono text-xs text-zinc-400">
-                              {batPct !== null ? `${batPct}%${dv.charging ? '⚡' : ''}` : '在线'}
-                            </div>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {dv.role === 'tracker' && (
-                              <button
-                                type="button"
-                                onClick={() => void handleBindHeadTracker(dv.serial)}
-                                className="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-lg bg-white/[0.08] px-3 text-xs font-bold text-white ring-1 ring-inset ring-white/12 hover:bg-white/[0.14]"
-                              >
-                                {isHeadRef && isContinuousOn ? '当前头追' : '设为头追'}
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              disabled={!telemetryConnected}
-                              onClick={() => void handleIdentify(dv.serial)}
-                              className="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-lg bg-white/[0.06] px-3 text-xs font-bold text-zinc-200 ring-1 ring-inset ring-white/10 hover:bg-white/[0.12] disabled:opacity-35"
-                            >
-                              {dv.role === 'tracker' ? '闪灯' : '震动'}
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                    {unassignedExt.map((ed) => {
-                      const batPct = normalizeBatteryPct(ed.battery);
-                      return (
-                        <div
-                          key={`${ed.id}-${ed.serial}`}
-                          className="flex items-center justify-between gap-2 rounded-xl bg-white/[0.04] px-3 py-2 ring-1 ring-inset ring-white/[0.07]"
-                        >
-                          <span className="truncate text-sm font-bold text-white">
-                            {extControllerTitle(ed)}
-                          </span>
-                          <span className="font-mono text-sm font-bold tabular-nums text-zinc-200">
-                            {batPct !== null ? `${batPct}%` : '在线'}
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </section>
-              )}
             </aside>
           </div>
         )}
@@ -1504,18 +1684,18 @@ function HmdInspectorCard({
       ? `${resolvedHmd.renderWidth} × ${resolvedHmd.renderHeight}`
       : '--';
   return (
-    <div className="flex flex-1 flex-col gap-4">
+    <div className="flex flex-1 flex-col gap-3">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
-            <span className="rounded-lg bg-white/[0.08] px-2.5 py-0.5 text-sm font-bold text-white">
+            <span className="xjb-accent-chip rounded-lg px-2.5 py-0.5 text-sm font-bold">
               头显
             </span>
             <span className="text-sm font-medium text-zinc-400">
               {resolvedHmd.nativeLighthouse ? '原生光学' : '串流混搭'}
             </span>
           </div>
-          <div className="mt-1.5 truncate text-lg font-bold text-white">{hmdFullTitle}</div>
+          <div className="mt-1 truncate text-lg font-bold text-white">{hmdFullTitle}</div>
         </div>
 
         <div className="shrink-0 font-mono text-2xl font-bold tabular-nums text-emerald-400">
@@ -1523,7 +1703,7 @@ function HmdInspectorCard({
         </div>
       </div>
 
-      <div className="inline-flex w-fit items-center gap-2 rounded-xl bg-white/[0.05] px-3 py-1.5 text-sm font-semibold text-zinc-100 ring-1 ring-inset ring-white/[0.08]">
+      <div className="glass-well inline-flex w-fit items-center gap-2 rounded-xl px-3 py-1 text-sm font-semibold text-zinc-100">
         <span
           className={`size-2 rounded-full ${
             resolvedHmd.valid && !resolvedHmd.standby ? 'bg-emerald-400' : 'bg-amber-400'
@@ -1532,26 +1712,26 @@ function HmdInspectorCard({
         <span>{resolvedHmd.valid && !resolvedHmd.standby ? '定位正常' : '待机 / 丢步'}</span>
       </div>
 
-      <div className="grid grid-cols-2 gap-2.5">
-        <div className="rounded-xl bg-[#0b0d11] px-3.5 py-3.5 ring-1 ring-inset ring-white/[0.06]">
+      <div className="grid grid-cols-2 gap-2">
+        <div className="glass-well rounded-xl px-3 py-2.5">
           <div className="text-xs font-medium text-zinc-400">刷新率</div>
-          <div className="mt-1.5 font-mono text-xl font-bold tabular-nums text-white">
+          <div className="mt-1 font-mono text-lg font-bold tabular-nums text-white">
             {resolvedHmd.refreshHz !== null && Number.isFinite(resolvedHmd.refreshHz)
               ? `${Number.isInteger(resolvedHmd.refreshHz) ? resolvedHmd.refreshHz : resolvedHmd.refreshHz.toFixed(1)} Hz`
               : '--'}
           </div>
         </div>
-        <div className="rounded-xl bg-[#0b0d11] px-3.5 py-3.5 ring-1 ring-inset ring-white/[0.06]">
+        <div className="glass-well rounded-xl px-3 py-2.5">
           <div className="text-xs font-medium text-zinc-400">瞳距 IPD</div>
-          <div className="mt-1.5 font-mono text-xl font-bold tabular-nums text-white">
+          <div className="mt-1 font-mono text-lg font-bold tabular-nums text-white">
             {resolvedHmd.ipdMm !== null && Number.isFinite(resolvedHmd.ipdMm)
               ? `${resolvedHmd.ipdMm.toFixed(1)} mm`
               : '--'}
           </div>
         </div>
-        <div className="col-span-2 rounded-xl bg-[#0b0d11] px-3.5 py-3.5 ring-1 ring-inset ring-white/[0.06]">
+        <div className="glass-well col-span-2 rounded-xl px-3 py-2.5">
           <div className="text-xs font-medium text-zinc-400">单眼渲染分辨率</div>
-          <div className="mt-1.5 font-mono text-xl font-bold tabular-nums text-white">
+          <div className="mt-1 font-mono text-lg font-bold tabular-nums text-white">
             {resText}
           </div>
         </div>
@@ -1562,8 +1742,7 @@ function HmdInspectorCard({
 
 function BodySlotInspectorCard({
   binding,
-  knownBases,
-  baseNames,
+  customBadgeTitle,
   spaceEnabled,
   isContinuousOn,
   activeContSerial,
@@ -1572,8 +1751,7 @@ function BodySlotInspectorCard({
   onIdentify,
 }: {
   binding: ResolvedBodyBinding;
-  knownBases: TelemetryBase[];
-  baseNames: Record<string, string>;
+  customBadgeTitle?: string;
   spaceEnabled: boolean;
   isContinuousOn: boolean;
   activeContSerial: string;
@@ -1582,14 +1760,11 @@ function BodySlotInspectorCard({
   onIdentify: (serial: string) => void;
 }) {
   const meta = TARKOV_SLOT_BY_ID[binding.slotId];
+  const badgeTitle = customBadgeTitle || meta.hudTitle;
   const st = binding.status;
 
   if (binding.kind === 'lh' && binding.lhDevice) {
     const dv = binding.lhDevice;
-    const seeingSet = getDeviceSeeingBases(dv);
-    const seeingCount = seeingSet.size > 0 ? seeingSet.size : dv.basesSeen;
-    const litOk = isDeviceLitOk(dv, seeingCount);
-    const coasting = dv.connected && dv.state === 'coasting';
     const isHeadRef = Boolean(spaceEnabled && activeContSerial === dv.serial);
 
     const batColor = !dv.connected
@@ -1601,19 +1776,19 @@ function BodySlotInspectorCard({
           : 'text-emerald-400';
 
     return (
-      <div className="flex flex-1 flex-col gap-4">
+      <div className="flex flex-1 flex-col gap-3">
         {/* Top Identity + Big Battery */}
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <span className="rounded-lg bg-white/[0.08] px-2.5 py-0.5 text-sm font-bold text-white">
-                {meta.hudTitle}
+              <span className="xjb-accent-chip rounded-lg px-2.5 py-0.5 text-sm font-bold">
+                {badgeTitle}
               </span>
               <span className="font-mono text-xs font-semibold text-zinc-400">
                 {st.badgeText} · {shortSerial(dv.serial)}
               </span>
             </div>
-            <div className="mt-1.5 truncate text-lg font-bold text-white">
+            <div className="mt-1 truncate text-lg font-bold text-white">
               {dv.model || binding.displayName}
             </div>
           </div>
@@ -1627,55 +1802,12 @@ function BodySlotInspectorCard({
           </div>
         </div>
 
-        {/* Optical Status + Base Station Beads */}
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-2 rounded-xl bg-white/[0.05] px-3 py-1.5 text-sm font-semibold text-zinc-100 ring-1 ring-inset ring-white/[0.08]">
-            <span
-              className={`size-2 rounded-full ${
-                !dv.connected
-                  ? 'bg-rose-400'
-                  : litOk
-                    ? 'bg-emerald-400'
-                    : coasting
-                      ? 'bg-amber-400'
-                      : 'bg-rose-400'
-              }`}
-            />
-            {!dv.connected
-              ? '设备离线'
-              : litOk
-                ? `点亮 ${seeingCount} 站`
-                : coasting
-                  ? '遮挡惯性'
-                  : '丢光 / 休眠'}
-          </span>
-
-          {knownBases.map((b) => {
-            const lit = litOk && seeingSet.has(b.serial);
-            return (
-              <span
-                key={b.serial}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 font-mono text-sm font-semibold ring-1 ring-inset ${
-                  lit
-                    ? 'bg-white/[0.08] text-white ring-white/12'
-                    : 'bg-white/[0.03] text-zinc-500 ring-white/[0.06]'
-                }`}
-              >
-                <span className={`size-2 rounded-full ${lit ? 'bg-emerald-400' : 'bg-zinc-600'}`} />
-                {baseNames[b.serial]
-                  ? `${baseNames[b.serial]} · Ch${b.channel || '?'}`
-                  : `Ch${b.channel || '?'}`}
-              </span>
-            );
-          })}
-        </div>
-
-        {/* Big Readable 3-Tile Telemetry */}
-        <div className="grid grid-cols-3 gap-2.5">
-          <div className="rounded-xl bg-[#0b0d11] px-3 py-3.5 ring-1 ring-inset ring-white/[0.06]">
+        {/* Neon Aurora 3-Tile Telemetry */}
+        <div className="grid grid-cols-3 gap-2">
+          <div className="glass-well rounded-xl px-3 py-2.5">
             <div className="text-xs font-medium text-zinc-400">丢包</div>
             <div
-              className={`mt-1.5 font-mono text-xl font-bold tabular-nums ${
+              className={`mt-1 font-mono text-lg font-bold tabular-nums ${
                 typeof st.lossPercent === 'number'
                   ? st.lossPercent >= 5
                     ? 'text-rose-400'
@@ -1689,10 +1821,10 @@ function BodySlotInspectorCard({
             </div>
           </div>
 
-          <div className="rounded-xl bg-[#0b0d11] px-3 py-3.5 ring-1 ring-inset ring-white/[0.06]">
+          <div className="glass-well rounded-xl px-3 py-2.5">
             <div className="text-xs font-medium text-zinc-400">信号 dBm</div>
             <div
-              className={`mt-1.5 font-mono text-xl font-bold tabular-nums ${
+              className={`mt-1 font-mono text-lg font-bold tabular-nums ${
                 typeof st.rssiDbm === 'number'
                   ? st.rssiDbm <= -78
                     ? 'text-rose-400'
@@ -1706,26 +1838,26 @@ function BodySlotInspectorCard({
             </div>
           </div>
 
-          <div className="rounded-xl bg-[#0b0d11] px-3 py-3.5 ring-1 ring-inset ring-white/[0.06]">
+          <div className="glass-well rounded-xl px-3 py-2.5">
             <div className="text-xs font-medium text-zinc-400">帧率 Hz</div>
-            <div className="mt-1.5 font-mono text-xl font-bold tabular-nums text-white">
+            <div className="mt-1 font-mono text-lg font-bold tabular-nums text-white">
               {typeof st.fps === 'number' ? Math.round(st.fps) : '--'}
             </div>
           </div>
         </div>
 
-        {/* Clean High-Contrast VR Action Buttons Pinned to Bottom */}
-        <div className="mt-auto grid grid-cols-2 gap-2.5 pt-2">
+        {/* Clean Neon Aurora VR Action Buttons Pinned to Bottom */}
+        <div className="mt-auto grid grid-cols-2 gap-2 pt-1">
           {dv.role === 'tracker' ? (
             <>
               <button
                 type="button"
                 disabled={!dv.connected}
                 onClick={() => onBindHeadTracker(dv.serial)}
-                className={`inline-flex min-h-[50px] cursor-pointer items-center justify-center gap-2 rounded-xl px-3 text-[15px] font-bold transition-colors disabled:pointer-events-none disabled:opacity-35 ${
+                className={`inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl px-3 text-sm font-bold transition-colors disabled:pointer-events-none disabled:opacity-35 ${
                   isHeadRef && isContinuousOn
-                    ? 'bg-white/[0.11] text-white ring-1 ring-inset ring-emerald-400/50'
-                    : 'bg-white/[0.06] text-zinc-100 ring-1 ring-inset ring-white/12 hover:bg-white/[0.12]'
+                    ? 'xjb-chip-active'
+                    : 'glass-well text-zinc-100 hover:border-white/25'
                 }`}
               >
                 {isHeadRef && isContinuousOn && (
@@ -1737,9 +1869,9 @@ function BodySlotInspectorCard({
                 type="button"
                 disabled={!telemetryConnected || !dv.connected}
                 onClick={() => onIdentify(dv.serial)}
-                className="inline-flex min-h-[50px] cursor-pointer items-center justify-center gap-2 rounded-xl bg-white/[0.06] px-3 text-[15px] font-bold text-zinc-100 ring-1 ring-inset ring-white/12 transition-colors hover:bg-white/[0.12] disabled:pointer-events-none disabled:opacity-35"
+                className="glass-well inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl px-3 text-sm font-bold text-zinc-100 transition-colors hover:border-white/25 disabled:pointer-events-none disabled:opacity-35"
               >
-                <BoltIcon className="size-4 text-zinc-300" />
+                <BoltIcon className="size-4 text-[var(--xjb-accent)]" />
                 <span>闪灯识别</span>
               </button>
             </>
@@ -1748,9 +1880,9 @@ function BodySlotInspectorCard({
               type="button"
               disabled={!telemetryConnected || !dv.connected}
               onClick={() => onIdentify(dv.serial)}
-              className="col-span-2 inline-flex min-h-[50px] cursor-pointer items-center justify-center gap-2 rounded-xl bg-white/[0.06] px-4 text-[15px] font-bold text-zinc-100 ring-1 ring-inset ring-white/12 transition-colors hover:bg-white/[0.12] disabled:pointer-events-none disabled:opacity-35"
+              className="glass-well col-span-2 inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl px-4 text-sm font-bold text-zinc-100 transition-colors hover:border-white/25 disabled:pointer-events-none disabled:opacity-35"
             >
-              <BoltIcon className="size-4 text-zinc-300" />
+              <BoltIcon className="size-4 text-[var(--xjb-accent)]" />
               <span>震动识别</span>
             </button>
           )}
@@ -1762,16 +1894,16 @@ function BodySlotInspectorCard({
   if (binding.kind === 'ext' && binding.extDevice) {
     const ed = binding.extDevice;
     return (
-      <div className="flex flex-1 flex-col gap-4">
+      <div className="flex flex-1 flex-col gap-3">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <span className="rounded-lg bg-white/[0.08] px-2.5 py-0.5 text-sm font-bold text-white">
-                {meta.hudTitle}
+              <span className="xjb-accent-chip rounded-lg px-2.5 py-0.5 text-sm font-bold">
+                {badgeTitle}
               </span>
               <span className="text-sm font-medium text-zinc-400">串流设备</span>
             </div>
-            <div className="mt-1.5 truncate text-lg font-bold text-white">
+            <div className="mt-1 truncate text-lg font-bold text-white">
               {binding.displayName}
             </div>
           </div>
@@ -1780,21 +1912,21 @@ function BodySlotInspectorCard({
           </div>
         </div>
 
-        <div className="inline-flex w-fit items-center gap-2 rounded-xl bg-white/[0.05] px-3 py-1.5 text-sm font-semibold text-zinc-100 ring-1 ring-inset ring-white/[0.08]">
+        <div className="glass-well inline-flex w-fit items-center gap-2 rounded-xl px-3 py-1 text-sm font-semibold text-zinc-100">
           <span className={`size-2 rounded-full ${ed.valid ? 'bg-emerald-400' : 'bg-zinc-500'}`} />
           <span>{ed.valid ? '定位正常' : '待机'}</span>
         </div>
 
-        <div className="grid grid-cols-2 gap-2.5">
-          <div className="rounded-xl bg-[#0b0d11] px-3.5 py-3.5 ring-1 ring-inset ring-white/[0.06]">
+        <div className="grid grid-cols-2 gap-2">
+          <div className="glass-well rounded-xl px-3 py-2.5">
             <div className="text-xs font-medium text-zinc-400">型号</div>
-            <div className="mt-1.5 truncate font-mono text-lg font-bold text-white">
+            <div className="mt-1 truncate font-mono text-base font-bold text-white">
               {ed.model || '手柄'}
             </div>
           </div>
-          <div className="rounded-xl bg-[#0b0d11] px-3.5 py-3.5 ring-1 ring-inset ring-white/[0.06]">
+          <div className="glass-well rounded-xl px-3 py-2.5">
             <div className="text-xs font-medium text-zinc-400">系统</div>
-            <div className="mt-1.5 truncate font-mono text-lg font-bold text-zinc-200">
+            <div className="mt-1 truncate font-mono text-base font-bold text-zinc-200">
               {ed.trackingSystem || 'stream'}
             </div>
           </div>

@@ -27,7 +27,7 @@
 #include "lh/telemetry.hpp"
 #include "logo_rgba.h"
 #include "ui.hpp"
-#include "../openhouse-overlay/ui.hpp"
+#include "openhouse-overlay/ui.hpp"
 #ifdef OPENHOUSE_I18N
 #include "i18n.hpp"
 #endif
@@ -118,7 +118,7 @@ int main(int argc, char** argv) {
   ImGui_ImplOpenGL2_Init();
   int rc = 0;
   if (standaloneFirmware) {
-    openhouse::dongle::Ui ui;
+    openhouse::dongle::Ui ui(true);
     ui.SetLogo(UploadRgba(kLogoRgba, kLogoSize, kLogoSize));
     if (!snapshot) {
       ui.SetScaleDrawer([&] {
@@ -176,7 +176,7 @@ int main(int argc, char** argv) {
     glfwHideWindow(window);
     ui.SaveSettings();
   } else {
-    openhouse::overlay::Ui ui(TelemetryPort());
+    openhouse::overlay::Ui ui(TelemetryPort(), true);
     ui.SelectPage(initialPage);
     ui.SetLogo(UploadRgba(kLogoRgba, kLogoSize, kLogoSize));
     if (!snapshot) {

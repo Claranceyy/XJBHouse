@@ -1,5 +1,7 @@
 #include "driver_install.hpp"
 #include "shortcuts.hpp"
+#include "stock_driver.hpp"
+#include "update_trust.hpp"
 #include "lh/udev_rules.h"
 #include "lh/version.hpp"
 
@@ -32,7 +34,6 @@ constexpr const char* kBleLibrary = "liblighthouse.so";
 #endif
 using ordered_json = nlohmann::ordered_json;
 
-constexpr const char* kMarker = "liblh session started";       // in every xjbhouse / openhouse driver
 constexpr const char* kXjbBuildTimeMarker = "xjbhouse-build-time:";
 constexpr const char* kBuildTimeMarker = "openhouse-build-time:";   // when it was built, Unix seconds
 constexpr const char* kXjbVersionMarker = "xjbhouse-version:";
@@ -224,9 +225,9 @@ bool EnableEnvisionPlugin(const fs::path& desktop, bool on) {
 
 // For Monado / WiVRn (they don't start SteamVR apps): a systemd user service that runs the
 // update check (openhouse-overlay --check) whenever monado-service or wivrn-server starts.
-void InstallMonadoCheck(const Paths& p) {
+void InstallMonadoCheck(const Paths& p, const fs::path& overlay) {
   const fs::path watch = p.data / "openhouse-monado-watch";
-  const std::string check = Utf8(p.data / "openhouse-overlay");
+  const std::string check = Utf8(overlay);
   WriteFileAtomic(watch,
                   "#!/usr/bin/env bash\n"
                   "# Runs openhouse's update check once each time Monado or WiVRn starts.\n"
@@ -324,7 +325,9 @@ bool FlatpakSteam(const fs::path& root) {
 
 bool IsSteamVRFolder(const fs::path& root) {
   std::error_code ec;
-  return !root.empty() && fs::exists(root / "drivers" / "lighthouse" / "bin" / kBin / kDriverFile, ec);
+  if (root.empty()) return false;
+  const fs::path target = root / "drivers" / "lighthouse" / "bin" / kBin / kDriverFile;
+  return fs::is_regular_file(target, ec) || fs::is_regular_file(fs::path(target) += ".stock", ec);
 }
 
 SteamVR FindSteamVR() {
@@ -387,7 +390,7 @@ DriverStatus ReadStatus(const fs::path& steamvr) {
   }
   st.driverFound = ReadFile(p.target, &text);
   if (!st.driverFound) return st;
-  st.openhouse = text.find(kMarker) != std::string::npos;
+  st.openhouse = text.find(kOpenhouseDriverMarker) != std::string::npos;
   if (const size_t at = text.find(kXjbVersionMarker); at != std::string::npos) {
     const size_t start = at + std::char_traits<char>::length(kXjbVersionMarker);
     const size_t end = text.find(';', start);
@@ -525,23 +528,120 @@ MonadoCheck InstalledMonadoCheck() {
 #endif
 }
 
+namespace {
+
+fs::path PreviousPackage(const fs::path& saved) { return saved.parent_path() / ".xjbhouse-package-previous"; }
+
+// A crash between the directory renames leaves the last usable cache here.
+void RecoverRepairPackage(const fs::path& saved) {
+  const auto previous = PreviousPackage(saved);
+  if (!fs::exists(saved) && fs::is_directory(previous)) fs::rename(previous, saved);
+}
+
+bool HasUpdateTrust(const fs::path& root) {
+  for (const char* name : {update::kVerifier, update::kTrustRoot}) {
+    const fs::path file = root / "apps" / name;
+    if (!fs::is_regular_file(file) || fs::file_size(file) == 0) return false;
+  }
+  return true;
+}
+
+bool SamePayloadFile(const fs::path& live, const fs::path& cached, const fs::path& name) {
+  std::string a, b;
+  return ReadFile(live / name, &a) && !a.empty() && ReadFile(cached / name, &b) && a == b;
+}
+
+void CopyPackageTree(const fs::path& source, const fs::path& dest) {
+  if (!fs::is_directory(source)) return;
+  fs::create_directories(dest);
+  for (const auto& item : fs::recursive_directory_iterator(source)) {
+    const fs::path to = dest / item.path().lexically_relative(source);
+    if (item.is_directory()) fs::create_directories(to);
+    else if (item.is_regular_file()) CopyOver(item.path(), to);
+  }
+}
+
+// Mirror the package's apps, firmware and private-library trees so a repair sees the
+// same tools as a fresh install. Only publish the new cache after every copy succeeds.
+void CacheRepairPackage(const fs::path& here, const fs::path& saved, const fs::path& app,
+                        const std::string& desktopName, const std::string& bridgeName,
+                        const std::string& installerName, bool nativeOverlay) {
+  if (fs::weakly_canonical(here) == fs::weakly_canonical(saved)) return;
+  const fs::path stage = saved.parent_path() / ".xjbhouse-package-next";
+  const fs::path previous = PreviousPackage(saved);
+  fs::remove_all(stage);
+  fs::create_directories(stage);
+  try {
+    for (const char* tree : {"apps", "firmwares", "lh-libs"}) CopyPackageTree(here / tree, stage / tree);
+    if (nativeOverlay) CopyOver(here / installerName, stage / installerName);
+    else CopyOver(app, stage / desktopName);
+    const fs::path exeDir = ExeDirectory();
+    for (const std::string& name : {bridgeName, std::string(kBleLibrary), std::string(kDriverFile), std::string("VERSION.txt")}) {
+      if (fs::is_regular_file(here / name)) CopyOver(here / name, stage / name);
+      else if (fs::is_regular_file(exeDir / name)) CopyOver(exeDir / name, stage / name);
+    }
+    const std::string helper = std::string("openhouse-basestations") + kExe;
+    if (!fs::is_regular_file(stage / "apps" / helper) && fs::is_regular_file(here / helper))
+      CopyOver(here / helper, stage / "apps" / helper);
+    if (fs::exists(saved)) {
+      fs::remove_all(previous);
+      fs::rename(saved, previous);
+    }
+    fs::rename(stage, saved);
+  } catch (...) {
+    RecoverRepairPackage(saved);
+    std::error_code ec;
+    fs::remove_all(stage, ec);
+    throw;
+  }
+  std::error_code ec;
+  fs::remove_all(previous, ec);
+}
+}  // namespace
+
 void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const std::function<void(const std::string&)>& log) {
   const Paths p = MakePaths(steamvr);
+  const DriverInstallLock lock(p.directory);
+  fs::create_directories(p.data);
+  const DriverInstallLock packageLock(p.data);
+  const fs::path saved = p.data / "package";
+  RecoverRepairPackage(saved);
   const fs::path exeDir = ExeDirectory();
-  const fs::path here = PackageRoot();
+  fs::path here = PackageRoot();
+  const std::string xjbExeName = std::string("xjbhouse") + kExe;
+  const std::string installerName = std::string("openhouse-installer") + kExe;
+  const std::string overlayName = std::string("openhouse-overlay") + kExe;
+  // OTA can leave a complete payload in the live application directory as well as in
+  // package/. If only its verifier was lost, repair from a matching cached release.
+  if (fs::weakly_canonical(here) == fs::weakly_canonical(p.data) && !HasUpdateTrust(here) &&
+      HasUpdateTrust(saved) && SamePayloadFile(here, saved, kDriverFile) &&
+      (SamePayloadFile(here, saved, "VERSION.txt") || SamePayloadFile(here, saved, xjbExeName))) {
+    here = saved;
+  }
   const fs::path ours = here / kDriverFile;
   std::error_code ec;
-  if (!fs::exists(ours, ec)) throw std::runtime_error("The package's driver is missing (" + Utf8(ours) + "). Extract the whole package and run the installer from there.");
-  if (!fs::exists(p.target, ec)) throw std::runtime_error("SteamVR's lighthouse driver isn't at " + Utf8(p.target) + ". Check the SteamVR folder.");
+  CheckPackagedDriver(ours);
+  const fs::path tools = here / "apps";
+  fs::path overlay;
+  for (const auto& candidate : {here / xjbExeName, tools / xjbExeName, tools / overlayName, exeDir / xjbExeName}) {
+    if (fs::is_regular_file(candidate)) { overlay = candidate; break; }
+  }
+  if (overlay.empty()) throw std::runtime_error("The desktop application is missing. Extract the whole XJBHouse package and retry.");
+  const bool nativeOverlay = overlay.filename() == overlayName;
+  if (nativeOverlay && !fs::is_regular_file(here / installerName))
+    throw std::runtime_error("The native firmware installer is missing from the package.");
+  if (!HasUpdateTrust(here))
+    throw std::runtime_error("The update verification files are incomplete. Extract the whole XJBHouse package and retry.");
   StopExternalOverlayProcess();
   RemoveMovedAside(p);
-  const bool isOurs = Contents(p.target).find(kMarker) != std::string::npos;
-  if (!isOurs) {
-    CopyOver(p.target, p.backup);
-    log("Saved SteamVR's own driver as " + Utf8(p.backup.filename()));
-  } else if (!fs::exists(p.backup, ec)) {
-    throw std::runtime_error("openhouse is installed but SteamVR's own driver isn't kept next to it. Verify SteamVR's files in Steam (Properties > Installed Files), then install again.");
-  }
+#ifdef _WIN32
+  const std::string xjbBridgeName = "xjbhouse_bridge.dll";
+#else
+  const std::string xjbBridgeName = "libxjbhouse_bridge.so";
+#endif
+  CacheRepairPackage(here, saved, overlay, xjbExeName, xjbBridgeName, installerName, nativeOverlay);
+  log("Kept the package for repairs");
+  KeepStockDriver(p.target, p.backup, log);
 #ifndef _WIN32
   // The driver's private libraries (lh-libs next to it).
   const fs::path libs = here / "lh-libs";
@@ -565,47 +665,6 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
 #endif
   RemoveOldSettingsPage(p);
   RemoveOldUpdateCheck(p, log);
-  const fs::path tools = here / "apps";
-  fs::create_directories(p.data, ec);
-  const fs::path saved = p.data / "package";
-  const std::string xjbExeName = std::string("xjbhouse") + kExe;
-#ifdef _WIN32
-  const std::string xjbBridgeName = "xjbhouse_bridge.dll";
-#else
-  const std::string xjbBridgeName = "libxjbhouse_bridge.so";
-#endif
-  if (fs::weakly_canonical(here, ec) != fs::weakly_canonical(saved, ec)) {
-    fs::remove_all(saved, ec);
-    fs::create_directories(saved / "apps", ec);
-    for (const std::string& name : {xjbExeName, xjbBridgeName, std::string(kBleLibrary), std::string(kDriverFile), std::string("VERSION.txt")}) {
-      if (fs::exists(here / name, ec)) CopyOverIfDifferent(here / name, saved / name);
-      else if (fs::exists(exeDir / name, ec)) CopyOverIfDifferent(exeDir / name, saved / name);
-    }
-    if (fs::exists(here / "lh-libs", ec)) {
-      fs::create_directories(saved / "lh-libs", ec);
-      for (const auto& e : fs::directory_iterator(here / "lh-libs", ec))
-        if (e.is_regular_file(ec)) CopyOverIfDifferent(e.path(), saved / "lh-libs" / e.path().filename());
-    }
-    if (const fs::path b = tools / kBleLibrary; fs::exists(b, ec)) CopyOverIfDifferent(b, saved / "apps" / b.filename());
-    for (const char* sub : {"dongle", "radio", "basestation"}) {
-      const fs::path from = here / "firmwares" / sub;
-      if (!fs::is_directory(from, ec)) continue;
-      fs::create_directories(saved / "firmwares" / sub, ec);
-      for (const auto& e : fs::directory_iterator(from, ec))
-        if (e.is_regular_file(ec)) CopyOverIfDifferent(e.path(), saved / "firmwares" / sub / e.path().filename());
-    }
-    if (fs::is_directory(tools / "icons", ec)) {
-      fs::create_directories(saved / "apps" / "icons", ec);
-      for (const auto& e : fs::directory_iterator(tools / "icons", ec))
-        if (e.is_regular_file(ec)) CopyOverIfDifferent(e.path(), saved / "apps" / "icons" / e.path().filename());
-    }
-#ifndef _WIN32
-    if (fs::exists(saved / "xjbhouse", ec))
-      fs::permissions(saved / "xjbhouse", fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
-                      fs::perms::others_read | fs::perms::others_exec, ec);
-#endif
-    log("Kept the package for repairs");
-  }
   RemoveFile(p.data / (std::string("openhouse-installer") + kExe));
   SetRegistration(p, p.data.parent_path() / "openhouse" / "openhouse-overlay.vrmanifest", kLegacyOverlayKey, false, log);
   SetRegistration(p, p.data / "openhouse-overlay.vrmanifest", kLegacyOverlayKey, false, log);
@@ -615,20 +674,23 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
   RemoveMovedAsideInDir(p.data);
   RemoveMovedAsideInDir(saved);
 
-  fs::path xjbApp = here / xjbExeName;
-  if (!fs::exists(xjbApp, ec)) xjbApp = exeDir / xjbExeName;
-  if (!fs::exists(xjbApp, ec)) xjbApp = tools / xjbExeName;
-  const fs::path legacyOverlay = tools / (std::string("openhouse-overlay") + kExe);
-  const fs::path overlay = fs::exists(xjbApp, ec) ? xjbApp : legacyOverlay;
-  if (fs::exists(overlay, ec)) {
-    const fs::path installed = p.data / overlay.filename();
+  const fs::path installed = p.data / overlay.filename();
+  const fs::path urlHandler = nativeOverlay ? saved / installerName : installed;
+  {
     CopyOverIfDifferent(overlay, installed);
+    if (fs::is_regular_file(saved / "VERSION.txt")) CopyOverIfDifferent(saved / "VERSION.txt", p.data / "VERSION.txt");
+    fs::create_directories(p.data / "apps");
+    for (const char* name : {update::kVerifier, update::kTrustRoot}) CopyOverIfDifferent(tools / name, p.data / "apps" / name);
     if (fs::exists(here / xjbBridgeName, ec)) CopyOverIfDifferent(here / xjbBridgeName, p.data / xjbBridgeName);
     else if (fs::exists(exeDir / xjbBridgeName, ec)) CopyOverIfDifferent(exeDir / xjbBridgeName, p.data / xjbBridgeName);
     else if (fs::exists(tools / xjbBridgeName, ec)) CopyOverIfDifferent(tools / xjbBridgeName, p.data / xjbBridgeName);
     if (const fs::path b = here / kBleLibrary; fs::exists(b, ec)) CopyOverIfDifferent(b, p.data / kBleLibrary);
     else if (const fs::path b2 = exeDir / kBleLibrary; fs::exists(b2, ec)) CopyOverIfDifferent(b2, p.data / kBleLibrary);
     else if (const fs::path b3 = tools / kBleLibrary; fs::exists(b3, ec)) CopyOverIfDifferent(b3, p.data / kBleLibrary);
+    const std::string bsHelperName = std::string("openhouse-basestations") + kExe;
+    if (const fs::path bh = tools / bsHelperName; fs::exists(bh, ec)) CopyOverIfDifferent(bh, p.data / bsHelperName);
+    else if (const fs::path bh2 = here / bsHelperName; fs::exists(bh2, ec)) CopyOverIfDifferent(bh2, p.data / bsHelperName);
+    else if (const fs::path bh3 = exeDir / bsHelperName; fs::exists(bh3, ec)) CopyOverIfDifferent(bh3, p.data / bsHelperName);
     const fs::path manifest = p.data / "xjbhouse.vrmanifest";
     WriteManifest(manifest, kOverlayKey, installed, "--overlay --driver \"" + Utf8(p.directory) + "\"", "XJBHouse",
                   "XJBHouse: SteamVR Lighthouse tracking, 3D room, Doorman RF & firmware tools");
@@ -645,13 +707,13 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
     try { CopyOver(from, to); } catch (const std::exception&) { return fs::path(); }
     return to;
   };
-  if (fs::exists(p.data / overlay.filename(), ec)) {
-    Shortcut s{"xjbhouse", "XJBHouse", "XJBHouse: SteamVR Lighthouse tracking, 3D room, Doorman RF & firmware tools", p.data / overlay.filename(), icon("openhouse.png"), {}};
+  {
+    Shortcut s{"xjbhouse", "XJBHouse", "XJBHouse: SteamVR Lighthouse tracking, 3D room, Doorman RF & firmware tools", installed, icon("openhouse.png"), {}};
 #ifndef _WIN32
     if (options.monadoCheck == MonadoCheck::Envision) {
       s.xrPlugin = true;
       Shortcut check{"update-check", "XJBHouse update check", "Warns when a SteamVR update replaced the XJBHouse driver",
-                     p.data / overlay.filename(), s.icon, {"--check", Utf8(p.directory)}};
+                     installed, s.icon, {"--check", Utf8(p.directory)}};
       check.hidden = true;
       shortcuts.push_back(check);
     }
@@ -660,7 +722,7 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
   }
   // Clean up legacy standalone binaries from %LOCALAPPDATA%\xjbhouse so only XJBHouse remains.
   for (const char* legacyApp : {"doorman-dongle-manager", "doorman-dongle-manager.exe", "openhouse-overlay", "openhouse-overlay.exe", "openhouse-installer", "openhouse-installer.exe"}) {
-    RemoveFile(p.data / legacyApp);
+    if (installed.filename() != legacyApp) RemoveFile(p.data / legacyApp);
   }
   // Run from the Nix store (the flake's package): its own menu entries are already there (openhouse,
   // the dongle manager, the installer), so only the hidden Envision update check is written here.
@@ -684,7 +746,7 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
   }
 #endif
   // SteamVR's firmware Update button on a device opens openhouse://update-dongles in XJBHouse.
-  if (!InstallUrlHandler(p.data / xjbExeName)) log("SteamVR's Update button won't open the updater");
+  if (!InstallUrlHandler(urlHandler)) log("SteamVR's Update button won't open the updater");
   if (const std::string failed = InstallShortcuts(shortcuts); !failed.empty()) log("Menu entries not added: " + failed);
   else if (!shortcuts.empty()) log("Added the apps to the menu");
 #ifndef _WIN32
@@ -692,7 +754,7 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
 #endif
 #ifndef _WIN32
   if (options.monadoCheck == MonadoCheck::Systemd) {
-    InstallMonadoCheck(p);
+    InstallMonadoCheck(p, installed);
     log("Installed the update check for Monado / WiVRn");
   } else {
     RemoveMonadoCheck();
@@ -714,26 +776,12 @@ void UninstallDriver(const fs::path& steamvr, const std::function<void(const std
   std::error_code ec;
   // The driver first: if anything after it fails, SteamVR still has its own driver back. (Steam's
   // appconfig.json held by Steam or a virus scanner used to stop uninstall before the driver.)
+  const DriverInstallLock lock(p.directory);
+  fs::create_directories(p.data);
+  const DriverInstallLock packageLock(p.data);
   StopExternalOverlayProcess();
   RemoveMovedAside(p);
-  if (!fs::exists(p.target, ec)) throw std::runtime_error("SteamVR's lighthouse driver isn't at " + Utf8(p.target) + ".");
-  if (Contents(p.target).find(kMarker) == std::string::npos) {
-    // A SteamVR update put its own, newer driver in place of ours: the backup is older, and
-    // moving it back would undo the update, so it goes instead.
-    RemoveFile(p.backup);
-    log("SteamVR's own driver was already in place (a SteamVR update put it back)");
-  } else {
-    if (!fs::exists(p.backup, ec))
-      throw std::runtime_error("SteamVR's own driver isn't kept next to openhouse's (" + Utf8(p.backup.filename()) +
-                               "). Verify SteamVR's files in Steam (Properties > Installed Files) to get it back.");
-    const std::string stock = Contents(p.backup);
-    CopyOver(p.backup, p.target);
-    // Checked before the backup goes: it's the only copy of SteamVR's driver.
-    if (Contents(p.target) != stock)
-      throw std::runtime_error("SteamVR's driver couldn't be put back over openhouse's. Close Steam and SteamVR completely, then try again.");
-    RemoveFile(p.backup);
-    log("Put SteamVR's own driver back");
-  }
+  RestoreStockDriver(p.target, p.backup, log);
 #ifndef _WIN32
   fs::remove_all(p.directory / "lh-libs", ec);
 #endif
@@ -754,11 +802,15 @@ void UninstallDriver(const fs::path& steamvr, const std::function<void(const std
   // Only the files the installer put there: the folder also holds the user's recordings.
   for (const char* name : {"update-checker", "update-checker.exe", "update-checker.vrmanifest", "openhouse-installer", "openhouse-installer.exe", "openhouse-overlay",
                            "openhouse-overlay.exe", "openhouse-overlay.vrmanifest", "xjbhouse", "xjbhouse.exe", "xjbhouse.vrmanifest",
-                           "xjbhouse_bridge.dll", "libxjbhouse_bridge.so", "openhouse-monado-watch", "doorman-dongle-manager",
-                           "doorman-dongle-manager.exe", kBleLibrary})
+                           "xjbhouse_bridge.dll", "libxjbhouse_bridge.so", "VERSION.txt", "openhouse-monado-watch", "doorman-dongle-manager",
+                           "doorman-dongle-manager.exe", "openhouse-basestations", "openhouse-basestations.exe", kBleLibrary})
     RemoveFile(p.data / name);
+  for (const char* name : {update::kVerifier, update::kTrustRoot}) RemoveFile(p.data / "apps" / name);
+  fs::remove(p.data / "apps", ec);  // only when empty
   fs::remove_all(p.data / "icons", ec);
   fs::remove_all(p.data / "package", ec);
+  fs::remove_all(PreviousPackage(p.data / "package"), ec);
+  fs::remove_all(p.data / ".xjbhouse-package-next", ec);
   fs::remove_all(p.data / "update", ec);
   fs::remove(p.data, ec);  // only goes when nothing else is in it
   log("Removed the update check and the dashboard overlay");

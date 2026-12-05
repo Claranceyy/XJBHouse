@@ -157,9 +157,12 @@ struct Ble {
            init && adapters && scan && name && id && set && release && freeString && lastError;
   }
 
+  // Its text isn't terminated where the message ends: up to the first byte that isn't plain text.
   std::string Error(const char* fallback) const {
     const char* error = lastError();
-    return error && *error ? error : fallback;
+    std::string out;
+    for (const char* c = error; c && *c && static_cast<unsigned char>(*c) >= 0x20 && static_cast<unsigned char>(*c) < 0x7f; ++c) out += *c;
+    return out.empty() ? fallback : out;
   }
 };
 

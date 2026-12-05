@@ -30,7 +30,7 @@ import type {
   InstallerStatus,
   JobStatus,
 } from '../types';
-import type { FwSubTab } from '../views/FirmwareView';
+import type { FirmwareRoute, FwSubTab } from '../firmwareRoute';
 import { BaseStationCrpGuide, BoardBootloaderGuide, type BoardGuideInfo } from './BoardBootloaderGuide';
 import { DeviceMismatchDialog } from './DeviceMismatchDialog';
 import {
@@ -69,6 +69,7 @@ export interface SetupGuideModalProps {
     fwSubTab?: FwSubTab,
   ) => void;
   initialStep?: GuideStepId;
+  initialRoute?: FirmwareRoute;
 }
 
 type WirelessMode = 'stock' | 'doorman';
@@ -392,6 +393,7 @@ export function SetupGuideModal({
   toast,
   onClose,
   initialStep,
+  initialRoute,
 }: SetupGuideModalProps) {
   const [rendered, setRendered] = useState(open);
   const [openSettleTick, setOpenSettleTick] = useState(0);
@@ -414,6 +416,7 @@ export function SetupGuideModal({
   const [jobStatus, setJobStatus] = useState<JobStatus | null>(null);
   const [mismatchError, setMismatchError] = useState<DeviceMismatchError | null>(null);
   const [selectedBoardId, setSelectedBoardId] = useState<number>(1);
+  const boardPicker = useRef<HTMLDivElement>(null);
   const [boardDir, setBoardDir] = useState<number>(1);
   const [radioSubTab, setRadioSubTab] = useState<'tk' | 'index' | 'basestation'>('tk');
   const [wiredSel, setWiredSel] = useState<Record<string, boolean>>({});
@@ -499,6 +502,25 @@ export function SetupGuideModal({
       originRectRef.current = getDialogTriggerRect(triggerEl);
     }
   }, [open, rendered, triggerEl, initialStep]);
+
+  const appliedRoute = useRef<FirmwareRoute | undefined>(undefined);
+  useEffect(() => {
+    if (!open || !initialRoute) {
+      appliedRoute.current = undefined;
+      return;
+    }
+    if (appliedRoute.current === initialRoute || jobStatus?.running) return;
+    appliedRoute.current = initialRoute;
+    setRadioSubTab(initialRoute.subTab === 'basestation' ? 'basestation' : 'tk');
+    if (initialRoute.boardId !== undefined) setSelectedBoardId(initialRoute.boardId);
+  }, [open, initialRoute, jobStatus?.running]);
+
+  useEffect(() => {
+    if (open && step === 'dongle' && initialRoute?.subTab === 'first' && openSettleTick > 0) {
+      boardPicker.current?.scrollIntoView({ block: 'nearest' });
+      boardPicker.current?.focus({ preventScroll: true });
+    }
+  }, [open, step, initialRoute, openSettleTick]);
 
   // Sync initialStep changes while already open
   useEffect(() => {
@@ -1176,7 +1198,7 @@ export function SetupGuideModal({
     setSelectedBoardId(nextId);
   };
 
-  const selectedBoardInfo: BoardGuideInfo = useMemo(() => {
+  const selectedBoardInfo: BoardGuideInfo | undefined = useMemo(() => {
     const live = fwScan?.boards.find((b) => b.id === selectedBoardId && !b.indexRadio);
     if (live) {
       return {
@@ -1188,7 +1210,8 @@ export function SetupGuideModal({
       };
     }
     const fallback =
-      QUICK_BOARD_META.find((m) => m.id === selectedBoardId) ?? QUICK_BOARD_META[0];
+      QUICK_BOARD_META.find((m) => m.id === selectedBoardId);
+    if (!fallback) return undefined;
     return {
       id: fallback.id,
       display: fallback.display,
@@ -1748,17 +1771,90 @@ export function SetupGuideModal({
                       </div>
                     )}
 
+                    {fwScan && fwScan.slimevrReceivers && fwScan.slimevrReceivers.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">
+                          检测到 SlimeVR nRF 接收器（支持一键转刷 Doorman）
+                        </div>
+                        {fwScan.slimevrReceivers.map((sv) => (
+                          <div
+                            key={`${sv.port}-${sv.serial}`}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-sky-500/[0.08] px-3.5 py-2.5 ring-1 ring-inset ring-sky-600/22 dark:bg-sky-400/[0.08] dark:ring-sky-400/22"
+                          >
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-sky-950 dark:text-sky-100">
+                                <span className="truncate font-mono">
+                                  {sv.boardDisplay || sv.board} · {sv.port}
+                                </span>
+                                {sv.soc && (
+                                  <HBadge tone="sky" className="font-mono text-[10px]">
+                                    {sv.soc}
+                                  </HBadge>
+                                )}
+                              </div>
+                              {!sv.supported && sv.unsupportedReason && (
+                                <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                                  {sv.unsupportedReason}
+                                </div>
+                              )}
+                            </div>
+                            {sv.supported ? (
+                              <HButton
+                                variant="primary"
+                                size="xs"
+                                disabled={jobBusy}
+                                onClick={() =>
+                                  void startJob('firmware.flash_slimevr', {
+                                    port: sv.port, expectedSerial: sv.serial, expectedLocation: sv.location,
+                                    expectedBoard: sv.board, expectedTarget: sv.target,
+                                  })
+                                }
+                              >
+                                一键转为 Doorman
+                              </HButton>
+                            ) : (
+                              <HBadge tone="amber">暂不支持</HBadge>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div ref={boardPicker} tabIndex={-1}>
                     <GuideBoardPillSelector
                       selectedBoardId={selectedBoardId}
                       onSelect={selectBoard}
                       settleTick={openSettleTick}
                     />
+                    </div>
 
-                    <BoardBootloaderGuide
+                    {fwScan &&
+                      fwScan.boards.filter((b) => !b.indexRadio).length >
+                        QUICK_BOARD_META.length && (
+                        <div className="flex items-center gap-2">
+                          <span className="shrink-0 text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                            全部支持板型
+                          </span>
+                          <HSelect
+                            value={selectedBoardId}
+                            options={fwScan.boards
+                              .filter((b) => !b.indexRadio)
+                              .map((b) => ({
+                                value: b.id,
+                                label: b.display,
+                                sublabel: `${b.soc} · ${b.bootloader === 'nordic_dfu' ? 'Nordic DFU' : 'UF2'}`,
+                              }))}
+                            onChange={selectBoard}
+                            className="min-w-0 flex-1"
+                          />
+                        </div>
+                      )}
+
+                    {selectedBoardInfo ? <BoardBootloaderGuide
                       board={selectedBoardInfo}
                       transitionDir={boardDir}
                       compact
-                    />
+                    /> : <p role="status" className="text-xs">板型 #{selectedBoardId} 尚未识别，请扫描或选择支持的板型。</p>}
 
                     {fwScan && (fwScan.uf2Drives.length > 0 || fwScan.dfuPorts.length > 0) ? (
                       <div className="space-y-2">
@@ -1767,17 +1863,25 @@ export function SetupGuideModal({
                             key={u.mount}
                             className="flex items-center justify-between gap-2 rounded-xl bg-zinc-50 px-3.5 py-2.5 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10"
                           >
-                            <span className="truncate font-mono text-xs text-zinc-800 dark:text-zinc-100">
-                              {u.name} ({u.mount})
-                            </span>
+                            <div className="flex min-w-0 items-center gap-2">
+                              <span className="truncate font-mono text-xs text-zinc-800 dark:text-zinc-100">
+                                {u.name} ({u.mount})
+                              </span>
+                              <HBadge tone={u.softDevice ? 'sky' : 'zinc'} className="shrink-0 text-[10px]">
+                                {u.softDeviceText || (u.softDevice ? 'SoftDevice' : '无 SoftDevice')}
+                              </HBadge>
+                            </div>
                             <HButton
                               variant="primary"
                               size="xs"
-                              disabled={jobBusy}
+                              disabled={jobBusy || !selectedBoardInfo}
                               onClick={() =>
                                 void startJob('firmware.flash_dongle_uf2', {
                                   board: selectedBoardId,
                                   driveMount: u.mount,
+                                  expectedSerial: u.usbSerial,
+                                  expectedPort: u.usbPort,
+                                  expectedAttachment: u.attachment,
                                   expectedBoard: u.board,
                                   expectedModel: u.model,
                                   expectedSoftDevice: u.softDevice,
@@ -1789,7 +1893,7 @@ export function SetupGuideModal({
                           </div>
                         ))}
 
-                        {fwScan.dfuPorts.map((port) => (
+                        {(fwScan.dfuDevices ?? []).map(({ port, serial, location }) => (
                           <div
                             key={port}
                             className="flex items-center justify-between gap-2 rounded-xl bg-zinc-50 px-3.5 py-2.5 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10"
@@ -1800,11 +1904,11 @@ export function SetupGuideModal({
                             <HButton
                               variant="primary"
                               size="xs"
-                              disabled={jobBusy}
+                              disabled={jobBusy || !selectedBoardInfo}
                               onClick={() =>
                                 void startJob('firmware.flash_dongle_dfu', {
                                   board: selectedBoardId,
-                                  port,
+                                  port, expectedSerial: serial, expectedLocation: location,
                                 })
                               }
                             >
@@ -1930,6 +2034,7 @@ export function SetupGuideModal({
                                         {w.modelName} · {w.serial}
                                       </span>
                                       <HSwitch
+                                        ariaLabel={`刷写有线设备 ${w.serial}`}
                                         checked={on}
                                         onChange={(v) =>
                                           setWiredSel((prev) => ({ ...prev, [w.serial]: v }))
@@ -2001,6 +2106,7 @@ export function SetupGuideModal({
                                         {w.modelName} · {w.serial}
                                       </span>
                                       <HSwitch
+                                        ariaLabel={`刷写无线设备 ${w.serial || w.key}`}
                                         checked={on}
                                         onChange={(v) =>
                                           setWirelessSel((prev) => ({ ...prev, [w.key]: v }))
@@ -2018,11 +2124,11 @@ export function SetupGuideModal({
                       <div className="space-y-3 rounded-xl bg-zinc-50 p-4 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
                         <div className="flex items-center gap-2 rounded-lg bg-amber-500/[0.09] px-3 py-2 text-xs font-semibold text-amber-900 ring-1 ring-inset ring-amber-500/25 dark:bg-amber-400/[0.08] dark:text-amber-200 dark:ring-amber-300/20">
                           <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-300" />
-                          <span>仅限 Valve Index（仅刷 1 颗无线电，严禁其他头显）</span>
+                          <span>仅支持 Valve Index 原厂签名恢复。自定义镜像缺少匹配的厂商签名。</span>
                         </div>
 
                         {(() => {
-                          const hasBoot = Boolean(fwScan && fwScan.indexBootloaders.length > 0);
+                          const hasBoot = Boolean(fwScan && fwScan.indexBootloaders.length === 1);
                           const target = hasBoot
                             ? fwScan!.indexBootloaders[0].serial
                             : (fwScan?.pickedIndexRadio ?? '');
@@ -2045,18 +2151,18 @@ export function SetupGuideModal({
                               <HButton
                                 variant="primary"
                                 className="w-full"
-                                disabled={jobBusy || !target || !idxConfirm}
+                                disabled={jobBusy || !target || !idxConfirm || (fwScan?.indexBootloaders.length ?? 0) > 1}
                                 onClick={() =>
                                   void startJob('firmware.flash_index_radio', {
                                     serial: target,
-                                    restore: false,
+                                    restore: true,
                                     fromBootloader: hasBoot,
                                     steamvr,
                                   })
                                 }
                               >
                                 <BoltIcon className="size-4" />
-                                刷入
+                                恢复 Index 原厂固件
                               </HButton>
                             </>
                           );
@@ -2082,18 +2188,22 @@ export function SetupGuideModal({
                                   className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white px-3 py-2 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-950/80 dark:ring-white/10"
                                 >
                                   <span className="truncate font-mono text-xs text-zinc-800 dark:text-zinc-100">
-                                    {d.name} ({d.mount})
+                                    {d.name} ({d.mount}) · {d.usbSerial || d.usbPort || '无法识别 USB 设备'}
+                                    {!d.usbSerial && fwScan.baseStations.length > 1 && '（请仅连接目标基站）'}
                                   </span>
                                   <div className="flex items-center gap-1.5">
                                     <HButton
                                       variant="primary"
                                       size="xs"
-                                      disabled={jobBusy || !bsConfirm || !fwScan.hasLhbsImage}
+                                      disabled={jobBusy || !bsConfirm || (!d.usbSerial && (!d.usbPort || !d.attachment || fwScan.baseStations.length !== 1)) || !fwScan.hasLhbsImage}
                                       onClick={() =>
                                         void startJob('firmware.flash_basestation', {
                                           restore: false,
                                           driveMount: d.mount,
                                           expectedName: d.name,
+                                          expectedSerial: d.usbSerial ?? '',
+                                          expectedPort: d.usbPort ?? '',
+                                          expectedAttachment: d.attachment ?? '',
                                           steamvr,
                                         })
                                       }
@@ -2103,12 +2213,15 @@ export function SetupGuideModal({
                                     <HButton
                                       variant="amber"
                                       size="xs"
-                                      disabled={jobBusy || !bsConfirm || !fwScan.hasStockBaseImage}
+                                      disabled={jobBusy || !bsConfirm || (!d.usbSerial && (!d.usbPort || !d.attachment || fwScan.baseStations.length !== 1)) || !fwScan.hasStockBaseImage}
                                       onClick={() =>
                                         void startJob('firmware.flash_basestation', {
                                           restore: true,
                                           driveMount: d.mount,
                                           expectedName: d.name,
+                                          expectedSerial: d.usbSerial ?? '',
+                                          expectedPort: d.usbPort ?? '',
+                                          expectedAttachment: d.attachment ?? '',
                                           steamvr,
                                         })
                                       }

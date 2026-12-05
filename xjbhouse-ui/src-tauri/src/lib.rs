@@ -1,4 +1,8 @@
+#[cfg(target_os = "windows")]
+mod elevated;
+mod body_map;
 pub mod bridge;
+pub mod face_plugins;
 pub mod notify;
 pub mod telemetry;
 pub mod updater;
@@ -19,6 +23,8 @@ pub struct LaunchConfig {
     pub initial_theme: Option<String>,
     pub open_tab: Option<String>,
     pub post_ota: bool,
+    pub deep_link_url: Option<String>,
+    pub target_device: Option<String>,
 }
 
 #[cfg(target_os = "windows")]
@@ -204,6 +210,7 @@ pub struct AppState {
     pub bridge: NativeBridge,
     pub telemetry: TelemetryHub,
     pub vr: VrOverlayController,
+    pub face_plugins: std::sync::Arc<face_plugins::FacePluginManager>,
     pub normal_bounds: std::sync::Mutex<Option<SavedNormalWindowBounds>>,
     #[cfg(target_os = "windows")]
     _single_instance: Option<SingleInstanceGuard>,
@@ -271,89 +278,8 @@ async fn xjb_telemetry_snapshot(app: AppHandle) -> TelemetryCache {
 }
 
 #[tauri::command]
-async fn xjb_telemetry_cmd(state: State<'_, AppState>, command: Value) -> Result<u64, String> {
-    let telemetry = state.telemetry.clone();
-    tokio::task::spawn_blocking(move || telemetry.send_command(command))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[cfg(target_os = "windows")]
-fn run_elevated_self(flag: &str, steamvr: &str) -> Result<Value, String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::UI::Shell::{
-        ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-
-    extern "system" {
-        fn WaitForSingleObject(hHandle: *mut core::ffi::c_void, dwMilliseconds: u32) -> u32;
-        fn GetExitCodeProcess(hProcess: *mut core::ffi::c_void, lpExitCode: *mut u32) -> i32;
-    }
-
-    let result_path = std::env::temp_dir().join(format!("xjbhouse-uac-{}.json", std::process::id()));
-    let _ = std::fs::remove_file(&result_path);
-
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let exe_w: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-    let verb_w: Vec<u16> = "runas\0".encode_utf16().collect();
-
-    let esc = |s: &str| s.replace('"', "\\\"");
-    let arg_str = format!(
-        "{} \"{}\" \"{}\"",
-        flag,
-        esc(steamvr),
-        esc(&result_path.to_string_lossy())
-    );
-    let args_w: Vec<u16> = std::ffi::OsStr::new(&arg_str)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let dir_w: Vec<u16> = exe
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-
-    unsafe {
-        let mut sei = SHELLEXECUTEINFOW {
-            cbSize: core::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOCLOSEPROCESS,
-            lpVerb: PCWSTR(verb_w.as_ptr()),
-            lpFile: PCWSTR(exe_w.as_ptr()),
-            lpParameters: PCWSTR(args_w.as_ptr()),
-            lpDirectory: PCWSTR(dir_w.as_ptr()),
-            nShow: SW_HIDE.0 as i32,
-            ..Default::default()
-        };
-        ShellExecuteExW(&mut sei).map_err(|_| "已取消管理员 UAC 授权".to_string())?;
-        if !sei.hProcess.is_invalid() {
-            WaitForSingleObject(sei.hProcess.0, 60_000);
-            let mut code: u32 = 1;
-            GetExitCodeProcess(sei.hProcess.0, &mut code);
-            let _ = CloseHandle(sei.hProcess);
-
-            if let Ok(text) = std::fs::read_to_string(&result_path) {
-                let _ = std::fs::remove_file(&result_path);
-                if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
-                    if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
-                        return Ok(parsed.get("data").cloned().unwrap_or_else(|| json!({})));
-                    } else if let Some(err) = parsed.get("error").and_then(Value::as_str) {
-                        return Err(err.to_string());
-                    }
-                }
-            }
-            let _ = std::fs::remove_file(&result_path);
-            if code != 0 {
-                return Err(format!("管理员子进程执行失败 (退出码 {})", code));
-            }
-        }
-    }
-    Ok(json!({}))
+async fn xjb_telemetry_cmd(state: State<'_, AppState>, command: Value, wait_for_reply: Option<bool>) -> Result<u64, String> {
+    state.telemetry.send_command(command, wait_for_reply.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -363,34 +289,33 @@ async fn xjb_bridge_invoke(
     params: Value,
 ) -> Result<Value, String> {
     let bridge = state.bridge.clone();
-    let m_clone = method.clone();
-    let p_clone = params.clone();
-    let first = tokio::task::spawn_blocking(move || bridge.call_checked(&m_clone, &p_clone))
-        .await
-        .map_err(|e| e.to_string())?;
-
-    match first {
-        Ok(data) => Ok(data),
-        Err(err) => {
-            #[cfg(target_os = "windows")]
-            if err.access_denied && (method == "installer.install" || method == "installer.uninstall") {
-                let flag = if method == "installer.install" {
-                    "--elevated-install"
-                } else {
-                    "--elevated-uninstall"
-                };
-                let steamvr = params
-                    .get("steamvr")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                return tokio::task::spawn_blocking(move || run_elevated_self(flag, &steamvr))
-                    .await
-                    .map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let installing = matches!(method.as_str(), "installer.install" | "installer.uninstall");
+        #[cfg(target_os = "windows")]
+        let _installation = installing.then(elevated::install_guard).transpose()?;
+        #[cfg(not(target_os = "windows"))]
+        let _installation = {
+            static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            if installing {
+                Some(INSTALL_LOCK.try_lock().map_err(|_| "已有驱动安装或卸载正在进行")?)
+            } else {
+                None
             }
-            Err(err.message)
+        };
+        match bridge.call_checked(&method, &params) {
+            Ok(data) => Ok(data),
+            Err(err) => {
+                #[cfg(target_os = "windows")]
+                if installing && err.access_denied {
+                    let flag = if method == "installer.install" { "--elevated-install" } else { "--elevated-uninstall" };
+                    return elevated::run_elevated_self(flag, params["steamvr"].as_str().unwrap_or(""));
+                }
+                Err(err.message)
+            }
         }
-    }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -427,13 +352,27 @@ async fn xjb_toggle_vr_overlay(
 }
 
 pub(crate) fn tab_to_wparam(tab: Option<&str>) -> usize {
-    match tab.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+    let normalized = tab.map(|s| s.trim().to_ascii_lowercase());
+    if let Some(route) = normalized.as_deref().and_then(|s| s.strip_prefix("firmware:")) {
+        let (sub, board) = route.split_once(':').unwrap_or((route, ""));
+        let code = match sub {
+            "existing" => 9, "first" => 10, "radio" => 11, "basestation" => 12, "devicetype" => 13,
+            _ => return 1,
+        };
+        let board = if board.len() <= 3 && board.bytes().all(|b| b.is_ascii_digit()) {
+            board.parse::<usize>().ok().map(|id| id + 1).unwrap_or(0)
+        } else { 0 };
+        return code | (board << 8);
+    }
+    match normalized.as_deref() {
         Some("firmware") => 1,
         Some("room") => 2,
         Some("rf") => 3,
         Some("devices") => 4,
         Some("bases") => 5,
         Some("logs") => 6,
+        Some("face") => 7,
+        Some("guide:dongle") => 8,
         _ => 0,
     }
 }
@@ -446,6 +385,22 @@ pub(crate) fn wparam_to_tab(code: usize) -> Option<&'static str> {
         4 => Some("devices"),
         5 => Some("bases"),
         6 => Some("logs"),
+        7 => Some("face"),
+        8 => Some("guide:dongle"),
+        9 => Some("firmware:existing"),
+        10 => Some("firmware:first"),
+        11 => Some("firmware:radio"),
+        12 => Some("firmware:basestation"),
+        13 => Some("firmware:devicetype"),
+        _ => None,
+    }
+}
+
+fn restored_route(code: usize) -> Option<String> {
+    let route = wparam_to_tab(code & 255)?;
+    match code >> 8 {
+        0 => Some(route.to_owned()),
+        n @ 1..=1000 if route.starts_with("firmware:") => Some(format!("{route}:{}", n - 1)),
         _ => None,
     }
 }
@@ -531,7 +486,7 @@ unsafe extern "system" fn xjb_main_subclass_proc(
             }
             let _ = SetForegroundWindow(hwnd);
             let _ = SetFocus(hwnd);
-            if let Some(tab) = wparam_to_tab(wparam.0) {
+            if let Some(tab) = restored_route(wparam.0) {
                 if let Some(app) = MAIN_APP_HANDLE.get() {
                     let _ = app.emit("xjb://open-tab", json!({ "tab": tab }));
                 }
@@ -856,62 +811,17 @@ async fn xjb_open_external(url: String) -> Result<(), String> {
         .map_err(|e| e.to_string())?
 }
 
-fn shared_body_map_path() -> std::path::PathBuf {
-    let base_dir = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base_dir.join("XJBHouse").join("tarkov-body-map.json")
-}
-
-pub(crate) fn read_body_map_from_path(path: &std::path::Path) -> Option<Value> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let parsed: Value = serde_json::from_str(&text).ok()?;
-    if parsed.is_object() {
-        Some(parsed)
-    } else {
-        None
-    }
-}
-
-pub(crate) fn write_body_map_to_path(
-    path: &std::path::Path,
-    payload: &Value,
-) -> Result<(), String> {
-    if !payload.is_object() {
-        return Err("body map payload must be a JSON object".to_string());
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let serialized = serde_json::to_string_pretty(payload).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, format!("{}\n", serialized)).map_err(|e| e.to_string())?;
-    if std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(path);
-        std::fs::rename(&tmp, path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            e.to_string()
-        })?;
-    }
-    Ok(())
-}
-
 #[tauri::command]
 async fn xjb_load_body_map() -> Result<Option<Value>, String> {
-    tokio::task::spawn_blocking(move || {
-        let path = shared_body_map_path();
-        Ok(read_body_map_from_path(&path))
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(|| body_map::load(&body_map::path()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn xjb_save_body_map(payload: Value) -> Result<(), String> {
+async fn xjb_save_body_map(payload: Value, expected_slots: Option<Value>) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
-        let path = shared_body_map_path();
-        write_body_map_to_path(&path, &payload)
+        body_map::save(&body_map::path(), &payload, expected_slots.as_ref())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1074,6 +984,61 @@ async fn xjb_detect_streamers() -> Vec<String> {
     tokio::task::spawn_blocking(detect_running_streamers_windows)
         .await
         .unwrap_or_default()
+}
+
+#[tauri::command]
+fn xjb_face_plugins_list(
+    state: State<'_, AppState>,
+) -> Result<face_plugins::FacePluginBundleState, String> {
+    state.face_plugins.list_state()
+}
+
+#[tauri::command]
+fn xjb_face_plugin_import(
+    state: State<'_, AppState>,
+    file_name: Option<String>,
+    raw_json: String,
+    replace_revision: Option<String>,
+) -> Result<face_plugins::FacePluginBundleState, String> {
+    state
+        .face_plugins
+        .import_json(file_name.as_deref(), &raw_json, replace_revision.as_deref())
+}
+
+#[tauri::command]
+fn xjb_face_plugin_set_enabled(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+    osc_in_port: Option<u16>,
+    approved_revision: Option<String>,
+) -> Result<face_plugins::FacePluginBundleState, String> {
+    state
+        .face_plugins
+        .set_enabled(&id, enabled, osc_in_port.unwrap_or(9025), approved_revision.as_deref())
+}
+
+#[tauri::command]
+fn xjb_face_plugin_remove(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<face_plugins::FacePluginBundleState, String> {
+    state.face_plugins.remove(&id)
+}
+
+#[tauri::command]
+fn xjb_face_plugins_open_dir(state: State<'_, AppState>) -> Result<String, String> {
+    let dir = state.face_plugins.root_dir().to_path_buf();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建插件目录: {e}"))?;
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    }
+    Ok(dir.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -1252,6 +1217,62 @@ fn run_cli_check() {
     bridge.shutdown();
 }
 
+fn apply_deep_link_url(cfg: &mut LaunchConfig, raw_url: &str) {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    cfg.deep_link_url = Some(trimmed.to_string());
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(rest_offset) = lower
+        .strip_prefix("openhouse://")
+        .map(|_| "openhouse://".len())
+    else {
+        return;
+    };
+    let rest = &trimmed[rest_offset..];
+    let (path_part, query_part) = match rest.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (rest, None),
+    };
+    let mut target_device: Option<String> = None;
+    if let Some(query) = query_part {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k.eq_ignore_ascii_case("device") {
+                    let val = v.trim();
+                    if !val.is_empty() {
+                        target_device = Some(val.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if target_device.is_some() {
+        cfg.target_device = target_device.clone();
+    }
+    let route = path_part.trim_matches('/').to_ascii_lowercase();
+    let mapped_tab = match route.as_str() {
+        "update-dongles" | "update-dongle" | "update" => {
+            if target_device.is_some() {
+                "devices"
+            } else {
+                "guide:dongle"
+            }
+        }
+        "firmware" | "installer" => "firmware",
+        "rf" | "dongle" => "rf",
+        "devices" => "devices",
+        "bases" | "basestations" => "bases",
+        "room" => "room",
+        "logs" => "logs",
+        _ => "firmware",
+    };
+    if cfg.open_tab.is_none() {
+        cfg.open_tab = Some(mapped_tab.to_string());
+    }
+}
+
 pub(crate) fn parse_cli_args_from(args: &[String]) -> (LaunchConfig, bool) {
     let mut cfg = LaunchConfig::default();
     let mut check_only = false;
@@ -1286,6 +1307,13 @@ pub(crate) fn parse_cli_args_from(args: &[String]) -> (LaunchConfig, bool) {
             "--theme" if i + 1 < args.len() => {
                 cfg.initial_theme = Some(args[i + 1].clone());
                 i += 1;
+            }
+            "--url" if i + 1 < args.len() => {
+                apply_deep_link_url(&mut cfg, &args[i + 1]);
+                i += 1;
+            }
+            arg if arg.len() > 12 && arg[..12].eq_ignore_ascii_case("openhouse://") => {
+                apply_deep_link_url(&mut cfg, arg);
             }
             _ => {}
         }
@@ -1381,6 +1409,7 @@ pub fn run() {
         bridge: bridge.clone(),
         telemetry: telemetry.clone(),
         vr: vr.clone(),
+        face_plugins: std::sync::Arc::new(face_plugins::FacePluginManager::new()),
         normal_bounds: std::sync::Mutex::new(None),
         #[cfg(target_os = "windows")]
         _single_instance: single_instance,
@@ -1427,12 +1456,18 @@ pub fn run() {
             xjb_set_hud_window_mode,
             xjb_set_always_on_top,
             xjb_detect_streamers,
+            xjb_face_plugins_list,
+            xjb_face_plugin_import,
+            xjb_face_plugin_set_enabled,
+            xjb_face_plugin_remove,
+            xjb_face_plugins_open_dir,
         ])
         .build(tauri::generate_context!())
         .expect("error while building XJBHouse")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
                 let st = app_handle.state::<AppState>();
+                st.face_plugins.stop_all();
                 if st.launch.overlay_mode {
                     st.vr.stop();
                     st.vr.release_ipc();
@@ -1460,6 +1495,13 @@ mod tests {
         assert_eq!(wparam_to_tab(5), Some("bases"));
         assert_eq!(tab_to_wparam(Some("logs")), 6);
         assert_eq!(wparam_to_tab(6), Some("logs"));
+        assert_eq!(tab_to_wparam(Some("face")), 7);
+        assert_eq!(wparam_to_tab(7), Some("face"));
+        assert_eq!(tab_to_wparam(Some("guide:dongle")), 8);
+        assert_eq!(wparam_to_tab(8), Some("guide:dongle"));
+        assert_eq!(restored_route(tab_to_wparam(Some("firmware:first:0"))).as_deref(), Some("firmware:first:0"));
+        assert_eq!(restored_route(tab_to_wparam(Some("firmware:basestation"))).as_deref(), Some("firmware:basestation"));
+        assert_eq!(restored_route(tab_to_wparam(Some("firmware:first:2"))).as_deref(), Some("firmware:first:2"));
         assert_eq!(tab_to_wparam(None), 0);
         assert_eq!(tab_to_wparam(Some("unknown")), 0);
         assert_eq!(wparam_to_tab(0), None);
@@ -1494,6 +1536,25 @@ mod tests {
             ov_cfg.driver_dir.as_deref(),
             Some("D:\\SteamVR\\drivers\\lighthouse\\bin\\win64")
         );
+
+        let dl_args = vec![
+            "--url".to_string(),
+            "openhouse://update-dongles".to_string(),
+        ];
+        let (dl_cfg, dl_check) = parse_cli_args_from(&dl_args);
+        assert!(!dl_check);
+        assert_eq!(dl_cfg.open_tab.as_deref(), Some("guide:dongle"));
+        assert_eq!(dl_cfg.deep_link_url.as_deref(), Some("openhouse://update-dongles"));
+        assert_eq!(dl_cfg.target_device, None);
+
+        let dev_args = vec![
+            "--url".to_string(),
+            "openhouse://update-dongles?device=LHR-12345678".to_string(),
+        ];
+        let (dev_cfg, dev_check) = parse_cli_args_from(&dev_args);
+        assert!(!dev_check);
+        assert_eq!(dev_cfg.open_tab.as_deref(), Some("devices"));
+        assert_eq!(dev_cfg.target_device.as_deref(), Some("LHR-12345678"));
     }
 
     #[test]
@@ -1627,33 +1688,4 @@ mod tests {
         assert!(DesktopWindowInfoMapping::read_named(&map_name).is_none());
     }
 
-    #[test]
-    fn shared_body_map_roundtrip_and_overwrite() {
-        let tmp_dir = std::env::temp_dir().join(format!("xjb-bodymap-test-{}", std::process::id()));
-        let path = tmp_dir.join("tarkov-body-map.json");
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-
-        assert!(read_body_map_from_path(&path).is_none());
-
-        let first = json!({
-            "version": 1,
-            "slots": {
-                "head_tk": { "itemKey": "slot:DML-1:0", "serial": "LHR-001", "dongleSerial": "DML-1", "slot": 0, "badge": "S0" }
-            }
-        });
-        write_body_map_to_path(&path, &first).expect("write first body map");
-        assert_eq!(read_body_map_from_path(&path), Some(first));
-
-        let second = json!({
-            "version": 1,
-            "slots": {
-                "waist": { "itemKey": "lh:LHR-002", "serial": "LHR-002", "badge": "原装" }
-            }
-        });
-        write_body_map_to_path(&path, &second).expect("overwrite body map");
-        assert_eq!(read_body_map_from_path(&path), Some(second));
-
-        assert!(write_body_map_to_path(&path, &json!("invalid")).is_err());
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-    }
 }

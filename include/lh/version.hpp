@@ -108,6 +108,10 @@ BuildOrder CompareBuilds(const std::string& a, const std::string& b, Get get) {
     candidates.push_back("v" + rawTag);
     if (!rawTag.empty()) candidates.push_back(rawTag);   // fallback for tags without a leading 'v' (e.g. "1.0.5")
   }
+  // XJBHouse inherited this upstream release's commits but not its tag. Compare
+  // against the immutable commit of YusufOzmen01/openhouse v1.0.3 in our history.
+  if ((ca.empty() || cb.empty()) && (rawTag == "1.0.3" || rawTag == "v1.0.3"))
+    candidates.emplace_back("dc90aaa25cb8f78f7eb1192f8e666d501039cd71");
   std::string status;
   for (const auto& tag : candidates) {
     const std::string from = ca.empty() ? tag : ca, to = cb.empty() ? tag : cb;

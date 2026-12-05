@@ -1,3 +1,4 @@
+import { calibrationCommand, saveCalibration } from '../calibration';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AdjustmentsHorizontalIcon,
@@ -8,7 +9,7 @@ import {
   StopIcon,
   WifiIcon,
 } from '@heroicons/react/20/solid';
-import { callBridge, detectRunningStreamers, sendTelemetryCmd } from '../backend';
+import { callBridge, detectRunningStreamers } from '../backend';
 import { HmdProductStage, resolveHmdProductArt } from '../components/HmdProductArt';
 import {
   HBadge,
@@ -60,9 +61,9 @@ const DEFAULT_SAVED_CONFIG: SavedSpaceCalibConfig = {
 };
 
 const SPEED_OPTIONS: SelectOption<CalibSpeed>[] = [
-  { value: 'fast', label: '快速' },
-  { value: 'normal', label: '标准' },
-  { value: 'slow', label: '精细' },
+  { value: 'fast', label: '快速（约 4~6 秒）' },
+  { value: 'normal', label: '标准（约 8~12 秒）' },
+  { value: 'slow', label: '精细（约 15~20 秒）' },
 ];
 
 const COUNTDOWN_OPTIONS: SelectOption<number>[] = [
@@ -240,11 +241,20 @@ function calibQualityBadgeMeta(
   title: string;
 } | null {
   if (!effectiveEnabled || !telemetryConnected || !sc) return null;
-  if ((sc.state === 'sampling' || sc.state === 'learning_mount') && sc.needsMultiAxisHint) {
+  if (sc.state === 'sampling' || sc.state === 'computing' || sc.state === 'learning_mount') {
+    if (!sc.needsMultiAxisHint) return null;
+    const hint = sc.qualityHint || '旋转方向偏单一，请补充上下俯仰与翻滚动作';
+    const shortLabel = hint.includes('过快')
+      ? '请放慢速度'
+      : hint.includes('遮挡') || hint.includes('未就绪')
+        ? '保持视野可见'
+        : hint.includes('未同步')
+          ? '请紧贴固定'
+          : '请多轴转动';
     return {
-      label: '请多轴转动',
+      label: shortLabel,
       tone: 'amber',
-      title: sc.qualityHint || '旋转方向偏单一，请补充抬头、低头与左右歪头动作',
+      title: hint,
     };
   }
   let grade = sc.qualityGrade;
@@ -475,19 +485,9 @@ export function HmdCalibView({
   }, [refreshBridgeConfigs]);
 
   const persistSavedConfigPatch = useCallback(async (patch: Partial<SavedSpaceCalibConfig>) => {
-    setSavedConfig((prev) => ({ ...prev, ...patch }));
-    try {
-      const updated = await callBridge<SavedSpaceCalibConfig>(
-        'spacecalib.update_saved_config',
-        patch as Record<string, unknown>,
-      );
-      if (updated && typeof updated.enabled === 'boolean') {
-        setSavedConfig(updated);
-      }
-    } catch {
-      // Ignore if older bridge binary does not expose offline save yet
-    }
-  }, []);
+    const saved = await saveCalibration(telemetryConnected, patch);
+    setSavedConfig((prev) => ({ ...prev, ...saved }));
+  }, [telemetryConnected]);
 
   const handleSetExternalEnabled = async (enable: boolean) => {
     if (togglingExt) return;
@@ -847,19 +847,15 @@ export function HmdCalibView({
   const sendStartStatic = useCallback(
     async (rSer: string, tSer: string, spd: CalibSpeed) => {
       try {
-        void persistSavedConfigPatch({ refSerial: rSer, targetSerial: tSer, speed: spd });
-        await sendTelemetryCmd({
-          cmd: 'spaceCalib',
-          action: 'startStatic',
-          refSerial: rSer,
-          targetSerial: tSer,
-          speed: spd,
-        });
+        await calibrationCommand('startStatic', { refSerial: rSer, targetSerial: tSer, speed: spd });
+        setSavedConfig((prev) => ({
+          ...prev, enabled: true, continuous: false, refSerial: rSer, targetSerial: tSer, speed: spd,
+        }));
       } catch (e) {
         toast(`启动校准失败: ${String(e)}`, true);
       }
     },
-    [persistSavedConfigPatch, toast],
+    [toast],
   );
 
   const pendingStartParamsRef = useRef<{
@@ -930,14 +926,6 @@ export function HmdCalibView({
 
     try {
       await persistSavedConfigPatch({ enabled: nextEnabled, autoApply: nextAutoApply });
-      if (telemetryConnected) {
-        await sendTelemetryCmd({
-          cmd: 'spaceCalib',
-          action: 'setEnabled',
-          enabled: nextEnabled,
-          autoApply: nextAutoApply,
-        });
-      }
       if (nextEnabled !== backendSpaceEnabled) {
         toast(nextEnabled ? '已开启内置空间校准' : '已关闭内置空间校准');
       }
@@ -965,16 +953,6 @@ export function HmdCalibView({
         contTrackerSerial: effectiveDeviceSerial || savedConfig.contTrackerSerial,
         hideHeadTracker,
       });
-      if (telemetryConnected) {
-        await sendTelemetryCmd({
-          cmd: 'spaceCalib',
-          action: 'setContinuous',
-          enabled: nextOn,
-          trackerSerial: effectiveDeviceSerial,
-          hideTracker: hideHeadTracker,
-          hideHeadTracker,
-        });
-      }
       toast(nextOn ? '连续校准开启' : '连续校准关闭');
     } catch (e) {
       setOptSwitches({});
@@ -983,51 +961,30 @@ export function HmdCalibView({
   };
 
   const handleChangeDeviceSerial = async (nextSerial: string) => {
-    setSelectedDeviceSerial(nextSerial);
-    if (isContinuousOn && nextSerial) {
-      await persistSavedConfigPatch({ contTrackerSerial: nextSerial });
-      if (telemetryConnected) {
-        try {
-          await sendTelemetryCmd({
-            cmd: 'spaceCalib',
-            action: 'setContinuous',
-            enabled: true,
-            trackerSerial: nextSerial,
-            hideTracker: hideHeadTracker,
-            hideHeadTracker,
-          });
-        } catch (e) {
-          toast(String(e), true);
-        }
-      }
-    } else if (nextSerial) {
-      void persistSavedConfigPatch({ targetSerial: nextSerial });
+    if (!nextSerial) return;
+    try {
+      await persistSavedConfigPatch(isContinuousOn
+        ? { continuous: true, contTrackerSerial: nextSerial, hideHeadTracker }
+        : { targetSerial: nextSerial });
+      setSelectedDeviceSerial(nextSerial);
+    } catch (e) {
+      toast(`保存目标设备失败: ${String(e)}`, true);
     }
   };
 
   const handleToggleHideTracker = async (nextHide: boolean) => {
-    setHideHeadTrackerDraft(nextHide);
-    await persistSavedConfigPatch({ hideHeadTracker: nextHide });
-    if (telemetryConnected && isContinuousOn && effectiveDeviceSerial) {
-      try {
-        await sendTelemetryCmd({
-          cmd: 'spaceCalib',
-          action: 'setContinuous',
-          enabled: true,
-          trackerSerial: effectiveDeviceSerial,
-          hideTracker: nextHide,
-          hideHeadTracker: nextHide,
-        });
-      } catch (e) {
-        toast(String(e), true);
-      }
+    try {
+      await persistSavedConfigPatch({ hideHeadTracker: nextHide });
+      setHideHeadTrackerDraft(nextHide);
+    } catch (e) {
+      toast(`保存头追显示设置失败: ${String(e)}`, true);
     }
   };
 
   const handleResetMount = async () => {
     if (!telemetryConnected) return;
     try {
-      await sendTelemetryCmd({ cmd: 'spaceCalib', action: 'resetMount' });
+      await calibrationCommand('resetMount');
       toast('已触发重新校准');
     } catch (e) {
       toast(String(e), true);
@@ -1070,7 +1027,7 @@ export function HmdCalibView({
       return;
     }
     try {
-      await sendTelemetryCmd({ cmd: 'spaceCalib', action: 'cancel' });
+      await calibrationCommand('cancel');
       toast('已取消校准');
     } catch (e) {
       toast(String(e), true);
@@ -1081,12 +1038,10 @@ export function HmdCalibView({
     if (!telemetryConnected) return;
     manualSettleUntilRef.current = performance.now() + 650;
     try {
-      await sendTelemetryCmd({
-        cmd: 'spaceCalib',
-        action: 'setManual',
-        ...nextManual,
-      });
+      await calibrationCommand('setManual', { ...nextManual });
     } catch (e) {
+      manualSettleUntilRef.current = 0;
+      if (spaceCalib?.manual) setManualDraft(spaceCalib.manual);
       toast(`保存微调失败: ${String(e)}`, true);
     }
   };
@@ -1096,9 +1051,11 @@ export function HmdCalibView({
     setManualDraft(DEFAULT_MANUAL);
     manualSettleUntilRef.current = performance.now() + 650;
     try {
-      await sendTelemetryCmd({ cmd: 'spaceCalib', action: 'resetManual' });
+      await calibrationCommand('resetManual');
       toast('已重置手动微调');
     } catch (e) {
+      manualSettleUntilRef.current = 0;
+      if (spaceCalib?.manual) setManualDraft(spaceCalib.manual);
       toast(String(e), true);
     }
   };
@@ -1212,6 +1169,52 @@ export function HmdCalibView({
   }, [manualDraft]);
 
   const modeSwitchLocked = isSamplingOrComputing || prepCountdown > 0;
+
+  const isStaticRefHmd =
+    !effectiveRefSerial ||
+    effectiveRefSerial === 'hmd' ||
+    (Boolean(resolvedHmd?.serial) && effectiveRefSerial === resolvedHmd?.serial);
+  const selectedRefLabel =
+    refOptions.find((o) => o.value === effectiveRefSerial)?.label || (isStaticRefHmd ? '当前头显' : effectiveRefSerial);
+  const selectedTargetLabel =
+    deviceOptions.find((o) => o.value === effectiveDeviceSerial)?.label || effectiveDeviceSerial || '目标设备';
+  const showMotionGuide =
+    prepCountdown > 0 || isSamplingOrComputing || spaceCalib?.state === 'learning_mount' || !isContinuousOn;
+  const motionGuideTone: 'amber' | 'sky' | 'neutral' =
+    prepCountdown > 0 || ((isSamplingOrComputing || spaceCalib?.state === 'learning_mount') && spaceCalib?.needsMultiAxisHint)
+      ? 'amber'
+      : isSamplingOrComputing || spaceCalib?.state === 'learning_mount'
+        ? 'sky'
+        : 'neutral';
+  const motionGuideTitle =
+    prepCountdown > 0
+      ? `准备开始（${prepCountdown}s）`
+      : isSamplingOrComputing
+        ? spaceCalib?.needsMultiAxisHint
+          ? '动作调整'
+          : '动作引导'
+        : spaceCalib?.state === 'learning_mount'
+          ? spaceCalib?.needsMultiAxisHint
+            ? '请补充转头方向'
+            : '学习支架偏移'
+          : '校准动作要点';
+  const motionGuideText =
+    prepCountdown > 0
+      ? isStaticRefHmd
+        ? `请将「${selectedTargetLabel}」紧贴头显固定，倒计时结束后缓慢做左右转头、抬头低头与左右歪头。`
+        : `请单手将「${selectedRefLabel}」与「${selectedTargetLabel}」紧贴捏牢，倒计时结束后在胸前小范围缓慢三轴翻腕。`
+      : isSamplingOrComputing || spaceCalib?.state === 'learning_mount'
+        ? spaceCalib?.qualityHint ||
+          (spaceCalib?.state === 'learning_mount' || isStaticRefHmd
+            ? '保持追踪器紧贴头显，缓慢多方向转头（左右转头 + 抬头低头 + 左右歪头）'
+            : '捏牢手柄与追踪器，在胸前小范围缓慢三轴翻腕（左右转 + 上下俯仰 + 拧腕翻滚）')
+        : isStaticRefHmd
+          ? '将追踪器紧贴头显固定，缓慢完成左右转头、抬头低头与左右歪头（切忌快速甩动）；若用手柄配对请先将参考设备切为对应手柄。'
+          : '单手将手柄与追踪器紧贴捏牢，在胸前 30~50 cm 小范围缓慢翻腕（左右转 + 上下俯仰 + 拧腕翻滚），切忌大臂急甩或手部滑动。';
+  const motionAxisTags =
+    isContinuousOn || isStaticRefHmd
+      ? ['左右转头', '抬头 / 低头', '左右歪头']
+      : ['左右转腕', '上下俯仰', '拧腕翻滚'];
 
   return (
     <div className="flex flex-col gap-3.5 pb-4">
@@ -1506,6 +1509,7 @@ export function HmdCalibView({
                 {spaceEnabled ? '已开启' : '已关闭'}
               </span>
               <HSwitch
+                ariaLabel="内置空间校准"
                 checked={spaceEnabled}
                 disabled={modeSwitchLocked}
                 onChange={(v) => void handleSetEnabled(v, autoApply)}
@@ -1557,8 +1561,8 @@ export function HmdCalibView({
                     value={effectiveRefSerial}
                     options={refOptions}
                     onChange={(v) => {
-                      setRefSerial(v);
-                      void persistSavedConfigPatch({ refSerial: v });
+                      void persistSavedConfigPatch({ refSerial: v })
+                        .then(() => setRefSerial(v)).catch((e) => toast(String(e), true));
                     }}
                     placeholder="暂无参考设备"
                     disabled={!spaceEnabled || modeSwitchLocked}
@@ -1586,8 +1590,8 @@ export function HmdCalibView({
                     value={speed}
                     options={SPEED_OPTIONS}
                     onChange={(v) => {
-                      setSpeed(v);
-                      void persistSavedConfigPatch({ speed: v });
+                      void persistSavedConfigPatch({ speed: v })
+                        .then(() => setSpeed(v)).catch((e) => toast(String(e), true));
                     }}
                     disabled={!spaceEnabled || modeSwitchLocked}
                   />
@@ -1701,15 +1705,54 @@ export function HmdCalibView({
               {spaceCalib?.lastError && (
                 <div
                   role="alert"
-                  className="flex items-center gap-2 rounded-xl bg-rose-500/[0.08] px-3 py-1.5 text-xs font-medium text-rose-800 ring-1 ring-inset ring-rose-600/20 dark:bg-rose-400/[0.09] dark:text-rose-200 dark:ring-rose-400/25"
+                  className="flex items-start gap-2 rounded-xl bg-rose-500/[0.08] px-3 py-1.5 text-xs font-medium text-rose-800 ring-1 ring-inset ring-rose-600/20 dark:bg-rose-400/[0.09] dark:text-rose-200 dark:ring-rose-400/25"
                 >
-                  <ExclamationTriangleIcon className="size-4 shrink-0 text-rose-600 dark:text-rose-300" />
-                  <span className="truncate">{spaceCalib.lastError}</span>
+                  <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-rose-600 dark:text-rose-300" />
+                  <span className="leading-relaxed">{spaceCalib.lastError}</span>
                 </div>
               )}
             </div>
           </div>
         </div>
+
+        {/* 校准动作引导提示条（单次模式常驻要点，采样/学习阶段实时反馈速度、遮挡、贴合与多轴覆盖） */}
+        {showMotionGuide && (
+          <div
+            className={`flex flex-col gap-1.5 rounded-xl px-3.5 py-2.5 text-xs ring-1 ring-inset sm:flex-row sm:items-center sm:justify-between ${
+              motionGuideTone === 'amber'
+                ? 'bg-amber-500/[0.10] text-amber-900 ring-amber-600/25 dark:bg-amber-400/[0.10] dark:text-amber-100 dark:ring-amber-400/30'
+                : motionGuideTone === 'sky'
+                  ? 'bg-sky-500/[0.09] text-sky-900 ring-sky-600/20 dark:bg-sky-400/[0.10] dark:text-sky-100 dark:ring-sky-400/25'
+                  : 'glass-well text-zinc-700 ring-zinc-900/[0.06] dark:text-zinc-300 dark:ring-white/[0.08]'
+            }`}
+          >
+            <div className="flex min-w-0 items-start gap-2 sm:items-center">
+              <span
+                className={`mt-1 size-2 shrink-0 rounded-full sm:mt-0 ${
+                  motionGuideTone === 'amber'
+                    ? 'bg-amber-500'
+                    : motionGuideTone === 'sky'
+                      ? 'bg-sky-500'
+                      : 'bg-[var(--xjb-accent)]'
+                }`}
+              />
+              <div className="min-w-0 leading-relaxed">
+                <span className="mr-1.5 font-semibold">{motionGuideTitle}：</span>
+                <span>{motionGuideText}</span>
+              </div>
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5 pl-4 sm:pl-0">
+              {motionAxisTags.map((tag) => (
+                <span
+                  key={tag}
+                  className="rounded-md bg-black/[0.05] px-2 py-0.5 text-[11px] font-medium text-zinc-700 dark:bg-white/[0.08] dark:text-zinc-200"
+                >
+                  {tag}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* 底部轻量偏好条：次要选项与外部 SpaceCalibrator 恢复入口 */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-900/[0.08] pt-3 dark:border-white/10">
@@ -1719,6 +1762,7 @@ export function HmdCalibView({
                 自动应用上次校准
               </span>
               <HSwitch
+                ariaLabel="自动应用已保存的校准"
                 checked={autoApply}
                 disabled={!spaceEnabled}
                 onChange={(v) => void handleSetEnabled(spaceEnabled, v)}
@@ -1730,6 +1774,7 @@ export function HmdCalibView({
                 校准提示音
               </span>
               <HSwitch
+                ariaLabel="校准提示音"
                 checked={soundEnabled}
                 disabled={!spaceEnabled}
                 onChange={toggleSoundEnabled}

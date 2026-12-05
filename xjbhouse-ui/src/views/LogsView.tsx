@@ -43,7 +43,7 @@ export function LogsView({
             <HBadge tone="zinc">{visibleLogs.length} 条</HBadge>
             <div className="flex items-center gap-2 text-xs font-medium text-zinc-700 dark:text-zinc-200">
               <span>显示 DEBUG</span>
-              <HSwitch checked={showDebug} onChange={setShowDebug} />
+              <HSwitch ariaLabel="显示 DEBUG 日志" checked={showDebug} onChange={setShowDebug} />
             </div>
           </div>
 

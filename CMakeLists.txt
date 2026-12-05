@@ -73,12 +73,14 @@ find_package(Threads REQUIRED)
 
 # ---- tracking: no hardware dependencies ---------------------------------------
 # ---- lh_common: what every layer shares (log levels) ---------------------------
-add_library(lh_common STATIC src/runtime/log_level.cpp src/common/net.cpp)
+add_library(lh_common STATIC src/runtime/log_level.cpp src/common/net.cpp src/common/driver_settings.cpp)
 set_target_properties(lh_common PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(lh_common PUBLIC cxx_std_20)
 target_include_directories(lh_common PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_include_directories(lh_common PRIVATE src)
+target_link_libraries(lh_common PRIVATE nlohmann_json::nlohmann_json)
 if(WIN32)
   target_link_libraries(lh_common PUBLIC ws2_32)
 endif()
@@ -192,16 +194,38 @@ if(LH_BUILD_USB)
        CONTENT "// Generated from cmake/linux/60-openhouse.rules.\n#pragma once\nconstexpr const char* kUdevRules = R\"udev(@LH_UDEV_RULES@)udev\";\n" @ONLY)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/cmake/linux/60-openhouse.rules")
 
-  add_library(xjbhouse_bridge SHARED
-    src/bridge/xjbhouse_bridge.cpp
-    apps/doorman-dongle-manager/dongle.cpp
+  # Shared by the standalone installer and Tauri. The radio object always sees
+  # the same board definitions, HID backend, and build stamp.
+  add_library(lh_installer_core STATIC
     apps/openhouse-installer/system.cpp
     apps/openhouse-installer/driver_install.cpp
+    apps/openhouse-installer/stock_driver.cpp
     apps/openhouse-installer/drives.cpp
     apps/openhouse-installer/radio.cpp
+    apps/openhouse-installer/receiver_update.cpp
     apps/openhouse-installer/device_type.cpp
     apps/openhouse-installer/shortcuts.cpp
-    src/common/nordic_dfu.cpp
+    src/common/nordic_dfu.cpp)
+  set_target_properties(lh_installer_core PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden)
+  target_include_directories(lh_installer_core PUBLIC apps/openhouse-installer PRIVATE include src doorman/common)
+  target_link_libraries(lh_installer_core PRIVATE lh_common ${LH_HIDAPI_TARGET} nlohmann_json::nlohmann_json ZLIB::ZLIB)
+  if(WIN32)
+    target_link_libraries(lh_installer_core PRIVATE shell32 ole32 uuid setupapi cfgmgr32 winhttp)
+  endif()
+
+  add_library(lh_dongle_model STATIC apps/doorman-dongle-manager/dongle.cpp)
+  set_target_properties(lh_dongle_model PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden)
+  target_include_directories(lh_dongle_model PUBLIC apps/doorman-dongle-manager PRIVATE src doorman/common)
+  target_link_libraries(lh_dongle_model PRIVATE lh_usb nlohmann_json::nlohmann_json)
+  if(WIN32)
+    target_link_libraries(lh_dongle_model PRIVATE setupapi cfgmgr32)
+  endif()
+
+  add_library(xjbhouse_bridge SHARED
+    src/bridge/xjbhouse_bridge.cpp src/bridge/firmware_bridge.cpp
+    src/bridge/installer_bridge.cpp src/bridge/settings_bridge.cpp
+    src/bridge/dongle_bridge.cpp src/bridge/device_type_bridge.cpp
+    src/bridge/base_channel_bridge.cpp src/bridge/external_calib_bridge.cpp
     apps/openhouse-overlay/base_channels.cpp)
   set_target_properties(xjbhouse_bridge PROPERTIES CXX_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON)
   if(WIN32)
@@ -211,7 +235,7 @@ if(LH_BUILD_USB)
     target_link_options(xjbhouse_bridge PRIVATE -Wl,--exclude-libs,ALL)
   endif()
   target_include_directories(xjbhouse_bridge PRIVATE
-    include src src/transport/usb
+    include src src/transport/usb doorman/common
     apps/doorman-dongle-manager
     apps/openhouse-installer
     apps/openhouse-overlay
@@ -226,7 +250,7 @@ if(LH_BUILD_USB)
     target_compile_definitions(xjbhouse_bridge PRIVATE XJB_HAVE_OPENVR=1)
   endif()
   target_link_libraries(xjbhouse_bridge PRIVATE
-    lh_usb lh_common ${LH_HIDAPI_TARGET}
+    lh_installer_core lh_dongle_model lh_usb lh_common ${LH_HIDAPI_TARGET}
     nlohmann_json::nlohmann_json ZLIB::ZLIB ${CMAKE_DL_LIBS} Threads::Threads)
   if(WIN32)
     target_link_libraries(xjbhouse_bridge PRIVATE shell32 ole32 uuid setupapi cfgmgr32 winhttp advapi32 hid ws2_32)
@@ -282,9 +306,9 @@ find_path(OPENVR_INCLUDE_DIR openvr_driver.h PATH_SUFFIXES openvr)
 if(LH_BUILD_OPENVR_DRIVER AND LH_BUILD_USB AND OPENVR_INCLUDE_DIR)
   # The driver's code, compiled once: the SteamVR driver below and lhsession (the same driver run
   # without SteamVR) are both built from it.
-  add_library(lh_driver_objs OBJECT src/openvr/driver_lighthouse.cpp src/openvr/hand_skeleton.cpp src/openvr/raw_alignment.cpp src/openvr/steam_rooms.cpp src/openvr/room_publisher.cpp src/openvr/host_frame.cpp src/openvr/stock_hmd.cpp src/openvr/pairing_mailbox.cpp src/openvr/telemetry_server.cpp src/openvr/space_calibrator.cpp src/openvr/watchdog.cpp)
+  add_library(lh_driver_objs OBJECT src/openvr/driver_lighthouse.cpp src/openvr/hand_skeleton.cpp src/openvr/raw_alignment.cpp src/openvr/steam_rooms.cpp src/openvr/room_publisher.cpp src/openvr/host_frame.cpp src/openvr/stock_hmd.cpp src/openvr/pairing_mailbox.cpp src/openvr/telemetry_server.cpp src/openvr/base_station_service.cpp src/openvr/space_calibrator.cpp src/openvr/watchdog.cpp src/openvr/face_tracking_osc.cpp src/openvr/face_tracking_engine.cpp)
   set_target_properties(lh_driver_objs PROPERTIES CXX_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON)
-  target_include_directories(lh_driver_objs PRIVATE include src ${OPENVR_INCLUDE_DIR})
+  target_include_directories(lh_driver_objs PRIVATE include src doorman/common ${OPENVR_INCLUDE_DIR})
   target_link_libraries(lh_driver_objs PRIVATE lh_report lh_tracking lh_usb Ceres::ceres Eigen3::Eigen nlohmann_json::nlohmann_json)
   add_library(driver_lighthouse MODULE $<TARGET_OBJECTS:lh_driver_objs> $<TARGET_OBJECTS:lh_runtime>)
   if(WIN32)
@@ -330,6 +354,18 @@ if(LH_BUILD_OPENVR_DRIVER AND LH_BUILD_USB AND OPENVR_INCLUDE_DIR)
 else()
   message(STATUS "OpenVR driver headers not found: skipping driver_lighthouse.so")
 endif()
+
+# openhouse-basestations: base station power and channels over Bluetooth (ShayBox's Lighthouse library),
+# run by the driver as a helper process so the library never loads into vrserver / monado-service.
+find_package(Threads REQUIRED)
+add_executable(openhouse-basestations apps/openhouse-basestations/main.cpp)
+target_include_directories(openhouse-basestations PRIVATE src)
+target_link_libraries(openhouse-basestations PRIVATE lh_common nlohmann_json::nlohmann_json)
+if(NOT WIN32)
+  target_link_libraries(openhouse-basestations PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+  target_link_options(openhouse-basestations PRIVATE -static-libstdc++ -static-libgcc)
+endif()
+install(TARGETS openhouse-basestations RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 install(TARGETS lh EXPORT lighthouseTargets LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
@@ -408,81 +444,65 @@ if(LH_BUILD_VIEWER)
       target_link_options(openhouse-viewer PRIVATE /ENTRY:mainCRTStartup)  # a GUI app with main()
     endif()
     install(TARGETS openhouse-viewer RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-    # openhouse-overlay: the management app, a SteamVR dashboard overlay or a window. SteamVR's
-    # OpenVR client library is loaded from the SteamVR install at run time (not linked/shipped).
-    if(OPENVR_INCLUDE_DIR)
-      add_executable(openhouse-overlay WIN32 apps/openhouse-overlay/main.cpp apps/openhouse-overlay/ui.cpp
-                     apps/openhouse-overlay/base_channels.cpp
-                     apps/openhouse-overlay/openvr_runtime.cpp apps/openhouse-overlay/update_check.cpp
-                     apps/openhouse-overlay/driver_check.cpp
-                     apps/openhouse-overlay/telemetry_client.cpp apps/openhouse-overlay/log_view.cpp
-                     apps/openhouse-overlay/views.cpp)
-      target_include_directories(openhouse-overlay PRIVATE src apps/openhouse-overlay ${OPENVR_INCLUDE_DIR})
+    # The two desktop entry points use one dashboard implementation. USB builds
+    # also include the receiver controls; each app selects its firmware UI at runtime.
+    if(OPENVR_INCLUDE_DIR OR LH_BUILD_USB)
+      add_library(lh_native_dashboard STATIC
+        apps/openhouse-overlay/ui.cpp apps/openhouse-overlay/base_channels.cpp
+        apps/openhouse-overlay/update_check.cpp apps/openhouse-overlay/driver_check.cpp
+        apps/openhouse-overlay/telemetry_client.cpp apps/openhouse-overlay/log_view.cpp
+        apps/openhouse-overlay/views.cpp)
+      target_include_directories(lh_native_dashboard PUBLIC apps apps/openhouse-overlay PRIVATE src)
+      target_link_libraries(lh_native_dashboard PUBLIC lh_common lh_imgui nlohmann_json::nlohmann_json
+        PRIVATE lh_report ${CMAKE_DL_LIBS})
       if(LIGHTHOUSE_INCLUDE_DIR)
-        target_compile_definitions(openhouse-overlay PRIVATE LH_CHECK_LIGHTHOUSE_ABI)
+        target_compile_definitions(lh_native_dashboard PRIVATE LH_CHECK_LIGHTHOUSE_ABI)
       endif()
-      target_link_libraries(openhouse-overlay PRIVATE lh_common lh_report lh_imgui nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS})
       if(LH_BUILD_USB)
-        target_sources(openhouse-overlay PRIVATE apps/doorman-dongle-manager/ui.cpp apps/doorman-dongle-manager/dongle.cpp)
-        target_compile_definitions(openhouse-overlay PRIVATE LH_ENABLE_DONGLE_UI=1)
-        target_link_libraries(openhouse-overlay PRIVATE lh_usb)
-        if(WIN32)
-          target_link_libraries(openhouse-overlay PRIVATE setupapi cfgmgr32)
-        endif()
+        target_sources(lh_native_dashboard PRIVATE apps/doorman-dongle-manager/ui.cpp)
+        target_include_directories(lh_native_dashboard PRIVATE doorman/common)
+        target_compile_definitions(lh_native_dashboard PUBLIC LH_ENABLE_DONGLE_UI=1)
+        target_link_libraries(lh_native_dashboard PRIVATE lh_installer_core lh_dongle_model lh_usb)
       endif()
       if(WIN32)
-        target_link_libraries(openhouse-overlay PRIVATE winhttp shell32 winmm)
+        target_link_libraries(lh_native_dashboard PRIVATE winhttp shell32)
+      endif()
+    endif()
+
+    if(OPENVR_INCLUDE_DIR)
+      add_executable(openhouse-overlay WIN32 apps/openhouse-overlay/main.cpp apps/openhouse-overlay/openvr_runtime.cpp)
+      target_include_directories(openhouse-overlay PRIVATE src ${OPENVR_INCLUDE_DIR})
+      target_link_libraries(openhouse-overlay PRIVATE lh_native_dashboard ${CMAKE_DL_LIBS})
+      if(WIN32)
+        target_link_libraries(openhouse-overlay PRIVATE winmm)
       endif()
       if(MSVC)
-        target_link_options(openhouse-overlay PRIVATE /ENTRY:mainCRTStartup)  # a GUI app with main()
+        target_link_options(openhouse-overlay PRIVATE /ENTRY:mainCRTStartup)
       endif()
       install(TARGETS openhouse-overlay RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     endif()
-    # openhouse-installer: installs/uninstalls the driver and flashes openhouse's firmware (base
-    # stations, dongles, device radios), as a guided window. Self-contained: GLFW and ImGui are
-    # linked in (GLFW statically with LH_STATIC_GLFW), and on Linux the C++ runtime too.
-    add_executable(openhouse-installer WIN32 apps/openhouse-installer/main.cpp apps/openhouse-installer/ui.cpp
-                   apps/openhouse-installer/system.cpp apps/openhouse-installer/driver_install.cpp
-                   apps/openhouse-installer/drives.cpp apps/openhouse-installer/radio.cpp
-                   apps/openhouse-installer/device_type.cpp apps/openhouse-installer/self_update.cpp apps/openhouse-installer/shortcuts.cpp
-                   src/common/nordic_dfu.cpp)
-    target_include_directories(openhouse-installer PRIVATE include src apps/openhouse-overlay)
-    # The udev rule it installs (Linux), from the one file the Nix package installs too.
-    file(READ "${CMAKE_SOURCE_DIR}/cmake/linux/60-openhouse.rules" LH_UDEV_RULES)
-    file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/generated/lh/udev_rules.h"
-         CONTENT "// Generated from cmake/linux/60-openhouse.rules.\n#pragma once\nconstexpr const char* kUdevRules = R\"udev(@LH_UDEV_RULES@)udev\";\n" @ONLY)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/cmake/linux/60-openhouse.rules")
-    target_include_directories(openhouse-installer PRIVATE "${CMAKE_BINARY_DIR}/generated")
-    target_link_libraries(openhouse-installer PRIVATE lh_imgui ${LH_HIDAPI_TARGET} nlohmann_json::nlohmann_json ZLIB::ZLIB)
-    if(WIN32)
-      target_link_libraries(openhouse-installer PRIVATE shell32 ole32 uuid setupapi cfgmgr32 winhttp)
-    else()
-      target_link_options(openhouse-installer PRIVATE -static-libstdc++ -static-libgcc)
-    endif()
-    if(MSVC)
-      target_link_options(openhouse-installer PRIVATE /ENTRY:mainCRTStartup)
-    endif()
-    install(TARGETS openhouse-installer RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-    # doorman-dongle-manager: desktop monitoring & Doorman Dongle control window (shares the unified
-    # tracking + 3D room map + Doorman radio/channel UI with openhouse-overlay).
+
     if(LH_BUILD_USB)
-      add_executable(doorman-dongle-manager WIN32 apps/doorman-dongle-manager/main.cpp apps/doorman-dongle-manager/ui.cpp
-                     apps/doorman-dongle-manager/dongle.cpp src/common/nordic_dfu.cpp
-                     apps/openhouse-overlay/ui.cpp apps/openhouse-overlay/base_channels.cpp
-                     apps/openhouse-overlay/driver_check.cpp apps/openhouse-overlay/telemetry_client.cpp
-                     apps/openhouse-overlay/log_view.cpp apps/openhouse-overlay/views.cpp
-                     apps/openhouse-overlay/update_check.cpp)
-      target_include_directories(doorman-dongle-manager PRIVATE src src/transport/usb apps/openhouse-overlay)
-      target_compile_definitions(doorman-dongle-manager PRIVATE LH_ENABLE_DONGLE_UI=1 LH_DONGLE_FIRMWARE_UI=1)
-      if(LIGHTHOUSE_INCLUDE_DIR)
-        target_compile_definitions(doorman-dongle-manager PRIVATE LH_CHECK_LIGHTHOUSE_ABI)
-      endif()
-      target_link_libraries(doorman-dongle-manager PRIVATE lh_usb lh_common lh_report lh_imgui nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS})
+      add_executable(openhouse-installer WIN32 apps/openhouse-installer/main.cpp
+        apps/openhouse-installer/ui.cpp apps/openhouse-installer/self_update.cpp)
+      target_include_directories(openhouse-installer PRIVATE src apps/openhouse-overlay)
+      target_link_libraries(openhouse-installer PRIVATE lh_installer_core lh_common lh_imgui ${LH_HIDAPI_TARGET}
+        nlohmann_json::nlohmann_json ZLIB::ZLIB)
       if(WIN32)
-        target_link_libraries(doorman-dongle-manager PRIVATE winhttp shell32 setupapi cfgmgr32)
+        target_link_libraries(openhouse-installer PRIVATE shell32 ole32 uuid setupapi cfgmgr32 winhttp)
+      else()
+        target_link_options(openhouse-installer PRIVATE -static-libstdc++ -static-libgcc)
       endif()
       if(MSVC)
-        target_link_options(doorman-dongle-manager PRIVATE /ENTRY:mainCRTStartup)  # a GUI app with main()
+        target_link_options(openhouse-installer PRIVATE /ENTRY:mainCRTStartup)
+      endif()
+      install(TARGETS openhouse-installer RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+      add_executable(doorman-dongle-manager WIN32 apps/doorman-dongle-manager/main.cpp)
+      target_include_directories(doorman-dongle-manager PRIVATE src doorman/common)
+      target_link_libraries(doorman-dongle-manager PRIVATE lh_native_dashboard lh_usb)
+      if(MSVC)
+        target_link_options(doorman-dongle-manager PRIVATE /ENTRY:mainCRTStartup)
       endif()
       install(TARGETS doorman-dongle-manager RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     endif()
@@ -504,6 +524,7 @@ if(LH_BUILD_TESTS)
   enable_testing()
   find_package(GTest REQUIRED)
   add_executable(lh_unit_tests
+    tests/unit/test_driver_settings.cpp
     tests/unit/test_platform.cpp
     tests/unit/test_version.cpp
     tests/unit/test_tracker_names.cpp
@@ -517,6 +538,8 @@ if(LH_BUILD_TESTS)
     tests/unit/test_mixed_light.cpp
     tests/unit/test_rotor_wobble.cpp
     tests/unit/test_rotor_reference.cpp
+    tests/unit/test_dongle_manager_board.cpp
+    tests/unit/test_slimevr_flash.cpp
     src/runtime/mixed_light.cpp)
   target_include_directories(lh_unit_tests PRIVATE src)
   target_link_libraries(lh_unit_tests PRIVATE lh_tracking nlohmann_json::nlohmann_json GTest::gtest_main)
@@ -527,7 +550,11 @@ if(LH_BUILD_TESTS)
     target_sources(lh_unit_tests PRIVATE tests/unit/test_report_parser.cpp tests/unit/test_device_config.cpp
       tests/unit/test_raw_capture.cpp tests/unit/test_radio_mode.cpp tests/unit/test_hid_list.cpp
       tests/unit/test_doorman_channels.cpp)
-    target_link_libraries(lh_unit_tests PRIVATE lh_usb)
+    add_library(lh_test_stock_driver SHARED tests/common/stock_driver_fixture.cpp)
+    target_sources(lh_unit_tests PRIVATE tests/unit/test_stock_driver.cpp)
+    target_compile_definitions(lh_unit_tests PRIVATE LH_TEST_STOCK_DRIVER="$<TARGET_FILE:lh_test_stock_driver>")
+    target_link_libraries(lh_unit_tests PRIVATE lh_usb lh_installer_core)
+    add_dependencies(lh_unit_tests lh_test_stock_driver)
     get_target_property(LH_USB_TARGET_TYPE lh_usb TYPE)
     if(LH_USB_TARGET_TYPE STREQUAL "STATIC_LIBRARY")
       # Several Doorman Dongles at once. The test defines hidapi's entry points itself (fake
@@ -550,6 +577,13 @@ if(LH_BUILD_TESTS)
   target_include_directories(space_calibrator_test PRIVATE include src)
   target_link_libraries(space_calibrator_test PRIVATE lh_common Eigen3::Eigen nlohmann_json::nlohmann_json GTest::gtest_main)
   add_test(NAME space_calibrator COMMAND space_calibrator_test)
+  add_executable(face_tracking_test
+    tests/openvr/face_tracking_test.cpp
+    src/openvr/face_tracking_osc.cpp
+    src/openvr/face_tracking_engine.cpp)
+  target_include_directories(face_tracking_test PRIVATE include src)
+  target_link_libraries(face_tracking_test PRIVATE lh_common nlohmann_json::nlohmann_json GTest::gtest_main Threads::Threads)
+  add_test(NAME face_tracking COMMAND face_tracking_test)
   if(TARGET driver_lighthouse)
     add_library(lh_test_ble SHARED tests/openvr/fake_lighthouse_ble.cpp)
     add_executable(lh_openvr_component_tests tests/openvr/test_components.cpp tests/openvr/test_base_channels.cpp src/openvr/hand_skeleton.cpp src/openvr/raw_alignment.cpp src/openvr/steam_rooms.cpp src/openvr/room_publisher.cpp src/openvr/host_frame.cpp src/openvr/telemetry_server.cpp src/openvr/space_calibrator.cpp src/openvr/pairing_mailbox.cpp apps/openhouse-overlay/base_channels.cpp)
@@ -650,6 +684,8 @@ foreach(entry
     "openhouse-compare|XJBHouse and SteamVR driver comparison"
     "lhviz|XJBHouse developer viewer"
     "openhouse-viewer|XJBHouse driver status viewer"
+    "openhouse-basestations|XJBHouse base station Bluetooth helper|openhouse.ico"
+    "lhsession|XJBHouse session replay tool"
     "openhouse-installer|XJBHouse driver installer|openhouse.ico")
   string(REPLACE "|" ";" parts "${entry}")
   list(GET parts 0 name)

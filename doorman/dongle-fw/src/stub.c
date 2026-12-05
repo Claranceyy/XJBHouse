@@ -53,14 +53,16 @@ static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] 
 static int install_payload(uint32_t seq, uint32_t origin)
 {
   const uint32_t have = (uint32_t)(payload_end - payload_start);
-  if (have < 16 || rd32(payload_start) != LZ_MAGIC) return 0;
+  if (have < 16) return 0;
+  const int compact = rd32(payload_start) == LZ_COMPACT_MAGIC;
+  if (!compact && rd32(payload_start) != LZ_MAGIC) return 0;
   const uint32_t size = rd32(payload_start + 4), crc = rd32(payload_start + 8), len = rd32(payload_start + 12);
   if (!size || size > BANK_IMAGE_MAX || (size & 3) || len > have - 16) return 0;
   erase(BANK_A, BANK_IMAGE_OFS + ((size + 0xFFFu) & ~0xFFFu));
   flash_out_t o = { BANK_A + BANK_IMAGE_OFS, 0, 0 };
   const lz_sink_t k = { flash_put, flash_get, &o };
   NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Wen; nvmc_wait();
-  const int unpacked = lz_unpack(payload_start + 16, len, size, &k);
+  const int unpacked = lz_unpack(payload_start + 16, len, size, compact, &k);
   NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Ren; nvmc_wait();
   if (!unpacked || bank_crc32((const uint8_t *)(BANK_A + BANK_IMAGE_OFS), size) != crc) return 0;
   const bank_header_t h = { BANK_MAGIC, seq, size, crc, origin };

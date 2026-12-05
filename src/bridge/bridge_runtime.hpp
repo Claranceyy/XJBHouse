@@ -1,0 +1,144 @@
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+#include "platform/platform.hpp"
+
+namespace xjb::bridge {
+using json = nlohmann::json;
+namespace fs = std::filesystem;
+
+char* Ok(json data = json::object());
+char* Err(const std::string& message, bool accessDenied = false);
+struct DeviceMismatchInfo {
+  std::string target;
+  std::string expectedModel;
+  std::string actualModel;
+  std::string reason;
+};
+
+char* ErrDeviceMismatch(const DeviceMismatchInfo& info);
+std::string FormatHex16(uint16_t value);
+std::string FormatHex32(uint32_t value);
+fs::path ResolveSteamVR(const json& params);
+fs::path DongleFwFolder();
+void PauseAllUsbForJob();
+
+class BackgroundJob {
+ public:
+  ~BackgroundJob() { Join(); }
+
+  bool Running() const { return running_.load(); }
+
+  void Join() {
+    std::lock_guard lifecycle(lifecycle_);
+    if (thread_.joinable()) thread_.join();
+  }
+
+  void Reset() {
+    std::lock_guard lifecycle(lifecycle_);
+    if (running_.load()) return;
+    if (thread_.joinable()) thread_.join();
+    std::lock_guard lock(mu_);
+    finished_ = false;
+    ok_ = false;
+    progress_ = 0.0f;
+    status_.clear();
+    error_.clear();
+    logs_.clear();
+  }
+
+  bool Start(std::function<bool(BackgroundJob&)> fn, bool pauseUsb = true) {
+    std::lock_guard lifecycle(lifecycle_);
+    if (running_.load()) return false;
+    if (thread_.joinable()) thread_.join();
+    auto activity = std::make_unique<lh::platform::FirmwareActivity>();
+    if (!activity->Acquire()) throw std::runtime_error("桌面更新占用维护通道，无法开始硬件任务");
+    running_.store(true);
+    {
+      std::lock_guard lock(mu_);
+      finished_ = false;
+      ok_ = false;
+      progress_ = 0.0f;
+      status_ = "正在初始化硬件通道...";
+      error_.clear();
+      logs_.clear();
+    }
+    try {
+      thread_ = std::thread([this, fn = std::move(fn), hold = std::move(activity), pauseUsb]() {
+        bool res = false;
+        try {
+          if (pauseUsb) PauseAllUsbForJob();
+          res = fn(*this);
+        } catch (const std::exception& e) {
+          Fail(e.what());
+        }
+        std::lock_guard lock(mu_);
+        ok_ = res;
+        if (res && progress_ < 1.0f) progress_ = 1.0f;
+        finished_ = true;
+        running_.store(false);
+      });
+    } catch (...) {
+      running_.store(false);
+      throw;
+    }
+    return true;
+  }
+
+  void Status(float p, const std::string& text) {
+    std::lock_guard lock(mu_);
+    progress_ = std::clamp(p, 0.0f, 1.0f);
+    status_ = text;
+  }
+
+  void Log(const std::string& line) {
+    std::lock_guard lock(mu_);
+    logs_.push_back(line);
+  }
+
+  void Fail(const std::string& err) {
+    std::lock_guard lock(mu_);
+    error_ = err;
+  }
+
+  json Snapshot() const {
+    std::lock_guard lock(mu_);
+    return json{
+      {"running", running_.load()},
+      {"finished", finished_},
+      {"ok", ok_},
+      {"progress", progress_},
+      {"statusText", status_},
+      {"error", error_},
+      {"logs", logs_}
+    };
+  }
+
+ private:
+  std::mutex lifecycle_;
+  mutable std::mutex mu_;
+  std::atomic<bool> running_{false};
+  bool finished_ = false;
+  bool ok_ = false;
+  float progress_ = 0.0f;
+  std::string status_;
+  std::string error_;
+  std::vector<std::string> logs_;
+  std::thread thread_;
+};
+
+extern BackgroundJob g_job;
+extern std::mutex g_scanMutex;
+char* DispatchFirmware(const std::string& method, const json& params);
+}  // namespace xjb::bridge

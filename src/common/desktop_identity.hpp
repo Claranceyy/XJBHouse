@@ -44,7 +44,9 @@ inline void DesktopIdentity(const char* appId, const char* icon, const char* nam
 #ifdef _WIN32
   (void)appId; (void)icon; (void)name;   // Windows takes each program's own icon
 #else
+#ifdef GLFW_WAYLAND_APP_ID  // GLFW 3.4 and later
   glfwWindowHintString(GLFW_WAYLAND_APP_ID, appId);
+#endif
   glfwWindowHintString(GLFW_X11_CLASS_NAME, appId);
   glfwWindowHintString(GLFW_X11_INSTANCE_NAME, appId);
   namespace fs = std::filesystem;

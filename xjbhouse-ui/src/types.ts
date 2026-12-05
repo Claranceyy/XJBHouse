@@ -166,6 +166,40 @@ export interface TelemetryReceiver {
   framesPerSec?: number;
   viaRepeater?: number;
   viaRepeaterShare?: number;
+  firmware?: number;
+  firmwareOld?: boolean;
+  radio?: number;
+  radioOld?: boolean;
+  radioIncompatible?: boolean;
+  update?: string;
+  updateProgress?: number;
+  updateError?: string;
+}
+
+export interface BaseStationBleStation {
+  name: string;
+  id: string;
+  version: number;
+  serial: string;
+  busy: boolean;
+  action: string;
+  ok: boolean;
+  error: string;
+}
+
+export interface BaseStationBleStatus {
+  running: boolean;
+  library?: boolean;
+  adapter?: boolean;
+  adapterInfo?: string;
+  error?: string;
+  scanning?: boolean;
+  scanned?: boolean;
+  waking?: boolean;
+  manage: boolean;
+  autoPower: boolean;
+  sleep: 'standby' | 'off';
+  stations?: BaseStationBleStation[];
 }
 
 export interface SharedBodyMapEntry {
@@ -176,9 +210,12 @@ export interface SharedBodyMapEntry {
   badge?: string;
 }
 
+export type SharedTarkovHudSkin = 'tarkov' | 'girl' | 'cat';
+
 export interface SharedBodyMapPayload {
   version: number;
   slots: Record<string, SharedBodyMapEntry>;
+  skin?: SharedTarkovHudSkin;
 }
 
 export interface TelemetryState {
@@ -199,7 +236,143 @@ export interface TelemetryState {
   hmd?: TelemetryHmd | null;
   externalDevices?: TelemetryExternalDevice[];
   spaceCalib?: SpaceCalibState;
-  settings?: Record<string, unknown>;
+  faceTracking?: FaceTrackingState | null;
+  settings?: {
+    baseStations?: BaseStationBleStatus;
+    [key: string]: unknown;
+  };
+}
+
+export type FaceSourceMode = 'auto' | 'vd' | 'steamlink' | 'pico' | 'osc';
+
+export interface FaceTuningParams {
+  eyeSmoothing: number;
+  faceSmoothing: number;
+  blinkSensitivity: number;
+  gazeScaleX: number;
+  gazeScaleY: number;
+  gazeOffsetY: number;
+  jawGain: number;
+  mouthGain: number;
+  browGain: number;
+  cheekGain: number;
+  tongueGain: number;
+  deadband: number;
+  regionEyeGaze: boolean;
+  regionEyeLid: boolean;
+  regionBrow: boolean;
+  regionCheek: boolean;
+  regionMouth: boolean;
+  regionTongue: boolean;
+}
+
+export interface FaceCustomRule {
+  id: string;
+  packName: string;
+  sourceParam: string;
+  targetAddress: string;
+  scale: number;
+  offset: number;
+  clampMin: number;
+  clampMax: number;
+  invert: boolean;
+  asBool: boolean;
+  boolThreshold: number;
+  enabled: boolean;
+}
+
+export interface FaceTrackingConfig {
+  enabled: boolean;
+  eyeEnabled: boolean;
+  faceEnabled: boolean;
+  sourceMode: FaceSourceMode;
+  oscOutHost: string;
+  oscOutPort: number;
+  steamLinkPort: number;
+  picoPort: number;
+  customOscInPort: number;
+  sendVrcNativeEye: boolean;
+  autoCloseOnOffHead: boolean;
+  binaryEncoding: boolean;
+  usePerAvatarConfig: boolean;
+  paused: boolean;
+  maxSendHz: number;
+  globalTuning: FaceTuningParams;
+  avatarOverrides: Record<string, FaceTuningParams>;
+  customRules: FaceCustomRule[];
+}
+
+export interface FacePreviewValues {
+  leftEyeX: number;
+  leftEyeY: number;
+  rightEyeX: number;
+  rightEyeY: number;
+  leftEyeOpen: number;
+  rightEyeOpen: number;
+  leftEyeWide: number;
+  rightEyeWide: number;
+  jawOpen: number;
+  mouthSmile: number;
+  mouthFrown: number;
+  mouthPucker: number;
+  cheekPuff: number;
+  browUp: number;
+  browDown: number;
+  tongueOut: number;
+}
+
+export interface FaceTrackingState {
+  enabled: boolean;
+  paused: boolean;
+  running: boolean;
+  eyeValid: boolean;
+  faceValid: boolean;
+  offHeadMuted: boolean;
+  vrcftConflict: boolean;
+  sourceMode: FaceSourceMode;
+  activeSource: 'none' | 'vd' | 'steamlink' | 'pico' | 'osc';
+  activePluginName: string;
+  avatarId: string;
+  avatarName: string;
+  matchedParams: number;
+  totalAvatarParams: number;
+  binaryParams: number;
+  oscQueryHttpPort: number;
+  oscQueryUdpPort: number;
+  inputHz: number;
+  oscOutHz: number;
+  processLatencyMs: number;
+  packetsSent: number;
+  packetsIn: number;
+  lastError: string;
+  preview: FacePreviewValues;
+  usingAvatarOverride: boolean;
+  config: FaceTrackingConfig;
+}
+
+export interface FacePluginEntry {
+  revision?: string;
+  id: string;
+  kind: 'mapping_pack' | 'process_plugin';
+  name: string;
+  version: string;
+  author: string;
+  description: string;
+  enabled: boolean;
+  running: boolean;
+  pid?: number | null;
+  ruleCount: number;
+  rules: FaceCustomRule[];
+  executable: string;
+  args: string[];
+  protocol: string;
+  filePath: string;
+}
+
+export interface FacePluginBundleState {
+  pluginsDir: string;
+  plugins: FacePluginEntry[];
+  activeRules: FaceCustomRule[];
 }
 
 export interface TelemetryLog {
@@ -299,6 +472,8 @@ export interface BridgeDongleSlot {
   lightPerSec: number;
   relayPerSec: number;
   relayRssi: number;
+  radio?: number;
+  storedRadio?: number;
 }
 
 export interface BridgeHopChannel {
@@ -408,10 +583,16 @@ export interface BridgeDongle {
     msSinceSrep: number;
     autoSerial: string;
     autoFirmware: number;
+    autoBoard?: number;
+    autoBoardName?: string;
+    autoState?: number;
     hearsMainRssi: number;
     heardRssi: number;
   }>;
   slots: BridgeDongleSlot[];
+  repeaterEnabled?: boolean;
+  autoRepeater?: boolean;
+  xjbFlashSupported?: boolean;
 }
 
 export interface DeviceTypeEntry {
@@ -439,6 +620,8 @@ export interface DeviceTypeScan {
 export interface FirmwareScanAll {
   firmwareFolder: string;
   packagedDongleVersion: number;
+  minDongleVersion?: number;
+  xjbExtVersion?: number;
   hasLhbsImage: boolean;
   hasStockBaseImage: boolean;
   boards: Array<{
@@ -451,9 +634,35 @@ export interface FirmwareScanAll {
     indexRadio: boolean;
     dfuByPads: boolean;
   }>;
-  baseStations: Array<{ name: string; mount: string; device: string }>;
-  uf2Drives: Array<{ name: string; mount: string; board: string; model: string; softDevice: boolean }>;
+  baseStations: Array<{ name: string; mount: string; device: string; usbSerial?: string; usbPort?: string; attachment?: string }>;
+  uf2Drives: Array<{
+    name: string;
+    mount: string;
+    board: string;
+    model: string;
+    softDevice: boolean;
+    softDeviceText?: string;
+    usbSerial?: string;
+    usbPort?: string;
+    attachment?: string;
+    is52833?: boolean;
+    is52840?: boolean;
+  }>;
   dfuPorts: string[];
+  dfuDevices?: Array<{ port: string; serial: string; location: string }>;
+  slimevrReceivers?: Array<{
+    port: string;
+    serial: string;
+    board: string;
+    target: string;
+    location: string;
+    supported: boolean;
+    boardId: number;
+    boardDisplay: string;
+    soc: string;
+    bootloader: string;
+    unsupportedReason: string;
+  }>;
   doormanDongles: Array<{
     serial: string;
     label: string;
@@ -527,6 +736,8 @@ export interface AppInfo {
     initial_theme?: string | null;
     open_tab?: string | null;
     post_ota?: boolean;
+    deep_link_url?: string | null;
+    target_device?: string | null;
   };
 }
 

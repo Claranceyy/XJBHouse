@@ -2,16 +2,33 @@
  * hop step (hop_cycle_start: the mask taken at a cycle start, the 2 s adaptive round, a new home from cmd 0x36)
  * driven directly with made-up per-channel loss. Nothing here runs the radio.
  *   1. No home, and an explicit 0x36 0xFFFF: the mask equals master's rule round for round (ref_eval below is
- *      master's channels_eval as of f4269bb, copied), over thousands of random rounds.
+ *      master's channels_eval as of f4269bb, copied, with 0x0035's clean-quarter baseline), over thousands of
+ *      random rounds.
  *   2. Homes 0x00FF and 0xFF00: every mask and every channel hopped on is inside the home; never fewer than
  *      HOME_MIN on; a new home starts with all its channels on.
  *   3. Fixed cases: floors inside a home, a home mostly hit by Wi-Fi, refused homes, back to all 16 (at least 8
  *      on, time-outs carried over, and one read the wrong way round after 2^31 ms treated as over).
+ *   4. Repeater mode (cmd 0x31, AUTO_IDLE_MS): on by default, off and on again, off clears a repeater role set by
+ *      hand; a dongle that had a device of its own lately never becomes a repeater on its own.
+ *   5. Dongle sync: the leader takes the slot, count and reserve its last beacon gave the followers.
+ *      A follower that misses a changed period can find the leader again before the sync timeout.
+ *   6. Saved repeater target filters JOINs, and returning to normal restores automatic selection.
+ *   7. Follower rank: keep hearing lower siblings, split a contested turn, and recover after a sibling leaves.
  *   hop_test            exit status 0 when every check passed */
-#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "nrf.h"
+
+/* Allow radio_off's timer wait to finish when a test starts the stub receiver. */
+static int run_radio_clock;
+static NRF_TIMER_Type *test_timer3(void)
+{
+  if (run_radio_clock) stub_timer3.CC[0]++;
+  return &stub_timer3;
+}
+#undef NRF_TIMER3
+#define NRF_TIMER3 test_timer3()
 #include "../dongle-fw/src/link.c"
 
 volatile uint32_t ms_ticks;
@@ -60,7 +77,15 @@ static void ref_eval(void)
         rc[k].strikes--;
     }
   }
-  const unsigned typical = ref_typical(m), bad = CH_BAD_PCT + typical;
+  unsigned typical = ref_typical(m);
+  {                                                          /* 0x0035: the clean quarter when clearly better */
+    uint8_t v[DML_NHOP]; int n = 0;
+    for (int k = 0; k < DML_NHOP; k++)
+      if ((m >> k) & 1 && rc[k].polls >= 20) { uint8_t x = rc[k].loss_pct; int i = n++; while (i > 0 && v[i - 1] > x) { v[i] = v[i - 1]; i--; } v[i] = x; }
+    const unsigned clean = n ? v[(n - 1) / 4] : 0;
+    if (typical > clean + CH_BAD_PCT) typical = clean;
+  }
+  const unsigned bad = CH_BAD_PCT + typical;
   const int everywhere = typical >= CH_EVERYWHERE_PCT;
   for (;;) {
     int worst = -1;
@@ -301,7 +326,7 @@ static void test_tuning(void)
   for (int k = 0; k < DML_NHOP; k++) { wide[k] = k < 10 ? 10 : 1; occl[k] = 25; }
   reset_all(1000);
   fixed_round(wide);
-  CHECK(mask == 0xFFFF, "default median on 10/16 dirty drops nothing: mask %04x", mask);
+  CHECK(mask == 0xFF00, "10/16 dirty: judged against the clean quarter, dirty ones dropped to the floor of 8: mask %04x", mask);
   CHECK(cmd_tuning(5, 5, 20, 0x80 | CH_F_QUARTILE, out) == 0 && out[1] == 5 && out[3] == CH_F_QUARTILE, "set quartile+min5");
   fixed_round(wide);
   CHECK(mask == 0xFC00, "quartile+min5 drops all 10 dirty channels, keeps 6 clean: mask %04x", mask);
@@ -332,173 +357,406 @@ static void test_tuning(void)
         out[2] == CH_EVERYWHERE_PCT && out[3] == 0, "0xFF resets all tuning fields");
 }
 
-static int cmd_home_ex(uint16_t h, uint8_t save, uint8_t out[9])
+static int cmd_repeater_mode(uint8_t v, uint8_t *enabled)
 {
-  uint8_t in[64] = { 0x36, 1, (uint8_t)h, (uint8_t)(h >> 8), save }, d[61] = { 0 }, st = 0;
-  CHECK(link_cmd(in, d, &st) == 1, "0x36 not handled");
-  if (out) memcpy(out, d, 9);
+  uint8_t in[64] = { 0x31, 1, v }, d[61] = { 0 }, st = 0;
+  CHECK(link_cmd(in, d, &st) == 1, "0x31 not handled");
+  if (enabled) *enabled = d[0];
   return st;
 }
-static int cmd_tuning_ex(uint8_t bad, uint8_t min_on, uint8_t everywhere, uint8_t flags, uint8_t save, uint8_t out[12])
+static void test_repeater_mode(void)
 {
-  uint8_t in[64] = { 0x30, 1, bad, min_on, everywhere, flags, save }, d[61] = { 0 }, st = 0;
-  CHECK(link_cmd(in, d, &st) == 1, "0x30 not handled");
-  if (out) memcpy(out, d, 12);
-  return st;
+  memset(&pairs.r, 0, sizeof pairs.r); pairs.r.rmagic = ROLE_MAGIC;
+  pairing_until_ms = 0; own_dev_ms = 0; auto_listen_ms = 0; auto_rep = 0; pairs_dirty = 0;
+  uint8_t en = 9;
+  CHECK(cmd_repeater_mode(0xFF, &en) == 0 && en == 1, "repeater mode on by default: %u", en);
+  CHECK(cmd_repeater_mode(2, 0) == 2, "0x31 value 2 refused");
+  /* with nothing connected for a while: it may listen (become a repeater on its own) */
+  ms_ticks = 100000;
+  CHECK(auto_may_listen(0), "idle dongle may become a repeater");
+  /* nothing paired: right after start-up too */
+  const uint16_t used = pairs.used; pairs.used = 0; own_dev_ms = 0; ms_ticks = 1000; auto_listen_ms = 0;
+  CHECK(auto_may_listen(0), "nothing paired: listens at once after start-up");
+  pairs.used = 1; auto_listen_ms = 0;
+  CHECK(!auto_may_listen(0), "paired: waits AUTO_IDLE_MS after start-up");
+  ms_ticks = 100000;
+  /* the hysteresis: a device of its own seen, then gone: not for AUTO_IDLE_MS */
+  auto_may_listen(1);
+  ms_ticks += 2000;
+  CHECK(!auto_may_listen(0), "a device 2 s ago: stays a dongle");
+  ms_ticks += AUTO_IDLE_MS - 2000 - 1;
+  CHECK(!auto_may_listen(0), "just under AUTO_IDLE_MS: stays a dongle");
+  ms_ticks += 2;
+  CHECK(auto_may_listen(0), "past AUTO_IDLE_MS: may listen again");
+  /* off: never, and an automatic repeater turns back into a dongle; kept for the flash */
+  auto_rep = 1;
+  CHECK(cmd_repeater_mode(0, &en) == 0 && en == 0, "disable");
+  CHECK(!auto_rep && (pairs.r.flags & ROLE_F_NO_AUTO) && pairs_dirty, "disabled: auto repeater off, saved");
+  ms_ticks += 100000;
+  CHECK(!auto_may_listen(0), "disabled: never listens");
+  pairs.used = used;
+  /* a repeater set by hand: off clears it too */
+  CHECK(cmd_repeater_mode(1, &en) == 0 && en == 1 && !(pairs.r.flags & ROLE_F_NO_AUTO), "enable");
+  pairs.r.role = 1;
+  CHECK(cmd_repeater_mode(0, 0) == 0 && pairs.r.role == 0, "disable clears a hand-set repeater role");
+  /* 0x3F reports it at d[12] */
+  uint8_t in[64] = { 0x3F, 1, 0xFF }, d[61] = { 0 }, st = 0;
+  link_cmd(in, d, &st);
+  CHECK(st == 0 && d[12] == 0, "0x3F d[12] says disabled: %u", d[12]);
+  cmd_repeater_mode(1, 0);
+  memset(d, 0, sizeof d); link_cmd(in, d, &st);
+  CHECK(d[12] == 1, "0x3F d[12] says enabled: %u", d[12]);
 }
 
-static void check_legacy_slots(const uint8_t id0[8], const uint8_t id3[8], const char *name0)
+static void repeater_join(uint32_t base, uint8_t len, uint8_t loss, uint32_t named)
 {
-  uint8_t in_slots[64] = { 0x25, 1, 0 }, d[61] = { 0 }, st = 0;
-  CHECK(link_cmd(in_slots, d, &st) == 1 && st == 0, "0x25 slots read");
-  CHECK(d[0] == 1 && memcmp(d + 2, id0, 8) == 0, "slot 0 id preserved");
-  CHECK(d[10] == 0 && d[20] == 0, "slots 1,2 stay empty");
-  CHECK(d[30] == 1 && memcmp(d + 32, id3, 8) == 0, "slot 3 id preserved");
-
-  uint8_t in_n0[64] = { 0x35, 1, 0 }, in_n3[64] = { 0x35, 1, 3 };
-  memset(d, 0, sizeof d); st = 0;
-  CHECK(link_cmd(in_n0, d, &st) == 1 && st == 0 && d[0] == strlen(name0) && memcmp(d + 1, name0, strlen(name0)) == 0,
-        "slot 0 name preserved (%s)", name0);
-  memset(d, 0, sizeof d); st = 0;
-  CHECK(link_cmd(in_n3, d, &st) == 1 && st == 0 && d[0] == 5 && memcmp(d + 1, "Chest", 5) == 0,
-        "slot 3 name preserved");
-
-  uint8_t in_rv[64] = { 0x38, 1 };
-  memset(d, 0, sizeof d); st = 0;
-  uint32_t rv0 = 0, rv3 = 0;
-  CHECK(link_cmd(in_rv, d, &st) == 1 && st == 0 && d[0] == DML_SLOTS, "0x38 radio versions read");
-  memcpy(&rv0, d + 1, 4); memcpy(&rv3, d + 1 + 3 * 4, 4);
-  CHECK(rv0 == 0x6A00002Au && rv3 == 0x0A00001Bu, "radio versions preserved (%08x, %08x)", rv0, rv3);
-
-  uint8_t in_sat[64] = { 0x3C, 1, 0xFF };
-  memset(d, 0, sizeof d); st = 0;
-  CHECK(link_cmd(in_sat, d, &st) == 1 && st == 0 && d[1] == 0x02, "repeater sat_mask preserved (%02x)", d[1]);
+  uint8_t *b = sr_buf[sr_cur], *p = b + 1;
+  memset(b, 0, 1 + DML_JOIN_LEN_X);
+  b[0] = len; p[0] = DML_JOIN;
+  memcpy(p + 1, &base, 4);
+  p[21] = loss; p[22] = 0x40;
+  if (named) { p[23] = 0x80; memcpy(p + 24, &named, 4); }
+  stub_radio.CRCSTATUS = 1;
+  stub_radio.RSSISAMPLE = 45;
+  stub_radio.EVENTS_END = 1;
+  RADIO_IRQHandler();
 }
 
-static void test_flash_persist(void)
+static void test_repeater_target(void)
 {
-  uint8_t h9[9] = { 0 }, t12[12] = { 0 };
+  const uint32_t pinned = 0x11131517, other = 0x21232527;
+  net_base = 0x31333537;
+  ms_ticks = 100000;
+  run_radio_clock = 1;
+  pairs.r.role = 1; pairs.r.sat_id = 1; pairs.r.main_base = pinned;
+  sv_begin();
+  CHECK(!sv_auto && sv_search && sv_mbase == pinned && sv_id == 1, "saved repeater starts by looking for its main and id");
+  repeater_join(other, DML_JOIN_LEN_X, 75, net_base);
+  CHECK(sv_search && sv_mbase == pinned, "pinned repeater ignores a busier main even if named");
+  repeater_join(pinned, DML_JOIN_LEN, 0, 0);
+  CHECK(!sv_search && sv_mbase == pinned, "pinned repeater accepts the older 21-byte JOIN from its main");
 
-  /* 1a. Blank NOR flash (all 0xFF): 0 erases at boot, 0x36/0x30 report defaults as saved */
+  stub_radio.EVENTS_DISABLED = 1;
+  RADIO_IRQHandler();
+  ms_ticks += 1001;
+  sat_poll();
+  CHECK(sv_search && sv_mbase == pinned, "after signal loss the repeater searches for the same main");
+
+  /* The existing return-to-normal / mode-off paths can leave main_base in a role-0 saved page. */
+  CHECK(cmd_repeater_mode(0, NULL) == 0 && pairs.r.role == 0, "turning repeater mode off clears the manual role");
+  CHECK(cmd_repeater_mode(1, NULL) == 0, "turn automatic mode back on");
+  pairs.r.main_base = pinned;  /* simulate an existing role-0 page containing the old pin */
+  memset(sv_mains, 0, sizeof sv_mains);
+  ms_ticks += AUTO_ALONE_MS + 1;
+  CHECK(auto_may_listen(0), "back to normal may start automatic repeater mode");
+  auto_rep = 1;
+  sv_begin();
+  CHECK(sv_auto && sv_search && !sv_mbase, "automatic start ignores a stale pin in a role-0 page");
+  repeater_join(pinned, DML_JOIN_LEN_X, 5, 0);
+  repeater_join(other, DML_JOIN_LEN_X, 75, 0);
+  ms_ticks += 1001;
+  sat_poll();
+  CHECK(sv_want == other, "automatic repeater chooses the other main when it needs more help");
+  repeater_join(other, DML_JOIN_LEN_X, 75, net_base);
+  CHECK(!sv_search && sv_mbase == other && sv_id == 0, "automatic repeater takes the id assigned by its new main");
+
+  auto_rep = 0; pairs.r.role = 1; pairs.r.main_base = 0;
+  sv_begin();
+  CHECK(sv_auto && sv_search && !sv_mbase, "dedicated repeater with base zero may still choose a main automatically");
+  memset(&pairs.r, 0, sizeof pairs.r); pairs_dirty = 0;
+  run_radio_clock = 0;
+}
+
+static void test_sync_cycle(void)
+{
+  uint8_t beacon[DML_JOIN_LEN_S] = { DML_JOIN };
+  ms_ticks = 1000; link_on = 1; net_base = 1;
+  sy_peer[0].base = 2; sy_peer[0].ms = ms_ticks;
+  sy_need_slot = 799; sy_need_r8 = 0;
+  sy_decide(5, 0);
+  CHECK(sy_mode == SY_LEAD && sy_rank == 0 && sy_period() == 4700, "first leader cycle uses current needs");
+
+  sy_cnt = SYNC_EVERY - 1;
+  sy_decide(5, 0);
+  sy_cnt = 0;                                               /* the count-0 JOIN, without running the radio */
+  memcpy(beacon + 1, &net_base, 4);
+  beacon[30] = DML_SYNC_F_LEAD;
+  beacon[31] = sy_next_slot8; beacon[32] = sy_next_n; beacon[35] = sy_next_r8;
+  sy_need_slot = 847; sy_need_r8 = 16;
+  for (unsigned i = 0; i < SYNC_EVERY; i++) {
+    sy_decide(6, 1);
+    CHECK(sy_slot8 == beacon[31] && sy_n == beacon[32] && sy_r8 == beacon[35],
+          "cycle %u after JOIN: got %u/%u/%u, announced %u/%u/%u", i + 1,
+          sy_slot8, sy_n, sy_r8, beacon[31], beacon[32], beacon[35]);
+    sy_cnt = (uint8_t)((sy_cnt + 1u) % SYNC_EVERY);
+  }
+  CHECK(sy_next_slot8 == 106 && sy_next_n == 6 && sy_next_r8 == 16, "the next JOIN advertises the new needs");
+  sy_decide(6, 1);
+  CHECK(sy_slot8 == 106 && sy_n == 6 && sy_r8 == 16 && sy_period() == 5916, "take the next JOIN's tuple");
+
+  net_base = 3;
+  sy_heard(beacon, sizeof beacon, 10000);
+  sy_decide(8, 1);
+  CHECK(sy_mode == SY_FOLLOW && sy_rank == 2 && sy_slot8 == 100 && sy_n == 5 && !sy_r8 && sy_period() == 4700,
+        "rank-2 follower takes the beacon's tuple regardless of its own needs");
+}
+
+static void test_sync_missed_period(void)
+{
+  const uint32_t last_tail = 1000000;
+  uint32_t root = 1;
+  uint8_t beacon[DML_JOIN_LEN_S] = { DML_JOIN };
+  memcpy(beacon + 1, &root, sizeof root);
+  beacon[30] = DML_SYNC_F_LEAD;
+  beacon[31] = 250;
+  beacon[32] = 5;
+  beacon[35] = 100;
+  memset(sy_peer, 0, sizeof sy_peer);
+  net_base = 2; sy_mode = SY_ALONE; sy_disc_ms = 0; sy_lost = 0;
+  ms_ticks = last_tail / 1000u;
+  sy_heard(beacon, sizeof beacon, last_tail + TX_ADDR_US);
+  const uint32_t old_period = sy_period();
+  CHECK(old_period == 11500, "last heard period is 11500 us");
+  CHECK(sy_discover_us() == 96200u, "recovery covers the stale interval plus period growth and RX guard");
+
+  /* Drop only the JOIN that announces a 400 us increase to the period. The next
+     clean beacon is outside the old grid and sits beyond a short discovery scan. */
+  beacon[35] = 150;
+  const uint32_t new_period = old_period + 400u;
+  uint32_t next_tail = last_tail + SYNC_EVERY * (old_period + new_period);
+  const uint32_t frame_us = TX_ADDR_US + 4u * (3u + sizeof beacon);
+  uint32_t acquired_us = 0;
+  unsigned scans = 0;
+  for (unsigned cycle_no = 1; ; cycle_no++) {
+    const uint32_t now = last_tail + 700u + (cycle_no - 1u) * old_period;
+    const uint32_t tail = now + old_period - 700u;
+    ms_ticks = now / 1000u;
+    uint32_t start = 0, end = 0;
+    if (sy_discover_due(5)) {
+      sy_disc_ms = ms_ticks;
+      scans++;
+      start = now;
+      end = now + sy_discover_us();
+    } else if (cycle_no % SYNC_EVERY == 0) {
+      start = tail - 200u; end = tail + 600u;
+    }
+    if (end) {
+      while (next_tail < start) next_tail += SYNC_EVERY * new_period;
+      if (next_tail + frame_us < end) {
+        acquired_us = next_tail - last_tail;
+        ms_ticks = next_tail / 1000u;
+        sy_heard(beacon, sizeof beacon, next_tail + TX_ADDR_US);
+      }
+    }
+    sy_decide(5, 1);
+    if (acquired_us || sy_mode != SY_FOLLOW) break;
+  }
+
+  CHECK(acquired_us && acquired_us <= 600000u && scans == 1 && !sy_lost && sy_period() == new_period,
+        "single missed period change: recovered at %lu us with %u scan(s), %lu loss(es), period %lu us",
+        (unsigned long)acquired_us, scans, (unsigned long)sy_lost, (unsigned long)sy_period());
+
+  if (acquired_us) printf("  missed period change: reacquired after %lu us with %u scan(s)\n",
+                          (unsigned long)acquired_us, scans);
+
+  /* A fresh beacon suppresses a scan, and in a continuing drought an attempt is rate-limited. */
+  sy_mode = SY_FOLLOW;
+  sy_root_ms = 5000; sy_disc_ms = 5000;
+  ms_ticks = 5092;
+  CHECK(!sy_discover_due(5), "isolated missed beacon stays on the ordinary grid");
+  ms_ticks = 5500;
+  CHECK(sy_discover_due(5), "500 ms without a beacon starts a recovery scan");
+  sy_disc_ms = ms_ticks;
+  ms_ticks = 5999;
+  CHECK(!sy_discover_due(5), "a recovery scan waits 500 ms before retry");
+  ms_ticks = 6000;
+  CHECK(sy_discover_due(5) && !sy_discover_due(0), "retry only with active devices");
+  sy_r8 = 255;
+  CHECK(sy_discover_us() == 103000u, "recovery is capped at the largest legal beacon interval plus RX guard");
+  sy_mode = SY_ALONE;
+  CHECK(sy_discover_us() == 22000u, "ordinary discovery still listens for 22 ms");
+  sy_mode = SY_FOLLOW;
+  sy_off = 1;
+  CHECK(!sy_discover_due(5), "sync off suppresses recovery");
+  sy_off = 0;
+  ms_ticks = 7001;
+  CHECK(!sy_discover_due(5), "expired follower proceeds to normal loss handling");
+  sy_mode = SY_LEAD;
+  CHECK(!sy_discover_due(5), "leader does not scan");
+}
+
+static void rank_hear(uint32_t base, uint8_t flags)
+{
+  uint8_t beacon[DML_JOIN_LEN_S] = { DML_JOIN };
+  memcpy(beacon + 1, &base, sizeof base);
+  beacon[30] = flags;
+  if (flags & DML_SYNC_F_LEAD) { beacon[31] = 103; beacon[32] = 3; }
+  sy_heard(beacon, sizeof beacon, 10000);
+}
+
+/* The lower-base follower also arrives at rank 1, with a fresh probe schedule. */
+static void rank_contest(uint32_t lower)
+{
+  uint8_t lower_left = 0, lower_shift = 0;
+  const uint32_t higher = net_base;
+  for (unsigned turn = 0; turn < 140 && sy_rank == 1; turn++) {
+    sy_cnt = 2;
+    const uint8_t higher_left = sy_probe_left, higher_shift = sy_probe_shift;
+    net_base = lower; sy_probe_left = lower_left; sy_probe_shift = lower_shift;
+    int lower_tx, lower_rx;
+    sy_schedule(&lower_tx, &lower_rx);
+    lower_left = sy_probe_left; lower_shift = sy_probe_shift;
+    net_base = higher; sy_probe_left = higher_left; sy_probe_shift = higher_shift;
+    int tx, rx;
+    sy_schedule(&tx, &rx);
+    if (rx == SY_RX_SIBLING && lower_tx) {
+      sy_sibling_rx = 1;
+      rank_hear(lower, DML_SYNC_F_FOLLOW);
+      sy_sibling_rx = 0;
+    }
+    ms_ticks += 32;
+    rank_hear(sy_root, DML_SYNC_F_LEAD);
+    sy_decide(3, 0);
+  }
+  CHECK(sy_rank == 2, "the higher base yields even when the initial probe phases match");
+}
+
+static void test_sync_follower_rank(void)
+{
+  const uint32_t root = 0x01010101u, lower = 0x01010105u, higher = 0x41010105u;
+  memset(sy_peer, 0, sizeof sy_peer);
+  ms_ticks = 1000; link_on = 1; sy_off = 0; sy_mode = SY_ALONE; net_base = higher;
+  sy_probe_left = sy_probe_shift = sy_sibling_rx = 0;
+  const uint32_t losses = sy_lost;
+  rank_hear(root, DML_SYNC_F_LEAD);
+  int tx, rx;
+  for (unsigned turn = 0, last_tx = 0; turn < 64; turn++) {
+    /* With two mains the follower still takes timing only from cycle 0 and
+       advertises often enough to keep its entry at the leader. */
+    for (sy_cnt = 0; sy_cnt < SYNC_EVERY; sy_cnt++) {
+      sy_decide(3, 0);
+      sy_schedule(&tx, &rx);
+      if (sy_cnt == 0) {
+        CHECK(!tx && rx == SY_RX_SYNC, "two mains: receive every leader beacon");
+        rank_hear(root, DML_SYNC_F_LEAD);
+      } else if (sy_cnt == 2) {
+        CHECK(tx ? rx == SY_RX_NONE : rx == SY_RX_SIBLING, "two mains: only probe in own slot");
+        CHECK(turn - last_tx <= 2, "two mains: no consecutive skipped JOINs");
+        if (tx) last_tx = turn;
+      } else CHECK(!tx && rx == SY_RX_NONE, "two mains: no other beacon or receive window");
+    }
+    ms_ticks += 32;
+  }
+  CHECK(sy_rank == 1 && sy_lost == losses, "two mains: keep rank and timing");
+  sy_sibling_rx = 1;
+  rank_hear(lower, 0);
+  rank_hear(1, DML_SYNC_F_LEAD);
+  sy_sibling_rx = 0;
+  sy_decide(3, 0);
+  CHECK(sy_rank == 1 && sy_root == root, "sibling windows ignore unrelated JOINs");
+  sy_probe_left = sy_probe_shift = 0;
+  rank_contest(lower);
+
+  sy_cnt = 2; sy_schedule(&tx, &rx);
+  CHECK(!tx && rx == SY_RX_SIBLING, "rank 2 listens in the lower follower's turn");
+  for (unsigned turn = 0; turn < 250; turn++) {
+    ms_ticks += 32;
+    rank_hear(root, DML_SYNC_F_LEAD);
+    sy_sibling_rx = 1;
+    rank_hear(lower, DML_SYNC_F_FOLLOW);
+    sy_sibling_rx = 0;
+    sy_decide(3, 0);
+  }
+  CHECK(sy_rank == 2, "the lower slot's JOINs refresh rank through a cache lifetime");
+
+  const uint32_t last_lower = ms_ticks;
+  while (ms_ticks - last_lower < 10000u) {
+    ms_ticks += 40;
+    rank_hear(root, DML_SYNC_F_LEAD);
+    sy_decide(3, 0);
+  }
+  CHECK(sy_rank == 1 && sy_mode == SY_FOLLOW, "ten seconds without a sibling frees its rank");
+  rank_contest(lower);
+  CHECK(sy_mode == SY_FOLLOW && sy_lost == losses, "returning sibling does not cost leader timing");
+}
+
+/* ==================== XJBHouse extensions tests (at tail) ==================== */
+static void xjb_test_rf_flash_persistence(void)
+{
   memset(stub_pair_page, 0xFF, sizeof stub_pair_page);
   memset(&stub_nvmc, 0, sizeof stub_nvmc);
-  nvmc_erases = 0; ms_ticks = 1000;
-  link_init();
-  CHECK(nvmc_erases == 0, "blank boot must not erase flash (%u)", nvmc_erases);
-  CHECK(cmd_home_ex(0, 0, h9) == 0 && (h9[0] | h9[1] << 8) == 0xFFFF && (h9[2] | h9[3] << 8) == 0xFFFF &&
-        (h9[6] | h9[7] << 8) == 0xFFFF && h9[8] == 1,
-        "blank boot 0x36: home=%04x saved=%04x cap=%u", h9[0] | h9[1] << 8, h9[6] | h9[7] << 8, h9[8]);
-  CHECK(cmd_tuning_ex(0, 0, 0, 0, 0, t12) == 0 && t12[0] == CH_BAD_PCT && t12[1] == 0 &&
-        t12[2] == CH_EVERYWHERE_PCT && t12[3] == 0 && t12[7] == 1 &&
-        t12[8] == CH_BAD_PCT && t12[9] == 0 && t12[10] == CH_EVERYWHERE_PCT && t12[11] == 0,
-        "blank boot 0x30: saved_flag=%u", t12[7]);
+  stub_nvmc.READY = 1;
+  nvmc_erases = 0;
+  /* Simulate MCU cold-boot .data defaults before pairs_load(). */
+  home = mask = next_mask = 0xFFFF; home_set = 0;
+  ch_cfg.bad = CH_BAD_PCT; ch_cfg.min_on = 0; ch_cfg.everywhere = CH_EVERYWHERE_PCT; ch_cfg.flags = 0;
 
-  /* 1b. Pre-existing 0x0034 flash page (pairings + names + radio versions + role, erased 0xFF tail for hop):
-         0 erases at boot, legacy data intact, defaults normalized in RAM */
-  const uint8_t id0[8] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
-  const uint8_t id3[8] = { 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18 };
+  pairs_load();
+  CHECK(home == 0xFFFF && ch_cfg.bad == CH_BAD_PCT && ch_cfg.min_on == 0 && ch_cfg.everywhere == CH_EVERYWHERE_PCT && ch_cfg.flags == 0,
+        "xjb fresh boot loads defaults");
+  CHECK(nvmc_erases == 0, "xjb fresh boot does not erase flash");
+
+  /* Pure upstream 0x36 and 0x30 remain RAM-only with zero flash erases. */
+  uint8_t in[64] = {0}, d[61] = {0}, st = 0;
+  in[0] = 0x36; in[2] = 0xF0; in[3] = 0x0F;
+  CHECK(link_cmd(in, d, &st) && st == 0 && home == 0x0FF0 && nvmc_erases == 0, "upstream 0x36 stays RAM-only");
+  memset(in, 0, sizeof in); memset(d, 0, sizeof d); st = 0;
+  in[0] = 0x30; in[2] = 7; in[3] = 6; in[4] = 25; in[5] = 0x81;
+  CHECK(link_cmd(in, d, &st) && st == 0 && ch_cfg.bad == 7 && nvmc_erases == 0, "upstream 0x30 stays RAM-only");
+
+  /* 0xE0 GET reports unsaved mismatch vs flash defaults. */
+  memset(in, 0, sizeof in); memset(d, 0, sizeof d); st = 0;
+  in[0] = XJB_CMD_RF_FLASH; in[2] = XJB_RF_SUB_GET;
+  CHECK(link_cmd(in, d, &st) && st == 0 && d[0] == XJB_DONGLE_EXT_VERSION &&
+        (d[1] & XJB_RF_F_FLASH_VALID) && !(d[1] & XJB_RF_F_HOME_MATCH) && !(d[1] & XJB_RF_F_TUNING_MATCH),
+        "0xE0 GET reports unsaved RAM divergence");
+
+  /* Apply target home + tuning via pure upstream 0x36/0x30, then commit once via 0xE0 COMMIT. */
+  memset(in, 0, sizeof in); memset(d, 0, sizeof d); st = 0;
+  in[0] = 0x36; in[2] = 0xE0; in[3] = 0x03; /* 0x03E0 (5 channels) */
+  CHECK(link_cmd(in, d, &st) && st == 0 && home == 0x03E0 && nvmc_erases == 0, "upstream 0x36 sets 5ch home");
+  memset(in, 0, sizeof in); memset(d, 0, sizeof d); st = 0;
+  in[0] = 0x30; in[2] = 9; in[3] = 5; in[4] = 30; in[5] = 0x83;
+  CHECK(link_cmd(in, d, &st) && st == 0 && ch_cfg.bad == 9 && nvmc_erases == 0, "upstream 0x30 sets tuning");
+
+  memset(in, 0, sizeof in); memset(d, 0, sizeof d); st = 0;
+  in[0] = XJB_CMD_RF_FLASH; in[2] = XJB_RF_SUB_COMMIT;
+  CHECK(link_cmd(in, d, &st) && st == 0 && nvmc_erases == 1 &&
+        (d[1] & (XJB_RF_F_HOME_MATCH | XJB_RF_F_TUNING_MATCH)) == (XJB_RF_F_HOME_MATCH | XJB_RF_F_TUNING_MATCH),
+        "0xE0 COMMIT saves current RAM home+tuning in one erase");
+
+  /* Repeat identical commit: idempotent, no extra flash wear. */
+  memset(d, 0, sizeof d); st = 0;
+  CHECK(link_cmd(in, d, &st) && st == 0 && nvmc_erases == 1, "0xE0 COMMIT is idempotent");
+
+  /* Unknown subcommand rejected with status 2 and zero flash writes. */
+  memset(in, 0, sizeof in); memset(d, 0, sizeof d); st = 0;
+  in[0] = XJB_CMD_RF_FLASH; in[2] = 0x99;
+  CHECK(link_cmd(in, d, &st) && st == 2 && nvmc_erases == 1, "0xE0 rejects unknown subcommand");
+
+  /* Reboot simulation: clear RAM and reload from tail of PAIR_PAGE. */
+  home = 0xFFFF; mask = 0xFFFF; ch_cfg.bad = CH_BAD_PCT; ch_cfg.min_on = 0; ch_cfg.everywhere = CH_EVERYWHERE_PCT; ch_cfg.flags = 0;
+  memset(&xjb_hop, 0, sizeof xjb_hop);
+  pairs_load();
+  CHECK(home == 0x03E0 && mask == 0x03E0 && ch_cfg.bad == 9 && ch_cfg.min_on == 5 && ch_cfg.everywhere == 30 && ch_cfg.flags == 3,
+        "reboot restores tail-stored XJB RF config");
+  CHECK(nvmc_erases == 1, "clean reboot does not erase flash");
+
+  /* Legacy XJB 0x0035 migration: OHHP right after pair_store_t migrates to tail XJHP on boot. */
   memset(stub_pair_page, 0xFF, sizeof stub_pair_page);
-  {
-    pair_store_t legacy;
-    memset(&legacy, 0, sizeof legacy);
-    legacy.magic = PAIR_MAGIC;
-    legacy.used = (1u << 0) | (1u << 3);
-    memcpy(legacy.id[0], id0, 8);
-    memcpy(legacy.id[3], id3, 8);
-    legacy.names_magic = NAME_MAGIC;
-    memcpy(legacy.name[0], "Left Foot", 9);
-    memcpy(legacy.name[3], "Chest", 5);
-    legacy.radios_magic = RADIO_MAGIC;
-    legacy.radio[0] = 0x6A00002Au;
-    legacy.radio[3] = 0x0A00001Bu;
-    legacy.r.rmagic = ROLE_MAGIC;
-    legacy.r.role = 0;
-    legacy.r.sat_id = 0;
-    legacy.r.sat_mask = 0x02;
-    /* Copy only up to offsetof(pair_store_t, hop); leave hop bytes at 0xFF as fw 0x0034 left them */
-    memcpy(stub_pair_page, &legacy, offsetof(pair_store_t, hop));
-  }
-  nvmc_erases = 0; ms_ticks = 2000;
-  link_init();
-  CHECK(nvmc_erases == 0, "0x0034 upgrade boot must not erase flash (%u)", nvmc_erases);
-  CHECK(cmd_home_ex(0, 0, h9) == 0 && (h9[0] | h9[1] << 8) == 0xFFFF && (h9[6] | h9[7] << 8) == 0xFFFF && h9[8] == 1,
-        "0x0034 upgrade boot 0x36 defaults");
-  CHECK(cmd_tuning_ex(0, 0, 0, 0, 0, t12) == 0 && t12[7] == 1, "0x0034 upgrade boot 0x30 saved=1");
-  check_legacy_slots(id0, id3, "Left Foot");
-
-  /* 2. save = 0 modifies RAM immediately, leaves saved_home = 0xFFFF and d[7] = 0, nvmc_erases == 0,
-        and simulated reboot (link_init) restores 0xFFFF and default tuning */
-  CHECK(cmd_home_ex(0xFF0F, 0, h9) == 0, "0x36 0xFF0F save=0");
-  CHECK((h9[0] | h9[1] << 8) == 0xFF0F && (h9[6] | h9[7] << 8) == 0xFFFF && h9[8] == 1,
-        "save=0 0x36: home=%04x saved=%04x", h9[0] | h9[1] << 8, h9[6] | h9[7] << 8);
-  CHECK(cmd_tuning_ex(5, 6, 25, 0x80 | CH_F_QUARTILE, 0, t12) == 0, "0x30 custom save=0");
-  CHECK(t12[0] == 5 && t12[1] == 6 && t12[2] == 25 && t12[3] == CH_F_QUARTILE && t12[7] == 0 &&
-        t12[8] == CH_BAD_PCT && t12[9] == 0 && t12[10] == CH_EVERYWHERE_PCT && t12[11] == 0,
-        "save=0 0x30: RAM updated, saved_flag=%u", t12[7]);
-  hop_cycle_start(); hop_cycle_start();
-  CHECK(mask == 0xFF0F, "save=0 mask applied in RAM (%04x)", mask);
-  CHECK(nvmc_erases == 0, "save=0 must perform 0 flash erases (%u)", nvmc_erases);
-
-  ms_ticks += 1000;
-  link_init();
-  CHECK(nvmc_erases == 0, "reboot after save=0 must perform 0 flash erases (%u)", nvmc_erases);
-  CHECK(home == 0xFFFF && mask == 0xFFFF && ch_cfg.bad == CH_BAD_PCT && ch_cfg.min_on == 0 &&
-        ch_cfg.everywhere == CH_EVERYWHERE_PCT && ch_cfg.flags == 0,
-        "reboot after save=0 restores 0xFFFF and default tuning");
-  CHECK(cmd_home_ex(0, 0, h9) == 0 && (h9[0] | h9[1] << 8) == 0xFFFF && (h9[6] | h9[7] << 8) == 0xFFFF,
-        "post-reboot 0x36 back to 0xFFFF");
-  CHECK(cmd_tuning_ex(0, 0, 0, 0, 0, t12) == 0 && t12[7] == 1, "post-reboot 0x30 saved_flag=1");
-
-  /* 3. save = 1 commits both home + ch_cfg in a SINGLE flash erase; reboot recovers both from simulated flash */
-  CHECK(cmd_tuning_ex(5, 6, 25, 0x80 | CH_F_QUARTILE, 0, t12) == 0 && t12[7] == 0 && nvmc_erases == 0,
-        "stage ch_cfg in RAM before commit");
-  CHECK(cmd_home_ex(0xFF0F, 1, h9) == 0, "commit home + ch_cfg via 0x36 save=1");
-  CHECK(nvmc_erases == 1, "merged save=1 must erase flash exactly once (%u)", nvmc_erases);
-  CHECK((h9[0] | h9[1] << 8) == 0xFF0F && (h9[6] | h9[7] << 8) == 0xFF0F && h9[8] == 1,
-        "after save=1: home=%04x saved=%04x", h9[0] | h9[1] << 8, h9[6] | h9[7] << 8);
-  CHECK(cmd_tuning_ex(0, 0, 0, 0, 0, t12) == 0 && t12[7] == 1 &&
-        t12[8] == 5 && t12[9] == 6 && t12[10] == 25 && t12[11] == CH_F_QUARTILE,
-        "after save=1: tuning saved_flag=%u saved={%u,%u,%u,%u}", t12[7], t12[8], t12[9], t12[10], t12[11]);
-
-  ms_ticks += 1000;
-  link_init();
-  CHECK(nvmc_erases == 1, "reboot after save=1 must not erase flash (%u)", nvmc_erases);
-  CHECK(home == 0xFF0F && mask == 0xFF0F && ch_cfg.bad == 5 && ch_cfg.min_on == 6 &&
-        ch_cfg.everywhere == 25 && ch_cfg.flags == CH_F_QUARTILE,
-        "reboot recovers home=%04x mask=%04x bad=%u min_on=%u ev=%u flags=%u",
-        home, mask, ch_cfg.bad, ch_cfg.min_on, ch_cfg.everywhere, ch_cfg.flags);
-  CHECK(cmd_home_ex(0, 0, h9) == 0 && (h9[0] | h9[1] << 8) == 0xFF0F && (h9[6] | h9[7] << 8) == 0xFF0F && h9[8] == 1,
-        "reboot 0x36 reports 0xFF0F saved");
-  CHECK(cmd_tuning_ex(0, 0, 0, 0, 0, t12) == 0 && t12[7] == 1 &&
-        t12[0] == 5 && t12[1] == 6 && t12[2] == 25 && t12[3] == CH_F_QUARTILE,
-        "reboot 0x30 reports custom tuning saved");
-  cycles(8, 0xFF0F);
-
-  /* 4. Repeated save = 1 with identical config causes 0 flash erases (zero wear); bad save/args rejected cleanly */
-  CHECK(cmd_home_ex(0xFF0F, 1, h9) == 0 && nvmc_erases == 1, "idempotent 0x36 save=1: 0 erases (%u)", nvmc_erases);
-  CHECK(cmd_tuning_ex(5, 6, 25, 0x80 | CH_F_QUARTILE, 1, t12) == 0 && nvmc_erases == 1,
-        "idempotent 0x30 save=1: 0 erases (%u)", nvmc_erases);
-  CHECK(cmd_home_ex(0, 1, h9) == 0 && nvmc_erases == 1, "idempotent 0x36 h=0 save=1: 0 erases (%u)", nvmc_erases);
-  CHECK(cmd_home_ex(0xFF0F, 2, 0) == 2 && nvmc_erases == 1, "0x36 save=2 rejected");
-  CHECK(cmd_tuning_ex(5, 6, 25, 0x80 | CH_F_QUARTILE, 2, 0) == 2 && nvmc_erases == 1, "0x30 save=2 rejected");
-  CHECK(cmd_home_ex(0x0003, 1, 0) == 2 && home == 0xFF0F && nvmc_erases == 1, "0x36 <5 bits with save=1 rejected");
-
-  /* Direct 0x30 save=1 when tuning changes: 1 erase, and an unconfirmed RAM preview is NOT leaked by cmd 0x34 */
-  CHECK(cmd_tuning_ex(12, 0, 0, 0, 1, t12) == 0 && nvmc_erases == 2 && t12[7] == 1 && t12[8] == 12,
-        "0x30 save=1 commits changed bad_pct=12");
-  CHECK(cmd_home_ex(0xF00F, 0, h9) == 0 && (h9[6] | h9[7] << 8) == 0xFF0F, "temporary RAM preview 0xF00F");
-  {
-    uint8_t in_ren[64] = { 0x34, 1, 0, 10 }, d_ren[61] = { 0 }, st_ren = 0;
-    memcpy(in_ren + 4, "Right Foot", 10);
-    CHECK(link_cmd(in_ren, d_ren, &st_ren) == 1 && st_ren == 0 && nvmc_erases == 3, "rename slot 0 saves pairs");
-  }
-  ms_ticks += 1000;
-  link_init();
-  CHECK(home == 0xFF0F && ch_cfg.bad == 12 && nvmc_erases == 3,
-        "slot rename must not persist unconfirmed RAM preview (home=%04x, bad=%u)", home, ch_cfg.bad);
-
-  /* 5. Verify paired slots, names, radio versions, and repeater settings survived all hop saves intact */
-  check_legacy_slots(id0, id3, "Right Foot");
+  pairs.magic = PAIR_MAGIC; pairs.names_magic = NAME_MAGIC; pairs.radios_magic = RADIO_MAGIC;
+  pairs.r.rmagic = ROLE_MAGIC; pairs.r.role = 0; pairs.r.sat_id = 0; pairs.r.sat_mask = 0; pairs.r.flags = 0; pairs.r.main_base = 0;
+  memcpy(stub_pair_page, &pairs, sizeof pairs);
+  const xjb_hop_store_t legacy = { XJB_HOP_LEGACY_MAGIC, 0xFF00u, 11, 6, 35, 1, 0 };
+  memcpy((uint8_t *)stub_pair_page + sizeof(pair_store_t), &legacy, sizeof legacy);
+  nvmc_erases = 0;
+  pairs_load();
+  CHECK(home == 0xFF00u && ch_cfg.bad == 11 && ch_cfg.min_on == 6 && ch_cfg.everywhere == 35 && ch_cfg.flags == 1 && nvmc_erases == 1,
+        "legacy 0x0035 OHHP migrates to tail XJHP");
+  xjb_hop_store_t migrated;
+  memcpy(&migrated, (const uint8_t *)stub_pair_page + XJB_HOP_PAGE_OFFSET, sizeof migrated);
+  CHECK(migrated.hmagic == XJB_HOP_MAGIC && migrated.home == 0xFF00u && migrated.bad == 11,
+        "migrated record resides at PAIR_PAGE tail offset");
 }
 
 int main(void)
@@ -515,7 +773,12 @@ int main(void)
   test_home_random(0xFC00, 3000);
   test_fixed();
   test_tuning();
-  test_flash_persist();
+  test_repeater_mode();
+  test_repeater_target();
+  test_sync_cycle();
+  test_sync_missed_period();
+  test_sync_follower_rank();
+  xjb_test_rf_flash_persistence();
   printf("hop_test: %d checks, %d failed\n", checks, fails);
   return fails != 0;
 }

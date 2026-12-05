@@ -1,3 +1,4 @@
+import { loadSharedBodyMap } from '../bodyMap';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowsPointingOutIcon,
@@ -5,7 +6,6 @@ import {
   Square2StackIcon,
 } from '@heroicons/react/20/solid';
 import {
-  loadSharedBodyMap,
   startMainWindowDrag,
   type WindowHudMode,
   type WindowResizeDirection,
@@ -13,6 +13,7 @@ import {
 import {
   TARKOV_BODY_SLOTS,
   TarkovBodyHud,
+  applyTarkovHudSkinLocal,
   matchSlotByNickname,
   type TarkovBodySlotId,
   type TarkovSlotStatus,
@@ -110,8 +111,12 @@ export function MiniTarkovWindow({
   useEffect(() => {
     let cancelled = false;
     void loadSharedBodyMap().then((shared) => {
-      if (!cancelled) setSharedBodyMap(shared);
-    });
+      if (cancelled) return;
+      setSharedBodyMap(shared);
+      if (shared?.skin === 'tarkov' || shared?.skin === 'girl' || shared?.skin === 'cat') {
+        applyTarkovHudSkinLocal(shared.skin);
+      }
+    }).catch((e) => console.warn('读取共享身体映射失败', e));
     return () => {
       cancelled = true;
     };

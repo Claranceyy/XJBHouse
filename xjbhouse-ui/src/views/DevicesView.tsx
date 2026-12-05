@@ -1,15 +1,15 @@
+import { BodyBindingsWriter, loadSharedBodyMap } from '../bodyMap';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BoltIcon, PowerIcon, TrashIcon, WifiIcon } from '@heroicons/react/20/solid';
 import {
   callBridge,
-  loadSharedBodyMap,
-  saveSharedBodyMap,
   sendTelemetryCmd,
 } from '../backend';
 import {
   TARKOV_BODY_SLOTS,
   TARKOV_SLOT_BY_ID,
   TarkovBodyHud,
+  applyTarkovHudSkinLocal,
   matchSlotByNickname,
   type TarkovBodySlotId,
   type TarkovSlotStatus,
@@ -83,6 +83,15 @@ function loadBodyMap(): Partial<Record<TarkovBodySlotId, string>> {
   } catch {
     return {};
   }
+}
+
+function slotBindings(slots: SharedBodyMapPayload['slots']) {
+  const next: Partial<Record<TarkovBodySlotId, string>> = {};
+  for (const meta of TARKOV_BODY_SLOTS) {
+    const itemKey = slots[meta.id]?.itemKey;
+    if (typeof itemKey === 'string' && itemKey.trim()) next[meta.id] = itemKey.trim();
+  }
+  return next;
 }
 
 function saveBodyMap(map: Partial<Record<TarkovBodySlotId, string>>): void {
@@ -239,6 +248,8 @@ export function DevicesView({
   const [repMainHex, setRepMainHex] = useState('');
   const [repSatId, setRepSatId] = useState<number>(0);
   const [linkingRepeater, setLinkingRepeater] = useState(false);
+  const [repeaterOtaSat, setRepeaterOtaSat] = useState<number | null>(null);
+  const [radioOtaBusy, setRadioOtaBusy] = useState<string | null>(null);
   const [confirmForgetOpen, setConfirmForgetOpen] = useState(false);
   const [forgetTriggerEl, setForgetTriggerEl] = useState<HTMLElement | null>(null);
 
@@ -246,32 +257,32 @@ export function DevicesView({
     loadBodyMap(),
   );
   const [sharedMapLoaded, setSharedMapLoaded] = useState(false);
-  const lastSyncedBodyJsonRef = useRef<string>('');
+  const writerRef = useRef<BodyBindingsWriter | null>(null);
+  const desiredMapRef = useRef(bodyMap);
+  const manualUnbinds = useRef(new Set<string>());
   const [stockLabels, setStockLabels] = useState<Record<string, string>>(() => loadStockLabels());
 
-  // 挂载时从跨进程共享文件加载塔科夫部位映射（与 SteamVR Overlay 共用同一份配置）
+  const showBindings = useCallback((map: typeof bodyMap) => {
+    desiredMapRef.current = map;
+    setBodyMap(map);
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     void loadSharedBodyMap().then((shared) => {
       if (cancelled) return;
-      if (shared && shared.slots && typeof shared.slots === 'object') {
-        const next: Partial<Record<TarkovBodySlotId, string>> = {};
-        for (const meta of TARKOV_BODY_SLOTS) {
-          const entry = shared.slots[meta.id];
-          if (entry && typeof entry.itemKey === 'string' && entry.itemKey.trim()) {
-            next[meta.id] = entry.itemKey.trim();
-          }
-        }
-        lastSyncedBodyJsonRef.current = JSON.stringify(shared);
-        saveBodyMap(next);
-        setBodyMap(next);
+      writerRef.current = new BodyBindingsWriter(shared?.slots ?? {});
+      if (shared) {
+        const map = slotBindings(shared.slots);
+        saveBodyMap(map);
+        showBindings(map);
       }
       setSharedMapLoaded(true);
+    }).catch((e) => {
+      if (!cancelled) toast(`无法读取共享身体映射: ${String(e)}`, true);
     });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+    return () => { cancelled = true; };
+  }, [showBindings, toast]);
 
   // Pointer 拖拽状态
   const [activeDrag, setActiveDrag] = useState<DragPayload | null>(null);
@@ -320,67 +331,65 @@ export function DevicesView({
     }
   }, [targetMain?.netBase, repMainHex]);
 
-  // 自动从 Doorman 硬件 Flash 已保存的部位名恢复身体槽位映射（换电脑插上也能自动识别部位）
-  useEffect(() => {
-    if (!sharedMapLoaded || !dongle) return;
-    setBodyMap((prev) => {
-      let changed = false;
-      const next = { ...prev };
-      const usedItemKeys = new Set(Object.values(next).filter(Boolean));
-      for (const sl of dongle.slots) {
-        if (!sl.used) continue;
-        const itemKey = `slot:${dongle.serial}:${sl.slot}`;
-        if (usedItemKeys.has(itemKey)) continue;
-        const matchedBody = matchSlotByNickname(sl.nickname);
-        if (matchedBody && !next[matchedBody]) {
-          next[matchedBody] = itemKey;
-          usedItemKeys.add(itemKey);
-          changed = true;
-        }
-      }
-      if (changed) saveBodyMap(next);
-      return changed ? next : prev;
-    });
-  }, [sharedMapLoaded, dongle]);
-
-  // 将当前部位映射及其解析出的设备序列号同步写入共享文件，供 SteamVR Overlay 实时读取
-  useEffect(() => {
-    if (!sharedMapLoaded) return;
+  const entriesForBindings = useCallback((map: typeof bodyMap) => {
     const slots: Record<string, SharedBodyMapEntry> = {};
-    for (const meta of TARKOV_BODY_SLOTS) {
-      const itemKey = bodyMap[meta.id];
+    for (const [id, itemKey] of Object.entries(map)) {
       if (!itemKey) continue;
       if (itemKey.startsWith('slot:')) {
         const parts = itemKey.split(':');
-        const slotNum = Number(parts[parts.length - 1]);
-        const dSerial = parts.slice(1, -1).join(':');
-        const dFound = dongles.find((d) => d.serial === dSerial);
-        const slFound = dFound?.slots.find((s) => s.slot === slotNum);
-        const tel = slFound ? resolveSlotTelemetry(dSerial, slFound, liveState) : null;
-        const resolvedSerial = slFound?.serial?.trim() || tel?.device?.serial || undefined;
-        slots[meta.id] = {
-          itemKey,
-          serial: resolvedSerial,
-          dongleSerial: dSerial,
-          slot: Number.isFinite(slotNum) ? slotNum : undefined,
-          badge: Number.isFinite(slotNum) ? `S${slotNum}` : undefined,
-        };
+        const slot = Number(parts.pop());
+        const dongleSerial = parts.slice(1).join(':');
+        const device = dongles.find((d) => d.serial === dongleSerial);
+        const entry = device?.slots.find((s) => s.slot === slot);
+        const prev = writerRef.current?.confirmed[id];
+        const serial = entry?.serial?.trim() ||
+          (entry && resolveSlotTelemetry(dongleSerial, entry, liveState).device?.serial) ||
+          (prev?.itemKey === itemKey ? prev.serial : undefined);
+        slots[id] = { itemKey, serial, dongleSerial, slot, badge: `S${slot}` };
       } else if (itemKey.startsWith('lh:')) {
-        const devSer = itemKey.slice(3);
-        slots[meta.id] = {
-          itemKey,
-          serial: devSer,
-          badge: '原装',
-        };
+        slots[id] = { itemKey, serial: itemKey.slice(3), badge: '原装' };
       }
     }
-    const payload: SharedBodyMapPayload = { version: 1, slots };
-    const serialized = JSON.stringify(payload);
-    if (serialized !== lastSyncedBodyJsonRef.current) {
-      lastSyncedBodyJsonRef.current = serialized;
-      void saveSharedBodyMap(payload);
+    return slots;
+  }, [dongles, liveState]);
+
+  const persistBindings = useCallback(async (map: typeof bodyMap, retry = false) => {
+    const writer = writerRef.current;
+    if (!writer) throw new Error('请等待共享身体映射加载完成');
+    showBindings(map);
+    try {
+      await writer.submit(entriesForBindings(map), retry);
+      if (desiredMapRef.current === map) saveBodyMap(map);
+    } catch (e) {
+      if (desiredMapRef.current === map) {
+        const confirmed = slotBindings(writer.confirmed);
+        showBindings(confirmed);
+        saveBodyMap(confirmed);
+      }
+      throw e;
     }
-  }, [sharedMapLoaded, bodyMap, dongles, liveState]);
+  }, [entriesForBindings, showBindings]);
+
+  // Restore hardware nicknames and update telemetry metadata without queuing duplicate snapshots.
+  const lastAutoSnapshot = useRef('');
+  useEffect(() => {
+    if (!sharedMapLoaded) return;
+    const map = { ...desiredMapRef.current };
+    const usedKeys = new Set(Object.values(map));
+    for (const slot of dongle?.slots ?? []) {
+      if (!slot.used || !dongle) continue;
+      const key = `slot:${dongle.serial}:${slot.slot}`;
+      const matched = matchSlotByNickname(slot.nickname);
+      if (matched && !map[matched] && !usedKeys.has(key) && !manualUnbinds.current.has(key)) {
+        usedKeys.add(key);
+        map[matched] = key;
+      }
+    }
+    const snapshot = JSON.stringify(entriesForBindings(map));
+    if (lastAutoSnapshot.current === snapshot) return;
+    lastAutoSnapshot.current = snapshot;
+    void persistBindings(map).catch((e) => toast(`身体映射同步失败: ${String(e)}`, true));
+  }, [sharedMapLoaded, dongle, entriesForBindings, persistBindings, toast]);
 
   // 汇总原装接收器设备（未被任何 Doorman 槽位认领的 SteamVR Lighthouse 追踪器/手柄）
   const stockDevices = useMemo<TelemetryDevice[]>(() => {
@@ -527,18 +536,18 @@ export function DevicesView({
     async (payload: DragPayload, targetSlot: TarkovBodySlotId) => {
       const shortName = TARKOV_SLOT_BY_ID[targetSlot].shortName;
 
-      setBodyMap((prev) => {
-        const next: Partial<Record<TarkovBodySlotId, string>> = {};
-        for (const meta of TARKOV_BODY_SLOTS) {
-          const cur = prev[meta.id];
-          if (cur && cur !== payload.itemKey && meta.id !== targetSlot) {
-            next[meta.id] = cur;
-          }
-        }
-        next[targetSlot] = payload.itemKey;
-        saveBodyMap(next);
-        return next;
-      });
+      const next = { ...desiredMapRef.current };
+      for (const meta of TARKOV_BODY_SLOTS) {
+        if (next[meta.id] === payload.itemKey) delete next[meta.id];
+      }
+      manualUnbinds.current.delete(payload.itemKey);
+      next[targetSlot] = payload.itemKey;
+      try {
+        await persistBindings(next, true);
+      } catch (e) {
+        toast(`保存部位绑定失败: ${String(e)}`, true);
+        return;
+      }
 
       if (payload.kind === 'doorman' && payload.dongleSerial && payload.slotIndex !== undefined) {
         try {
@@ -561,21 +570,23 @@ export function DevicesView({
         toast(`已将 ${payload.deviceSerial} 装备至「${shortName}」`);
       }
     },
-    [refreshDongles, toast],
+    [persistBindings, refreshDongles, toast],
   );
 
   const handleUnbindSlot = useCallback(
     async (slotId: TarkovBodySlotId) => {
-      const removedKey = bodyMap[slotId];
-      setBodyMap((prev) => {
-        if (!prev[slotId]) return prev;
-        const next = { ...prev };
-        delete next[slotId];
-        saveBodyMap(next);
-        return next;
-      });
-
+      const next = { ...desiredMapRef.current };
+      const removedKey = next[slotId];
       if (!removedKey) return;
+      manualUnbinds.current.add(removedKey);
+      delete next[slotId];
+      try {
+        await persistBindings(next, true);
+      } catch (e) {
+        manualUnbinds.current.delete(removedKey);
+        toast(`解除部位绑定失败: ${String(e)}`, true);
+        return;
+      }
       if (removedKey.startsWith('slot:')) {
         const parts = removedKey.split(':');
         const slotNum = Number(parts[parts.length - 1]);
@@ -601,7 +612,7 @@ export function DevicesView({
         });
       }
     },
-    [bodyMap, refreshDongles],
+    [persistBindings, refreshDongles, toast],
   );
 
   // 全局 Pointer 拖拽跟踪（兼容桌面鼠标、触控与 VR 激光笔）
@@ -952,6 +963,14 @@ export function DevicesView({
 
                   const tel = resolveSlotTelemetry(dongle.serial, sl, liveState);
                   const batPct = tel.battery;
+                  const rx = tel.receiver;
+                  const rxUpdating = Boolean(
+                    rx?.update && rx.update !== 'none' && rx.update !== 'done',
+                  );
+                  const rxNeedsOta = Boolean(rx && (rx.radioOld || rx.radioIncompatible));
+                  const rxOtaPct = Math.round(
+                    Math.max(0, Math.min(1, rx?.updateProgress ?? 0)) * 100,
+                  );
                   const idLabel = sl.used
                     ? sl.serial || sl.pairId || sl.model || '已配对设备'
                     : '空槽位';
@@ -1037,6 +1056,21 @@ export function DevicesView({
                               {batPct}%{tel.charging ? '⚡' : ''}
                             </HBadge>
                           )}
+
+                          {rxUpdating && (
+                            <HBadge tone="sky" className="px-2 py-0.5 font-mono text-[10.5px]">
+                              无线升级 {rxOtaPct}%
+                            </HBadge>
+                          )}
+
+                          {!rxUpdating && rxNeedsOta && (
+                            <HBadge
+                              tone={rx?.radioIncompatible ? 'rose' : 'amber'}
+                              className="px-2 py-0.5 text-[10.5px]"
+                            >
+                              {rx?.radioIncompatible ? '无线电不兼容' : '无线电可升级'}
+                            </HBadge>
+                          )}
                         </div>
 
                         {sl.active && (
@@ -1058,9 +1092,49 @@ export function DevicesView({
                             <span>{sl.framesPerSec.toFixed(0)} fps</span>
                           </div>
                         )}
+
+                        {rxUpdating && (
+                          <div className="mt-1.5 pl-4 pr-2">
+                            <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-zinc-900/12 dark:bg-white/10">
+                              <div
+                                className="xjb-progress-fill h-full w-full origin-left transition-transform duration-150"
+                                style={{ transform: `scaleX(${rxOtaPct / 100})` }}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {rx?.updateError && (
+                          <div className="mt-1 truncate pl-4 text-[10.5px] text-rose-600 dark:text-rose-400">
+                            无线电升级失败：{rx.updateError}
+                          </div>
+                        )}
                       </div>
 
                       <div className="flex shrink-0 items-center gap-1.5" data-no-drag>
+                        {!rxUpdating && rxNeedsOta && rx && telemetryConnected && (
+                          <HButton
+                            variant="amber"
+                            size="xs"
+                            disabled={radioOtaBusy === rx.serial}
+                            onClick={async () => {
+                              setRadioOtaBusy(rx.serial);
+                              try {
+                                await sendTelemetryCmd({
+                                  cmd: 'updateRadio',
+                                  receiver: rx.serial,
+                                });
+                                toast(`已启动槽位 S${sl.slot} 无线电空中升级`);
+                              } catch (e) {
+                                toast(String(e), true);
+                              } finally {
+                                setRadioOtaBusy(null);
+                              }
+                            }}
+                          >
+                            {radioOtaBusy === rx.serial ? '启动中...' : '空中升级'}
+                          </HButton>
+                        )}
                         {sl.active && (
                           <>
                             <HButton
@@ -1343,19 +1417,49 @@ export function DevicesView({
             !dongle ? 'opacity-55' : ''
           }`}
         >
-          <div className="flex items-center justify-between border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
             <span className="text-sm font-bold text-zinc-900 dark:text-white">
               无线中继器角色
             </span>
-            {dongle ? (
-              <HBadge tone="zinc" className="font-mono">
-                {dongle.role === 'repeater'
-                  ? `中继 Sat#${dongle.satId}`
-                  : `主收 · ${dongle.netBase}`}
-              </HBadge>
-            ) : (
-              <HBadge tone="zinc">仅限 Doorman</HBadge>
-            )}
+            <div className="flex items-center gap-2">
+              {dongle && dongle.role === 'main' && dongle.firmware >= 0x0036 && (
+                <label
+                  className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-600 dark:text-zinc-300"
+                  title="启用后可自动接受附近 Doorman 无线中继器接入 (cmd 0x31)"
+                >
+                  <span>自动中继</span>
+                  <HSwitch
+                    ariaLabel="自动中继"
+                    checked={dongle.repeaterEnabled !== false}
+                    disabled={linkingRepeater}
+                    onChange={async (next) => {
+                      setLinkingRepeater(true);
+                      try {
+                        await callBridge('dongles.set_repeater_mode', {
+                          serial: dongle.serial,
+                          enabled: next,
+                        });
+                        toast(next ? '已开启自动中继接收模式' : '已关闭自动中继接收模式');
+                        await refreshDongles();
+                      } catch (e) {
+                        toast(String(e), true);
+                      } finally {
+                        setLinkingRepeater(false);
+                      }
+                    }}
+                  />
+                </label>
+              )}
+              {dongle ? (
+                <HBadge tone="zinc" className="font-mono">
+                  {dongle.role === 'repeater'
+                    ? `中继 Sat#${dongle.satId}`
+                    : `主收 · ${dongle.netBase}`}
+                </HBadge>
+              ) : (
+                <HBadge tone="zinc">仅限 Doorman</HBadge>
+              )}
+            </div>
           </div>
 
           <div className="mt-3 flex-1">
@@ -1373,7 +1477,7 @@ export function DevicesView({
                         </div>
                         <div className="mt-0.5 font-mono text-[11px] text-zinc-400">未接入</div>
                       </div>
-                      <HSwitch checked={false} disabled onChange={() => {}} />
+                      <HSwitch ariaLabel={`启用中继槽 #${id}`} checked={false} disabled onChange={() => {}} />
                     </div>
                   ))}
                 </div>
@@ -1461,15 +1565,43 @@ export function DevicesView({
                             {rssiVal < 0 ? ` · ${rssiVal} dBm` : ''}
                           </div>
                           {rs?.autoSerial && (
-                            <div
-                              className="mt-0.5 truncate font-mono text-[10px] text-zinc-500 dark:text-zinc-400"
-                              title={rs.autoSerial}
-                            >
-                              已发现 {rs.autoSerial}
+                            <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                              <span
+                                className="truncate font-mono text-[10px] text-zinc-500 dark:text-zinc-400"
+                                title={`${rs.autoSerial}${rs.autoBoardName ? ` · ${rs.autoBoardName}` : ''}`}
+                              >
+                                {rs.autoSerial}
+                                {rs.autoFirmware ? ` · ${fmtFwHex(rs.autoFirmware)}` : ''}
+                              </span>
+                              {rs.autoFirmware >= 0x0035 &&
+                                dongle.firmware > rs.autoFirmware && (
+                                  <HButton
+                                    variant="amber"
+                                    size="xs"
+                                    disabled={repeaterOtaSat !== null}
+                                    onClick={async () => {
+                                      setRepeaterOtaSat(id);
+                                      try {
+                                        await callBridge('dongles.update_repeater_ota', {
+                                          serial: dongle.serial,
+                                          satId: id,
+                                        });
+                                        toast(`中继槽 #${id} 无线 OTA 固件升级完成`);
+                                        await refreshDongles();
+                                      } catch (e) {
+                                        toast(String(e), true);
+                                      } finally {
+                                        setRepeaterOtaSat(null);
+                                      }
+                                    }}
+                                  >
+                                    {repeaterOtaSat === id ? 'OTA 中...' : '无线升级'}
+                                  </HButton>
+                                )}
                             </div>
                           )}
                         </div>
-                        <HSwitch checked={enabled} onChange={() => void toggleSatMask(id)} />
+                        <HSwitch ariaLabel={`启用中继槽 #${id}`} checked={enabled} onChange={() => void toggleSatMask(id)} />
                       </div>
                     );
                   })}

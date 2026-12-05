@@ -27,7 +27,7 @@ namespace openhouse::overlay {
 
 class Ui {
  public:
-  explicit Ui(int port);
+  explicit Ui(int port, bool firmwarePage = false);
   ~Ui();
   // k: the pixel font at 13 * k px (sharp at whole multiples), sizes to match.
   static void SetUpImGui(float k);

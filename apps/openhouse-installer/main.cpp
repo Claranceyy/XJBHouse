@@ -20,6 +20,7 @@
 #include "common/ui_scale.hpp"
 #include "logo_rgba.h"
 #include "ui.hpp"
+#include "self_update.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -172,5 +173,7 @@ int main(int argc, char** argv) {
 #endif
     mode = "--dongles";   // not in a job (or no breakaway allowed): run here
   }
-  return Run(mode);
+  const int result = Run(mode);
+  if (mode == "--install") openhouse::installer::DiscardDownloadedPackage(openhouse::installer::ExeDirectory());
+  return result;
 }

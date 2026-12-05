@@ -27,10 +27,12 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "../../common/radio_image.hpp"
 #include "lh/input_sink.hpp"
 #include "lh/log_level.hpp"
 #include "doorman_homes.hpp"
@@ -39,6 +41,8 @@
 
 struct hid_device_;
 struct hid_device_info;
+
+namespace lh::platform { class FirmwareActivity; }
 
 namespace lh::usb {
 
@@ -61,6 +65,23 @@ int DoormanInterfaceCount(unsigned short firmware);   // from the USB bcdDevice
 // Older than the firmware this driver was built with (doorman/common/doorman_versions.h).
 bool DongleOutdated(int firmware);
 bool RadioOutdated(uint32_t radio);
+// Where the radio images for over-the-air updates are (a package's firmwares/radio); "" none. Any thread.
+void SetRadioImageDirectory(const std::string& dir);
+// The image for a radio's family from there (nullptr: none, *error why).
+std::shared_ptr<const radio::Image> RadioImageFor(uint32_t radio, std::string* error);
+
+// A device radio's over-the-air update, as a dongle runs it (DoormanDongle::StartRadioUpdate).
+enum class RadioUpdateState {
+  None,
+  WaitingForDevice,   // asked for while the device is off: starts once it's on
+  Sending,            // the image going over the air (progress)
+  Checking,           // the radio checking what it got
+  Restarting,         // the radio restarting into it (the device stays on)
+  TurnOn,             // the device is off (or didn't come back on its own): it installs when turned on
+  Done,
+  Failed,             // error says why
+};
+const char* RadioUpdateStateName(RadioUpdateState s);   // "sending", "turnOn", ... (telemetry)
 // One Doorman Dongle as hidapi lists it: its interfaces, all with the same USB serial.
 struct DoormanDongleFound {
   std::string serial;  // "OHDG-" + USB serial: the dongle's receiver name
@@ -166,16 +187,16 @@ class DoormanDongle {
   // The channels this dongle may hop on (cmd 0x36, bit k: hop channel k), set by the transport so
   // dongles side by side don't share a channel: 0xFFFF all 16. Sent once its firmware is known,
   // and again on every open (a dongle keeps it until it's unplugged). When `explicitRule` is false
-  // on firmware 0x0035+, hardware flash-saved channels are preserved instead of overwritten. Any thread.
+  // on dongles advertising XJB_CMD_RF_FLASH (0xE0), hardware flash-saved channels are preserved. Any thread.
   void SetHome(uint16_t mask, bool explicitRule = false) {
     wantHome_ = mask;
-    homeExplicit_ = explicitRule;
+    xjbHomeExplicit_ = explicitRule;
   }
   // Its firmware takes a home of `channels` (0x002F+; fewer than 8 needs 0x0030+). False until it
   // says its firmware. Any thread.
   bool TakesHome(int channels) const;
   // Adaptive-hopping thresholds (cmd 0x30, firmware 0x0034+, RAM only). Sent once firmware is known
-  // and re-sent on every open (preserving flash-saved thresholds on 0x0035+ when `!explicitRule`). Any thread.
+  // and re-sent on every open (preserving flash-saved thresholds via XJB 0xE0 when `!explicitRule`). Any thread.
   void SetHopTuning(const DoormanChannelPolicy::HopTuning& tuning, bool explicitRule = false);
   bool TakesHopTuning() const { return firmware_ >= 0x0034; }
   int Firmware() const { return firmware_; }   // any thread; 0 until it says
@@ -191,6 +212,7 @@ class DoormanDongle {
   // Link stats of each paired slot (dongle command 0x23, polled each second). Any thread.
   struct SlotStat {
     int slot = 0; bool used = false, active = false; DeviceId serial;
+    DoormanCarriers::PairId pairId{};
     double kBytesPerSec = 0, framesPerSec = 0, lossPercent = -1, dropsPerSec = 0;
     int rssiDongle = 0, rssiDevice = 0, devicesOnDongle = 0;
     std::string name; bool haveName = false;   // the name kept on the dongle (haveName: it keeps names)
@@ -200,14 +222,24 @@ class DoormanDongle {
     // On a main with repeaters in use (else -1): answers per second taken from a repeater, their share of the
     // slot's answers, and the loss there would be without them (lossPercent is the loss with them).
     double viaRepeaterPerSec = -1, viaRepeaterPercent = -1, lossAlonePercent = -1;
+    bool radioIncompatible = false;            // too old for this driver's dongles: its device isn't tracked
+    RadioUpdateState update = RadioUpdateState::None;
+    float updateProgress = 0;                  // 0..1 while sending
+    std::string updateError;                   // Failed: why
   };
   std::vector<SlotStat> SlotStats() const;
   // The dongle's repeater role and status (role -1: firmware without repeaters). Safe from any thread.
   DoormanRepeaterStatus Repeater() const;
+  // Updates a slot's device radio over the air to the image for its family (SetRadioImageDirectory).
+  // A device that's off is updated once it's turned on. Any thread; false: no such slot.
+  bool StartRadioUpdate(int slot);
+  // Devices on radios too old to be tracked (radio::Incompatible) get their update started on their own.
+  void SetAutoRadioUpdate(bool on) { autoRadioUpdate_ = on; }
 
  private:
   struct Slot {
     bool used = false, active = false;
+    std::set<uint8_t> unknownSeen;   // frame kinds already logged as unhandled
     std::array<uint8_t, 8> pairId{}; bool havePairId = false;   // the paired device (0x25): a new one resets the slot
     int identSeq = -1;     // seq of the pending ident request
     double identAskT = 0;
@@ -238,6 +270,12 @@ class DoormanDongle {
     uint32_t polls = 0, respOk = 0, framesUp = 0, bytesUp = 0, drops = 0;
     double kBps = 0, fps = 0, loss = -1, dps = 0, pollsPs = 0, okPs = 0; int rssiD = 0, rssiT = 0;
     double relayedPs = -1, takenPs = -1;   // 0x3E page 1, per second: answers relayed by a repeater, and taken
+    // loss: over the last kLossWindow reads (~1 s apart): one second alone flashed red on a short burst the
+    // tracking never noticed
+    static constexpr int kLossWindow = 5;
+    std::array<uint32_t, kLossWindow> lossPolls{}, lossOk{};
+    int lossAt = 0, lossN = 0;
+    uint32_t taken = 0, logTaken = 0; bool haveTaken = false;   // its total of answers taken, and at the 30 s line
     std::array<uint32_t, 15> raw{};   // the last 0x23 reply as is
     // Silent while connected: data stopped but the slot still answers. Logged (with the radio's own
     // status) and then made to rejoin, so the cause shows in the log.
@@ -245,6 +283,23 @@ class DoormanDongle {
     std::string name; bool haveName = false; int nameSeq = -1;   // its name on the dongle (0x35)
     uint32_t radio = 0; double radioAskT = -1e9; int radioTries = 0;   // its radio's firmware ('X' status)
     uint32_t storedRadio = 0;   // what the dongle remembers for the slot (cmd 0x38, fw 0x002C+), the device off too
+    bool incompatibleLogged = false;
+    // Its radio's update over the air (RunRadioUpdate)
+    struct RadioJob {
+      DoormanCarriers::PairId pairId{};
+      std::shared_ptr<lh::platform::FirmwareActivity> activity;
+      RadioUpdateState state = RadioUpdateState::None;
+      std::shared_ptr<const radio::Image> image;
+      std::string padded;          // the image padded to 4 bytes
+      size_t offset = 0;           // sent and taken so far
+      std::string request;         // the last air request, resent until it's answered
+      int tries = 0;
+      double sentT = 0, endT = -1e9, rebootT = 0;   // (rebootT: the device reboot last sent, after a radio update)
+      bool automatic = false;
+      bool left = false;           // the device went away since the restart (so its next radio version is new)
+      double backT = -1;           // when it came back after going away (-1: not back yet)
+      std::string error;
+    } job;
     // IMU sample timestamps out of step (the air codec garbling them): count in a row, and the last.
     uint32_t lastImuTicks = 0; bool haveImuTicks = false; int garbledImu = 0; double garbledRejoinT = -1e9;
     int silentStage = 0; std::array<uint32_t, 15> silentRaw{};
@@ -263,6 +318,11 @@ class DoormanDongle {
   void OnFrame(int slot, double t, const uint8_t* f, int n, bool last);
   void WatchSilent(int slot, double now);
   void OnRadioStatus(int slot, const uint8_t* f, int n);
+  void OnAirReply(int slot, double now, const uint8_t* f, int n);
+  void RunRadioUpdate(int slot, double now);
+  void BeginRadioUpdate(int slot, double now);
+  void AirSend(int slot, double now, const std::string& request);
+  void EndRadioUpdate(int slot, double now, RadioUpdateState state, const std::string& error = {});
   void CheckImuStream(int slot, double now, const uint8_t* f);
   void OnIdent(int slot, const uint8_t* f, int n);
   void Attach(int slot, const std::string& config);
@@ -273,6 +333,7 @@ class DoormanDongle {
   void RefreshStatsCache();
   void PollRepeater(double now);
   void OnRepeaterReply(double t, uint8_t cmd, int kind, const uint8_t* d);
+  void LogRepeaters(double now);
   // Turns u32 totals into per-second rates since the same page's previous reply. No rates (false) the first
   // time, when a total went down (the dongle restarted, or a repeater was newly turned on), or when the role
   // changed.
@@ -323,15 +384,8 @@ class DoormanDongle {
   int packSeq_[kSlots]{};
   std::atomic<int> firmware_{0};        // the dongle's firmware version (info), 0 until it says
   std::atomic<uint16_t> wantHome_{0xFFFF};
-  std::atomic<bool> homeExplicit_{false};
   int sentHome_ = -1;                   // what it was told since it opened (-1: nothing yet)
-  uint16_t flashHome_ = 0xFFFF;         // reader thread: flash-saved home mask on fw 0x0035+
-  bool haveFlashHome_ = false;          // reader thread
   DoormanChannelPolicy::HopTuning wantTuning_;   // under mutex_
-  bool tuningExplicit_ = false;                  // under mutex_
-  DoormanChannelPolicy::HopTuning flashTuning_;  // reader thread: flash-saved hop tuning on fw 0x0035+
-  bool haveFlashTuning_ = false;                 // reader thread
-  double nextFlashRead_ = 0;                     // reader thread
   DoormanChannelPolicy::HopTuning sentTuning_;   // reader thread
   bool haveSentTuning_ = false;
   bool warnedOldTuning_ = false;
@@ -359,6 +413,8 @@ class DoormanDongle {
   int pairSlot_ = -1;
   std::vector<EndpointInfo> eps_;
   std::vector<SlotStat> statsCache_;   // under mutex_
+  std::array<DoormanCarriers::PairId, kSlots> wantRadioUpdate_{};   // under mutex_: StartRadioUpdate, taken by Pump
+  std::atomic<bool> autoRadioUpdate_{false};
   // Repeaters (dongle firmware 0x0031+): 0x3F is probed once after the dongle opens; if it answers status 1
   // (upstream firmware), nothing more is sent. The role is read again after a restart or role change, and the
   // status every second.
@@ -374,6 +430,38 @@ class DoormanDongle {
   DoormanRepeaterStatus rep_;                       // the reader thread's
   Totals satTotals_, slotTotals_[2], heardTotals_;
   DoormanRepeaterStatus repCache_;                  // copy for other threads, under mutex_
+  // A main's repeaters in the log: the state last logged (repeaters in use, the net base of each that joined on
+  // its own, relaying), at most once in 30 s; and whether any were in use since the last 30 s link line.
+  struct RepLog { int mask = 0; bool relaying = false; std::array<uint32_t, 2> base{}; std::array<std::string, 2> serial; };
+  RepLog repLogged_;
+  std::array<uint32_t, 2> autoBase_{};              // 0x3E page 0: each auto repeater's net base, 0 none
+  bool repPage0_ = false;                           // a 0x3E page 0 read since the role was read
+  double repLogNext_ = 0, repNoSerialT_ = -1;   // repNoSerialT_: since when one that joined on its own has no serial
+  bool repInWindow_ = false;
+  // In step with other dongles (cmd 0x44, firmware 0x0035+): read once a second, changes logged, so a report shows
+  // whether loss on every slot at once lines up with the dongles losing step.
+  void OnSyncStatus(double now, const uint8_t* d);
+  int syncSeq_ = -1, syncMode_ = -1;
+  double nextSync_ = 0, nextSyncLog_ = 0;
+  struct SyncCounts { uint32_t windows = 0, heard = 0, lost = 0, behind = 0; };
+  SyncCounts syncCounts_, syncLogBase_;   // latest reply and the baseline for the 30 s line
+  struct SyncTiming {
+    uint8_t latest = 0, low = 0, high = 0;   // in 8 us units
+    unsigned changes = 0;
+    void Observe(uint8_t value);
+  };
+  SyncTiming syncSlot_, syncReserve_;
+  uint32_t syncRoot_ = 0;
+  bool haveSync_ = false;
+
+  // --- XJBHouse extensions (kept at tail to avoid upstream conflicts) ---
+  std::atomic<bool> xjbHomeExplicit_{false};
+  bool xjbTuningExplicit_ = false;                  // under mutex_
+  int xjbFlashState_ = -1;                          // reader thread: -1 probing 0xE0, 0 unsupported, 1 supported
+  int xjbFlashTries_ = 0;                           // reader thread
+  double xjbNextFlashRead_ = 0;                     // reader thread
+  uint16_t xjbFlashHome_ = 0xFFFF;                  // reader thread: flash-saved home mask (0xE0)
+  DoormanChannelPolicy::HopTuning xjbFlashTuning_;  // reader thread: flash-saved hop tuning (0xE0)
 };
 
 }  // namespace lh::usb

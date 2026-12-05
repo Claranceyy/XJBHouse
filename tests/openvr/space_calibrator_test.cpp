@@ -957,3 +957,158 @@ TEST(SpaceCalibrator, LiveMultiAxisHintDuringMountLearningAndLegacyJsonCompat) {
   EXPECT_EQ(legSt.axisCoveragePct, -1);
   EXPECT_GE(legSt.qualityScore, 85);
 }
+
+TEST(SpaceCalibrator, StaticCalibrationAutoAlignsWirelessStreamingLag) {
+  const Eigen::Isometry3d trueY = MakeIso(Eigen::Vector3d(-1.75, 0.28, 2.40), -112.0, 4.2, -3.1);
+  const Eigen::Isometry3d trueC = MakeIso(Eigen::Vector3d(0.05, 0.08, -0.04), 135.0, -37.0, 62.0);
+  const Eigen::Isometry3d trueCInv = trueC.inverse();
+
+  // 复刻真实远原点游玩区 (4.5 m) + 无线串流 42 ms 固定相位滞后
+  auto correlatedFig8 = [](double t) {
+    const Eigen::Vector3d pos(
+        3.90 + 0.35 * std::cos(1.8 * t),
+        1.35 + 0.20 * std::cos(3.6 * t),
+        -2.10 + 0.16 * std::sin(1.8 * t));
+    const double yaw = 38.0 * std::sin(1.8 * t);
+    const double pitch = 26.0 * std::sin(3.6 * t + 0.3);
+    const double roll = 22.0 * std::cos(1.8 * t - 0.2);
+    return MakeIso(pos, yaw, pitch, roll);
+  };
+
+  SpaceCalibrator cal;
+  cal.SetRoomId("room-lag-test");
+  std::string err;
+  ASSERT_TRUE(cal.StartStatic("QUEST-RIGHT", "LHR-TK01", "normal", &err)) << err;
+
+  std::mt19937 rng(123);
+  std::normal_distribution<double> posNoise(0.0, 0.0005);  // 0.5 mm 传感器噪声
+  constexpr double kStreamingLagSec = 0.042;               // 42 ms 串流延迟
+
+  double now = 1.0;
+  for (int step = 0; step < 1200 && cal.Telemetry().state == "sampling"; ++step) {
+    now += 0.011;  // ~90 Hz 宿主轮询节拍
+    const Eigen::Isometry3d b = correlatedFig8(now);
+    Eigen::Isometry3d a = trueY * correlatedFig8(now - kStreamingLagSec) * trueCInv;
+    a.translation() += Eigen::Vector3d(posNoise(rng), posNoise(rng), posNoise(rng));
+
+    CalibRefPose ref{"QUEST-RIGHT", true, true, 1.4, a};
+    CalibTargetPose tgt{"LHR-TK01", true, true, TrackingState::Tracking, 2, 1.4, b};
+    cal.Step(now, nullptr, {ref}, {tgt});
+  }
+
+  const auto st = cal.Telemetry();
+  ASSERT_EQ(st.state, "aligned") << "lastError=" << st.lastError;
+  EXPECT_LT(st.rmsErrorMm, 4.0);
+
+  const Eigen::Isometry3d estY = cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
+  const Eigen::Vector3d bodyPoint(3.90, 1.35, -2.10);
+  EXPECT_LT(AngleErrorDeg(estY.linear(), trueY.linear()), 0.5);
+  EXPECT_LT(PosErrorMm(estY * bodyPoint, trueY * bodyPoint), 5.0);
+}
+
+TEST(SpaceCalibrator, StaticCalibrationBlocksPureTranslationAndResistsOutliers) {
+  const Eigen::Isometry3d trueY = MakeIso(Eigen::Vector3d(0.85, -0.15, -1.60), 62.0, -1.8, 1.2);
+  const Eigen::Isometry3d trueC = MakeIso(Eigen::Vector3d(0.04, -0.05, 0.06), -40.0, 18.0, 95.0);
+  const Eigen::Isometry3d trueCInv = trueC.inverse();
+
+  // 1. 纯平移挥动（0° 旋转、大幅 60 cm 移动）：绝不能被当作有效样本刷满队列
+  SpaceCalibrator cal;
+  std::string err;
+  ASSERT_TRUE(cal.StartStatic("QUEST-LEFT", "LHR-TK02", "fast", &err)) << err;
+  double now = 2.0;
+  for (int i = 0; i < 120; ++i) {
+    now += 0.045;
+    const Eigen::Vector3d p(0.35 * std::sin(0.12 * i), 1.20 + 0.25 * std::cos(0.18 * i), -0.40);
+    const Eigen::Isometry3d b = MakeIso(p, 0.0, 0.0, 0.0);
+    CalibRefPose ref{"QUEST-LEFT", true, true, 0.1, trueY * b * trueCInv};
+    CalibTargetPose tgt{"LHR-TK02", true, true, TrackingState::Tracking, 2, 0.1, b};
+    cal.Step(now, nullptr, {ref}, {tgt});
+  }
+  EXPECT_EQ(cal.Telemetry().state, "sampling");
+  EXPECT_EQ(cal.Telemetry().samplesCollected, 1);
+
+  // 2. 参考设备静止（头显不动）、手挥目标 TK 的非刚性误操作：不入队并给出未同步提示
+  for (int i = 0; i < 15; ++i) {
+    now += 0.045;
+    const Eigen::Isometry3d staticA = trueY * MakeIso(Eigen::Vector3d(0.0, 1.6, 0.0), 0.0, 0.0, 0.0) * trueCInv;
+    const Eigen::Isometry3d spinB = MakeIso(Eigen::Vector3d(0.2, 1.2, -0.4), i * 12.0, i * 6.0, 0.0);
+    CalibRefPose ref{"QUEST-LEFT", true, true, 0.05, staticA};
+    CalibTargetPose tgt{"LHR-TK02", true, true, TrackingState::Tracking, 2, 1.5, spinB};
+    cal.Step(now, nullptr, {ref}, {tgt});
+  }
+  EXPECT_EQ(cal.Telemetry().samplesCollected, 1);
+  EXPECT_TRUE(cal.Telemetry().needsMultiAxisHint);
+  EXPECT_NE(cal.Telemetry().qualityHint.find("未同步"), std::string::npos) << cal.Telemetry().qualityHint;
+
+  // 3. 含 10% 大幅 25 cm 手滑离群帧：Huber IRLS 仍精确恢复，不被离群点拉飞
+  std::vector<CalibSamplePair> samplesWithSlips;
+  samplesWithSlips.reserve(100);
+  for (int i = 0; i < 100; ++i) {
+    const Eigen::Isometry3d b = FigureEightPose(i * 0.055);
+    Eigen::Isometry3d a = trueY * b * trueCInv;
+    if (i < 10) {
+      a.translation() += Eigen::Vector3d(0.22, -0.14, 0.16);
+    }
+    samplesWithSlips.push_back({a, b, i * 0.05});
+  }
+  Eigen::Isometry3d outY, outC;
+  double rmsMm = 0.0;
+  ASSERT_TRUE(SolveSpaceCalibration(samplesWithSlips, &outY, &outC, &rmsMm, &err)) << err;
+  const Eigen::Vector3d bodyPt(0.0, 1.35, -0.45);
+  EXPECT_LT(AngleErrorDeg(outY.linear(), trueY.linear()), 0.3);
+  EXPECT_LT(PosErrorMm(outY * bodyPt, trueY * bodyPt), 3.0);
+  EXPECT_LT(PosErrorMm(outC.translation(), trueC.translation()), 3.0);
+}
+
+TEST(SpaceCalibrator, StaticRecalibrationResetsStaleManualAndEmitsLiveMotionHints) {
+  const Eigen::Isometry3d trueY = MakeIso(Eigen::Vector3d(-0.60, 0.10, 1.15), -38.0, 1.5, -1.0);
+  const Eigen::Isometry3d trueC = MakeIso(Eigen::Vector3d(0.03, 0.07, -0.04), 25.0, -15.0, 10.0);
+  const Eigen::Isometry3d trueCInv = trueC.inverse();
+
+  SpaceCalibrator cal;
+  cal.SetRoomId("room-manual-reset");
+  SpaceCalibManual stale;
+  stale.xCm = 35.0;
+  stale.yCm = -12.0;
+  stale.yawDeg = 14.0;
+  stale.scalePct = 112.0;
+  cal.SetManual(stale);
+  ASSERT_NEAR(cal.EffectiveScale(), 1.12, 1e-9);
+
+  std::string err;
+  ASSERT_TRUE(cal.StartStatic("QUEST-RIGHT", "LHR-TK03", "fast", &err)) << err;
+
+  // 过快转动时应给出减速提示；丢光遮挡时应给出遮挡提示
+  double now = 1.0;
+  {
+    const Eigen::Isometry3d b = FigureEightPose(0.1);
+    CalibRefPose fastRef{"QUEST-RIGHT", true, true, 5.2, trueY * b * trueCInv};
+    CalibTargetPose fastTgt{"LHR-TK03", true, true, TrackingState::Tracking, 2, 5.2, b};
+    cal.Step(now, nullptr, {fastRef}, {fastTgt});
+    EXPECT_TRUE(cal.Telemetry().needsMultiAxisHint);
+    EXPECT_NE(cal.Telemetry().qualityHint.find("过快"), std::string::npos) << cal.Telemetry().qualityHint;
+
+    now += 0.05;
+    CalibRefPose okRef{"QUEST-RIGHT", true, true, 0.8, trueY * b * trueCInv};
+    CalibTargetPose occludedTgt{"LHR-TK03", true, false, TrackingState::Coasting, 0, 0.8, b};
+    cal.Step(now, nullptr, {okRef}, {occludedTgt});
+    EXPECT_NE(cal.Telemetry().qualityHint.find("遮挡"), std::string::npos) << cal.Telemetry().qualityHint;
+  }
+
+  // 完成正常单次校准后，旧 manual 偏移与缩放必须自动清零，避免叠在新校准结果上造成平移错位
+  for (int i = 0; i < 400 && cal.Telemetry().state == "sampling"; ++i) {
+    now += 0.045;
+    const Eigen::Isometry3d b = FigureEightPose(i * 0.055);
+    CalibRefPose ref{"QUEST-RIGHT", true, true, 1.0, trueY * b * trueCInv};
+    CalibTargetPose tgt{"LHR-TK03", true, true, TrackingState::Tracking, 2, 1.0, b};
+    cal.Step(now, nullptr, {ref}, {tgt});
+  }
+
+  const auto done = cal.Telemetry();
+  ASSERT_EQ(done.state, "aligned") << "lastError=" << done.lastError;
+  EXPECT_TRUE(done.manual.IsIdentity());
+  EXPECT_DOUBLE_EQ(cal.EffectiveScale(), 1.0);
+  const Eigen::Isometry3d estY = cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
+  EXPECT_LT(PosErrorMm(estY.translation(), trueY.translation()), 1.0);
+  EXPECT_LT(AngleErrorDeg(estY.linear(), trueY.linear()), 0.1);
+}

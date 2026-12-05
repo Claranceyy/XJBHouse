@@ -25,7 +25,7 @@ namespace openhouse::dongle {
 
 class Ui {
  public:
-  Ui();
+  explicit Ui(bool firmwarePage = false);
   ~Ui();
   static void SetUpImGui(float k);
   static void SyncFonts(void* title, void* huge);
@@ -138,7 +138,7 @@ class Ui {
   uint64_t logo_ = 0;
   std::function<void()> drawScale_;
   double lastSave_ = 0;
-#ifdef LH_DONGLE_FIRMWARE_UI
+  const bool firmwarePage_;
   // firmware update (UF2 drive copy), on a thread of its own
   char firmwarePath_[512] = {};
   std::thread updater_;
@@ -146,11 +146,10 @@ class Ui {
   std::mutex updateMutex_;
   std::string updateStatus_;
   bool updateError_ = false;
-  void StartUpdate(std::shared_ptr<Dongle> d, const std::string& file, bool nordicDfu);
+  void StartUpdate(std::shared_ptr<Dongle> d, const std::string& file);
   void StartBankUpdate(std::shared_ptr<Dongle> d, const std::filesystem::path& dir, const lh::doorman_boards::Board& board,
                        const std::string& entry);
   static std::filesystem::path PackagedDongleDir();
-#endif
   // Channels page: user channel blacklist / whitelist and firmware hop tuning (OpenHouse settings.json)
   lh::DoormanChannelPolicy channelPolicy_;
   DiagMode diagMode_ = DiagMode::Hybrid;

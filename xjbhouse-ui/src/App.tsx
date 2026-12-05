@@ -1,3 +1,4 @@
+import { DriverMaintenanceBanner, useDriverMaintenance } from './driverMaintenance';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AdjustmentsHorizontalIcon,
@@ -7,7 +8,7 @@ import {
   ComputerDesktopIcon,
   CpuChipIcon,
   CubeTransparentIcon,
-  ExclamationTriangleIcon,
+  EyeIcon,
   MoonIcon,
   SignalIcon,
   SunIcon,
@@ -67,25 +68,24 @@ import {
 } from './lib/motion';
 import { RfAndTopologyRenderer } from './render_rf';
 import {
-  formatVersionTag,
-  isInstalledDriverOutdated,
   type AppInfo,
   type BridgeDongle,
-  type InstallerStatus,
   type OtaCheckResult,
   type TelemetryLog,
   type TelemetryState,
 } from './types';
 import { BasesView } from './views/BasesView';
 import { DevicesView } from './views/DevicesView';
-import { FirmwareView, type FwSubTab } from './views/FirmwareView';
+import { FaceView } from './views/FaceView';
+import { FirmwareView } from './views/FirmwareView';
+import { parseFirmwareRoute, type FwSubTab, type FirmwareRoute } from './firmwareRoute';
 import { HmdCalibView } from './views/HmdCalibView';
 import { LogsView } from './views/LogsView';
 import { RfView } from './views/RfView';
 import { RoomView } from './views/RoomView';
 import { VrOverlayView } from './views/VrOverlayView';
 
-type TabId = 'room' | 'calib' | 'rf' | 'devices' | 'bases' | 'firmware' | 'logs';
+type TabId = 'room' | 'calib' | 'face' | 'rf' | 'devices' | 'bases' | 'firmware' | 'logs';
 type ThemeMode = 'system' | 'light' | 'dark';
 
 interface ToastItem {
@@ -117,6 +117,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'room', label: '房间定位', icon: CubeTransparentIcon },
   { id: 'calib', label: '头显', icon: AdjustmentsHorizontalIcon, beta: true },
+  { id: 'face', label: '面捕', icon: EyeIcon, beta: true },
   { id: 'devices', label: '设备', icon: CpuChipIcon },
   { id: 'rf', label: '信道', icon: SignalIcon },
   { id: 'bases', label: '基站', icon: ViewfinderCircleIcon },
@@ -144,20 +145,6 @@ function getToastExitDurationMs(): number {
   return Math.round(shiftMs * 0.34);
 }
 
-const STEAMVR_PROCS = new Set([
-  'vrserver.exe',
-  'vrmonitor.exe',
-  'vrcompositor.exe',
-  'vrdashboard.exe',
-  'vrstartup.exe',
-  'vrserver',
-  'vrmonitor',
-  'vrcompositor',
-  'monado-service.exe',
-  'monado-service',
-  'wivrn-server',
-]);
-
 function hasDiscreteTelemetryChange(prev: TelemetryState | null, next: TelemetryState): boolean {
   if (!prev) return true;
   if (prev.room.settled !== next.room.settled || prev.room.id !== next.room.id) return true;
@@ -181,7 +168,36 @@ function hasDiscreteTelemetryChange(prev: TelemetryState | null, next: Telemetry
     ps?.continuous !== ns?.continuous ||
     ps?.enabled !== ns?.enabled ||
     ps?.hideHeadTracker !== ns?.hideHeadTracker ||
+    ps?.needsMultiAxisHint !== ns?.needsMultiAxisHint ||
+    ps?.qualityHint !== ns?.qualityHint ||
     ps?.lastError !== ns?.lastError
+  ) {
+    return true;
+  }
+  const pf = prev.faceTracking;
+  const nf = next.faceTracking;
+  if (
+    pf?.enabled !== nf?.enabled ||
+    pf?.paused !== nf?.paused ||
+    pf?.activeSource !== nf?.activeSource ||
+    pf?.avatarId !== nf?.avatarId ||
+    pf?.vrcftConflict !== nf?.vrcftConflict ||
+    pf?.offHeadMuted !== nf?.offHeadMuted ||
+    pf?.matchedParams !== nf?.matchedParams
+  ) {
+    return true;
+  }
+  const pbs = prev.settings?.baseStations;
+  const nbs = next.settings?.baseStations;
+  if (
+    Boolean(pbs?.running) !== Boolean(nbs?.running) ||
+    Boolean(pbs?.adapter) !== Boolean(nbs?.adapter) ||
+    Boolean(pbs?.manage) !== Boolean(nbs?.manage) ||
+    Boolean(pbs?.autoPower) !== Boolean(nbs?.autoPower) ||
+    pbs?.sleep !== nbs?.sleep ||
+    Boolean(pbs?.scanning) !== Boolean(nbs?.scanning) ||
+    Boolean(pbs?.waking) !== Boolean(nbs?.waking) ||
+    (pbs?.stations?.length ?? 0) !== (nbs?.stations?.length ?? 0)
   ) {
     return true;
   }
@@ -201,6 +217,7 @@ export function App() {
       if (
         urlTab === 'room' ||
         urlTab === 'calib' ||
+        urlTab === 'face' ||
         urlTab === 'rf' ||
         urlTab === 'devices' ||
         urlTab === 'bases' ||
@@ -291,6 +308,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (isOverlayModeRef.current) return;
     document.documentElement.classList.toggle('dark', isDark);
     document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
     if (!cliThemeOverrideRef.current) {
@@ -315,7 +333,6 @@ export function App() {
   const lastOtaCheckAtRef = useRef(0);
   const [telemetryConnected, setTelemetryConnected] = useState(false);
   const prevTelemetryConnectedRef = useRef(false);
-  const [steamvrRunning, setSteamvrRunning] = useState(false);
   const [liveState, setLiveState] = useState<TelemetryState | null>(null);
   const latestLiveStateRef = useRef<TelemetryState | null>(null);
   const lastCommittedStateRef = useRef<TelemetryState | null>(null);
@@ -352,8 +369,11 @@ export function App() {
   const activeHmdTheme = HMD_THEME_SPECS[effectiveHmdArtId] ?? HMD_THEME_SPECS.unknown;
 
   useLayoutEffect(() => {
-    applyHmdThemeVariables(effectiveHmdArtId, isDark);
-  }, [effectiveHmdArtId, isDark]);
+    const effectiveDark = isOverlayMode || isDark;
+    document.documentElement.classList.toggle('dark', effectiveDark);
+    document.documentElement.dataset.theme = effectiveDark ? 'dark' : 'light';
+    applyHmdThemeVariables(effectiveHmdArtId, effectiveDark);
+  }, [effectiveHmdArtId, isDark, isOverlayMode]);
 
   const [liveLogs, setLiveLogs] = useState<TelemetryLog[]>([]);
   const pendingLogsRef = useRef<TelemetryLog[]>([]);
@@ -364,15 +384,9 @@ export function App() {
   const fastRfPollRef = useRef(false);
   fastRfPollRef.current = activeTab === 'rf' && dongles.some((d) => d.diag.active);
 
-  const [installerStatus, setInstallerStatus] = useState<InstallerStatus | null>(null);
-  const prevReplacedRef = useRef(false);
-  const prevOutdatedRef = useRef(false);
-  const postOtaHandledRef = useRef(false);
-  const [replacedBannerDismissed, setReplacedBannerDismissed] = useState(false);
-  const [outdatedBannerDismissed, setOutdatedBannerDismissed] = useState(false);
-  const [repairingDriver, setRepairingDriver] = useState(false);
-  const [fwInitialSubTab, setFwInitialSubTab] = useState<FwSubTab | undefined>(undefined);
-  const [fwInitialBoardId, setFwInitialBoardId] = useState<number | undefined>(undefined);
+  const [firmwareRoute, setFirmwareRoute] = useState<FirmwareRoute>();
+  const [guideRoute, setGuideRoute] = useState<FirmwareRoute>();
+  const consumeFirmwareRoute = useCallback(() => setFirmwareRoute(undefined), []);
 
   const [vrOverlayVisible, setVrOverlayVisible] = useState(false);
   const [windowMaximized, setWindowMaximized] = useState(false);
@@ -396,8 +410,6 @@ export function App() {
 
   // Per-call in-flight guards to prevent overlapping blocking bridge polls on the Tokio pool
   const donglePollInFlightRef = useRef<Promise<void> | null>(null);
-  const installerPollInFlightRef = useRef<Promise<InstallerStatus | null> | null>(null);
-
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeq = useRef(1);
 
@@ -517,6 +529,14 @@ export function App() {
     ]);
   }, []);
 
+  const driver = useDriverMaintenance(appInfo?.version, telemetryConnected, toast, pushLocalLog);
+  const {
+    installerStatus, refreshInstallerStatus, refreshInstallerStatusVoid, steamvrRunning, setSteamvrRunning,
+    postOtaHandledRef, checkDriverAfterStartup, isDriverReplaced, isDriverOutdated,
+    replacedBannerDismissed, outdatedBannerDismissed, setReplacedBannerDismissed, setOutdatedBannerDismissed,
+    cleanAppVersion,
+  } = driver;
+
   const refreshDongles = useCallback(async (): Promise<void> => {
     if (donglePollInFlightRef.current) {
       return donglePollInFlightRef.current;
@@ -544,48 +564,8 @@ export function App() {
     return task;
   }, []);
 
-  const refreshInstallerStatus = useCallback(
-    async (customPath?: string): Promise<InstallerStatus | null> => {
-      if (!customPath && installerPollInFlightRef.current) {
-        return installerPollInFlightRef.current;
-      }
-      let task: Promise<InstallerStatus | null> | null = null;
-      task = (async (): Promise<InstallerStatus | null> => {
-        try {
-          const st = await callBridge<InstallerStatus>(
-            'installer.status',
-            customPath ? { steamvr: customPath } : {},
-          );
-          setInstallerStatus(st);
-          const vrActive = (st.runningRuntimes ?? []).some((p) =>
-            STEAMVR_PROCS.has(p.toLowerCase()),
-          );
-          setSteamvrRunning(vrActive);
-          return st;
-        } catch {
-          return null;
-        } finally {
-          if (installerPollInFlightRef.current === task) {
-            installerPollInFlightRef.current = null;
-          }
-        }
-      })();
-      if (!customPath) {
-        installerPollInFlightRef.current = task;
-      }
-      return task;
-    },
-    [],
-  );
-
-  const refreshInstallerStatusVoid = useCallback(
-    async (customPath?: string) => {
-      await refreshInstallerStatus(customPath);
-    },
-    [refreshInstallerStatus],
-  );
-
-  const openGuide = useCallback((triggerEl?: HTMLElement | null, step?: GuideStepId) => {
+  const openGuide = useCallback((triggerEl?: HTMLElement | null, step?: GuideStepId, route?: FirmwareRoute) => {
+    setGuideRoute(route);
     setGuideTriggerEl(triggerEl ?? null);
     setGuideInitialStep(step);
     guideOpenRef.current = true;
@@ -656,7 +636,7 @@ export function App() {
 
   const handleGuideNavigateTab = useCallback(
     (tab: TabId, fwSubTab?: FwSubTab) => {
-      if (fwSubTab) setFwInitialSubTab(fwSubTab);
+      if (fwSubTab) setFirmwareRoute({ subTab: fwSubTab });
       void switchTab(tab);
     },
     [switchTab],
@@ -741,11 +721,39 @@ export function App() {
 
       unsubs.push(
         await onEvent<{ tab?: string }>('xjb://open-tab', (p) => {
-          const nextTab = p?.tab as TabId | undefined;
+          const raw = (p?.tab || '').toLowerCase();
+          const fw = parseFirmwareRoute(raw);
+          if (fw) {
+            setFirmwareRoute(fw);
+            void switchTab('firmware');
+            return;
+          }
+          if (raw === 'guide:dongle') {
+            void switchTab('firmware');
+            openGuide(null, 'dongle');
+            return;
+          }
+          const nextTab = raw as TabId | undefined;
           if (nextTab && NAV_ITEMS.some((item) => item.id === nextTab)) {
             void switchTab(nextTab);
           }
         }),
+      );
+
+      unsubs.push(
+        await onEvent<{ dongle?: string; shortId?: string; avgLoss?: number }>(
+          'xjb://rf-interference',
+          (ev) => {
+            if (isOverlayModeRef.current) return;
+            const id = ev?.shortId || ev?.dongle || 'Doorman';
+            const loss = typeof ev?.avgLoss === 'number' ? ev.avgLoss.toFixed(0) : '20+';
+            toast(`接收器 ${id} 检测到近场射频干扰（丢包 ${loss}%），建议远离路由器或 USB 3.0 口`, true);
+            pushLocalLog(
+              'warn',
+              `Doorman 接收器 ${id} 检测到近场 2.4GHz 干扰（近场强信号下平均丢包 ${loss}%），建议移离路由器、USB 3.0 接口或无线音箱`,
+            );
+          },
+        ),
       );
 
       unsubs.push(
@@ -917,43 +925,7 @@ export function App() {
         void refreshDongles();
       }
 
-      let st = await refreshInstallerStatus();
-
-      if (info.launch.post_ota) {
-        if (st && !st.replaced && isInstalledDriverOutdated(st, info.version)) {
-          if ((st.runningRuntimes?.length ?? 0) === 0) {
-            setRepairingDriver(true);
-            try {
-              await callBridge('installer.install', { steamvr: st.steamvrRoot });
-              st = await refreshInstallerStatus();
-              toast('已完成软件与 SteamVR 驱动自动同步更新');
-              pushLocalLog('info', 'OTA 重启后已自动将 SteamVR 定位驱动同步升级至最新版本');
-            } catch (e) {
-              st = await refreshInstallerStatus();
-              toast(
-                `软件已更新，SteamVR 驱动自动同步未完成（${String(e)}），请点击上方横幅一键升级`,
-                true,
-              );
-              pushLocalLog('warn', `OTA 后自动同步 SteamVR 驱动失败: ${String(e)}`);
-            } finally {
-              setRepairingDriver(false);
-            }
-          } else {
-            setOutdatedBannerDismissed(false);
-            toast('软件已更新！SteamVR 正在运行，请点击上方横幅一键重启并同步升级驱动');
-            pushLocalLog(
-              'warn',
-              '软件已完成 OTA 更新，SteamVR 正在运行，请点击上方横幅一键重启并同步升级驱动',
-            );
-          }
-        } else if (st?.installed && !st.replaced) {
-          toast('已完成软件与 SteamVR 驱动自动同步更新');
-          pushLocalLog('info', '已完成软件与 SteamVR 驱动自动同步更新');
-        }
-        window.setTimeout(() => {
-          postOtaHandledRef.current = false;
-        }, 0);
-      }
+      const st = await checkDriverAfterStartup(info);
 
       const page = (info.launch.initial_page || info.launch.open_tab || '').toLowerCase();
       if (page === 'guide' || page.startsWith('guide:')) {
@@ -967,14 +939,7 @@ export function App() {
         guideOpenRef.current = true;
         setGuideOpen(true);
       } else if (page === 'installer' || page === 'firmware' || page.startsWith('firmware:')) {
-        const parts = page.split(':');
-        const sub = parts[1] as FwSubTab | undefined;
-        if (sub && ['existing', 'first', 'radio', 'basestation', 'devicetype'].includes(sub)) {
-          setFwInitialSubTab(sub);
-        }
-        if (parts[2] !== undefined && !Number.isNaN(Number(parts[2]))) {
-          setFwInitialBoardId(Number(parts[2]));
-        }
+        setFirmwareRoute(parseFirmwareRoute(page));
         await switchTab('firmware');
       } else if (page === 'rf' || page === 'dongle' || page === 'rf:scan') {
         await switchTab('rf');
@@ -996,6 +961,8 @@ export function App() {
         }
       } else if (page === 'calib' || page === 'spacecalib' || page === 'hmd') {
         await switchTab('calib');
+      } else if (page === 'face' || page === 'facetracking') {
+        await switchTab('face');
       } else if (page === 'devices') {
         await switchTab('devices');
       } else if (page === 'bases' || page === 'logs') {
@@ -1092,76 +1059,7 @@ export function App() {
       document.removeEventListener('visibilitychange', flushDeferredOnVisible);
       unsubs.forEach((fn) => fn());
     };
-  }, [isUrlOverlayMode, refreshDongles, refreshInstallerStatus, switchTab, toast]);
-
-  const isDriverReplaced = Boolean(installerStatus?.replaced);
-  const isDriverOutdated =
-    !isDriverReplaced && isInstalledDriverOutdated(installerStatus, appInfo?.version);
-  const runningRuntimesCount = installerStatus?.runningRuntimes?.length ?? 0;
-  const cleanAppVersion = (appInfo?.version || '1.3.2').split('-')[0].replace(/^v/i, '');
-
-  // Immediate alert toast, log & native desktop/VR notification on false -> true driver-overwrite transition
-  useEffect(() => {
-    const prev = prevReplacedRef.current;
-    prevReplacedRef.current = isDriverReplaced;
-    if (!prev && isDriverReplaced) {
-      setReplacedBannerDismissed(false);
-      toast('检测到 SteamVR 更新覆盖了 XJBHouse 驱动，请点击上方一键修复', true);
-      pushLocalLog(
-        'warn',
-        '检测到 SteamVR 更新覆盖了 XJBHouse 驱动（driver_lighthouse.dll 已回退为原厂版本）',
-      );
-      void notifyUser({
-        title: 'XJBHouse · 驱动已被覆盖',
-        body: '检测到 SteamVR 更新覆盖了 XJBHouse 驱动，点击前往一键修复。',
-        vrText: 'SteamVR 更新已覆盖 XJBHouse 驱动，请打开 XJBHouse 一键重新注入',
-        persistent: true,
-        dedupeKey: 'driver-replaced',
-        targetTab: 'room',
-      }).catch(() => {});
-    } else if (prev && !isDriverReplaced) {
-      setReplacedBannerDismissed(false);
-    }
-  }, [isDriverReplaced, pushLocalLog, toast]);
-
-  // Alert toast, log & notification when SteamVR still holds an older XJBHouse driver after OTA update
-  useEffect(() => {
-    const prev = prevOutdatedRef.current;
-    prevOutdatedRef.current = isDriverOutdated;
-    if (!prev && isDriverOutdated) {
-      setOutdatedBannerDismissed(false);
-      if (postOtaHandledRef.current) {
-        postOtaHandledRef.current = false;
-        return;
-      }
-      const fromTag = installerStatus?.installedVersion?.trim()
-        ? formatVersionTag(installerStatus.installedVersion)
-        : '旧版';
-      toast(
-        `检测到 SteamVR 内的定位驱动版本较旧（${fromTag} → v${cleanAppVersion}），请点击上方一键升级`,
-      );
-      pushLocalLog(
-        'warn',
-        `检测到 SteamVR 内的定位驱动版本较旧（${fromTag} → v${cleanAppVersion}），重新注入后新版定位与校准修复方可生效`,
-      );
-      void notifyUser({
-        title: 'XJBHouse · 驱动待同步升级',
-        body: `检测到 SteamVR 内的定位驱动版本较旧（${fromTag} → v${cleanAppVersion}），点击前往一键同步升级。`,
-        vrText: 'XJBHouse 桌面端已更新，请在桌面端一键同步升级 SteamVR 驱动',
-        persistent: false,
-        dedupeKey: `driver-outdated:${cleanAppVersion}`,
-        targetTab: 'firmware',
-      }).catch(() => {});
-    } else if (prev && !isDriverOutdated) {
-      setOutdatedBannerDismissed(false);
-    }
-  }, [
-    cleanAppVersion,
-    installerStatus?.installedVersion,
-    isDriverOutdated,
-    pushLocalLog,
-    toast,
-  ]);
+  }, [isUrlOverlayMode, refreshDongles, refreshInstallerStatus, checkDriverAfterStartup, switchTab, toast]);
 
   // Unified alert toast, log & native desktop/VR notification whenever a new OTA version is discovered
   useEffect(() => {
@@ -1185,57 +1083,6 @@ export function App() {
     }).catch(() => {});
   }, [otaInfo, pushLocalLog, toast]);
 
-  const handleQuickSyncDriver = useCallback(
-    async (mode: 'repair' | 'upgrade') => {
-      if (repairingDriver || !installerStatus) return;
-      const hadRunning =
-        (installerStatus.runningRuntimes?.length ?? 0) > 0 || telemetryConnected || steamvrRunning;
-      setRepairingDriver(true);
-      try {
-        if (hadRunning) {
-          await callBridge('runtimes.close');
-        }
-        await callBridge('installer.install', { steamvr: installerStatus.steamvrRoot });
-        await refreshInstallerStatus();
-        if (mode === 'upgrade') {
-          toast(
-            hadRunning
-              ? '已同步升级 XJBHouse 驱动，重新启动 SteamVR 即可生效'
-              : '已同步升级 XJBHouse 驱动',
-          );
-          pushLocalLog('info', '已通过一键同步升级注入新版 XJBHouse SteamVR 驱动');
-        } else {
-          toast(
-            hadRunning
-              ? '已重新注入 XJBHouse 驱动，重新启动 SteamVR 即可生效'
-              : '已重新注入 XJBHouse 驱动',
-          );
-          pushLocalLog('info', '已通过一键修复重新注入 XJBHouse SteamVR 驱动');
-        }
-      } catch (e) {
-        const msg = String(e);
-        toast(`${mode === 'upgrade' ? '驱动升级失败' : '驱动修复失败'}: ${msg}`, true);
-        pushLocalLog(
-          'error',
-          `${mode === 'upgrade' ? '驱动一键同步升级失败' : '驱动一键修复失败'}: ${msg}`,
-        );
-        await refreshInstallerStatus();
-      } finally {
-        setRepairingDriver(false);
-      }
-    },
-    [
-      installerStatus,
-      pushLocalLog,
-      refreshInstallerStatus,
-      repairingDriver,
-      steamvrRunning,
-      telemetryConnected,
-      toast,
-    ],
-  );
-
-  // Fallback silent background OTA check 5s after mount ONLY if Rust startup monitor hasn't reported yet
   useEffect(() => {
     let cancelled = false;
     const timerId = window.setTimeout(() => {
@@ -1732,6 +1579,8 @@ export function App() {
         telemetryConnected={telemetryConnected}
         initialVisible={vrOverlayVisible}
         isUrlPreview={isUrlOverlayMode}
+        accentRgb={activeHmdTheme.rgb}
+        appVersion={cleanAppVersion}
         liveStateRef={latestLiveStateRef}
         subscribeTelemetry={subscribeTelemetry}
       />
@@ -1821,7 +1670,7 @@ export function App() {
       {/* Frameless Top Command Bar (Custom Drag Titlebar) */}
       <header
         onMouseDown={handleHeaderMouseDown}
-        className="relative z-20 grid shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 px-6 pt-3 select-none"
+        className="relative z-20 grid shrink-0 grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2 px-6 pt-3 select-none xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] xl:gap-3"
       >
         {/* Left: Optional Dismissed Status Badges */}
         <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap">
@@ -1886,7 +1735,7 @@ export function App() {
                   tabIndex={selected ? 0 : -1}
                   onClick={() => void switchTab(item.id)}
                   onKeyDown={(e) => handleNavKeyDown(e, idx)}
-                  className={`group relative z-1 flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs whitespace-nowrap transition-colors duration-150 ${
+                  className={`group relative z-1 flex shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs whitespace-nowrap transition-colors duration-150 xl:gap-1.5 xl:px-3 ${
                     selected
                       ? 'xjb-nav-tab-selected'
                       : 'text-zinc-600 hover:bg-zinc-900/[0.05] hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/[0.06] dark:hover:text-white'
@@ -2206,81 +2055,7 @@ export function App() {
         </div>
       </section>
 
-      {/* Global SteamVR Driver-Overwrite / Outdated-After-OTA Alert Banner */}
-      {installerStatus &&
-        ((isDriverReplaced && !replacedBannerDismissed) ||
-          (isDriverOutdated && !outdatedBannerDismissed)) && (
-          <div
-            role="alert"
-            className="relative z-20 mx-4 mt-2.5 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-amber-500/[0.13] px-3.5 py-2 text-xs ring-1 ring-inset ring-amber-600/25 dark:bg-amber-400/[0.12] dark:ring-amber-300/25"
-          >
-            <div className="flex min-w-0 items-center gap-2.5">
-              <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-700 dark:text-amber-300" />
-              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                <span className="font-semibold text-amber-950 dark:text-amber-100">
-                  {isDriverReplaced
-                    ? '检测到 SteamVR 更新覆盖了 XJBHouse 驱动'
-                    : `检测到 SteamVR 内的定位驱动版本较旧（${
-                        installerStatus.installedVersion?.trim()
-                          ? formatVersionTag(installerStatus.installedVersion)
-                          : '旧版'
-                      } → v${cleanAppVersion}）`}
-                </span>
-                <span className="text-[11px] text-amber-900/80 dark:text-amber-200/80">
-                  {isDriverReplaced
-                    ? '当前已回退为原厂驱动'
-                    : '桌面端已更新，重新注入后新版定位与校准修复方可生效'}
-                  {runningRuntimesCount > 0 ? ' · Steam/SteamVR 运行中' : ''}
-                </span>
-              </div>
-            </div>
-
-            <div className="flex shrink-0 items-center gap-2">
-              <HButton
-                variant="amber"
-                size="xs"
-                disabled={repairingDriver || !installerStatus.packageHasDriver}
-                onClick={() =>
-                  void handleQuickSyncDriver(isDriverReplaced ? 'repair' : 'upgrade')
-                }
-              >
-                {isDriverReplaced
-                  ? repairingDriver
-                    ? '正在修复...'
-                    : runningRuntimesCount > 0
-                      ? '关闭 SteamVR 并一键修复'
-                      : '一键重新注入驱动'
-                  : repairingDriver
-                    ? '正在升级...'
-                    : runningRuntimesCount > 0
-                      ? '关闭 SteamVR 并一键升级'
-                      : '一键同步升级驱动'}
-              </HButton>
-              <HButton
-                variant="secondary"
-                size="xs"
-                onClick={() => void switchTab('firmware')}
-              >
-                查看状态
-              </HButton>
-              <button
-                type="button"
-                aria-label="暂时收起提示"
-                title="暂时收起提示"
-                onClick={() => {
-                  if (isDriverReplaced) {
-                    setReplacedBannerDismissed(true);
-                  } else {
-                    setOutdatedBannerDismissed(true);
-                  }
-                }}
-                className="flex size-6 cursor-pointer items-center justify-center rounded-md text-amber-800/75 transition-colors duration-150 hover:bg-amber-500/15 hover:text-amber-950 dark:text-amber-200/75 dark:hover:bg-amber-300/15 dark:hover:text-amber-50"
-              >
-                <XMarkIcon className="size-3.5" />
-              </button>
-            </div>
-          </div>
-        )}
+      <DriverMaintenanceBanner driver={driver} openDetails={() => void switchTab('firmware')} />
 
       {/* Global Software OTA Update Banner */}
       {otaInfo?.hasUpdate && !updateBannerDismissed && (
@@ -2354,6 +2129,18 @@ export function App() {
               toast={toast}
             />
           )}
+          {activeTab === 'face' && (
+            <FaceView
+              isDark={isDark}
+              accentRgb={activeHmdTheme.rgb}
+              telemetryConnected={telemetryConnected}
+              steamvrRunning={isSteamvrActive}
+              liveState={liveState}
+              liveStateRef={latestLiveStateRef}
+              subscribeTelemetry={subscribeTelemetry}
+              toast={toast}
+            />
+          )}
           {activeTab === 'rf' && (
             <RfView
               isDark={isDark}
@@ -2364,9 +2151,8 @@ export function App() {
               rfRenderer={rfRenderer}
               toast={toast}
               onOpenDongleFirmware={() => {
-                setFwInitialSubTab('existing');
+                setFirmwareRoute({ subTab: 'existing' });
                 void switchTab('firmware');
-                openGuide(null, 'dongle');
               }}
             />
           )}
@@ -2391,8 +2177,8 @@ export function App() {
               dongles={dongles}
               pushLocalLog={pushLocalLog}
               toast={toast}
-              initialSubTab={fwInitialSubTab}
-              initialBoardId={fwInitialBoardId}
+              route={firmwareRoute}
+              onRouteHandled={consumeFirmwareRoute}
               otaInfo={otaInfo}
               onOtaInfoChange={setOtaInfo}
               appVersion={appInfo?.version || '1.3.2'}
@@ -2428,6 +2214,7 @@ export function App() {
         onClose={handleCloseGuide}
         onNavigateTab={handleGuideNavigateTab}
         initialStep={guideInitialStep}
+        initialRoute={guideRoute}
       />
 
       {/* Toast Stack */}

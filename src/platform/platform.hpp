@@ -34,6 +34,13 @@ inline std::string ToUtf8(const std::wstring& wide) {
   if (n > 0) WideCharToMultiByte(CP_UTF8, 0, wide.data(), int(wide.size()), out.data(), n, nullptr, nullptr);
   return out;
 }
+inline std::wstring ToWide(const std::string& s) {
+  if (s.empty()) return {};
+  const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+  std::wstring w(size_t(n > 0 ? n : 0), L'\0');
+  if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), n);
+  return w;
+}
 #endif
 // A UTF-8 path string as a filesystem path. Open files through this, not a std::string:
 // on Windows a std::string open goes through the ANSI code page, which can't name a folder
@@ -251,6 +258,42 @@ inline bool VrserverRunning() {
   return false;
 #endif
 }
+// Firmware writers share this file. The Windows desktop updater opens the same
+// file with share mode zero until the replacement process has finished.
+class FirmwareActivity {
+ public:
+  FirmwareActivity() = default;
+  FirmwareActivity(const FirmwareActivity&) = delete;
+  FirmwareActivity& operator=(const FirmwareActivity&) = delete;
+  ~FirmwareActivity() { Release(); }
+  bool Acquire() {
+#ifdef _WIN32
+    if (file_ != INVALID_HANDLE_VALUE) return true;
+    const wchar_t* local = _wgetenv(L"LOCALAPPDATA");
+    std::error_code ec;
+    const auto base = local && *local ? std::filesystem::path(local) : std::filesystem::temp_directory_path(ec);
+    if (ec) return false;
+    const auto dir = base / L"xjbhouse";
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return false;
+    file_ = CreateFileW((dir / L"maintenance.lock").c_str(), GENERIC_READ, FILE_SHARE_READ,
+                        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    return file_ != INVALID_HANDLE_VALUE;
+#else
+    return true;  // Automatic desktop replacement is Windows-only.
+#endif
+  }
+  void Release() {
+#ifdef _WIN32
+    if (file_ != INVALID_HANDLE_VALUE) { CloseHandle(file_); file_ = INVALID_HANDLE_VALUE; }
+#endif
+  }
+ private:
+#ifdef _WIN32
+  HANDLE file_ = INVALID_HANDLE_VALUE;
+#endif
+};
+
 // The Watchman dongles' device-info requests (ff 83: a set, then gets) from two processes at
 // once wedge the dongles: SteamVR's watchdog (in Steam) and the driver starting in vrserver each
 // take this lock around them. Per user session. Held by this object until destroyed or Release().

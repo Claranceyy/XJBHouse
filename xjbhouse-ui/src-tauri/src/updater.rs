@@ -265,7 +265,7 @@ pub fn validate_download_url(url: &str) -> Result<String, String> {
     }
     let rel = &trimmed[DOWNLOAD_PREFIX.len()..];
     let parts: Vec<&str> = rel.split('/').collect();
-    if parts.len() != 2 || !is_safe_tag(parts[0]) || parts[1].is_empty() {
+    if parts.len() != 2 || !is_safe_tag(parts[0]) || parts[1] != DEFAULT_WIN_ASSET {
         return Err("拒绝下载：更新包路径格式无效".to_string());
     }
     Ok(trimmed.to_string())
@@ -599,11 +599,7 @@ fn system32_tool(name: &str) -> PathBuf {
 fn curl_executable() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        let p = system32_tool("curl.exe");
-        if p.is_file() {
-            return p;
-        }
-        PathBuf::from("curl.exe")
+        system32_tool("curl.exe")
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -614,11 +610,7 @@ fn curl_executable() -> PathBuf {
 fn tar_executable() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        let p = system32_tool("tar.exe");
-        if p.is_file() {
-            return p;
-        }
-        PathBuf::from("tar.exe")
+        system32_tool("tar.exe")
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -629,16 +621,11 @@ fn tar_executable() -> PathBuf {
 #[cfg(target_os = "windows")]
 fn powershell_executable() -> PathBuf {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-    let p = PathBuf::from(root)
+    PathBuf::from(root)
         .join("System32")
         .join("WindowsPowerShell")
         .join("v1.0")
-        .join("powershell.exe");
-    if p.is_file() {
-        p
-    } else {
-        PathBuf::from("powershell.exe")
-    }
+        .join("powershell.exe")
 }
 
 fn new_hidden_command(program: &Path) -> Command {
@@ -654,7 +641,7 @@ fn new_hidden_command(program: &Path) -> Command {
 fn curl_fetch_text(url: &str, accept: &str) -> Result<(u16, String), String> {
     let output = new_hidden_command(&curl_executable())
         .args([
-            "-sSL",
+            "-q", "-sSL", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", "2097152",
             "--connect-timeout",
             "6",
             "--max-time",
@@ -954,19 +941,25 @@ fn has_required_payload_files(dir: &Path) -> bool {
 }
 
 pub fn find_verified_payload_root(unpacked_dir: &Path) -> Result<PathBuf, String> {
-    if has_required_payload_files(unpacked_dir) {
+    let complete = |dir: &Path| {
+        has_required_payload_files(dir)
+            && ["apps/cosign.exe", "apps/sigstore-trusted-root.json"].iter().all(|name| {
+                fs::metadata(dir.join(name)).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+            })
+    };
+    if complete(unpacked_dir) {
         return Ok(unpacked_dir.to_path_buf());
     }
     let entries = fs::read_dir(unpacked_dir)
         .map_err(|e| format!("无法读取解压目录: {}", e))?;
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() && has_required_payload_files(&p) {
+        if p.is_dir() && complete(&p) {
             return Ok(p);
         }
     }
     Err(
-        "更新包内容不完整：缺少必需核心文件 (xjbhouse.exe / xjbhouse_bridge.dll / driver_lighthouse.dll)"
+        "更新包缺少核心程序、驱动或下一次升级所需的验签工具和信任根"
             .to_string(),
     )
 }
@@ -1002,7 +995,7 @@ fn curl_download_with_progress(
     let total_bytes = curl_head_content_length(url);
     let mut child = new_hidden_command(&curl_executable())
         .args([
-            "-fsSL",
+            "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", "536870912",
             "--connect-timeout",
             "10",
             "--max-time",
@@ -1127,7 +1120,7 @@ if ($ParentPid -gt 0) {
         if (-not $proc) { break }
         Start-Sleep -Milliseconds 200
     }
-    Start-Sleep -Milliseconds 400
+    if (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue) { throw "应用仍在退出，已停止更新" }
 }
 
 $targetKey = Normalize-PathKey $TargetDir
@@ -1160,16 +1153,52 @@ while ((Get-Date) -lt $overlayWaitDeadline) {
     if ($lingering.Count -eq 0) { break }
     Start-Sleep -Milliseconds 150
 }
-foreach ($lp in @(Get-LingeringXjbProcesses)) {
-    try { Stop-Process -Id $lp.Id -Force -ErrorAction SilentlyContinue } catch {}
-}
-Start-Sleep -Milliseconds 200
+if (@(Get-LingeringXjbProcesses).Count -gt 0) { throw "仍有活动进程，已停止替换文件" }
+$maintenance = [IO.File]::Open((Join-Path $DataDir "maintenance.lock"), 'OpenOrCreate', 'ReadWrite', 'None')
 
 function Get-OldSuffixStamp {
     if ([Environment].GetProperty("TickCount64")) {
         return [Environment]::TickCount64
     }
     return [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+}
+
+function Copy-FileWithFallback {
+    param(
+        [Parameter(Mandatory=$true)][string]$SrcFile,
+        [Parameter(Mandatory=$true)][string]$DstFile
+    )
+    $parent = Split-Path -Path $DstFile -Parent
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $copied = $false
+    for ($attempt = 0; $attempt -lt 8; $attempt++) {
+        try {
+            if (Test-Path -LiteralPath $DstFile) {
+                $existingItem = Get-Item -LiteralPath $DstFile -Force -ErrorAction SilentlyContinue
+                if ($existingItem -and ($existingItem.Attributes -band [System.IO.FileAttributes]::ReadOnly)) {
+                    $existingItem.Attributes = $existingItem.Attributes -bxor [System.IO.FileAttributes]::ReadOnly
+                }
+            }
+            Copy-Item -LiteralPath $SrcFile -Destination $DstFile -Force -ErrorAction Stop
+            $copied = $true
+            break
+        } catch {
+            Start-Sleep -Milliseconds 350
+        }
+    }
+    if (-not $copied -and (Test-Path -LiteralPath $DstFile)) {
+        try {
+            $oldPath = "$DstFile.old-$(Get-OldSuffixStamp)"
+            Move-Item -LiteralPath $DstFile -Destination $oldPath -Force -ErrorAction Stop
+            Copy-Item -LiteralPath $SrcFile -Destination $DstFile -Force -ErrorAction Stop
+            $copied = $true
+        } catch {}
+    }
+    if (-not $copied) {
+        throw "Failed to copy $SrcFile to $DstFile"
+    }
 }
 
 function Copy-PayloadTree {
@@ -1196,52 +1225,35 @@ function Copy-PayloadTree {
             }
             continue
         }
-        $parent = Split-Path -Path $destPath -Parent
-        if ($parent -and -not (Test-Path -LiteralPath $parent)) {
-            New-Item -ItemType Directory -Path $parent -Force | Out-Null
-        }
-        $copied = $false
-        for ($attempt = 0; $attempt -lt 8; $attempt++) {
-            try {
-                if (Test-Path -LiteralPath $destPath) {
-                    $existingItem = Get-Item -LiteralPath $destPath -Force -ErrorAction SilentlyContinue
-                    if ($existingItem -and ($existingItem.Attributes -band [System.IO.FileAttributes]::ReadOnly)) {
-                        $existingItem.Attributes = $existingItem.Attributes -bxor [System.IO.FileAttributes]::ReadOnly
-                    }
-                }
-                Copy-Item -LiteralPath $item.FullName -Destination $destPath -Force -ErrorAction Stop
-                $copied = $true
-                break
-            } catch {
-                Start-Sleep -Milliseconds 350
-            }
-        }
-        if (-not $copied -and (Test-Path -LiteralPath $destPath)) {
-            try {
-                $oldPath = "$destPath.old-$(Get-OldSuffixStamp)"
-                Move-Item -LiteralPath $destPath -Destination $oldPath -Force -ErrorAction Stop
-                Copy-Item -LiteralPath $item.FullName -Destination $destPath -Force -ErrorAction Stop
-                $copied = $true
-            } catch {}
-        }
-        if (-not $copied) {
-            throw "Failed to copy $($item.FullName) to $destPath"
-        }
+        Copy-FileWithFallback -SrcFile $item.FullName -DstFile $destPath
     }
 }
 
 Copy-PayloadTree -Src $PayloadDir -Dst $TargetDir
 
-if (-not [string]::IsNullOrWhiteSpace($dataKey) -and ($dataKey -ne $targetKey) -and (Test-Path -LiteralPath $DataDir)) {
+if (-not [string]::IsNullOrWhiteSpace($dataKey) -and (Test-Path -LiteralPath $DataDir)) {
+    if ($dataKey -ne $targetKey) {
+        try {
+            Copy-PayloadTree -Src $PayloadDir -Dst $DataDir
+        } catch {
+            # Best-effort sync of LOCALAPPDATA copy; never block relaunching main app
+        }
+    }
     try {
-        Copy-PayloadTree -Src $PayloadDir -Dst $DataDir
+        $bsHelperSrc = Join-Path $PayloadDir "apps\openhouse-basestations.exe"
+        if (-not (Test-Path -LiteralPath $bsHelperSrc)) {
+            $bsHelperSrc = Join-Path $PayloadDir "openhouse-basestations.exe"
+        }
+        if (Test-Path -LiteralPath $bsHelperSrc) {
+            Copy-FileWithFallback -SrcFile $bsHelperSrc -DstFile (Join-Path $DataDir "openhouse-basestations.exe")
+        }
+    } catch {}
+    try {
         $savedPkg = Join-Path $DataDir "package"
         if (Test-Path -LiteralPath $savedPkg) {
             Copy-PayloadTree -Src $PayloadDir -Dst $savedPkg
         }
-    } catch {
-        # Best-effort sync of LOCALAPPDATA copy; never block relaunching main app
-    }
+    } catch {}
 }
 
 $legacyFiles = @(
@@ -1379,6 +1391,7 @@ try {
     }
 } catch {}
 
+$maintenance.Dispose()
 $exePath = Join-Path $TargetDir "xjbhouse.exe"
 if (Test-Path -LiteralPath $exePath) {
     Start-Process -FilePath $exePath -ArgumentList "--open-tab","firmware","--post-ota" -WorkingDirectory $TargetDir | Out-Null
@@ -1406,6 +1419,45 @@ pub fn download_and_apply_update(
     result
 }
 
+struct StagingCleanup(Option<PathBuf>);
+impl Drop for StagingCleanup {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.0 { let _ = fs::remove_dir_all(dir); }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn lock_update_dir(dir: &Path) -> Result<File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .share_mode(0).open(dir.join("maintenance.lock"))
+        .map_err(|e| format!("暂时无法独占更新目录，若正在刷写固件请等待结束：{e}"))
+}
+
+fn update_tag<'a>(url: &'a str, current: &str) -> Result<&'a str, String> {
+    validate_download_url(url)?;
+    let (tag, _) = url.strip_prefix(DOWNLOAD_PREFIX).and_then(|s| s.split_once('/'))
+        .ok_or("更新地址缺少版本标签")?;
+    if !is_newer_version(current, tag) {
+        return Err("仅允许安装高于当前版本的正式更新包".into());
+    }
+    Ok(tag)
+}
+
+fn verify_release_zip(zip: &Path, bundle: &Path, tag: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let tools = exe.parent().ok_or("无法定位更新验证器")?.join("apps");
+    let identity = format!("https://github.com/{REPO}/.github/workflows/build.yml@refs/tags/{tag}");
+    let status = new_hidden_command(&tools.join("cosign.exe"))
+        .arg("verify-blob").arg("--trusted-root").arg(tools.join("sigstore-trusted-root.json"))
+        .arg("--certificate-identity").arg(identity)
+        .args(["--certificate-oidc-issuer", "https://token.actions.githubusercontent.com", "--bundle"])
+        .arg(bundle).arg(zip).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .status().map_err(|e| format!("无法运行安装包自带的签名验证器：{e}"))?;
+    if !status.success() { return Err("更新包签名、版本身份或完整性验证失败".into()); }
+    Ok(())
+}
+
 fn download_and_apply_inner(
     app: &AppHandle,
     validated_url: &str,
@@ -1415,9 +1467,21 @@ fn download_and_apply_inner(
     emit_progress(app, "checking", 2.0, 0, 0, "正在准备本地更新暂存目录...");
 
     let data_dir = resolve_data_dir();
-    let staging_dir = data_dir.join("ota-staging");
-    let _ = fs::remove_dir_all(&staging_dir);
-    fs::create_dir_all(&staging_dir).map_err(|e| format!("无法创建更新暂存目录: {}", e))?;
+    let mut current = env!("CARGO_PKG_VERSION").to_owned();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+        let installed = read_trimmed_version_file(&dir);
+        if is_newer_version(&current, &installed) { current = installed; }
+    }
+    let tag = update_tag(validated_url, &current)?;
+    fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    let maintenance = lock_update_dir(&data_dir)?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?.as_nanos();
+    let staging_dir = data_dir.join(format!("ota-staging-{}-{stamp}", std::process::id()));
+    fs::create_dir(&staging_dir).map_err(|e| format!("无法创建更新暂存目录: {}", e))?;
+    let mut cleanup = StagingCleanup(Some(staging_dir.clone()));
+    let bundle_path = staging_dir.join("update.sigstore.json");
 
     let zip_path = staging_dir.join("update.zip");
     let unpacked_dir = staging_dir.join("unpacked");
@@ -1427,7 +1491,18 @@ fn download_and_apply_inner(
     let mut last_err = String::new();
     let mut succeeded = false;
     for (label, url) in candidates {
-        match curl_download_with_progress(app, &url, &zip_path, &label) {
+        let fetch_verified = || -> Result<u64, String> {
+            let (status, body) = curl_fetch_text(&format!("{url}.sigstore.json"), "application/json")?;
+            if status != 200 || body.len() > 256 * 1024 {
+                return Err("该来源未提供有效的版本签名文件".into());
+            }
+            fs::write(&bundle_path, body).map_err(|e| e.to_string())?;
+            let bytes = curl_download_with_progress(app, &url, &zip_path, &label)?;
+            emit_progress(app, "verifying", 82.0, bytes, bytes, "正在验证发布工作流签名和整个更新包…");
+            verify_release_zip(&zip_path, &bundle_path, tag)?;
+            Ok(bytes)
+        };
+        match fetch_verified() {
             Ok(bytes) => {
                 downloaded_size = bytes;
                 succeeded = true;
@@ -1557,6 +1632,8 @@ fn download_and_apply_inner(
             "更新包已就绪，正在退出并自动替换重启...",
         );
         std::thread::sleep(Duration::from_millis(300));
+        cleanup.0.take(); // The helper owns this staging directory after a successful handoff.
+        std::mem::forget(maintenance); // Windows closes the lock when this process actually exits.
         app.exit(0);
         Ok(())
     }
@@ -1583,7 +1660,14 @@ const PAYLOAD_SYNC_FILES: &[&str] = &[
     "lighthouse.dll",
     "driver_lighthouse.dll",
     "VERSION.txt",
+    "BUILD.json",
 ];
+
+const BASESTATIONS_HELPER_NAME: &str = if cfg!(target_os = "windows") {
+    "openhouse-basestations.exe"
+} else {
+    "openhouse-basestations"
+};
 
 const PAYLOAD_SYNC_DIRS: &[&str] = &["lh-libs", "firmwares", "apps"];
 
@@ -1741,11 +1825,53 @@ fn sync_payload_into_dir(src_root: &Path, dst_root: &Path) -> bool {
     all_core_ok
 }
 
-pub fn sync_data_dir_if_stale(exe_dir: &Path, data_dir: &Path) -> bool {
-    if !has_required_payload_files(exe_dir) || !data_dir.join("xjbhouse.exe").is_file() {
+fn sync_basestations_helper_to_data_root(src_root: &Path, data_dir: &Path, force: bool) -> bool {
+    let apps_candidate = src_root.join("apps").join(BASESTATIONS_HELPER_NAME);
+    let root_candidate = src_root.join(BASESTATIONS_HELPER_NAME);
+    let src = if apps_candidate.is_file() {
+        apps_candidate
+    } else if root_candidate.is_file() {
+        root_candidate
+    } else {
+        return false;
+    };
+    let dst = data_dir.join(BASESTATIONS_HELPER_NAME);
+    if normalize_dir_key(&src) == normalize_dir_key(&dst) {
         return false;
     }
+    if !force && dst.is_file() {
+        if let (Ok(sm), Ok(dm)) = (fs::metadata(&src), fs::metadata(&dst)) {
+            if sm.len() == dm.len() {
+                if let (Ok(st), Ok(dt)) = (sm.modified(), dm.modified()) {
+                    if dt >= st {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    copy_file_with_old_fallback(&src, &dst)
+}
+
+pub fn sync_data_dir_if_stale(exe_dir: &Path, data_dir: &Path) -> bool {
     if normalize_dir_key(exe_dir) == normalize_dir_key(data_dir) {
+        let mut healed = sync_basestations_helper_to_data_root(data_dir, data_dir, false);
+        let saved_pkg = data_dir.join("package");
+        if saved_pkg.is_dir() && has_required_payload_files(data_dir) {
+            let data_ver = read_trimmed_version_file(data_dir);
+            if !data_ver.is_empty() {
+                let pkg_ver = read_trimmed_version_file(&saved_pkg);
+                if pkg_ver.is_empty() || is_newer_version(&pkg_ver, &data_ver) {
+                    healed |= sync_payload_into_dir(data_dir, &saved_pkg);
+                }
+            }
+        }
+        return healed;
+    }
+
+    if !has_required_payload_files(exe_dir) || !data_dir.join("xjbhouse.exe").is_file() {
         return false;
     }
 
@@ -1760,6 +1886,7 @@ pub fn sync_data_dir_if_stale(exe_dir: &Path, data_dir: &Path) -> bool {
     }
 
     let ok = sync_payload_into_dir(exe_dir, data_dir);
+    let _ = sync_basestations_helper_to_data_root(exe_dir, data_dir, true);
     let saved_pkg = data_dir.join("package");
     if saved_pkg.is_dir() {
         let _ = sync_payload_into_dir(exe_dir, &saved_pkg);
@@ -2054,6 +2181,33 @@ mod tests {
     }
 
     #[test]
+    fn release_zip_must_match_product_and_be_newer() {
+        let url = format!("{DOWNLOAD_PREFIX}v1.3.3/{DEFAULT_WIN_ASSET}");
+        assert_eq!(update_tag(&url, "1.3.2").unwrap(), "v1.3.3");
+        assert!(update_tag(&url, "1.3.3").is_err());
+        assert!(update_tag(&url, "1.4.0").is_err());
+        assert!(update_tag(&url.replace(DEFAULT_WIN_ASSET, "symbols.zip"), "1.3.2").is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn firmware_readers_block_desktop_update_until_closed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("xjb-maintenance-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("maintenance.lock");
+        fs::write(&path, b"").unwrap();
+        let hardware = fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        assert!(lock_update_dir(&dir).is_err());
+        drop(hardware);
+        let update = lock_update_dir(&dir).unwrap();
+        assert!(fs::OpenOptions::new().read(true).share_mode(1).open(&path).is_err());
+        drop(update);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn mirror_wrapping_and_channel_ordering() {
         assert_eq!(
             sanitize_mirror_prefix("https://my-mirror.cn"),
@@ -2120,7 +2274,7 @@ mod tests {
     }
 
     #[test]
-    fn payload_root_verification_enforces_all_three_binaries() {
+    fn payload_root_requires_driver_and_next_update_verifier() {
         let base = std::env::temp_dir().join(format!("xjb-ota-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let nested = base.join("xjbhouse-windows-x64");
@@ -2131,8 +2285,13 @@ mod tests {
         fs::write(nested.join("xjbhouse_bridge.dll"), b"stub").unwrap();
         assert!(find_verified_payload_root(&base).is_err());
 
-        // All three present -> Ok(nested)
         fs::write(nested.join("driver_lighthouse.dll"), b"stub").unwrap();
+        assert!(find_verified_payload_root(&base).is_err());
+        fs::create_dir(nested.join("apps")).unwrap();
+        fs::write(nested.join("apps/cosign.exe"), b"verifier").unwrap();
+        fs::write(nested.join("apps/sigstore-trusted-root.json"), b"").unwrap();
+        assert!(find_verified_payload_root(&base).is_err());
+        fs::write(nested.join("apps/sigstore-trusted-root.json"), b"root").unwrap();
         assert_eq!(find_verified_payload_root(&base).unwrap(), nested);
 
         let _ = fs::remove_dir_all(&base);
@@ -2234,6 +2393,7 @@ mod tests {
         let data_dir = root.join("localappdata");
         let pkg_dir = data_dir.join("package");
         fs::create_dir_all(exe_dir.join("firmwares").join("dongle")).unwrap();
+        fs::create_dir_all(exe_dir.join("apps")).unwrap();
         fs::create_dir_all(&pkg_dir).unwrap();
         fs::create_dir_all(data_dir.join("recordings")).unwrap();
 
@@ -2241,6 +2401,12 @@ mod tests {
         fs::write(exe_dir.join("xjbhouse_bridge.dll"), b"dll-v120").unwrap();
         fs::write(exe_dir.join("driver_lighthouse.dll"), b"drv-v120").unwrap();
         fs::write(exe_dir.join("VERSION.txt"), b"1.2.0\n").unwrap();
+        fs::write(exe_dir.join("BUILD.json"), b"{\"version\":\"1.2.0\"}\n").unwrap();
+        fs::write(
+            exe_dir.join("apps").join(BASESTATIONS_HELPER_NAME),
+            b"bs-helper-v120",
+        )
+        .unwrap();
         fs::write(
             exe_dir.join("firmwares").join("dongle").join("fw.uf2"),
             b"uf2-v120",
@@ -2249,6 +2415,7 @@ mod tests {
 
         fs::write(data_dir.join("xjbhouse.exe"), b"exe-v100").unwrap();
         fs::write(data_dir.join("xjbhouse_bridge.dll"), b"dll-v100").unwrap();
+        fs::write(data_dir.join(BASESTATIONS_HELPER_NAME), b"bs-helper-v100").unwrap();
         fs::write(data_dir.join("VERSION.txt"), b"1.0.0\n").unwrap();
         fs::write(data_dir.join("openhouse-overlay.exe"), b"legacy").unwrap();
         fs::write(data_dir.join("user_prefs.json"), b"{\"keep\":true}").unwrap();
@@ -2259,6 +2426,26 @@ mod tests {
         assert!(sync_data_dir_if_stale(&exe_dir, &data_dir));
         assert_eq!(fs::read(data_dir.join("xjbhouse.exe")).unwrap(), b"exe-v120");
         assert_eq!(fs::read(pkg_dir.join("xjbhouse.exe")).unwrap(), b"exe-v120");
+        assert_eq!(
+            fs::read(data_dir.join(BASESTATIONS_HELPER_NAME)).unwrap(),
+            b"bs-helper-v120"
+        );
+        assert_eq!(
+            fs::read(data_dir.join("apps").join(BASESTATIONS_HELPER_NAME)).unwrap(),
+            b"bs-helper-v120"
+        );
+        assert_eq!(
+            fs::read(pkg_dir.join("apps").join(BASESTATIONS_HELPER_NAME)).unwrap(),
+            b"bs-helper-v120"
+        );
+        assert_eq!(
+            fs::read(data_dir.join("BUILD.json")).unwrap(),
+            b"{\"version\":\"1.2.0\"}\n"
+        );
+        assert_eq!(
+            fs::read(pkg_dir.join("BUILD.json")).unwrap(),
+            b"{\"version\":\"1.2.0\"}\n"
+        );
         assert_eq!(
             fs::read_to_string(data_dir.join("VERSION.txt")).unwrap().trim(),
             "1.2.0"
@@ -2287,6 +2474,61 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn sync_data_dir_when_running_from_data_dir_heals_package_and_basestations_helper() {
+        let root = std::env::temp_dir().join(format!("xjb-self-sync-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let data_dir = root.join("localappdata");
+        let pkg_dir = data_dir.join("package");
+        fs::create_dir_all(data_dir.join("apps")).unwrap();
+        fs::create_dir_all(data_dir.join("firmwares").join("dongle")).unwrap();
+        fs::create_dir_all(&pkg_dir).unwrap();
+
+        fs::write(data_dir.join("xjbhouse.exe"), b"exe-v130").unwrap();
+        fs::write(data_dir.join("xjbhouse_bridge.dll"), b"dll-v130").unwrap();
+        fs::write(data_dir.join("driver_lighthouse.dll"), b"drv-v130").unwrap();
+        fs::write(data_dir.join("VERSION.txt"), b"1.3.0\n").unwrap();
+        fs::write(
+            data_dir.join("apps").join(BASESTATIONS_HELPER_NAME),
+            b"bs-helper-v130",
+        )
+        .unwrap();
+        fs::write(
+            data_dir.join("firmwares").join("dongle").join("fw.zip"),
+            b"fw-v130",
+        )
+        .unwrap();
+
+        // Simulate older package backup and missing root openhouse-basestations.exe after Start Menu OTA
+        fs::write(pkg_dir.join("xjbhouse.exe"), b"exe-v120").unwrap();
+        fs::write(pkg_dir.join("driver_lighthouse.dll"), b"drv-v120").unwrap();
+        fs::write(pkg_dir.join("VERSION.txt"), b"1.2.0\n").unwrap();
+
+        assert!(sync_data_dir_if_stale(&data_dir, &data_dir));
+        assert_eq!(
+            fs::read(data_dir.join(BASESTATIONS_HELPER_NAME)).unwrap(),
+            b"bs-helper-v130"
+        );
+        assert_eq!(fs::read(pkg_dir.join("xjbhouse.exe")).unwrap(), b"exe-v130");
+        assert_eq!(
+            fs::read(pkg_dir.join("driver_lighthouse.dll")).unwrap(),
+            b"drv-v130"
+        );
+        assert_eq!(
+            fs::read(pkg_dir.join("apps").join(BASESTATIONS_HELPER_NAME)).unwrap(),
+            b"bs-helper-v130"
+        );
+        assert_eq!(
+            fs::read_to_string(pkg_dir.join("VERSION.txt")).unwrap().trim(),
+            "1.3.0"
+        );
+
+        // Second run is a no-op since both root helper and package backup are now current
+        assert!(!sync_data_dir_if_stale(&data_dir, &data_dir));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn apply_update_ps1_parses_cleanly_in_windows_powershell() {
@@ -2294,6 +2536,8 @@ mod tests {
         assert!(APPLY_UPDATE_PS1.contains("Local\\XJBHouseVrOverlayStop"));
         assert!(APPLY_UPDATE_PS1.contains("liblh session started"));
         assert!(APPLY_UPDATE_PS1.contains("XJBHouse Studio.lnk"));
+        assert!(APPLY_UPDATE_PS1.contains("Copy-FileWithFallback"));
+        assert!(APPLY_UPDATE_PS1.contains("openhouse-basestations.exe"));
 
         let tmp = std::env::temp_dir().join(format!("xjb-ps1-ast-{}.ps1", std::process::id()));
         let mut bytes = vec![0xEF, 0xBB, 0xBF];

@@ -42,11 +42,24 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+#else
+#include <windows.h>
+#endif
 
 #include "device_abi.hpp"
+#include "doorman_versions.h"
+#include <numbers>
 #include "pairing_mailbox.hpp"
 #include "stock_hmd.hpp"
 #include "watchdog.hpp"
+#include "platform/platform.hpp"
+#include "common/driver_settings.hpp"
 
 namespace {
 #ifdef _WIN32
@@ -54,6 +67,67 @@ constexpr const char* kStockFile = "driver_lighthouse.dll.stock";
 #else
 constexpr const char* kStockFile = "driver_lighthouse.so.stock";
 #endif
+
+// A desktop notification (Linux, notify-send; nothing elsewhere): under Monado, where no SteamVR app can show
+// one. Detached, never waited for.
+void DesktopNotify(const std::string& text) {
+#ifndef _WIN32
+  std::string q = "'";
+  for (char c : text) q += c == '\'' ? std::string("'\\''") : std::string(1, c);
+  q += "'";
+  std::thread([cmd = "notify-send -a openhouse openhouse " + q + " >/dev/null 2>&1"] { [[maybe_unused]] int r = std::system(cmd.c_str()); }).detach();
+#else
+  (void)text;
+#endif
+}
+
+// Launch the updater UI (XJBHouse on Windows via openhouse:// deep-link, fallback to openhouse-updater).
+bool StartUpdaterApp(const std::vector<std::string>& args) {
+#ifdef _WIN32
+  std::error_code ec;
+  const std::filesystem::path dataDir = lh::platform::FsPath(lh::platform::DataDirectory());
+  std::filesystem::path exe = dataDir / "xjbhouse.exe";
+  std::wstring cmd;
+  if (std::filesystem::exists(exe, ec)) {
+    cmd = L"\"" + exe.wstring() + L"\" --url \"openhouse://update-dongles\"";
+  } else {
+    exe = dataDir / "openhouse-updater.exe";
+    if (!std::filesystem::exists(exe, ec)) return false;
+    cmd = L"\"" + exe.wstring() + L"\"";
+    for (const auto& a : args) cmd += L" " + lh::platform::FsPath(a).wstring();
+  }
+  STARTUPINFOW si{sizeof si};
+  PROCESS_INFORMATION pi{};
+  // Out of SteamVR's job when it allows it: closing SteamVR mid-update mustn't close the window.
+  for (DWORD flags : {DWORD(CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP), DWORD(CREATE_NEW_PROCESS_GROUP)})
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, flags, nullptr, exe.parent_path().c_str(), &si, &pi)) {
+      CloseHandle(pi.hThread);
+      CloseHandle(pi.hProcess);
+      return true;
+    }
+  return false;
+#else
+  const std::string exe = lh::platform::DataDirectory() + "/openhouse-updater";
+  if (access(exe.c_str(), X_OK) != 0) return false;
+  std::vector<std::string> argv{exe};
+  argv.insert(argv.end(), args.begin(), args.end());
+  std::vector<char*> cargv;
+  for (auto& a : argv) cargv.push_back(a.data());
+  cargv.push_back(nullptr);
+  posix_spawn_file_actions_t files;
+  posix_spawn_file_actions_init(&files);
+  for (int fd : {0, 1, 2}) posix_spawn_file_actions_addopen(&files, fd, "/dev/null", fd ? O_WRONLY : O_RDONLY, 0);
+  posix_spawnattr_t attr;
+  posix_spawnattr_init(&attr);
+  posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+  pid_t pid = 0;
+  const bool ok = posix_spawn(&pid, cargv[0], &files, &attr, cargv.data(), environ) == 0;
+  posix_spawnattr_destroy(&attr);
+  posix_spawn_file_actions_destroy(&files);
+  if (ok) std::thread([pid] { int status = 0; waitpid(pid, &status, 0); }).detach();   // reaped, no zombie
+  return ok;
+#endif
+}
 }  // namespace
 #include "common/doorman_channel_settings.hpp"
 #include "lh/session.hpp"
@@ -63,8 +137,10 @@ constexpr const char* kStockFile = "driver_lighthouse.so.stock";
 #include "raw_alignment.hpp"
 #include "steam_rooms.hpp"
 #include "room_publisher.hpp"
+#include "face_tracking_engine.hpp"
 #include "space_calibrator.hpp"
 #include "telemetry_server.hpp"
+#include "base_station_service.hpp"
 #include "tracker_names.hpp"
 #include "lh/log_level.hpp"
 #include "lh/build_time.h"
@@ -75,6 +151,7 @@ constexpr const char* kStockFile = "driver_lighthouse.so.stock";
 #include "haptic_routing.hpp"
 #include <set>
 #include "platform/platform.hpp"
+#include "common/driver_settings.hpp"
 #include <ctime>
 #include <filesystem>
 #include <functional>
@@ -247,7 +324,7 @@ void Log(lh::LogLevel level, const std::string& text, const std::string& serial 
   g_telemetry.Log(time, level, serial, text);
   if (level >= std::min(g_logLevel, lh::LogLevel::Info)) g_logFile.Line(level, text, serial);
   if (level >= g_logLevel && VRDriverLog())
-    VRDriverLog()->Log(("lh: [" + std::string(lh::LogLevelName(level)) + "] " + text + "\n").c_str());
+    VRDriverLog()->Log(("[" + std::string(lh::LogLevelName(level)) + "] " + text + "\n").c_str());
 }
 
 SlowCall::~SlowCall() {
@@ -484,8 +561,26 @@ class Device : public ITrackedDeviceServerDriver {
     if (roleCanPowerOff) powerOffRequested_ = true;
   }
   void* GetComponent(const char*) override { return nullptr; }
-  void DebugRequest(const char*, char* response, uint32_t size) override {
-    if (size) response[0] = 0;
+  // IVRDebug::DriverDebugRequest(device, "poweroff"): how an app powers off a device on a Doorman
+  // Dongle, which Valve's lighthouse_console can't reach. It goes out as SteamVR's idle power-off
+  // does (while still respecting continuous-calibration protection); the answer is "ok" when sent,
+  // else why not.
+  void DebugRequest(const char* request, char* response, uint32_t size) override {
+    std::string answer;
+    if (request && std::string(request) == "poweroff") {
+      const bool roleCanPowerOff = info_.role == lh::DeviceRole::Controller || info_.role == lh::DeviceRole::Tracker;
+      if (roleCanPowerOff && (protectedByCalib_ || hiddenByCalib_)) {
+        Log("power-off requested for " + info_.serial + " by an app: refused (continuous calibration head tracker)");
+        answer = "device is protected by continuous calibration";
+      } else {
+        Log("power-off requested for " + info_.serial + " by an app" + (roleCanPowerOff ? "" : " (not a device we power off)"));
+        if (roleCanPowerOff) powerOffRequested_ = true;
+        answer = roleCanPowerOff ? "ok" : "not a device that can be powered off";
+      }
+    } else {
+      answer = "unknown request (supported: poweroff)";
+    }
+    if (size) std::snprintf(response, size, "%s", answer.c_str());
   }
   DriverPose_t GetPose() override {
     std::lock_guard lock(poseMutex_);
@@ -786,7 +881,8 @@ class Device : public ITrackedDeviceServerDriver {
     updateWarning_ = false;
     props->SetBoolProperty(c, Prop_Firmware_UpdateAvailable_Bool, false);   // SetUpdateWarning, once versions are in
     props->SetBoolProperty(c, Prop_Firmware_ManualUpdate_Bool, true);
-    props->SetStringProperty(c, Prop_Firmware_ManualUpdateURL_String, kUpdateUrl);
+    // its own link: the updater starts this one at once
+    props->SetStringProperty(c, Prop_Firmware_ManualUpdateURL_String, (std::string(kUpdateUrl) + "?device=" + info_.serial).c_str());
     props->SetBoolProperty(c, Prop_CanUnifyCoordinateSystemWithHmd_Bool, true);
     props->SetBoolProperty(c, Prop_DeviceCanPowerOff_Bool,
                            !protectedByCalib_ &&
@@ -956,10 +1052,10 @@ class Device : public ITrackedDeviceServerDriver {
 
   bool HtcTracker() const { return info_.manufacturer.empty() || EqualsNoCase(info_.manufacturer, "htc"); }
 
-  // An HTC tracker's inputs, as {htc}/input/vive_tracker_profile.json names them. The stock
-  // driver (0x3f78a0, case 3) maps the wand's buttons onto them: system -> power, trackpad
-  // click -> thumb; menu, grip and trigger keep their names. The pogo pins drive grip
-  // (pin 3), trigger (pin 4), thumb (pin 5) and menu (pin 6).
+  // An HTC or Tundra tracker's inputs, as vive_tracker_profile.json and tundra_tracker_profile.json
+  // name them (the same paths). The stock driver (0x3f78a0, case 3) maps the wand's buttons onto
+  // them: system -> power, trackpad click -> thumb; menu, grip and trigger keep their names. The
+  // pogo pins drive grip (pin 3), trigger (pin 4), thumb (pin 5) and menu (pin 6).
   void CreateTrackerInputs() {
     auto* in = ComponentInput();
     const PropertyContainerHandle_t c = container_;
@@ -972,7 +1068,6 @@ class Device : public ITrackedDeviceServerDriver {
       created(i, path, in->CreateBooleanComponent(c, path, &handles_[i]));
     };
     b(SystemClick, "/input/power/click");
-    if (info_.tundraTracker) return;  // built-in button only
     b(MenuClick, "/input/application_menu/click");
     b(GripClick, "/input/grip/click");
     b(TriggerClick, "/input/trigger/click");
@@ -1345,6 +1440,8 @@ class Provider : public IServerTrackedDeviceProvider {
     steamvrHost_ = steamvrHost;
     spaceCalib_ = {};
     lastSpaceCalibSettingsJson_ = nlohmann::json{};
+    nextCalibSaveRetry_ = 0;
+    lastFaceTrackingSettingsJson_ = nlohmann::json{};
     {
       const nlohmann::json initSettings = ReadSettings();
       if (initSettings.contains("spaceCalibration") && initSettings["spaceCalibration"].is_object()) {
@@ -1365,6 +1462,17 @@ class Provider : public IServerTrackedDeviceProvider {
     if (const char* force = std::getenv("LH_STEAMVR_ROOMS"); force && *force && hostFrameMode.empty())
       steamRooms_ = std::string(force) == "1";  // any host (tests)
     replay_ = !options.replayPath.empty();
+    {
+      lh::face::FaceTrackingConfig ftCfg{};
+      const nlohmann::json ftSettings = ReadSettings();
+      if (ftSettings.contains("faceTracking") && ftSettings["faceTracking"].is_object()) {
+        lh::face::ConfigFromJson(ftSettings["faceTracking"], ftCfg);
+      }
+      lastFaceTrackingSettingsJson_ = lh::face::ConfigToJson(ftCfg);
+      if (!replay_) {
+        faceTracking_.Start(ftCfg);
+      }
+    }
     options.steamDatabasePath = steamRooms_ ? "" : "-";
     if (const char* db = std::getenv("LH_STEAM_DB"); db && *db)
       options.steamDatabasePath = std::string(db) == "auto" ? "" : db;
@@ -1398,6 +1506,15 @@ class Provider : public IServerTrackedDeviceProvider {
     // time Record session is turned on. LH_NO_RECENT_CAPTURE=1: off.
     if (options.replayPath.empty() && !std::getenv("LH_NO_RECENT_CAPTURE"))
       options.recentCaptureDir = lh::platform::DataDirectory() + "/recordings/recent";
+    // Device radios: the installed package's images, and a radio too old to track with is updated
+    // on its own: under a VR runtime the device can't be used until it is. LH_NO_AUTO_RADIO_UPDATE=1: off.
+    if (options.replayPath.empty()) {
+      std::error_code ec;
+      const std::string pkgRadio = lh::platform::DataDirectory() + "/package/firmwares/radio";
+      const std::string directRadio = lh::platform::DataDirectory() + "/firmwares/radio";
+      options.radioImageDir = std::filesystem::is_directory(lh::platform::FsPath(pkgRadio), ec) ? pkgRadio : directRadio;
+      options.autoRadioUpdate = !std::getenv("LH_NO_AUTO_RADIO_UPDATE");
+    }
     // Keep the host's chaperone frame separate from our optimizable room frame.
     std::string reference;
     if (const char* p = std::getenv("LH_REFERENCE_DB")) reference = p;
@@ -1513,6 +1630,10 @@ class Provider : public IServerTrackedDeviceProvider {
       if (g_telemetry.Start(port, HostName(), &telemetryError)) Log(lh::LogLevel::Debug, "viewer telemetry on 127.0.0.1:" + std::to_string(port));
       else Log(lh::LogLevel::Warn, "viewer telemetry unavailable: " + telemetryError);
     }
+    // Base station power and channels over Bluetooth (settings.json "baseStations"), through its helper.
+    baseStations_ = std::make_unique<lh::openvr::BaseStationService>([](int level, const std::string& text) {
+      Log(level == 2 ? lh::LogLevel::Error : level == 1 ? lh::LogLevel::Warn : lh::LogLevel::Info, text);
+    });
     stop_ = false;
     thread_ = std::thread([this] { Main(); });
     return VRInitError_None;
@@ -1533,8 +1654,20 @@ class Provider : public IServerTrackedDeviceProvider {
     stop_ = true;
     if (thread_.joinable()) thread_.join();
     step("main thread");
+    if (baseStations_) {
+      // The room's stations off (2.0: standby, or off as set) by the helper, after we've gone: not waited for.
+      const BaseSettings b = ReadBaseSettings();
+      if (b.manage && b.autoPower) {
+        Log("base stations: turning them " + std::string(b.sleep == "off" ? "off" : "to standby / off"));
+        if (!steamvrHostNow()) DesktopNotify("Base stations standing by...");
+      }
+      baseStations_->Stop(b.manage && b.autoPower ? b.sleep : "");
+      baseStations_.reset();
+      step("base stations");
+    }
     if (reportThread_.joinable()) reportThread_.join();  // a report being saved finishes first
     g_telemetry.Stop();
+    faceTracking_.Stop();
     step("report, telemetry");
     {
       std::lock_guard lock(radioMutex_);  // waits for a request being answered
@@ -1576,6 +1709,8 @@ class Provider : public IServerTrackedDeviceProvider {
     secondBuzzAt_ = -1e300;
     spaceCalib_ = {};
     lastSpaceCalibSettingsJson_ = nlohmann::json{};
+    nextCalibSaveRetry_ = 0;
+    lastFaceTrackingSettingsJson_ = nlohmann::json{};
     loggedHaptic_.clear();
     loggedUnrouted_ = false;
     step("state");
@@ -1856,11 +1991,44 @@ class Provider : public IServerTrackedDeviceProvider {
         }
         std::map<std::string, std::string> dongles;  // device -> its receiver
         std::set<std::string> old;                   // devices whose radio or Doorman Dongle has an update
-        for (const auto& r : session_->Receivers())
+        std::string autoUpdating;
+        for (const auto& r : session_->Receivers()) {
           if (!r.connected.empty()) {
             dongles[r.connected] = r.serial;
             if (r.firmwareOld || r.radioOld) old.insert(r.connected);
           }
+          if (r.radioIncompatible && r.update != "none" && !updaterFor_.count(r.serial)) {
+            updaterFor_.insert(r.serial);
+            if (autoUpdating.empty()) autoUpdating = r.serial;
+          }
+          if (r.firmware && r.firmware < int(DML_DONGLE_MIN)) {
+            const std::string dongle = r.serial.substr(0, r.serial.find('/'));
+            if (!updaterFor_.count(dongle)) {
+              updaterFor_.insert(dongle);
+              if (autoUpdating.empty()) autoUpdating = dongle;
+            }
+          }
+        }
+        for (const auto& d : session_->DoormanDongles()) {
+          if (d.role != 0) continue;
+          int mainFw = 0;
+          for (const auto& r : session_->Receivers())
+            if (r.serial.rfind(d.serial, 0) == 0 && r.firmware) mainFw = r.firmware;
+          for (const auto& rep : d.repeaters) {
+            if (rep.serial.empty() || !rep.firmware || rep.firmware >= int(DONGLE_FW_VERSION) || rep.firmware < 0x0035 ||
+                mainFw < 0x0035 || updaterFor_.count("repeater " + rep.serial))
+              continue;
+            updaterFor_.insert("repeater " + rep.serial);
+            char b[160];
+            std::snprintf(b, sizeof b, "Doorman repeater %s: firmware 0x%04X, updating it over the air", rep.serial.c_str(), unsigned(rep.firmware));
+            Log(lh::LogLevel::Info, b);
+            if (autoUpdating.empty()) autoUpdating = "repeater " + rep.serial;
+          }
+        }
+        if (!autoUpdating.empty() && !std::getenv("LH_NO_UPDATER_WINDOW")) {
+          Log(StartUpdaterApp({"--auto"}) ? "started updater for " + autoUpdating
+                                          : "updater app isn't installed: update runs without its window (" + autoUpdating + ")");
+        }
         for (auto& [serial, d] : devices_) {
           const auto r = dongles.find(serial);
           if (r != dongles.end()) d->SetDongle(r->second);
@@ -1882,6 +2050,9 @@ class Provider : public IServerTrackedDeviceProvider {
       }
       if (now - lastTelemetry_ >= 0.05) {  // viewers: ~20 Hz is plenty to watch
         lastTelemetry_ = now;
+        if (hostSnap.hmd.present) {
+          faceTracking_.SetHmdContext(hostSnap.hmd.model, hostSnap.hmd.trackingSystem, hostSnap.hmd.activity);
+        }
         const lh::openvr::TelemetryExtra extra = BuildTelemetryExtra(updates, hostSnap);
         g_telemetry.PublishState(now, snapshot_, updates, session_->Receivers(),
                                  {roomPublisher_.Settled(), roomPublisher_.Epoch(), lh::openvr::RoomSettle::kMaxSigma,
@@ -1895,6 +2066,7 @@ class Provider : public IServerTrackedDeviceProvider {
       AssignWandHands(updates);
       if (now - lastSettings_ >= 0.25) {
         lastSettings_ = now;
+        TickBaseStations(now);
         PublishSettings();
       }
       lh::platform::SleepFor(std::chrono::microseconds(500));
@@ -2031,7 +2203,7 @@ class Provider : public IServerTrackedDeviceProvider {
   Eigen::Isometry3d BlendFrame(const Eigen::Isometry3d& target, uint64_t universe, double now) {
     const Eigen::Quaterniond qt(target.rotation()), qs(blendedRaw_.rotation());
     const double move = (target.translation() - blendedRaw_.translation()).norm(), turn = qs.angularDistance(qt);
-    if (!haveBlended_ || universe != blendedUniverse_ || move > 0.5 || turn > 20 * M_PI / 180) {
+    if (!haveBlended_ || universe != blendedUniverse_ || move > 0.5 || turn > 20 * std::numbers::pi / 180) {
       blendedRaw_ = target;
     } else if (move > 1e-5 || turn > 1e-5) {
       const double a = 1 - std::exp(-std::clamp(now - blendT_, 0.0, 0.1) / 0.1);   // time constant 0.1 s: ~0.3 s to settle
@@ -2199,8 +2371,14 @@ class Provider : public IServerTrackedDeviceProvider {
   enum class SettingType { Bool, Number };
   static std::optional<SettingType> OverlaySetting(const std::string& key) {
     static const std::map<std::string, SettingType> keys = {
+        {"smoothingMode", SettingType::Number},
         {"positionSmoothingMs", SettingType::Number}, {"rotationSmoothingMs", SettingType::Number},
+        {"fastPosSmoothingMs", SettingType::Number}, {"fastRotSmoothingMs", SettingType::Number},
+        {"fastRecoveryMs", SettingType::Number},
+        {"antiOvershootPosSmoothingMs", SettingType::Number}, {"antiOvershootRotSmoothingMs", SettingType::Number},
+        {"antiOvershootRecoveryMs", SettingType::Number}, {"antiOvershootStrength", SettingType::Number},
         {"predictWithAcceleration", SettingType::Bool},
+        {"stockFilter", SettingType::Bool},
         {"mixedLight", SettingType::Bool}, {"mixedLightControllers", SettingType::Bool},
         {"mixedLightTrackers", SettingType::Bool}, {"mixedLightScout", SettingType::Bool},
         {"mixedLightPreferLh2", SettingType::Bool}, {"mixedLightRotorReference", SettingType::Bool},
@@ -2296,7 +2474,85 @@ class Provider : public IServerTrackedDeviceProvider {
                           {"yaw", std::atan2(r(0, 2), r(0, 0)) * 57.29577951308232},
                           {"floor", -c.translation().y()}, {"x", c.translation().x()}, {"z", c.translation().z()}};
     }
+    if (baseStations_) {
+      const BaseSettings b = baseSettings_;
+      nlohmann::json bs = baseStations_->Status();
+      bs["manage"] = b.manage;
+      bs["autoPower"] = b.autoPower;
+      bs["sleep"] = b.sleep;
+      j["baseStations"] = bs;
+    }
     g_telemetry.SetSettings(j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+  }
+
+  // ---- base station management (settings.json "baseStations", base_station_service.hpp) ----
+  struct BaseSettings {
+    bool manage = false, autoPower = false;
+    std::string sleep = "standby";   // what 2.0 stations do when openhouse stops: "standby" or "off"
+  };
+  BaseSettings ReadBaseSettings() {
+    BaseSettings b;
+    const nlohmann::json s = ReadSettings();
+    if (const auto it = s.find("baseStations"); it != s.end() && it->is_object()) {
+      b.manage = it->value("manage", false);
+      b.autoPower = it->value("autoPower", false);
+      b.sleep = it->value("sleep", std::string("standby")) == "off" ? "off" : "standby";
+    }
+    return b;
+  }
+  void TickBaseStations(double now) {
+    if (!baseStations_ || replay_) return;
+    baseStations_->Tick(now);
+    if (now - lastBaseSettingsRead_ >= 1.0) {
+      lastBaseSettingsRead_ = now;
+      baseSettings_ = ReadBaseSettings();
+    }
+    if (now - lastKnownBases_ >= 1.0 || knownBases_.empty()) {
+      lastKnownBases_ = now;
+      knownBases_ = session_ ? session_->KnownRoomBases() : std::vector<lh::Session::KnownBase>{};
+    }
+    nlohmann::json bases = nlohmann::json::array();
+    std::set<std::string> listed;
+    for (const auto& b : knownBases_) {
+      bool lh2 = b.lh2;
+      for (const auto& s : snapshot_.bases) if (s.serial == b.serial) lh2 = lh2 || s.lh2;
+      bases.push_back({{"serial", b.serial}, {"lh2", lh2}, {"bluetooth", b.bluetoothName}});
+      listed.insert(b.serial);
+    }
+    for (const auto& b : snapshot_.bases)
+      if (b.serial.rfind("LHB-", 0) == 0 && !listed.count(b.serial)) bases.push_back({{"serial", b.serial}, {"lh2", b.lh2}, {"bluetooth", ""}});
+    const nlohmann::json st = baseStations_->Status();
+    bool waking = st.value("waking", false);
+    if (const auto it = st.find("stations"); it != st.end() && it->is_array())
+      for (const auto& x : *it) waking |= x.value("busy", false) && x.value("action", std::string()) == "turned on";
+    if (waking != wakingShown_) {
+      wakingShown_ = waking;
+      if (waking && !steamvrHostNow()) DesktopNotify("Base stations waking up...");
+    }
+    if (const auto it = st.find("stations"); it != st.end() && it->is_array() && session_)
+      for (const auto& x : *it) {
+        const std::string serial = x.value("serial", std::string()), name = x.value("name", std::string());
+        if (serial.empty() || name.empty()) continue;
+        bool saved = false;
+        for (const auto& b : knownBases_) saved |= b.serial == serial && b.bluetoothName == name;
+        if (saved || savedLinks_[serial] == name) continue;
+        savedLinks_[serial] = name;
+        session_->SetBaseBluetooth(serial, name, x.value("id", std::string()));
+        Log("base stations: " + serial + " is " + name + " over Bluetooth; kept in the room map");
+        lastKnownBases_ = -1e9;
+        for (auto& b : knownBases_) if (b.serial == serial) b.bluetoothName = name;
+      }
+    nlohmann::json config = {{"manage", baseSettings_.manage}, {"bases", bases}};
+    const bool autoOn = baseSettings_.manage && baseSettings_.autoPower && !baseAutoOnSent_;
+    if (autoOn) config["autoOn"] = true;
+    const std::string text = config.dump();
+    if (text == baseConfigSent_) return;
+    baseConfigSent_ = text;
+    if (autoOn) {
+      baseAutoOnSent_ = true;
+      Log("base stations: turning the room's base stations on");
+    }
+    baseStations_->SetConfig(config);
   }
 
   // Main thread: what clients asked for since the last pass. Each gets a reply.
@@ -2345,9 +2601,9 @@ class Provider : public IServerTrackedDeviceProvider {
   void HandleCommands() {
     for (const auto& c : g_telemetry.TakeCommands()) {
       const nlohmann::json j = nlohmann::json::parse(c.json, nullptr, false);
-      if (!j.is_object() || j.value("type", "") != "command") continue;
+      if (!j.is_object() || !j.contains("type") || j["type"] != "command") continue;
       nlohmann::json reply = {{"type", "reply"}, {"ok", false}};
-      if (j.contains("id")) reply["id"] = j.at("id");
+      if (j.contains("id") && j["id"].is_number_unsigned()) reply["id"] = j["id"];
       try {
         std::string error;
         reply["ok"] = RunCommand(j, &error);
@@ -2407,6 +2663,7 @@ class Provider : public IServerTrackedDeviceProvider {
     }
     if (cmd == "calibrate") return Calibrate(j, error);
     if (cmd == "spaceCalib") return RunSpaceCalibCommand(j, error);
+    if (cmd == "faceTracking") return RunFaceTrackingCommand(j, error);
     if (cmd == "resetRoom") {
       Log("room reset from openhouse-overlay");
       session_->ResetRoom();
@@ -2448,6 +2705,45 @@ class Provider : public IServerTrackedDeviceProvider {
     if (cmd == "pair") {
       const double seconds = std::clamp(j.value("seconds", 30.0), 0.0, 300.0);
       return session_->SetPairing(text("receiver"), seconds) || (*error = "no receiver " + text("receiver"), false);
+    }
+    if (cmd == "holdDongle") {
+      session_->HoldDoormanDongle(text("receiver"), std::clamp(j.value("seconds", 120.0), 0.0, 600.0));
+      return true;
+    }
+    if (cmd == "baseStations") {
+      const bool ok = UpdateSettings([&](nlohmann::json& settings) {
+        nlohmann::json& b = settings["baseStations"];
+        if (!b.is_object()) b = nlohmann::json::object();
+        for (const char* key : {"manage", "autoPower"})
+          if (j.contains(key) && j[key].is_boolean()) b[key] = j[key];
+        if (j.contains("sleep") && j["sleep"].is_string()) b["sleep"] = j["sleep"] == "off" ? "off" : "standby";
+        return true;
+      });
+      if (!ok) { *error = "couldn't save " + SettingsPath(); return false; }
+      baseSettings_ = ReadBaseSettings();
+      lastBaseSettingsRead_ = 0;
+      return true;
+    }
+    if (cmd == "basePower" || cmd == "baseChannel" || cmd == "baseScan") {
+      if (!baseStations_ || !baseStations_->Status().value("running", false)) { *error = "base station management isn't running"; return false; }
+      if (cmd != "baseScan" && serial.empty()) { *error = "base station identity required"; return false; }
+      bool sent;
+      if (cmd == "basePower") {
+        const std::string state = text("state");
+        if (state != "on" && state != "off" && state != "standby") { *error = "unknown power state " + state; return false; }
+        sent = baseStations_->Send({{"cmd", "power"}, {"serial", serial}, {"state", state}, {"roomOnly", j.value("roomOnly", false)}});
+      } else if (cmd == "baseChannel") {
+        const int channel = j.value("channel", 0);
+        if (channel < 1 || channel > 16) { *error = "channel must be 1-16"; return false; }
+        sent = baseStations_->Send({{"cmd", "channel"}, {"serial", serial}, {"channel", channel}});
+      } else {
+        sent = baseStations_->Send({{"cmd", "scan"}});
+      }
+      if (!sent) { *error = "base station helper disconnected"; return false; }
+      return true;
+    }
+    if (cmd == "updateRadio") {
+      return session_->StartRadioUpdate(text("receiver")) || (*error = "no receiver " + text("receiver"), false);
     }
     *error = "unknown command " + cmd;
     return false;
@@ -2521,6 +2817,15 @@ class Provider : public IServerTrackedDeviceProvider {
     return out;
   }
   double lastTuning_ = -1e300;
+  std::unique_ptr<lh::openvr::BaseStationService> baseStations_;
+  BaseSettings baseSettings_;
+  std::string baseConfigSent_;
+  bool baseAutoOnSent_ = false;
+  double lastBaseSettingsRead_ = -1, lastKnownBases_ = -1e9;
+  std::vector<lh::Session::KnownBase> knownBases_;
+  std::map<std::string, std::string> savedLinks_;
+  bool wakingShown_ = false;
+  std::set<std::string> updaterFor_;
 
   // openhouse's settings: settings.json in its config folder, the same file the session
   // reads (mixedLight, hideLostDevices, disabledDevices...). openhouse-overlay changes them
@@ -2535,28 +2840,7 @@ class Provider : public IServerTrackedDeviceProvider {
   // Preserve unrelated settings and skip the write if the callback reports no change.
   bool UpdateSettings(const std::function<bool(nlohmann::json&)>& change) {
     try {
-      const std::string settingsPath = SettingsPath();
-      const auto path = lh::platform::FsPath(settingsPath);
-      nlohmann::json j = nlohmann::json::object();
-      {
-        std::ifstream in(path);
-        if (in) {
-          j = nlohmann::json::parse(in, nullptr, false);
-          // Never overwrite a file we can't read: its controllers and roles would be lost.
-          if (!j.is_object()) { Log("settings " + settingsPath + " isn't valid JSON: not changed"); return false; }
-        }
-      }
-      if (!change(j)) return true;
-      std::filesystem::create_directories(path.parent_path());
-      auto temp = path;
-      temp += ".tmp";
-      {
-        std::ofstream out(temp);
-        out << j.dump(2) << "\n";
-        out.close();
-        if (!out) { Log("cannot write " + settingsPath + ".tmp"); return false; }
-      }
-      lh::platform::ReplaceFile(temp, path);
+      lh::settings::Update(lh::platform::FsPath(SettingsPath()), change);
       return true;
     } catch (const std::exception& e) {
       Log(std::string("saving settings failed: ") + e.what());
@@ -2641,12 +2925,36 @@ class Provider : public IServerTrackedDeviceProvider {
       const auto it = j.find(key);
       return it != j.end() && it->is_boolean() ? it->get<bool>() : fallback;
     };
-    const double position = std::clamp(number("positionSmoothingMs", 60), 0.0, 1000.0) / 1000.0;
-    const double rotation = std::clamp(number("rotationSmoothingMs", 60), 0.0, 1000.0) / 1000.0;
-    const bool acceleration = flag(f, "predictWithAcceleration", true);
-    session_->SetOutputTuning(position, rotation, acceleration);
-    applied_ = {{"positionSmoothingMs", position * 1000}, {"rotationSmoothingMs", rotation * 1000},
-                {"predictWithAcceleration", acceleration}, {"useSteamVRRooms", flag(f, "useSteamVRRooms", true)}};
+    lh::OutputTuning tuning;
+    const int modeRaw = int(std::lround(std::clamp(number("smoothingMode", 0), 0.0, 3.0)));
+    tuning.mode = static_cast<lh::OutputSmoothingMode>(modeRaw);
+    tuning.positionSmoothing = std::clamp(number("positionSmoothingMs", 60), 0.0, 1000.0) / 1000.0;
+    tuning.rotationSmoothing = std::clamp(number("rotationSmoothingMs", 60), 0.0, 1000.0) / 1000.0;
+    tuning.fastPosSmoothing = std::clamp(number("fastPosSmoothingMs", 35), 0.0, 1000.0) / 1000.0;
+    tuning.fastRotSmoothing = std::clamp(number("fastRotSmoothingMs", 35), 0.0, 1000.0) / 1000.0;
+    tuning.fastRecovery = std::clamp(number("fastRecoveryMs", 45), 0.0, 1000.0) / 1000.0;
+    tuning.antiOvershootPosSmoothing = std::clamp(number("antiOvershootPosSmoothingMs", 35), 0.0, 1000.0) / 1000.0;
+    tuning.antiOvershootRotSmoothing = std::clamp(number("antiOvershootRotSmoothingMs", 35), 0.0, 1000.0) / 1000.0;
+    tuning.antiOvershootRecovery = std::clamp(number("antiOvershootRecoveryMs", 45), 0.0, 1000.0) / 1000.0;
+    tuning.antiOvershootStrength = std::clamp(number("antiOvershootStrength", 60), 0.0, 100.0) / 100.0;
+    tuning.reportAcceleration = flag(f, "predictWithAcceleration", true);
+    tuning.stockFilter = flag(f, "stockFilter", false);
+    session_->SetOutputTuning(tuning);
+    applied_ = {
+        {"smoothingMode", modeRaw},
+        {"positionSmoothingMs", tuning.positionSmoothing * 1000},
+        {"rotationSmoothingMs", tuning.rotationSmoothing * 1000},
+        {"fastPosSmoothingMs", tuning.fastPosSmoothing * 1000},
+        {"fastRotSmoothingMs", tuning.fastRotSmoothing * 1000},
+        {"fastRecoveryMs", tuning.fastRecovery * 1000},
+        {"antiOvershootPosSmoothingMs", tuning.antiOvershootPosSmoothing * 1000},
+        {"antiOvershootRotSmoothingMs", tuning.antiOvershootRotSmoothing * 1000},
+        {"antiOvershootRecoveryMs", tuning.antiOvershootRecovery * 1000},
+        {"antiOvershootStrength", tuning.antiOvershootStrength * 100},
+        {"predictWithAcceleration", tuning.reportAcceleration},
+        {"stockFilter", tuning.stockFilter},
+        {"useSteamVRRooms", flag(f, "useSteamVRRooms", true)},
+    };
     if (const auto names = f.find("trackerNames"); names != f.end() && names->is_object())
       applied_["trackerNames"] = *names;
     // A Doorman Dongle keeps its devices' names (firmware 0x0025+): those go with the dongle, so
@@ -2692,6 +3000,14 @@ class Provider : public IServerTrackedDeviceProvider {
           spaceCalib_.SyncExternalConfig(*scIt);
           lastSpaceCalibSettingsJson_ = *scIt;
           forceBaseRefresh_ = true;
+        }
+      }
+      if (const auto ftIt = f.find("faceTracking"); ftIt != f.end() && ftIt->is_object()) {
+        if (*ftIt != lastFaceTrackingSettingsJson_) {
+          lh::face::FaceTrackingConfig ftCfg{};
+          lh::face::ConfigFromJson(*ftIt, ftCfg);
+          faceTracking_.UpdateConfig(ftCfg);
+          lastFaceTrackingSettingsJson_ = *ftIt;
         }
       }
     }
@@ -2832,6 +3148,9 @@ class Provider : public IServerTrackedDeviceProvider {
   uint64_t baseUniverse_ = 0;
   bool forceBaseRefresh_ = false;
   nlohmann::json lastSpaceCalibSettingsJson_;
+  double nextCalibSaveRetry_ = 0;
+  lh::face::FaceTrackingEngine faceTracking_;
+  nlohmann::json lastFaceTrackingSettingsJson_;
   std::string secondBuzzSerial_;
   double secondBuzzAt_ = -1e300;
 
@@ -3074,17 +3393,18 @@ class Provider : public IServerTrackedDeviceProvider {
     return false;
   }
 
-  void SaveSpaceCalibSettings() {
-    const nlohmann::json calibJson = spaceCalib_.ToJson();
-    if (UpdateSettings([&](nlohmann::json& s) {
+  bool SaveSpaceCalibSettings(const lh::openvr::SpaceCalibrator& calibration) {
+    const nlohmann::json calibJson = calibration.ToJson();
+    if (!UpdateSettings([&](nlohmann::json& s) {
           s["spaceCalibration"] = calibJson;
           return true;
-        })) {
-      lastSpaceCalibSettingsJson_ = calibJson;
-    }
+        })) return false;
+    lastSpaceCalibSettingsJson_ = calibJson;
+    nextCalibSaveRetry_ = 0;
     lastContStepAt_ = -1e300;
     lastCalibHostSeq_ = 0;
     forceBaseRefresh_ = true;
+    return true;
   }
 
   void StepSpaceCalibrationAndTransforms(double now, double steadyNow, const HostDevicesSnapshot& hostSnap) {
@@ -3191,8 +3511,8 @@ class Provider : public IServerTrackedDeviceProvider {
       secondBuzzSerial_.clear();
     }
 
-    if (spaceCalib_.TakeDirty()) {
-      SaveSpaceCalibSettings();
+    if (steadyNow >= nextCalibSaveRetry_ && (spaceCalib_.TakeDirty() || nextCalibSaveRetry_ > 0)) {
+      if (!SaveSpaceCalibSettings(spaceCalib_)) nextCalibSaveRetry_ = steadyNow + 5.0;
     }
 
     const bool calibActive = spaceCalib_.Active();
@@ -3233,6 +3553,7 @@ class Provider : public IServerTrackedDeviceProvider {
                                                  const HostDevicesSnapshot& hostSnap) const {
     lh::openvr::TelemetryExtra extra;
     extra.spaceCalib = spaceCalib_.Telemetry();
+    extra.faceTracking = faceTracking_.SnapshotTelemetry();
     for (const auto& d : snapshot_.devices) {
       if (spaceCalib_.ShouldHideTracker(d.info.serial)) {
         extra.hiddenSerials.insert(d.info.serial);
@@ -3359,6 +3680,27 @@ class Provider : public IServerTrackedDeviceProvider {
 
   bool RunSpaceCalibCommand(const nlohmann::json& j, std::string* error) {
     const std::string action = j.value("action", "");
+    if (action == "cancel") {
+      spaceCalib_.Cancel();
+      Log("spaceCalib: cancelled");
+      return true;
+    }
+
+    // Stage the full state, including in-progress samples and deferred haptics. A
+    // rejected command or failed disk write must leave the live calibration intact.
+    auto candidate = spaceCalib_;
+    if (!ApplySpaceCalibAction(candidate, action, j, error)) return false;
+    if (!SaveSpaceCalibSettings(candidate)) {
+      *error = "无法保存空间校准设置，已保留原配置";
+      return false;
+    }
+    candidate.TakeDirty();
+    spaceCalib_ = std::move(candidate);
+    return true;
+  }
+
+  bool ApplySpaceCalibAction(lh::openvr::SpaceCalibrator& calibration, const std::string& action,
+                             const nlohmann::json& j, std::string* error) {
     if (action == "startStatic") {
       const std::string refSerial = j.value("refSerial", std::string("hmd"));
       const std::string targetSerial = j.value("targetSerial", std::string());
@@ -3399,14 +3741,15 @@ class Provider : public IServerTrackedDeviceProvider {
           }
         }
       }
-      if (!spaceCalib_.StartStatic(refSerial, targetSerial, speed, error)) return false;
-      SaveSpaceCalibSettings();
-      Log("spaceCalib: started static calibration (ref=" + refSerial + ", target=" + targetSerial + ", speed=" + speed + ")");
+      if (!calibration.StartStatic(refSerial, targetSerial, speed, error)) return false;
       return true;
     }
-    if (action == "cancel") {
-      spaceCalib_.Cancel();
-      Log("spaceCalib: cancelled");
+    if (action == "setPreferences") {
+      nlohmann::json preferences = nlohmann::json::object();
+      for (const char* key : {"refSerial", "targetSerial", "speed", "hideHeadTracker"}) {
+        if (j.contains(key)) preferences[key] = j[key];
+      }
+      calibration.SyncExternalConfig(preferences);
       return true;
     }
     if (action == "setContinuous") {
@@ -3417,22 +3760,17 @@ class Provider : public IServerTrackedDeviceProvider {
       std::optional<bool> hide;
       if (j.contains("hideTracker") && j["hideTracker"].is_boolean()) hide = j["hideTracker"].get<bool>();
       else if (j.contains("hideHeadTracker") && j["hideHeadTracker"].is_boolean()) hide = j["hideHeadTracker"].get<bool>();
-      if (!spaceCalib_.SetContinuous(en, trk, hide, error)) return false;
-      SaveSpaceCalibSettings();
-      Log("spaceCalib: continuous=" + std::string(en ? "on" : "off") +
-          (trk ? (" tracker=" + *trk) : "") +
-          (hide ? (std::string(" hide=") + (*hide ? "on" : "off")) : ""));
+      if (!calibration.SetContinuous(en, trk, hide, error)) return false;
+      if (j.value("enableCalibration", false)) calibration.SetEnabled(true, std::nullopt);
       return true;
     }
     if (action == "resetMount") {
-      spaceCalib_.ResetMount();
-      SaveSpaceCalibSettings();
-      Log("spaceCalib: reset head mount offset");
+      calibration.ResetMount();
       return true;
     }
     if (action == "setManual") {
       const nlohmann::json& src = (j.contains("manual") && j["manual"].is_object()) ? j["manual"] : j;
-      lh::openvr::SpaceCalibManual m = spaceCalib_.Telemetry().manual;
+      lh::openvr::SpaceCalibManual m = calibration.Telemetry().manual;
       auto num = [&](const char* k, double cur) {
         const auto it = src.find(k);
         return (it != src.end() && it->is_number()) ? it->get<double>() : cur;
@@ -3444,32 +3782,46 @@ class Provider : public IServerTrackedDeviceProvider {
       m.pitchDeg = num("pitchDeg", m.pitchDeg);
       m.rollDeg = num("rollDeg", m.rollDeg);
       m.scalePct = num("scalePct", m.scalePct);
-      spaceCalib_.SetManual(m);
-      SaveSpaceCalibSettings();
+      calibration.SetManual(m);
       return true;
     }
     if (action == "resetManual") {
-      spaceCalib_.ResetManual();
-      SaveSpaceCalibSettings();
-      Log("spaceCalib: reset manual offsets");
+      calibration.ResetManual();
       return true;
     }
     if (action == "setEnabled") {
       std::optional<bool> en, autoApp;
       if (j.contains("enabled") && j["enabled"].is_boolean()) en = j["enabled"].get<bool>();
       if (j.contains("autoApply") && j["autoApply"].is_boolean()) autoApp = j["autoApply"].get<bool>();
-      spaceCalib_.SetEnabled(en, autoApp);
-      SaveSpaceCalibSettings();
+      calibration.SetEnabled(en, autoApp);
       return true;
     }
     if (action == "clear") {
-      spaceCalib_.ClearCurrentRoom();
-      SaveSpaceCalibSettings();
-      Log("spaceCalib: cleared room calibration");
+      calibration.ClearCurrentRoom();
       return true;
     }
     *error = "未知校准指令: " + action;
     return false;
+  }
+
+  bool RunFaceTrackingCommand(const nlohmann::json& j, std::string* error) {
+    bool dirty = false;
+    const auto previous = faceTracking_.Config();
+    if (!faceTracking_.HandleCommand(j, error, &dirty)) return false;
+    if (dirty) {
+      const nlohmann::json ftJson = lh::face::ConfigToJson(faceTracking_.Config());
+      if (UpdateSettings([&](nlohmann::json& s) {
+            s["faceTracking"] = ftJson;
+            return true;
+          })) {
+        lastFaceTrackingSettingsJson_ = ftJson;
+      } else {
+        faceTracking_.UpdateConfig(previous);
+        *error = "无法保存面捕设置，已恢复之前的配置";
+        return false;
+      }
+    }
+    return true;
   }
 };
 

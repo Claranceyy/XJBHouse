@@ -393,11 +393,9 @@ export function RfView({
   }));
 
   const supportsHardwareFlash = Boolean(
-    dongle && (dongle.haveSavedHome || dongle.firmware >= 0x0035),
+    dongle && (dongle.xjbFlashSupported || dongle.haveSavedHome),
   );
-  const isLegacyFw = Boolean(
-    dongle && !supportsHardwareFlash && dongle.firmware > 0 && dongle.firmware < 0x0035,
-  );
+  const isLegacyFw = Boolean(dongle && !supportsHardwareFlash && dongle.firmware > 0);
   const savedMask = dongle ? (dongle.savedHomeMask ?? 0xffff) : 0xffff;
   const homeUnsaved = Boolean(dongle && supportsHardwareFlash && dongle.homeMask !== savedMask);
   const tuningUiDirty = Boolean(
@@ -712,7 +710,7 @@ export function RfView({
               </>
             ) : (
               <span className="font-bold text-amber-950 dark:text-amber-100">
-                配置未保存 · 升级 0x0035 固件可固化进硬件
+                配置未保存 · 升级 XJBHouse 固件可固化进硬件
               </span>
             )}
           </div>
@@ -736,7 +734,7 @@ export function RfView({
                     disabled={committing || reverting}
                     onClick={onOpenDongleFirmware}
                   >
-                    升级 0x0035 固件
+                    升级接收器固件
                   </HButton>
                 )}
                 <HButton

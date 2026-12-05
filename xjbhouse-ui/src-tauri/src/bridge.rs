@@ -146,6 +146,7 @@ impl NativeBridge {
     fn candidate_paths() -> Vec<PathBuf> {
         let name = Self::lib_filename();
         let mut out = Vec::new();
+        #[cfg(debug_assertions)]
         if let Ok(env_path) = std::env::var("XJBHOUSE_BRIDGE_PATH") {
             if !env_path.is_empty() {
                 out.push(PathBuf::from(env_path));
@@ -156,13 +157,14 @@ impl NativeBridge {
                 out.push(dir.join(name));
                 out.push(dir.join("package").join(name));
                 out.push(dir.join("apps").join(name));
+                #[cfg(debug_assertions)]
                 if let Some(parent) = dir.parent() {
                     out.push(parent.join(name));
                     out.push(parent.join("dist").join("xjbhouse-windows-x64").join(name));
                 }
             }
         }
-        out.push(PathBuf::from(name));
+
         out
     }
 

@@ -85,6 +85,7 @@ struct CalibTargetPose {
 struct CalibSamplePair {
   Eigen::Isometry3d rawFromRef = Eigen::Isometry3d::Identity();
   Eigen::Isometry3d worldFromTarget = Eigen::Isometry3d::Identity();
+  double timestamp = 0.0;
 };
 
 // 标定求解质量诊断指标
@@ -92,6 +93,8 @@ struct CalibSolveMetrics {
   double rmsErrorMm = 0.0;
   double axisSpreadRatio = 0.0;       // 旋转轴协方差奇异值比 sv(1)/sv(0)
   double posCondRatio = 0.0;          // 平移矩阵最小/最大奇异值比 gsv(5)/gsv(0)
+  double estimatedLagMs = 0.0;        // 自动对齐估算的串流时延 (ms，正值表示参考端滞后目标端)
+  double mountOffsetMm = 0.0;         // 解算出的两设备安装中心间距 ||t_C|| (mm)
   int axisCoveragePct = 0;            // 0..100 多轴几何覆盖度
   int qualityScore = 0;               // 0..100 综合评分
   std::string qualityGrade = "none";  // "none"|"excellent"|"good"|"fair"|"poor"
@@ -106,6 +109,16 @@ bool SolveSpaceCalibration(const std::vector<CalibSamplePair>& samples,
                            double* outRmsErrorMm,
                            std::string* outError,
                            CalibSolveMetrics* outMetrics = nullptr);
+
+// 带串流时延自动对齐的刚体解算器：在原始高频轨迹 rawStream 上搜索最佳时间偏移 Δt，
+// 对目标端 B(t - Δt) 做 SE(3) 插值重配对后再进行抗野值联合精解。
+bool SolveSpaceCalibrationWithTimeSync(const std::vector<CalibSamplePair>& samples,
+                                       const std::vector<CalibSamplePair>& rawStream,
+                                       Eigen::Isometry3d* outY,
+                                       Eigen::Isometry3d* outC,
+                                       double* outRmsErrorMm,
+                                       std::string* outError,
+                                       CalibSolveMetrics* outMetrics = nullptr);
 
 class SpaceCalibrator {
  public:
@@ -179,6 +192,11 @@ class SpaceCalibrator {
 
   static int SamplesTargetForSpeed(const std::string& speed);
   static constexpr int kMountLearnTarget = 60;
+  static constexpr double kStaticMinSampleIntervalSec = 0.040;
+  static constexpr double kStaticMaxAngularSpeedRad = 3.8;
+  static constexpr double kStaticMaxLinearSpeedMps = 1.85;
+  static constexpr double kStaticMaxRmsMm = 45.0;
+  static constexpr double kStaticMaxMountOffsetM = 0.45;
   static constexpr double kContinuousTauSec = 1.5;
   static constexpr double kContinuousTiltTauSec = 6.0;
   static constexpr double kMaxAngularSpeedRad = 4.0;
@@ -202,6 +220,8 @@ class SpaceCalibrator {
   };
 
   std::string CurrentSlotKey() const { return roomId_.empty() ? std::string("default") : roomId_; }
+  bool IsStaticRefHmd(const CalibRefPose* hmd) const;
+  void ClearSamplingBuffers();
   void SaveToCurrentSlot();
   void ApplyRoomSlot(const std::string& key);
   void ResetContinuousRuntimeState();
@@ -260,7 +280,11 @@ class SpaceCalibrator {
   std::optional<double> liveOffsetMm_;
 
   std::vector<CalibSamplePair> samples_;
+  std::vector<CalibSamplePair> rawStream_;
   double lastSampleTime_ = -1e300;
+  double lastRawStreamTime_ = -1e300;
+  int staticMismatchStreak_ = 0;
+  bool staticRefIsHmd_ = true;
 
   std::string roomId_;
   std::map<std::string, RoomSlot> rooms_;
