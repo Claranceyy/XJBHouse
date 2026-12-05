@@ -4313,7 +4313,7 @@ dependencies = [
 
 [[package]]
 name = "xjbhouse"
-version = "1.3.2"
+version = "1.3.5"
 dependencies = [
  "libloading 0.8.9",
  "raw-window-handle",

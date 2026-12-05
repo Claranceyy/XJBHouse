@@ -217,13 +217,13 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
         new URLSearchParams(window.location.search).get('outdated') === '1';
       const mockInstaller: InstallerStatus = {
         product: 'XJBHouse',
-        version: '1.3.2-web',
+        version: '1.3.5-web',
         steamvrRoot: 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR',
         steamvrSaved: true,
         steamvrValid: true,
         driverFound: true,
         installed: true,
-        installedVersion: isOutdatedMock ? '1.3.0' : '1.3.2',
+        installedVersion: isOutdatedMock ? '1.3.0' : '1.3.5',
         driverOutdated: isOutdatedMock,
         buildTime: 0,
         hasStockBackup: true,

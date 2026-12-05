@@ -120,7 +120,7 @@ export function useDriverMaintenance(
   const isDriverOutdated =
     !isDriverReplaced && isInstalledDriverOutdated(installerStatus, appVersion);
   const runningRuntimesCount = installerStatus?.runningRuntimes?.length ?? 0;
-  const cleanAppVersion = (appVersion || '1.3.2').split('-')[0].replace(/^v/i, '');
+  const cleanAppVersion = (appVersion || '1.3.5').split('-')[0].replace(/^v/i, '');
 
   // Immediate alert toast, log & native desktop/VR notification on false -> true driver-overwrite transition
   useEffect(() => {

@@ -1934,7 +1934,7 @@ export function App() {
               </span>
               <div className="flex items-center gap-1.5">
                 <span className="xjb-val-pill rounded-md px-2 py-0.5 font-mono text-[10.5px] font-semibold">
-                  v{(appInfo?.version || '1.3.2').split('-')[0]}
+                  v{(appInfo?.version || '1.3.5').split('-')[0]}
                 </span>
                 <button
                   type="button"
@@ -2070,7 +2070,7 @@ export function App() {
                 发现 XJBHouse 新版本 {otaInfo.latestVersion}
               </span>
               <span className="text-[11px] text-sky-900/80 dark:text-sky-200/80">
-                当前 v{(appInfo?.version || '1.3.2').split('-')[0]} → {otaInfo.latestVersion}
+                当前 v{(appInfo?.version || '1.3.5').split('-')[0]} → {otaInfo.latestVersion}
                 {otaInfo.releaseName && otaInfo.releaseName !== otaInfo.latestVersion
                   ? ` · ${otaInfo.releaseName}`
                   : ''}
@@ -2181,7 +2181,7 @@ export function App() {
               onRouteHandled={consumeFirmwareRoute}
               otaInfo={otaInfo}
               onOtaInfoChange={setOtaInfo}
-              appVersion={appInfo?.version || '1.3.2'}
+              appVersion={appInfo?.version || '1.3.5'}
               onOpenGuide={openGuide}
             />
           )}

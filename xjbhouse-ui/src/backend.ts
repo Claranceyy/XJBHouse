@@ -53,7 +53,7 @@ export async function getAppInfo(): Promise<AppInfo> {
       new URLSearchParams(window.location.search).get('overlay') === '1';
     return {
       product: 'XJBHouse',
-      version: '1.3.2-web',
+      version: '1.3.5-web',
       bridge_loaded: true,
       bridge_path: 'web-preview-mock',
       telemetry_port: 36840,
@@ -158,8 +158,8 @@ export async function checkAppUpdate(
       typeof window !== 'undefined' &&
       new URLSearchParams(window.location.search).get('outdated') === '1';
     return {
-      currentVersion: '1.3.2-web',
-      latestVersion: isOutdatedMock ? '1.4.0' : '1.3.2',
+      currentVersion: '1.3.5-web',
+      latestVersion: isOutdatedMock ? '1.4.0' : '1.3.5',
       hasUpdate: isOutdatedMock,
       releaseName: isOutdatedMock ? 'XJBHouse v1.4.0 稳定版' : '',
       notes: isOutdatedMock
