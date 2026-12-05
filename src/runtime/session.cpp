@@ -212,6 +212,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   void ResetRoom() override;
   void SetDeviceEnabled(const std::string& serial, bool enabled) override;
   void SetDeviceImuDisabled(const std::string& serial, bool disabled) override;
+#ifdef LH_RUNTIME_USB
   std::vector<Receiver> Receivers() const override {
     std::vector<Receiver> out;
     if (usb_)
@@ -235,23 +236,9 @@ class SessionImpl final : public Session, public InputSinkBase {
     return usb_ ? usb_->DoormanRepeaters() : std::vector<DoormanRepeaterStatus>();
   }
   bool SetCapture(const std::string& path) override {
-#ifdef LH_RUNTIME_USB
     if (!usb_) return false;
     usb_->SetCapture(path);
     return true;
-#else
-    (void)path;
-    return false;
-#endif
-  }
-  bool SaveRecentCapture(const std::string& path, std::string* error) override {
-#ifdef LH_RUNTIME_USB
-    if (usb_) return usb_->SaveRecentCapture(path, error);
-#else
-    (void)path;
-#endif
-    if (error) *error = "no USB devices here";
-    return false;
   }
   bool SetReceiverName(const std::string& receiver, const std::string& name) override {
     return usb_ && usb_->SetReceiverName(receiver, name);
@@ -266,6 +253,22 @@ class SessionImpl final : public Session, public InputSinkBase {
   bool HasBluetoothRadio() const override { return usb_ && usb_->HasBluetoothReceiver(); }
   bool SetBluetoothRadio(bool on) override { return usb_ && usb_->SetBluetoothRadio(on); }
   std::optional<bool> BluetoothRadioOn() override { return usb_ ? usb_->BluetoothRadioOn() : std::nullopt; }
+#else
+  std::vector<Receiver> Receivers() const override { return {}; }
+  bool SetCapture(const std::string&) override { return false; }
+  bool SetReceiverName(const std::string&, const std::string&) override { return false; }
+  bool SetPairing(const std::string&, double) override { return false; }
+  bool HasBluetoothRadio() const override { return false; }
+  bool SetBluetoothRadio(bool) override { return false; }
+  std::optional<bool> BluetoothRadioOn() override { return std::nullopt; }
+#endif
+  bool SaveRecentCapture(const std::string& path, std::string* error) override {
+#ifdef LH_RUNTIME_USB
+    if (usb_) return usb_->SaveRecentCapture(path, error);
+#endif
+    if (error) *error = "no USB devices here";
+    return false;
+  }
   bool Haptic(const std::string& serial, double frequency, double amplitude, double duration) override;
   bool PowerOff(const std::string& serial) override;
   bool SaveRoom(std::string* error) override;
@@ -362,9 +365,13 @@ class SessionImpl final : public Session, public InputSinkBase {
   void Process(const DeviceId& id, Device& d);
   void ObserveBaseConfig(const DeviceId& id, const BaseConfig& config, const BaseDynamicState& dynamic);
   void ApplyBaseCalibration(const SessionBase& base);
+#ifdef LH_RUNTIME_USB
   void UpdateLightMode(const DeviceId& id, Device& d);
-  void UpdateLh1Keyframes(const DeviceId& id, Device& d);
   void UpdateMixedLight(const DeviceId& id, Device& d);
+#else
+  void UpdateLightMode(const DeviceId&, Device&) {}
+#endif
+  void UpdateLh1Keyframes(const DeviceId& id, Device& d);
   void UpdateMixedRoom();
   void StartMixedLight(Device& d);
   void UpdateScout();
@@ -483,9 +490,9 @@ class SessionImpl final : public Session, public InputSinkBase {
   std::thread solver_;
 #ifdef LH_RUNTIME_USB
   std::unique_ptr<usb::UsbTransport> usb_;
-  std::unique_ptr<AirExperiment> air_;   // LH_AIR experiments only
-  bool airForward_ = false;
 #endif
+  std::unique_ptr<AirExperiment> air_;   // filters decoded input, independent of the transport
+  bool airForward_ = false;
 };
 
 bool SessionImpl::Start(std::string* error) {
@@ -916,10 +923,12 @@ void SessionImpl::UpdatePreinit(const DeviceId& id, const std::string& config) {
 void SessionImpl::OnDeviceDetached(const DeviceId& id) {
   std::lock_guard lock(mutex_);
   Tick();
+#ifdef LH_RUNTIME_USB
   // Free the receiver that was carrying this device. SteamVR asks which dongles are still
   // occupied before it offers a pairing, and a stale "connected" there means the dongle looks
   // busy until the receiver is physically unplugged.
   if (usb_) usb_->OnDeviceGone(id);
+#endif
   auto found = devices_.find(id);
   if (found == devices_.end()) return;
   found->second.attached = false;
@@ -957,6 +966,7 @@ void SessionImpl::OnImu(const DeviceId& id, const ImuSample& sample) {
   UpdateLh1Keyframes(id, found->second);
 }
 
+#ifdef LH_RUNTIME_USB
 // A device reports LH1 or LH2 light, whichever mode the host set (LH1 after power-on). In
 // LH2 mode it reports nothing from LH1 bases; in LH1 mode, LH2 bases give stray pulses but
 // no sync flash. Usable light: an LH1 sync-width pulse, or an LH2 beam word.
@@ -1004,6 +1014,7 @@ void SessionImpl::UpdateLightMode(const DeviceId& id, Device& d) {
   d.lightMode = step.mode;
   d.modeSince = now_;
 }
+#endif
 
 // runtime/mixed_light.hpp (Lh1KeyframesUsable): keeps LH1 frames that may hold unsorted 2.0 sweeps out of
 // the room map. Replays too: it decides from light, not from the light mode.
@@ -1031,6 +1042,7 @@ void SessionImpl::UpdateLh1Keyframes(const DeviceId& id, Device& d) {
   Emit(SessionEventType::Log, id, text, LogLevel::Debug);
 }
 
+#ifdef LH_RUNTIME_USB
 // runtime/mixed_light.hpp: LH1 mode once the rotors in view are known, LH2 mode now and then to
 // time them again, and LH2 mode throughout for the kinds of device left out.
 void SessionImpl::UpdateMixedLight(const DeviceId& id, Device& d) {
@@ -1093,6 +1105,7 @@ void SessionImpl::UpdateMixedLight(const DeviceId& id, Device& d) {
   d.lightMode = step.mode;
   d.modeSince = now_;
 }
+#endif
 
 // The scout (runtime/mixed_light.hpp), live and in replays alike: which light a device is in comes from
 // what it sends, not from what was asked of it.
@@ -2077,13 +2090,15 @@ void SessionImpl::UpdateMixedRoom() {
   // making cost enough under the session's lock that the headset's USB reports were dropped (its IMU from
   // 1011 to 444-867 samples/s). Live, either way, the headset lost tracking after every switch-off.
   for (auto& [id, d] : devices_) {
-    const bool wasMixing = d.tracker && d.tracker->Source().Sorting();
+    [[maybe_unused]] const bool wasMixing = d.tracker && d.tracker->Source().Sorting();
     StartMixedLight(d);
+#ifdef LH_RUNTIME_USB
     if (active || mixed_.enabled || !wasMixing || d.lightMode != 0 || !usb_ || !d.attached) continue;
     usb_->SetOpticalSubProtocol(id, 1);
     d.lightMode = 1;
     d.modeSince = d.modeSent = now_;
     Emit(SessionEventType::Log, id, id + ": light mode LH2 (1.0 + 2.0 switched off)");
+#endif
   }
   char text[160];
   if (active)

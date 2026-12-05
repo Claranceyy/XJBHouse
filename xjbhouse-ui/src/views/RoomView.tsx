@@ -11,6 +11,76 @@ import { useBaseNames } from '../lib/baseNames';
 import { HolographicRoomRenderer } from '../render3d';
 import type { TelemetryState } from '../types';
 
+interface SmoothingSliderSpec {
+  key: string;
+  label: string;
+  initial: number;
+  max: number;
+  unit?: string;
+}
+
+const smoothingSliders: readonly SmoothingSliderSpec[][] = [
+  [
+    { key: 'positionSmoothingMs', label: '位置平滑', initial: 60, max: 150 },
+    { key: 'rotationSmoothingMs', label: '旋转平滑', initial: 60, max: 150 },
+  ],
+  [
+    { key: 'fastPosSmoothingMs', label: '位置微抖', initial: 35, max: 100 },
+    { key: 'fastRotSmoothingMs', label: '旋转微抖', initial: 35, max: 100 },
+    { key: 'fastRecoveryMs', label: '归位收口', initial: 45, max: 100 },
+  ],
+  [
+    { key: 'antiOvershootPosSmoothingMs', label: '位置微抖', initial: 35, max: 100 },
+    { key: 'antiOvershootRotSmoothingMs', label: '旋转微抖', initial: 35, max: 100 },
+    { key: 'antiOvershootRecoveryMs', label: '归位收口', initial: 45, max: 100 },
+    { key: 'antiOvershootStrength', label: '抑制强度', initial: 60, max: 100, unit: '%' },
+  ],
+  [],
+];
+
+function SmoothingSlider({ spec, reported, disabled, save }: {
+  spec: SmoothingSliderSpec;
+  reported: unknown;
+  disabled: boolean;
+  save: (key: string, value: number) => Promise<void>;
+}) {
+  const [draft, setDraft] = useState<number | null>(null);
+  const [saving, setSaving] = useState(false);
+  const confirmed = typeof reported === 'number' && Number.isFinite(reported)
+    ? Math.round(reported) : spec.initial;
+
+  useEffect(() => {
+    if (disabled) setDraft(null);
+  }, [disabled]);
+
+  const commit = async (value: number) => {
+    if (disabled || saving || draft === null) return;
+    setSaving(true);
+    try {
+      await save(spec.key, value);
+    } finally {
+      setDraft(null);
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div onPointerCancel={() => setDraft(null)}>
+      <HSlider
+        label={spec.label}
+        value={disabled ? confirmed : draft ?? confirmed}
+        min={0}
+        max={spec.max}
+        step={5}
+        unit={spec.unit ?? ' ms'}
+        disabled={disabled || saving}
+        onChange={setDraft}
+        onCommit={commit}
+      />
+    </div>
+  );
+}
+
 export function RoomView({
   isDark,
   accentRgb = null,
@@ -37,62 +107,14 @@ export function RoomView({
 
   const [floorCountdown, setFloorCountdown] = useState(0);
 
-  const [smoothingMode, setSmoothingMode] = useState<number>(0);
-  const [optimisticMode, setOptimisticMode] = useState<number | null>(null);
-  const optimisticModeTimerRef = useRef<number | null>(null);
-
-  const [posSmooth, setPosSmooth] = useState(60);
-  const [rotSmooth, setRotSmooth] = useState(60);
-  const [fastPosSmooth, setFastPosSmooth] = useState(35);
-  const [fastRotSmooth, setFastRotSmooth] = useState(35);
-  const [fastRecovery, setFastRecovery] = useState(45);
-  const [antiPosSmooth, setAntiPosSmooth] = useState(35);
-  const [antiRotSmooth, setAntiRotSmooth] = useState(35);
-  const [antiRecovery, setAntiRecovery] = useState(45);
-  const [antiStrength, setAntiStrength] = useState(60);
-  const [draggingSlider, setDraggingSlider] = useState(false);
+  const [tuningPending, setTuningPending] = useState(false);
+  const lastTuningSettings = useRef<TelemetryState['settings']>(undefined);
   const [optimistic, setOptimistic] = useState<Record<string, boolean>>({});
   const optimisticTimersRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
-    if (!draggingSlider) return;
-    const stop = () => setDraggingSlider(false);
-    window.addEventListener('pointerup', stop);
-    window.addEventListener('pointercancel', stop);
-    window.addEventListener('blur', stop);
-    return () => {
-      window.removeEventListener('pointerup', stop);
-      window.removeEventListener('pointercancel', stop);
-      window.removeEventListener('blur', stop);
-    };
-  }, [draggingSlider]);
-
-  useEffect(() => {
-    const s = liveState?.settings;
-    if (!s || draggingSlider) return;
-    if (typeof s.smoothingMode === 'number') {
-      const m = Math.max(0, Math.min(3, Math.round(s.smoothingMode)));
-      setSmoothingMode(m);
-      setOptimisticMode((prev) => (prev === m ? null : prev));
-    }
-    if (typeof s.positionSmoothingMs === 'number') setPosSmooth(Math.round(s.positionSmoothingMs));
-    if (typeof s.rotationSmoothingMs === 'number') setRotSmooth(Math.round(s.rotationSmoothingMs));
-    if (typeof s.fastPosSmoothingMs === 'number') setFastPosSmooth(Math.round(s.fastPosSmoothingMs));
-    if (typeof s.fastRotSmoothingMs === 'number') setFastRotSmooth(Math.round(s.fastRotSmoothingMs));
-    if (typeof s.fastRecoveryMs === 'number') setFastRecovery(Math.round(s.fastRecoveryMs));
-    if (typeof s.antiOvershootPosSmoothingMs === 'number') {
-      setAntiPosSmooth(Math.round(s.antiOvershootPosSmoothingMs));
-    }
-    if (typeof s.antiOvershootRotSmoothingMs === 'number') {
-      setAntiRotSmooth(Math.round(s.antiOvershootRotSmoothingMs));
-    }
-    if (typeof s.antiOvershootRecoveryMs === 'number') {
-      setAntiRecovery(Math.round(s.antiOvershootRecoveryMs));
-    }
-    if (typeof s.antiOvershootStrength === 'number') {
-      setAntiStrength(Math.round(s.antiOvershootStrength));
-    }
-  }, [liveState?.settings, draggingSlider]);
+    if (telemetryConnected && liveState?.settings) lastTuningSettings.current = liveState.settings;
+  }, [telemetryConnected, liveState?.settings]);
 
   // Clear optimistic switch override once authoritative driver state catches up
   useEffect(() => {
@@ -115,9 +137,6 @@ export function RoomView({
     const timers = optimisticTimersRef.current;
     return () => {
       Object.values(timers).forEach((id) => window.clearTimeout(id));
-      if (optimisticModeTimerRef.current !== null) {
-        window.clearTimeout(optimisticModeTimerRef.current);
-      }
     };
   }, []);
 
@@ -316,48 +335,41 @@ export function RoomView({
   const isRecording = Boolean(settings.recording);
   const isSteamvrHost = Boolean(settings.steamvr);
   const mixedLightOn = boolVal('mixedLight', false);
-  const stockFilterOn = boolVal('stockFilter', false);
+  const stockFilterOn = settings.stockFilter === true;
   const calObj = settings.calibration as { available?: boolean } | undefined;
   const calAvailable = Boolean(calObj?.available);
-  const driverSupportsModes = !telemetryConnected || typeof settings.smoothingMode === 'number';
+  const tuning = telemetryConnected ? liveState?.settings : lastTuningSettings.current;
+  const reportedMode = tuning?.smoothingMode;
+  const driverSupportsModes = typeof reportedMode === 'number' && Number.isInteger(reportedMode)
+    && reportedMode >= 0 && reportedMode < smoothingSliders.length;
   const driverSupportsStockFilter = !telemetryConnected || typeof settings.stockFilter === 'boolean';
-  const activeMode = optimisticMode ?? smoothingMode;
-  const switchBaseNum =
-    activeMode === 0 ? 3 : activeMode === 1 ? 4 : activeMode === 2 ? 5 : 2;
+  const activeMode = driverSupportsModes ? reportedMode : 0;
+  const switchBaseNum = smoothingSliders[activeMode].length + 1;
   const fmtGutter = (n: number) => String(n).padStart(2, '0');
 
-  const selectSmoothingMode = async (mode: number) => {
-    setSmoothingMode(mode);
+  const writeTuning = async (key: 'smoothingMode' | 'stockFilter', value: number | boolean) => {
     if (!telemetryConnected) {
       toast('SteamVR 定位驱动未连接', true);
       return;
     }
-    if (!driverSupportsModes) {
+    if (key === 'smoothingMode' && !driverSupportsModes) {
       toast('当前运行的驱动版本尚未包含新平滑模式，请更新驱动后生效', true);
       return;
     }
-    setOptimisticMode(mode);
-    if (optimisticModeTimerRef.current !== null) {
-      window.clearTimeout(optimisticModeTimerRef.current);
+    if (key === 'stockFilter' && !driverSupportsStockFilter) {
+      toast('当前运行的驱动版本尚未包含「原版滤波模式」，请更新驱动后生效', true);
+      return;
     }
-    optimisticModeTimerRef.current = window.setTimeout(() => {
-      setOptimisticMode(null);
-      optimisticModeTimerRef.current = null;
-    }, 1500);
+    if (tuningPending || (key === 'smoothingMode' && (stockFilterOn || value === activeMode))) return;
+    setTuningPending(true);
     try {
-      await sendTelemetryCmd({ cmd: 'set', key: 'smoothingMode', value: mode });
+      await sendTelemetryCmd({ cmd: 'set', key, value }, true);
     } catch (e) {
-      setOptimisticMode(null);
-      toast(`切换平滑模式失败: ${String(e)}`, true);
+      const action = key === 'stockFilter' ? '切换原版滤波模式' : '切换平滑模式';
+      toast(`${action}失败: ${String(e)}`, true);
+    } finally {
+      setTuningPending(false);
     }
-  };
-
-  const commitModeSlider = (key: string, value: number) => {
-    if (activeMode !== 0 && !driverSupportsModes) {
-      toast('当前运行的驱动版本尚未包含新平滑模式，请更新驱动后生效', true);
-      return;
-    }
-    void applySetting(key, value);
   };
 
   return (
@@ -496,6 +508,7 @@ export function RoomView({
               <div
                 role="tablist"
                 aria-label="输出平滑与抑过冲模式"
+                aria-busy={tuningPending}
                 className={`glass-well grid grid-cols-4 gap-1 rounded-xl p-1 transition-opacity ${
                   stockFilterOn ? 'pointer-events-none opacity-45' : ''
                 }`}
@@ -513,8 +526,9 @@ export function RoomView({
                       type="button"
                       role="tab"
                       aria-selected={selected}
+                      disabled={stockFilterOn || tuningPending}
                       title={tab.title}
-                      onClick={() => void selectSmoothingMode(tab.id)}
+                      onClick={() => void writeTuning('smoothingMode', tab.id)}
                       className={`flex min-w-0 cursor-pointer items-center justify-center gap-0.5 rounded-lg border px-1 py-1.5 text-[11.5px] leading-none font-semibold whitespace-nowrap transition-all duration-150 ${
                         selected
                           ? 'xjb-chip-active'
@@ -531,244 +545,37 @@ export function RoomView({
                   );
                 })}
               </div>
-              {stockFilterOn && (
-                <div className="mt-2 rounded-lg bg-sky-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-sky-800 ring-1 ring-inset ring-sky-600/20 dark:bg-sky-400/10 dark:text-sky-200 dark:ring-sky-300/20">
-                  原版滤波已开启：已旁路 EKF 非原版补丁、输出平滑与冲击加速度外推，保留 2.0 收光等待。
-                </div>
-              )}
-              {telemetryConnected && !driverSupportsModes && activeMode !== 0 && !stockFilterOn && (
+              {telemetryConnected && liveState?.settings && !driverSupportsModes && !stockFilterOn && (
                 <div className="mt-2 rounded-lg bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-800 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-400/10 dark:text-amber-200 dark:ring-amber-300/20">
                   当前运行的驱动尚未更新，安装新驱动后即可热切换生效。
                 </div>
               )}
             </div>
 
-            <div
-              className={`space-y-3 transition-opacity ${
-                stockFilterOn ? 'pointer-events-none opacity-45' : ''
-              }`}
-              onPointerDown={() => setDraggingSlider(true)}
-              onPointerUp={() => setDraggingSlider(false)}
-            >
-              {activeMode === 0 && (
-                <>
-                  <div className="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
+            {smoothingSliders[activeMode].length > 0 && (
+              <div
+                className={`space-y-3 transition-opacity ${
+                  stockFilterOn ? 'pointer-events-none opacity-45' : ''
+                }`}
+              >
+                {smoothingSliders[activeMode].map((spec, index) => (
+                  <div key={spec.key} className="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
                     <span
                       aria-hidden="true"
                       className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
                     >
-                      01
+                      {fmtGutter(index + 1)}
                     </span>
-                    <HSlider
-                      label="位置平滑"
-                      value={posSmooth}
-                      min={0}
-                      max={150}
-                      step={5}
-                      unit=" ms"
-                      disabled={!telemetryConnected}
-                      onChange={setPosSmooth}
-                      onCommit={(v) => commitModeSlider('positionSmoothingMs', v)}
+                    <SmoothingSlider
+                      spec={spec}
+                      reported={tuning?.[spec.key]}
+                      disabled={!telemetryConnected || !liveState?.settings || stockFilterOn || tuningPending}
+                      save={applySetting}
                     />
                   </div>
-
-                  <div className="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
-                    <span
-                      aria-hidden="true"
-                      className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
-                    >
-                      02
-                    </span>
-                    <HSlider
-                      label="旋转平滑"
-                      value={rotSmooth}
-                      min={0}
-                      max={150}
-                      step={5}
-                      unit=" ms"
-                      disabled={!telemetryConnected}
-                      onChange={setRotSmooth}
-                      onCommit={(v) => commitModeSlider('rotationSmoothingMs', v)}
-                    />
-                  </div>
-                </>
-              )}
-
-              {activeMode === 1 && (
-                <>
-                  <div className="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
-                    <span
-                      aria-hidden="true"
-                      className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
-                    >
-                      01
-                    </span>
-                    <HSlider
-                      label="位置微抖"
-                      value={fastPosSmooth}
-                      min={0}
-                      max={100}
-                      step={5}
-                      unit=" ms"
-                      disabled={!telemetryConnected || !driverSupportsModes}
-                      onChange={setFastPosSmooth}
-                      onCommit={(v) => commitModeSlider('fastPosSmoothingMs', v)}
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
-                    <span
-                      aria-hidden="true"
-                      className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
-                    >
-                      02
-                    </span>
-                    <HSlider
-                      label="旋转微抖"
-                      value={fastRotSmooth}
-                      min={0}
-                      max={100}
-                      step={5}
-                      unit=" ms"
-                      disabled={!telemetryConnected || !driverSupportsModes}
-                      onChange={setFastRotSmooth}
-                      onCommit={(v) => commitModeSlider('fastRotSmoothingMs', v)}
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
-                    <span
-                      aria-hidden="true"
-                      className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
-                    >
-                      03
-                    </span>
-                    <HSlider
-                      label="归位收口"
-                      value={fastRecovery}
-                      min={0}
-                      max={100}
-                      step={5}
-                      unit=" ms"
-                      disabled={!telemetryConnected || !driverSupportsModes}
-                      onChange={setFastRecovery}
-                      onCommit={(v) => commitModeSlider('fastRecoveryMs', v)}
-                    />
-                  </div>
-
-                  <p className="pl-9 text-[11px] leading-snug text-zinc-500 dark:text-zinc-400">
-                    静止微抖与纠偏解耦，大偏差在设定时长内确定性归零（0 ms 单帧直达）。
-                  </p>
-                </>
-              )}
-
-              {activeMode === 2 && (
-                <>
-                  <div className="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
-                    <span
-                      aria-hidden="true"
-                      className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
-                    >
-                      01
-                    </span>
-                    <HSlider
-                      label="位置微抖"
-                      value={antiPosSmooth}
-                      min={0}
-                      max={100}
-                      step={5}
-                      unit=" ms"
-                      disabled={!telemetryConnected || !driverSupportsModes}
-                      onChange={setAntiPosSmooth}
-                      onCommit={(v) => commitModeSlider('antiOvershootPosSmoothingMs', v)}
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
-                    <span
-                      aria-hidden="true"
-                      className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
-                    >
-                      02
-                    </span>
-                    <HSlider
-                      label="旋转微抖"
-                      value={antiRotSmooth}
-                      min={0}
-                      max={100}
-                      step={5}
-                      unit=" ms"
-                      disabled={!telemetryConnected || !driverSupportsModes}
-                      onChange={setAntiRotSmooth}
-                      onCommit={(v) => commitModeSlider('antiOvershootRotSmoothingMs', v)}
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
-                    <span
-                      aria-hidden="true"
-                      className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
-                    >
-                      03
-                    </span>
-                    <HSlider
-                      label="归位收口"
-                      value={antiRecovery}
-                      min={0}
-                      max={100}
-                      step={5}
-                      unit=" ms"
-                      disabled={!telemetryConnected || !driverSupportsModes}
-                      onChange={setAntiRecovery}
-                      onCommit={(v) => commitModeSlider('antiOvershootRecoveryMs', v)}
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
-                    <span
-                      aria-hidden="true"
-                      className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
-                    >
-                      04
-                    </span>
-                    <HSlider
-                      label="抑制强度"
-                      value={antiStrength}
-                      min={0}
-                      max={100}
-                      step={5}
-                      unit="%"
-                      disabled={!telemetryConnected || !driverSupportsModes}
-                      onChange={setAntiStrength}
-                      onCommit={(v) => commitModeSlider('antiOvershootStrength', v)}
-                    />
-                  </div>
-
-                  <p className="pl-9 text-[11px] leading-snug text-zinc-500 dark:text-zinc-400">
-                    仅对追踪器/手柄启用去程削波限幅与遮挡 IMU 刹车，头显不限幅防眩晕。
-                  </p>
-                </>
-              )}
-
-              {activeMode === 3 && (
-                <div className="grid grid-cols-[28px_minmax(0,1fr)] items-start gap-2">
-                  <span
-                    aria-hidden="true"
-                    className="pt-2.5 text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
-                  >
-                    01
-                  </span>
-                  <div className="glass-well rounded-xl px-3 py-2.5 text-[11.5px] leading-relaxed text-zinc-600 dark:text-zinc-300">
-                    <div className="font-semibold text-zinc-800 dark:text-zinc-100">
-                      原始输出模式（无平滑处理）
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
-                      已关闭输出平滑、遮挡惯性滑行与静止锁定，直接输出原始追踪位姿（零额外延迟）。
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
+                ))}
+              </div>
+            )}
 
             <div className="ml-9 h-px bg-zinc-900/[0.08] dark:bg-white/[0.08]" />
 
@@ -791,7 +598,7 @@ export function RoomView({
                     </span>
                   }
                   checked={boolVal('predictWithAcceleration', false)}
-                  disabled={!telemetryConnected || stockFilterOn}
+                  disabled={!telemetryConnected || stockFilterOn || tuningPending}
                   onChange={(v) => void applySetting('predictWithAcceleration', v)}
                 />
               </div>
@@ -805,23 +612,9 @@ export function RoomView({
                 </span>
                 <HSwitchRow
                   label="原版滤波模式"
-                  badge={
-                    <span
-                      title="关闭非原版 EKF 剧烈运动/震动/削波补丁与输出平滑，保留 2.0 基站收光窗口；无需刷机、免重启热切换对比"
-                      className="inline-flex shrink-0 items-center rounded-md bg-sky-500/12 px-1.5 py-0.5 text-[10.5px] leading-none font-medium whitespace-nowrap text-sky-800 ring-1 ring-inset ring-sky-600/20 dark:bg-sky-400/14 dark:text-sky-200 dark:ring-sky-300/25"
-                    >
-                      免重启 · 2.0 兼容
-                    </span>
-                  }
                   checked={stockFilterOn}
-                  disabled={!telemetryConnected}
-                  onChange={(v) => {
-                    if (!driverSupportsStockFilter) {
-                      toast('当前运行的驱动版本尚未包含「原版滤波模式」，请更新驱动后生效', true);
-                      return;
-                    }
-                    void applySetting('stockFilter', v);
-                  }}
+                  disabled={!telemetryConnected || tuningPending}
+                  onChange={(v) => void writeTuning('stockFilter', v)}
                 />
               </div>
 

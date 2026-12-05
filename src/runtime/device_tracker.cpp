@@ -1038,7 +1038,8 @@ TrackerOutput DeviceTracker::RawOutput(Eigen::Vector3d* rawWorldAccel) const {
   }
   out.worldFromImu = base->worldFromBase * baseFromImu;
   out.velocity = base->worldFromBase.rotation() * velocity;
-  const Eigen::Vector3d worldAccel = imuDisabled_ ? Eigen::Vector3d::Zero() : (base->worldFromBase.rotation() * acceleration);
+  Eigen::Vector3d worldAccel = Eigen::Vector3d::Zero();
+  if (!imuDisabled_) worldAccel = base->worldFromBase.rotation() * acceleration;
   if (rawWorldAccel) *rawWorldAccel = worldAccel;
   if (reportAcceleration_ && !imuDisabled_ && !tuning_.stockFilter) out.acceleration = worldAccel;
   out.angularVelocity = out.worldFromImu.rotation() * omega;
@@ -1079,18 +1080,18 @@ void DeviceTracker::UpdateOutput() {
   if (raw.valid) switchedAt_.reset();
   const bool rawBypass = !smoothOutput_ || tuning_.mode == OutputSmoothingMode::Off;
   if (rawBypass || !raw.valid) {
-    haveSmooth_ = false;
+    // Keep a valid raw sample as the starting point if smoothing is switched back on.
+    haveSmooth_ = raw.valid;
+    if (raw.valid) {
+      lastRaw_ = raw;
+      lastSmoothAt_ = Now();
+    }
     offsetP_.setZero();
     offsetQ_.setIdentity();
     recoverySpanP_ = 0.0;
     recoverySpanQ_ = 0.0;
     coastAnchor_.reset();
-    if (!raw.valid || rawBypass) {
-      // A held pose belongs to the old valid track. If the device was moved while
-      // lost, keeping it makes the first valid output after reacquisition reuse the
-      // old location (including while the new primary base is still unlocated).
-      heldPose_.reset();
-    }
+    heldPose_.reset();
     output_ = raw;
     return;
   }

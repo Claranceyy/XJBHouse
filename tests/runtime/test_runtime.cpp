@@ -117,6 +117,46 @@ double FeedSobOotx(IInputSink& input, uint32_t serial, int channel, double start
 }
 }  // namespace
 
+TEST(SessionTransport, InactiveSessionHasNoHardware) {
+  auto session = Session::Create();
+  EXPECT_TRUE(session->Receivers().empty());
+  EXPECT_TRUE(session->DoormanDongles().empty());
+  EXPECT_FALSE(session->SetReceiverName("receiver", "name"));
+  EXPECT_FALSE(session->SetPairing("receiver", 1));
+  EXPECT_FALSE(session->StartRadioUpdate("receiver"));
+  session->HoldDoormanDongle("receiver", 1);
+  EXPECT_FALSE(session->HasBluetoothRadio());
+  EXPECT_FALSE(session->SetBluetoothRadio(true));
+  EXPECT_FALSE(session->BluetoothRadioOn().has_value());
+  EXPECT_FALSE(session->Haptic("controller", 100, 1, 0.1));
+  EXPECT_FALSE(session->PowerOff("controller"));
+  EXPECT_FALSE(session->SetCapture(""));
+  std::string error;
+  EXPECT_FALSE(session->SaveRecentCapture("", &error));
+  EXPECT_FALSE(error.empty());
+}
+
+#ifndef LH_TEST_USB
+TEST(SessionTransport, LiveAndCaptureStartupReportMissingTransport) {
+  for (const bool replay : {false, true}) {
+    SessionOptions options;
+    if (replay) options.replayPath = "unused.lhraw";
+    options.preinitDirectory = "-";
+    options.steamDatabasePath = "-";
+    options.saveRoomMap = false;
+    auto session = Session::Create(options);
+    const char* expected = replay ? "built without the USB/capture layer" : "built without the USB transport";
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      std::string error;
+      EXPECT_FALSE(session->Start(&error));
+      EXPECT_EQ(error, expected);
+      EXPECT_FALSE(session->Running());
+    }
+    session->Stop();
+  }
+}
+#endif
+
 TEST(SessionSobChannels, ThirdStationKeepsTheOldChannelBlockedAfterOneMoves) {
   auto session = Session::Create();
   auto* input = dynamic_cast<IInputSink*>(session.get());
@@ -569,12 +609,17 @@ TEST(DeviceTrackerOutput, StockFilterHotToggleDisablesImprovementsAndSmoothingWh
   EXPECT_DOUBLE_EQ(tracker.Output().acceleration.norm(), 0.0);
 
   // 热切换关闭原版滤波模式：不重置滤波器即可恢复门控与输出平滑
+  // The preceding IMU burst has advanced the reported pose. Apply a 12 cm jump
+  // relative to that actual output so this checks smoothing, not inertial travel.
+  const double beforeSwitchX = tracker.Output().worldFromImu.translation().x();
   stock.stockFilter = false;
   tracker.SetOutputTuning(stock);
   EXPECT_GT(core.Filter().gateSigma, 0.0);
-  seedAt(50.10, Eigen::Vector3d(0.24, 1.0, -2.0));
+  seedAt(50.10, Eigen::Vector3d(beforeSwitchX + 0.12, 1.0, -2.0));
   DeviceTrackerTestAccess::UpdateOutput(tracker);
-  EXPECT_LT(tracker.Output().worldFromImu.translation().x(), 0.22);
+  const double afterSwitchX = tracker.Output().worldFromImu.translation().x();
+  EXPECT_GT(afterSwitchX, beforeSwitchX);
+  EXPECT_LT(afterSwitchX, beforeSwitchX + 0.10);
 }
 
 TEST(DeviceRole, ComesFromDeviceClassOnly) {
@@ -1613,6 +1658,7 @@ TEST(RoomMap, MovesToTheRoomWhoseBasesAreInView) {
   std::filesystem::remove(b);
 }
 
+#ifdef LH_TEST_USB
 struct ReplayResult {
   std::vector<SessionEvent> events;
   std::map<std::string, int> valid, total;
@@ -1711,9 +1757,6 @@ bool HasEvent(const ReplayResult& r, const std::string& text) {
 // reads ~2.3 mrad off (reflection), so the full-set bootstrap never converged
 // and neither device tracked. Leaving the worst sensor out lets both bootstrap.
 TEST(SessionReplay, BootstrapsDespiteOneBadSensor) {
-#ifndef LH_TEST_USB
-  GTEST_SKIP() << "replay built without USB/capture layer";
-#else
   const std::string capture = TestCapture("floor-reflection");
   if (!std::filesystem::exists(capture + "/input.lhraw")) GTEST_SKIP() << "no floor capture";
   const auto room = (std::filesystem::temp_directory_path() / ("lh-test-floor-room-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
@@ -1724,10 +1767,8 @@ TEST(SessionReplay, BootstrapsDespiteOneBadSensor) {
     EXPECT_TRUE(HasEvent(r, std::string(serial) + ": ----- BOOTSTRAPPED")) << serial;
     EXPECT_GT(r.valid.count(serial) ? r.valid.at(serial) : 0, 0) << serial;
   }
-#endif
 }
 
-#ifdef LH_TEST_USB
 TEST(SessionReplay, TundraPowerButton) {
   const auto dir = std::filesystem::temp_directory_path() /
                    ("lh-tundra-button-" + std::to_string(lh::platform::ProcessId()));
@@ -1759,12 +1800,8 @@ TEST(SessionReplay, TundraPowerButton) {
   }
   std::filesystem::remove_all(dir);
 }
-#endif
 
 TEST(SessionReplay, ControllerPowerCycleStartsFreshTrackingEpoch) {
-#ifndef LH_TEST_USB
-  GTEST_SKIP() << "replay built without USB/capture layer";
-#else
   if (!std::filesystem::exists(kCapture + "/input.lhraw")) GTEST_SKIP();
   const auto file = std::filesystem::temp_directory_path() / ("lh-reconnect-" + std::to_string(lh::platform::ProcessId()) + ".lhraw");
   usb::RawCaptureReader reader;
@@ -1815,13 +1852,9 @@ TEST(SessionReplay, ControllerPowerCycleStartsFreshTrackingEpoch) {
   EXPECT_EQ(bootstraps, 2);
   session->Stop();
   std::filesystem::remove(file);
-#endif
 }
 
 TEST(SessionReplay, TracksBothDevicesInTheSharedRoom) {
-#ifndef LH_TEST_USB
-  GTEST_SKIP() << "replay built without USB/capture layer";
-#endif
   if (!std::filesystem::exists(kCapture + "/input.lhraw")) GTEST_SKIP() << "no motion capture";
   const auto room = (std::filesystem::temp_directory_path() / ("lh-test-session-room-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
   std::filesystem::remove(room);
@@ -1861,6 +1894,7 @@ TEST(SessionReplay, TracksBothDevicesInTheSharedRoom) {
   EXPECT_TRUE(identifiedBeforeAnyDecode || HasEvent(second, "LHR-0704E07A: identified base"));
   std::filesystem::remove(room);
 }
+#endif  // LH_TEST_USB
 
 }  // namespace
 
@@ -1943,6 +1977,7 @@ TEST(RoomSolver, RecoversPerturbedBaseFromSimulatedSweeps) {
 
 }  // namespace
 
+#ifdef LH_TEST_USB
 namespace {
 struct MsReplay {
   std::vector<SessionEvent> events;
@@ -1963,7 +1998,9 @@ MsReplay MsRun(const std::string& capture, const std::string& only, double to, b
   auto session = Session::Create(options);
   MsReplay r;
   std::string error;
-  EXPECT_TRUE(session->Start(&error)) << error;
+  const bool started = session->Start(&error);
+  EXPECT_TRUE(started) << error;
+  if (!started) return r;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
   while (!session->Finished() && std::chrono::steady_clock::now() < deadline) {
     for (auto& e : session->PollEvents()) r.events.push_back(std::move(e));
@@ -2140,6 +2177,7 @@ TEST_P(Lh2Regression, TracksEveryDeviceWithoutJumps) {
   }
 }
 INSTANTIATE_TEST_SUITE_P(Bundled, Lh2Regression, ::testing::Values("lh2-one-controller", "lh2-five-devices"));
+#endif  // LH_TEST_USB
 
 namespace {
 lh::MixedLightOptions MixedFromSettings(const std::string& text, bool cliOn = false) {
