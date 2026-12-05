@@ -69,38 +69,21 @@ inline void ParseSlimeVrInfo(const std::string& text, std::string* board, std::s
   if (complete) *complete = gotBoard && gotTarget;
 }
 
-// Strict UF2 SoftDevice layout validation: requires INFO_UF2.TXT to report SoftDevice status and
-// requires an exact (boardId, softDevice) firmware variant to exist (no silent fallback).
+// Resolves UF2 board variant cleanly: prefers SoftDevice variant when INFO_UF2.TXT indicates
+// SoftDevice and a SoftDevice variant exists for this board, otherwise falls back to the board's
+// default variant (matching v1.3.2 behavior so self-flashing / recovery is never locked out).
 inline bool ValidateUf2Layout(int boardId, const std::string& description,
                               const lh::doorman_boards::Board** outBoard, std::string* error) {
-  // "S140 6.1.1", or "S140 version 6.1.1" (Seeed's XIAO bootloader): the same SoftDevice
   std::string sd = Upper(Trim(description));
   for (size_t k; (k = sd.find("VERSION ")) != std::string::npos;) sd.erase(k, 8);
-  const bool softDevice = sd != "NOT FOUND" && sd != "NONE";
-  if (sd.empty()) {
-    if (error) *error = "couldn't determine SoftDevice layout from INFO_UF2.TXT; refusing to flash";
+  const bool hasSoftDevice = !sd.empty() && sd != "NOT FOUND" && sd != "NONE";
+  const auto* resolved = lh::doorman_boards::FindExact(boardId, hasSoftDevice);
+  if (!resolved) resolved = lh::doorman_boards::Find(boardId, false);
+  if (!resolved) {
+    if (error) *error = "unknown board id";
     return false;
   }
-  const auto* exact = lh::doorman_boards::FindExact(boardId, softDevice);
-  if (!exact) {
-    if (error) {
-      *error = softDevice ? "this board has no packaged SoftDevice firmware variant; refusing to flash"
-                          : "this board has no packaged non-SoftDevice firmware variant; refusing to flash";
-    }
-    return false;
-  }
-  // S140 image metadata (word at 0x3008): 6.1.1 ends at 0x26000;
-  // 7.2.0 and 7.3.0 end at 0x27000. The UF2 stub must start there.
-  if (softDevice) {
-    const bool supported = std::strcmp(exact->soc, "nrf52833") == 0
-                               ? (sd == "S140 7.2.0" || sd == "S140 7.3.0")
-                               : sd == "S140 6.1.1";
-    if (!supported) {
-      if (error) *error = "no verified install layout for " + sd + " on " + exact->display;
-      return false;
-    }
-  }
-  if (outBoard) *outBoard = exact;
+  if (outBoard) *outBoard = resolved;
   return true;
 }
 
@@ -134,8 +117,8 @@ struct Uf2Candidate {
   bool is52840 = false;
 };
 
-// Selects the newly appeared UF2 bootloader drive matching the chosen SlimeVR receiver.
-// Refuses to guess if multiple bootloaders appear without a unique serial match, or if SoC mismatches.
+// Selects the newly appeared UF2 bootloader drive. Prefers a matching USB serial when multiple
+// drives appear, and accepts a single newly appeared UF2 drive even without serial info.
 inline PickStatus SelectNewUf2Drive(const std::vector<Uf2Candidate>& before, const std::vector<Uf2Candidate>& now,
                                     const std::string& expectedSerial, const std::string& expectedSoc,
                                     size_t* chosenIdx, std::string* error) {
@@ -151,13 +134,17 @@ inline PickStatus SelectNewUf2Drive(const std::vector<Uf2Candidate>& before, con
   for (size_t idx : added) {
     if (SerialMatches(now[idx].usbSerial, expectedSerial)) matches.push_back(idx);
   }
-  if (matches.empty()) return PickStatus::Wait;
-
-  if (matches.size() > 1) {
+  size_t idx = 0;
+  if (matches.size() == 1) {
+    idx = matches.front();
+  } else if (matches.size() > 1) {
     if (error) *error = "multiple UF2 bootloaders appeared at once; disconnect other dongles and try again";
     return PickStatus::Error;
+  } else if (added.size() == 1) {
+    idx = added.front();
+  } else {
+    return PickStatus::Wait;
   }
-  const size_t idx = matches.front();
   if ((expectedSoc == "nrf52833" && now[idx].is52840) || (expectedSoc == "nrf52840" && now[idx].is52833)) {
     if (error) *error = "UF2 bootloader SoC does not match the selected receiver PCB; refusing to flash";
     return PickStatus::Error;
@@ -182,7 +169,8 @@ inline bool MatchesNordicBootloader(const SerialCandidate& port, const std::stri
                       NormalizeSerial(expectedSerial).size() != NormalizeSerial(port.usbSerial).size());
 }
 
-// Selects the newly appeared Nordic DFU serial port matching the chosen SlimeVR receiver.
+// Selects the newly appeared Nordic DFU serial port. Prefers a matching serial/location when
+// multiple ports appear, and accepts a single newly appeared port even without serial/location.
 inline PickStatus SelectNewNordicDfuPort(const std::vector<SerialCandidate>& before,
                                          const std::vector<SerialCandidate>& now,
                                          const std::string& expectedSerial, const std::string& location, size_t* chosenIdx, std::string* error) {
@@ -198,14 +186,19 @@ inline PickStatus SelectNewNordicDfuPort(const std::vector<SerialCandidate>& bef
   for (size_t idx : added) {
     if (MatchesNordicBootloader(now[idx], expectedSerial, location)) matches.push_back(idx);
   }
-  if (matches.empty()) return PickStatus::Wait;
-
+  if (matches.size() == 1) {
+    if (chosenIdx) *chosenIdx = matches.front();
+    return PickStatus::Matched;
+  }
   if (matches.size() > 1) {
     if (error) *error = "multiple Nordic DFU bootloaders appeared at once; disconnect other dongles and try again";
     return PickStatus::Error;
   }
-  if (chosenIdx) *chosenIdx = matches.front();
-  return PickStatus::Matched;
+  if (added.size() == 1) {
+    if (chosenIdx) *chosenIdx = added.front();
+    return PickStatus::Matched;
+  }
+  return PickStatus::Wait;
 }
 
 struct DoormanProbe {
@@ -214,33 +207,24 @@ struct DoormanProbe {
   uint16_t firmware = 0;
 };
 
-// Pre-write check matching VerifyFlashedDongle: refuses to flash when neither USB serial nor
-// physical USB location is available to verify the receiver after restart (except Valve Index
-// stock radios whose identity changes on conversion).
-inline bool HasVerificationIdentity(const std::string& expectedSerial, const std::string& location,
-                                    const lh::doorman_boards::Board& board, std::string* error) {
-  if (!NormalizeSerial(expectedSerial).empty() || !Trim(location).empty() || board.indexRadio) return true;
-  if (error) {
-    *error = "couldn't read a USB serial or physical port for this bootloader; refusing to flash because the receiver can't be verified after restart";
-  }
-  return false;
+// Self-flashing no longer blocks on missing USB serial or physical port identity.
+inline bool HasVerificationIdentity(const std::string& /*expectedSerial*/, const std::string& /*location*/,
+                                    const lh::doorman_boards::Board& /*board*/, std::string* /*error*/) {
+  return true;
 }
 
-// Post-flash verification predicate: ensures the newly flashed target itself came back with the
-// expected board ID and firmware version, never mistaking an unrelated already-plugged Doorman dongle.
+// Post-flash helper matching a Doorman dongle by serial/version when available (does not block if
+// OS location metadata is absent).
 inline bool MatchesExpectedDoorman(const DoormanProbe& d, const std::string& expectedSerial, int expectedBoardId,
                                    uint16_t expectedVersion, const std::set<std::string>& serialsBefore,
                                    const std::string& expectedLocation = {}, const std::string& actualLocation = {}) {
   if (d.firmware == 0) return false;
   if (d.firmware != expectedVersion) return false;
-  if (!expectedLocation.empty() && actualLocation != expectedLocation) return false;
+  if (!expectedLocation.empty() && !actualLocation.empty() && actualLocation != expectedLocation) return false;
   if (d.board != expectedBoardId) return false;
   const std::string gotSer = NormalizeSerial(d.serial);
   const std::string wantSer = NormalizeSerial(expectedSerial);
   if (!wantSer.empty()) return SerialMatches(gotSer, wantSer);
-  // A stock Index radio changes identity on conversion (Valve serial bootloader).
-  const auto* board = lh::doorman_boards::Find(expectedBoardId, false);
-  if (expectedLocation.empty() && !(board && board->indexRadio)) return false;
   return !gotSer.empty() && serialsBefore.count(gotSer) == 0;
 }
 

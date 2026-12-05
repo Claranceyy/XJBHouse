@@ -96,8 +96,34 @@ void MapPico52ToUe(
     const EyeGazePair* nativeEye,
     std::array<float, kUeCount>& out);
 
+// Maps 52 standard Apple ARKit blendshapes (LiveLinkFace / MeowFace / /xjb/arkit52) to UE v2.
+void MapArkit52ToUe(
+    const float arkit[52],
+    const EyeGazePair* nativeEye,
+    std::array<float, kUeCount>& out);
+
 // Decodes PICO Connect (Header16 >= 908 bytes) or headerless (BodyOnly == 892 bytes) UDP packets.
 bool DecodePicoUdpPacket(const uint8_t* data, size_t len, std::array<float, 52>& outShapes);
+
+// Decodes Apple LiveLinkFace v6 UDP binary packets (default port 11111).
+bool DecodeLiveLinkUdpPacket(
+    const uint8_t* data,
+    size_t len,
+    std::array<float, 52>& outArkit,
+    EyeGazePair* outEye);
+
+// Decodes Android MeowFace JSON UDP packets (default port 21412).
+bool DecodeMeowFaceUdpPacket(
+    const uint8_t* data,
+    size_t len,
+    std::array<float, 52>& outArkit,
+    EyeGazePair* outEye);
+
+// Combines an optional eye-region UE snapshot with an optional face/mouth UE snapshot.
+void MixDualSourceUe(
+    const std::array<float, kUeCount>* eyeUe,
+    const std::array<float, kUeCount>* faceUe,
+    std::array<float, kUeCount>& out);
 
 // Main background engine hosted inside driver_lighthouse.
 // Zero blocking on OpenVR RunFrame/Main threads; all I/O and OSC emission happen on worker thread.
@@ -152,9 +178,23 @@ class FaceTrackingEngine {
       bool& outEyeValid,
       bool& outFaceValid,
       std::array<float, kUeCount>& outUe);
+  bool DrainLiveLinkUdp(
+      bool& outEyeValid,
+      bool& outFaceValid,
+      std::array<float, kUeCount>& outUe);
+  bool DrainMeowFaceUdp(
+      bool& outEyeValid,
+      bool& outFaceValid,
+      std::array<float, kUeCount>& outUe);
+  bool DrainBabbleUdp(
+      bool& outEyeValid,
+      bool& outFaceValid,
+      std::array<float, kUeCount>& outUe);
   void ProcessAndSendFrame(
       const FaceTrackingConfig& cfg,
       const std::string& sourceTag,
+      const std::string& eyeSourceTag,
+      const std::string& faceSourceTag,
       bool eyeValid,
       bool faceValid,
       const std::array<float, kUeCount>& rawUe,
@@ -199,13 +239,27 @@ class FaceTrackingEngine {
   bool customHasFace_ = false;
   std::string customPluginName_;
 
+  std::array<float, kUeCount> babbleUe_{};
+  float babbleTongueLeft_ = 0.0f;
+  float babbleTongueRight_ = 0.0f;
+  float babbleTongueUp_ = 0.0f;
+  float babbleTongueDown_ = 0.0f;
+
   intptr_t sockSteamLink_ = -1;
   int boundSteamLinkPort_ = 0;
   intptr_t sockPico_ = -1;
   int boundPicoPort_ = 0;
   intptr_t sockCustomOsc_ = -1;
   int boundCustomOscPort_ = 0;
+  bool boundCustomOscLan_ = false;
+  intptr_t sockLiveLink_ = -1;
+  int boundLiveLinkPort_ = 0;
+  intptr_t sockMeowFace_ = -1;
+  int boundMeowFacePort_ = 0;
+  intptr_t sockBabble_ = -1;
+  int boundBabblePort_ = 0;
   intptr_t sockOut_ = -1;
+  std::string lastBindError_;
 
   // Virtual Desktop MMF handles (Windows HANDLE stored as void* for cross-platform header)
   void* vdMapHandle_ = nullptr;

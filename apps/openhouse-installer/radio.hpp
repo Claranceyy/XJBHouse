@@ -8,7 +8,9 @@
 // with -rnt, the Vive wand (nRF51 too) with -rn from its bootloader. Anything else (headsets,
 // base stations) is never flashed here.
 #pragma once
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstring>
 #include "common/doorman_boards.hpp"
 #include <atomic>
@@ -67,15 +69,111 @@ uint32_t OurRadioVersion(RadioFamily family);  // the packaged image's, 0 if mis
 using Progress = std::function<void(float, const std::string&)>;  // 0..1, and what's happening
 
 // ---- wired (USB cable): SteamVR's lighthouse_watchman_update ----
+enum class WatchmanOutcome { Ok, Failed, WrongMode, NotFound, Skipped };
+
+// Classifies stdout/stderr lines and exit code from SteamVR's lighthouse_watchman_update.
+// The tool returns exit code 0 even when a Watchman v3 device reconnects in bootloader/wrong mode,
+// so callers must verify both the exit code and positive completion output.
+inline WatchmanOutcome ClassifyWatchmanOutput(int rc, const std::vector<std::string>& lines,
+                                              std::string* reason = nullptr) {
+  auto toLower = [](const std::string& s) {
+    std::string out = s;
+    for (char& c : out) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+  };
+  auto trim = [](const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    size_t z = s.size();
+    while (z > a && std::isspace(static_cast<unsigned char>(s[z - 1]))) --z;
+    return s.substr(a, z - a);
+  };
+  auto containsCI = [&](const std::string& haystack, const char* needleLower) {
+    return toLower(haystack).find(needleLower) != std::string::npos;
+  };
+  auto isFailureLine = [&](const std::string& line) {
+    const std::string low = toLower(line);
+    return low.find("error:") != std::string::npos ||
+           low.find("failed") != std::string::npos ||
+           low.find("unable to") != std::string::npos;
+  };
+  auto isSuccessLine = [&](const std::string& line) {
+    const std::string t = trim(line);
+    if (t.empty()) return false;
+    const std::string low = toLower(t);
+    if (low.find("successfully updated firmware") != std::string::npos) return true;
+    if (low == "done" || low == "done." || low == "done!") return true;
+    if (low.find("not done") != std::string::npos) return false;
+    size_t end = low.size();
+    if (end > 0 && (low[end - 1] == '.' || low[end - 1] == '!')) --end;
+    if (end >= 4 && low.compare(end - 4, 4, "done") == 0) {
+      if (end == 4) return true;
+      const char prev = low[end - 5];
+      if (prev == ' ' || prev == '\t' || prev == '.' || prev == ':') return true;
+    }
+    return false;
+  };
+
+  std::string lastNonEmpty;
+  std::string wrongModeLine, notFoundLine, skippedLine, errorLine;
+  bool sawSuccess = false;
+  for (const auto& raw : lines) {
+    const std::string line = trim(raw);
+    if (line.empty()) continue;
+    lastNonEmpty = line;
+    if (wrongModeLine.empty() && containsCI(line, "reconnected in the wrong mode")) wrongModeLine = line;
+    if (notFoundLine.empty() && containsCI(line, "found 0 matching devices")) notFoundLine = line;
+    if (skippedLine.empty() && containsCI(line, "skipping")) skippedLine = line;
+    if (errorLine.empty() && isFailureLine(line)) errorLine = line;
+    if (isSuccessLine(line)) sawSuccess = true;
+  }
+
+  auto setReason = [&](const std::string& r) {
+    if (reason) *reason = r;
+  };
+
+  if (rc != 0) {
+    if (rc < 0) {
+      setReason("couldn't start SteamVR's firmware updater");
+    } else if (!errorLine.empty()) {
+      setReason(errorLine);
+    } else if (!wrongModeLine.empty()) {
+      setReason(wrongModeLine);
+    } else if (!notFoundLine.empty()) {
+      setReason(notFoundLine);
+    } else if (!skippedLine.empty()) {
+      setReason(skippedLine);
+    } else if (!lastNonEmpty.empty()) {
+      setReason(lastNonEmpty);
+    } else {
+      setReason("exit code " + std::to_string(rc));
+    }
+    return WatchmanOutcome::Failed;
+  }
+
+  if (!wrongModeLine.empty()) { setReason(wrongModeLine); return WatchmanOutcome::WrongMode; }
+  if (!notFoundLine.empty()) { setReason(notFoundLine); return WatchmanOutcome::NotFound; }
+  if (!skippedLine.empty()) { setReason(skippedLine); return WatchmanOutcome::Skipped; }
+  if (!errorLine.empty()) { setReason(errorLine); return WatchmanOutcome::Failed; }
+  if (sawSuccess) { setReason({}); return WatchmanOutcome::Ok; }
+
+  setReason(lastNonEmpty.empty() ? "SteamVR's firmware updater exited without reporting completion" : lastNonEmpty);
+  return WatchmanOutcome::Failed;
+}
+
 struct WiredDevice {
   std::string serial;  // LHR-...
   uint16_t pid = 0;
   RadioModel model;
   uint32_t radioVersion = 0;  // not readable over USB: 0
+  bool bootloader = false;    // true for Watchman v3 Bootloader (28de:2301)
 };
 std::vector<WiredDevice> FindWiredDevices();
 fs::path WatchmanUpdateTool(const fs::path& steamvr);
-bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::path& image, const Progress& progress, std::string* error);
+bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::path& image, const Progress& progress,
+                std::string* error, const std::function<void(const std::string&)>& log = nullptr);
+bool ExitWatchmanBootloader(const fs::path& steamvr, const Progress& progress, std::string* error,
+                            const std::function<void(const std::string&)>& log = nullptr);
 
 // ---- wireless ----
 enum class Route { Watchman, Doorman };

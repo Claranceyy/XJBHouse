@@ -99,6 +99,7 @@ void ParseHopTuningReply(DongleState& st, const uint8_t* d) {
 }
 
 void ApplyXjbRfFlashReply(DongleState& st, const uint8_t* d) {
+  st.xjbExtension = d[0];
   st.xjbFlashSupported = (d[0] >= 1);
   if (!st.xjbFlashSupported) return;
   const uint16_t saved = uint16_t(d[2] | (d[3] << 8));
@@ -412,6 +413,7 @@ void Dongle::Poll(double now) {
         appliedSettingsBoot_ = false;
         legacyApplyTries_ = 0;
         xjbFlashProbed_ = false;
+        state_.xjbFlashProbed = false;
       }
       lastUptimeMs_ = state_.uptimeMs;
       if (lastUptime_ > 2000 && state_.uptimeMs < lastUptime_ - 2000) {   // no u32 wrap near 49 days
@@ -424,6 +426,7 @@ void Dongle::Poll(double now) {
         appliedSettingsBoot_ = false;
         legacyApplyTries_ = 0;
         xjbFlashProbed_ = false;
+        state_.xjbFlashProbed = false;
       }
       lastUptime_ = state_.uptimeMs;
       state_.crashCount = Rd32(d + 28);
@@ -471,20 +474,26 @@ void Dongle::Poll(double now) {
     { std::lock_guard lock(mutex_); xjbFlashNow = state_.xjbFlashSupported; }
     if (fwNow >= DML_DONGLE_MIN && (!xjbFlashProbed_ || xjbFlashNow)) {
       const uint8_t sub = XJB_RF_SUB_GET;
-      if (Command(XJB_CMD_RF_FLASH, &sub, 1, &r)) {
+      Reply xr;
+      Command(XJB_CMD_RF_FLASH, &sub, 1, &xr);
+      if (xr.status >= 0) {
         std::lock_guard lock(mutex_);
-        if (r.status == 0 && r.data[0] >= 1) {
-          ApplyXjbRfFlashReply(state_, r.data.data());
+        if (xr.status == 0 && xr.data[0] >= 1) {
+          ApplyXjbRfFlashReply(state_, xr.data.data());
         } else {
+          state_.xjbExtension = 0;
           state_.xjbFlashSupported = false;
           state_.haveSavedHome = false;
         }
+        state_.xjbFlashProbed = true;
         xjbFlashNow = state_.xjbFlashSupported;
         xjbFlashProbed_ = true;
       }
     } else if (fwNow > 0 && fwNow < DML_DONGLE_MIN && !xjbFlashProbed_) {
       std::lock_guard lock(mutex_);
+      state_.xjbExtension = 0;
       state_.xjbFlashSupported = false;
+      state_.xjbFlashProbed = true;
       state_.haveSavedHome = false;
       xjbFlashProbed_ = true;
     }

@@ -149,6 +149,33 @@ enum class UeParam : uint16_t {
   TongueTwistLeft,
   TongueTwistRight,
 
+  // Combined / bilateral convenience channels (widely used by VRCFT v2/v1 & Booth avatars)
+  EyeClosed,
+  EyeOpenness,
+  EyeWide,
+  EyeSquint,
+  EyeLid,
+  EyeLidExpanded,
+  EyeLidExpandedSqueeze,
+  BrowDown,
+  BrowInnerUp,
+  BrowOuterUp,
+  BrowExpression,
+  NoseSneer,
+  CheekSquint,
+  CheekPuff,
+  CheekSuck,
+  CheekPuffSuck,
+  SmileFrown,
+  SmileSad,
+  MouthSmile,
+  MouthFrown,
+  MouthStretch,
+  MouthDimple,
+  MouthPress,
+  MouthTightener,
+  LipFunnel,
+
   Count
 };
 
@@ -164,7 +191,7 @@ struct UeParamMeta {
 };
 
 inline constexpr std::array<UeParamMeta, kUeCount> kUeMeta = {{
-  {UeParam::EyeX, "EyeX", "RightEyeX", nullptr, UeRegion::EyeGaze, true},
+  {UeParam::EyeX, "EyeX", "EyesX", nullptr, UeRegion::EyeGaze, true},
   {UeParam::EyeY, "EyeY", "EyesY", nullptr, UeRegion::EyeGaze, true},
   {UeParam::EyeLeftX, "EyeLeftX", "LeftEyeX", nullptr, UeRegion::EyeGaze, true},
   {UeParam::EyeLeftY, "EyeLeftY", "LeftEyeY", nullptr, UeRegion::EyeGaze, true},
@@ -281,14 +308,143 @@ inline constexpr std::array<UeParamMeta, kUeCount> kUeMeta = {{
   {UeParam::TongueShape, "TongueShape", nullptr, nullptr, UeRegion::Tongue, false},
   {UeParam::TongueTwistLeft, "TongueTwistLeft", nullptr, nullptr, UeRegion::Tongue, false},
   {UeParam::TongueTwistRight, "TongueTwistRight", nullptr, nullptr, UeRegion::Tongue, false},
+
+  {UeParam::EyeClosed, "EyeClosed", "EyesClosed", "EyesClosedAmount", UeRegion::EyeLid, false},
+  {UeParam::EyeOpenness, "EyeOpenness", "EyesOpenness", "EyeOpen", UeRegion::EyeLid, false},
+  {UeParam::EyeWide, "EyeWide", "EyesWiden", "EyeWiden", UeRegion::EyeLid, false},
+  {UeParam::EyeSquint, "EyeSquint", "EyesSqueeze", "EyeSqueeze", UeRegion::EyeLid, false},
+  {UeParam::EyeLid, "EyeLid", "EyesLid", nullptr, UeRegion::EyeLid, false},
+  {UeParam::EyeLidExpanded, "EyeLidExpanded", "EyesLidExpanded", nullptr, UeRegion::EyeLid, false},
+  {UeParam::EyeLidExpandedSqueeze, "EyeLidExpandedSqueeze", "EyesLidExpandedSqueeze", nullptr, UeRegion::EyeLid, true},
+  {UeParam::BrowDown, "BrowDown", nullptr, nullptr, UeRegion::Brow, false},
+  {UeParam::BrowInnerUp, "BrowInnerUp", nullptr, nullptr, UeRegion::Brow, false},
+  {UeParam::BrowOuterUp, "BrowOuterUp", nullptr, nullptr, UeRegion::Brow, false},
+  {UeParam::BrowExpression, "BrowExpression", nullptr, nullptr, UeRegion::Brow, true},
+  {UeParam::NoseSneer, "NoseSneer", nullptr, nullptr, UeRegion::Cheek, false},
+  {UeParam::CheekSquint, "CheekSquint", nullptr, nullptr, UeRegion::Cheek, false},
+  {UeParam::CheekPuff, "CheekPuff", nullptr, nullptr, UeRegion::Cheek, false},
+  {UeParam::CheekSuck, "CheekSuck", nullptr, nullptr, UeRegion::Cheek, false},
+  {UeParam::CheekPuffSuck, "CheekPuffSuck", nullptr, nullptr, UeRegion::Cheek, true},
+  {UeParam::SmileFrown, "SmileFrown", nullptr, nullptr, UeRegion::Mouth, true},
+  {UeParam::SmileSad, "SmileSad", nullptr, nullptr, UeRegion::Mouth, true},
+  {UeParam::MouthSmile, "MouthSmile", "MouthCornerPull", nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthFrown, "MouthFrown", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthStretch, "MouthStretch", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthDimple, "MouthDimple", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthPress, "MouthPress", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::MouthTightener, "MouthTightener", nullptr, nullptr, UeRegion::Mouth, false},
+  {UeParam::LipFunnel, "LipFunnel", "MouthFunnel", nullptr, UeRegion::Mouth, false},
 }};
 
+inline std::string NormalizeParamKey(std::string_view raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (unsigned char ch : raw) {
+    if (ch == '_' || ch == '-' || ch == ' ') continue;
+    if (ch >= 'A' && ch <= 'Z') out.push_back(static_cast<char>(ch - 'A' + 'a'));
+    else out.push_back(static_cast<char>(ch));
+  }
+  return out;
+}
+
 inline bool FindUeParamByName(const std::string& name, UeParam* outParam) {
+  // 1) Fast exact canonical / primary alias lookup
   for (const auto& m : kUeMeta) {
     if (name == m.name ||
         (m.alias1 && name == m.alias1) ||
         (m.alias2 && name == m.alias2)) {
       if (outParam) *outParam = m.id;
+      return true;
+    }
+  }
+  // 2) Case- & separator-insensitive community lookup (ARKit 52, SRanipal, VRCFT v1, Babble)
+  const std::string norm = NormalizeParamKey(name);
+  if (norm.empty()) return false;
+  for (const auto& m : kUeMeta) {
+    if (norm == NormalizeParamKey(m.name) ||
+        (m.alias1 && norm == NormalizeParamKey(m.alias1)) ||
+        (m.alias2 && norm == NormalizeParamKey(m.alias2))) {
+      if (outParam) *outParam = m.id;
+      return true;
+    }
+  }
+  struct CommunityAlias {
+    const char* key;
+    UeParam id;
+  };
+  static constexpr CommunityAlias kCommunityAliases[] = {
+    // Eye gaze / lids (SRanipal, ARKit, VRCFT v1)
+    {"eyeblinkleft", UeParam::EyeClosedLeft},
+    {"eyeblinkright", UeParam::EyeClosedRight},
+    {"eyeleftblink", UeParam::EyeClosedLeft},
+    {"eyerightblink", UeParam::EyeClosedRight},
+    {"eyeopenleft", UeParam::EyeOpennessLeft},
+    {"eyeopenright", UeParam::EyeOpennessRight},
+    {"eyelookoutleft", UeParam::EyeLeftX},
+    {"eyelookoutright", UeParam::EyeRightX},
+    {"eyewideleft", UeParam::EyeWideLeft},
+    {"eyewideright", UeParam::EyeWideRight},
+    {"eyeleftwide", UeParam::EyeWideLeft},
+    {"eyerightwide", UeParam::EyeWideRight},
+    {"eyeleftsqueeze", UeParam::EyeSquintLeft},
+    {"eyerightsqueeze", UeParam::EyeSquintRight},
+    {"eyesquintleft", UeParam::EyeSquintLeft},
+    {"eyesquintright", UeParam::EyeSquintRight},
+    {"eyelidsleft", UeParam::EyeLidLeft},
+    {"eyelidsright", UeParam::EyeLidRight},
+    // Brows (ARKit / Babble / SRanipal)
+    {"browdownleft", UeParam::BrowDownLeft},
+    {"browdownright", UeParam::BrowDownRight},
+    {"browinnerup", UeParam::BrowInnerUp},
+    {"browouterupleft", UeParam::BrowOuterUpLeft},
+    {"browouterupright", UeParam::BrowOuterUpRight},
+    // Cheeks & Nose (ARKit / SRanipal)
+    {"cheekpuff", UeParam::CheekPuff},
+    {"cheeksuck", UeParam::CheekSuck},
+    {"cheeksquintleft", UeParam::CheekSquintLeft},
+    {"cheeksquintright", UeParam::CheekSquintRight},
+    {"nosesneerleft", UeParam::NoseSneerLeft},
+    {"nosesneerright", UeParam::NoseSneerRight},
+    // Jaw & Mouth (ARKit / SRanipal / VRCFT v1 / Babble)
+    {"mouthclose", UeParam::MouthClosed},
+    {"mouthclosed", UeParam::MouthClosed},
+    {"mouthapeshape", UeParam::JawOpenApe},
+    {"mouthfunnel", UeParam::LipFunnel},
+    {"mouthpucker", UeParam::LipPucker},
+    {"mouthpout", UeParam::LipPucker},
+    {"mouthleft", UeParam::MouthUpperLeft},
+    {"mouthright", UeParam::MouthUpperRight},
+    {"mouthsmileleft", UeParam::MouthCornerPullLeft},
+    {"mouthsmileright", UeParam::MouthCornerPullRight},
+    {"mouthfrownleft", UeParam::MouthFrownLeft},
+    {"mouthfrownright", UeParam::MouthFrownRight},
+    {"mouthdimpleleft", UeParam::MouthDimpleLeft},
+    {"mouthdimpleright", UeParam::MouthDimpleRight},
+    {"mouthstretchleft", UeParam::MouthStretchLeft},
+    {"mouthstretchright", UeParam::MouthStretchRight},
+    {"mouthrollupper", UeParam::LipSuckUpper},
+    {"mouthrolllower", UeParam::LipSuckLower},
+    {"mouthshrugupper", UeParam::MouthRaiserUpper},
+    {"mouthshruglower", UeParam::MouthRaiserLower},
+    {"mouthupperoverturn", UeParam::LipFunnelUpper},
+    {"mouthloweroverturn", UeParam::LipFunnelLower},
+    {"mouthupperinside", UeParam::LipSuckUpper},
+    {"mouthlowerinside", UeParam::LipSuckLower},
+    {"mouthupperupleft", UeParam::MouthUpperUpLeft},
+    {"mouthupperupright", UeParam::MouthUpperUpRight},
+    {"mouthlowerdownleft", UeParam::MouthLowerDownLeft},
+    {"mouthlowerdownright", UeParam::MouthLowerDownRight},
+    {"mouthpressleft", UeParam::MouthPressLeft},
+    {"mouthpressright", UeParam::MouthPressRight},
+    // Tongue (SRanipal / ARKit / VRCFT v1)
+    {"tonguelongstep1", UeParam::TongueOut},
+    {"tonguelongstep2", UeParam::TongueOut},
+    {"tongueup", UeParam::TongueY},
+    {"tongueright", UeParam::TongueX},
+  };
+  for (const auto& a : kCommunityAliases) {
+    if (norm == a.key) {
+      if (outParam) *outParam = a.id;
       return true;
     }
   }
@@ -338,12 +494,18 @@ struct FaceTrackingConfig {
   bool enabled = false;
   bool eyeEnabled = true;
   bool faceEnabled = true;
-  std::string sourceMode = "auto";    // "auto" | "vd" | "steamlink" | "pico" | "osc"
+  std::string sourceMode = "auto";    // "auto" | "vd" | "steamlink" | "pico" | "mobile" | "diy" | "osc"
+  std::string eyeSource = "auto";     // "auto" | "vd" | "steamlink" | "pico" | "mobile" | "etvr" | "osc" | "none"
+  std::string faceSource = "auto";    // "auto" | "vd" | "steamlink" | "pico" | "mobile" | "babble" | "osc" | "none"
   std::string oscOutHost = "127.0.0.1";
   int oscOutPort = 9000;
   int steamLinkPort = 9015;
   int picoPort = 29765;
   int customOscInPort = 9025;
+  int liveLinkPort = 11111;
+  int meowFacePort = 21412;
+  int babblePort = 8888;
+  bool customOscAllowLan = false;
   bool sendVrcNativeEye = true;
   bool autoCloseOnOffHead = true;
   bool binaryEncoding = true;
@@ -365,7 +527,9 @@ struct FaceTrackingTelemetry {
   bool offHeadMuted = false;
   bool vrcftConflict = false;
   std::string sourceMode = "auto";
-  std::string activeSource = "none";   // "none"|"vd"|"steamlink"|"pico"|"osc"
+  std::string activeSource = "none";       // summary tag: "none"|"vd"|"steamlink"|"pico"|"livelink"|"meowface"|"babble"|"osc"|"vd+babble"...
+  std::string activeEyeSource = "none";    // active eye input source
+  std::string activeFaceSource = "none";   // active mouth/face input source
   std::string activePluginName;
   std::string avatarId;
   std::string avatarName;
@@ -521,11 +685,17 @@ inline nlohmann::json ConfigToJson(const FaceTrackingConfig& c) {
     {"eyeEnabled", c.eyeEnabled},
     {"faceEnabled", c.faceEnabled},
     {"sourceMode", c.sourceMode},
+    {"eyeSource", c.eyeSource},
+    {"faceSource", c.faceSource},
     {"oscOutHost", c.oscOutHost},
     {"oscOutPort", c.oscOutPort},
     {"steamLinkPort", c.steamLinkPort},
     {"picoPort", c.picoPort},
     {"customOscInPort", c.customOscInPort},
+    {"liveLinkPort", c.liveLinkPort},
+    {"meowFacePort", c.meowFacePort},
+    {"babblePort", c.babblePort},
+    {"customOscAllowLan", c.customOscAllowLan},
     {"sendVrcNativeEye", c.sendVrcNativeEye},
     {"autoCloseOnOffHead", c.autoCloseOnOffHead},
     {"binaryEncoding", c.binaryEncoding},
@@ -554,8 +724,23 @@ inline void ConfigFromJson(const nlohmann::json& j, FaceTrackingConfig& c) {
   flag("faceEnabled", c.faceEnabled);
   if (auto it = j.find("sourceMode"); it != j.end() && it->is_string()) {
     const std::string m = it->get<std::string>();
-    if (m == "auto" || m == "vd" || m == "steamlink" || m == "pico" || m == "osc") {
+    if (m == "auto" || m == "vd" || m == "steamlink" || m == "pico" ||
+        m == "mobile" || m == "diy" || m == "osc") {
       c.sourceMode = m;
+    }
+  }
+  if (auto it = j.find("eyeSource"); it != j.end() && it->is_string()) {
+    const std::string m = it->get<std::string>();
+    if (m == "auto" || m == "vd" || m == "steamlink" || m == "pico" ||
+        m == "mobile" || m == "etvr" || m == "osc" || m == "none") {
+      c.eyeSource = m;
+    }
+  }
+  if (auto it = j.find("faceSource"); it != j.end() && it->is_string()) {
+    const std::string m = it->get<std::string>();
+    if (m == "auto" || m == "vd" || m == "steamlink" || m == "pico" ||
+        m == "mobile" || m == "babble" || m == "osc" || m == "none") {
+      c.faceSource = m;
     }
   }
   if (auto it = j.find("oscOutHost"); it != j.end() && it->is_string()) {
@@ -566,6 +751,10 @@ inline void ConfigFromJson(const nlohmann::json& j, FaceTrackingConfig& c) {
   port("steamLinkPort", c.steamLinkPort);
   port("picoPort", c.picoPort);
   port("customOscInPort", c.customOscInPort);
+  port("liveLinkPort", c.liveLinkPort);
+  port("meowFacePort", c.meowFacePort);
+  port("babblePort", c.babblePort);
+  flag("customOscAllowLan", c.customOscAllowLan);
   flag("sendVrcNativeEye", c.sendVrcNativeEye);
   flag("autoCloseOnOffHead", c.autoCloseOnOffHead);
   flag("binaryEncoding", c.binaryEncoding);
@@ -601,7 +790,8 @@ inline void ConfigFromJson(const nlohmann::json& j, FaceTrackingConfig& c) {
 // Validate edits strictly. ConfigFromJson still accepts older persisted settings.
 inline bool ApplyConfigPatch(const nlohmann::json& patch, FaceTrackingConfig& config, std::string* error) {
   auto reject = [&](const char* why) { if (error) *error = why; return false; };
-  for (const char* field : {"oscOutPort", "steamLinkPort", "picoPort", "customOscInPort", "maxSendHz"}) {
+  for (const char* field : {"oscOutPort", "steamLinkPort", "picoPort", "customOscInPort",
+                            "liveLinkPort", "meowFacePort", "babblePort", "maxSendHz"}) {
     const auto it = patch.find(field);
     if (it == patch.end()) continue;
     const bool hz = std::string_view(field) == "maxSendHz";
@@ -610,9 +800,19 @@ inline bool ApplyConfigPatch(const nlohmann::json& patch, FaceTrackingConfig& co
   }
   FaceTrackingConfig next = config;
   ConfigFromJson(patch, next);
-  if ((patch.contains("steamLinkPort") || patch.contains("picoPort") || patch.contains("customOscInPort")) &&
-      (next.steamLinkPort == next.picoPort || next.steamLinkPort == next.customOscInPort || next.picoPort == next.customOscInPort))
-    return reject("三个输入端口必须各不相同");
+  const bool touchedInputPorts =
+      patch.contains("steamLinkPort") || patch.contains("picoPort") || patch.contains("customOscInPort") ||
+      patch.contains("liveLinkPort") || patch.contains("meowFacePort") || patch.contains("babblePort");
+  if (touchedInputPorts) {
+    const int inPorts[6] = {
+        next.steamLinkPort, next.picoPort, next.customOscInPort,
+        next.liveLinkPort, next.meowFacePort, next.babblePort};
+    for (int i = 0; i < 6; ++i) {
+      for (int j = i + 1; j < 6; ++j) {
+        if (inPorts[i] == inPorts[j]) return reject("各个输入端口必须各不相同");
+      }
+    }
+  }
   config = std::move(next);
   return true;
 }
@@ -628,6 +828,8 @@ inline nlohmann::json TelemetryToJson(const FaceTrackingTelemetry& t) {
     {"vrcftConflict", t.vrcftConflict},
     {"sourceMode", t.sourceMode},
     {"activeSource", t.activeSource},
+    {"activeEyeSource", t.activeEyeSource},
+    {"activeFaceSource", t.activeFaceSource},
     {"activePluginName", t.activePluginName},
     {"avatarId", t.avatarId},
     {"avatarName", t.avatarName},

@@ -1,0 +1,1533 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Dialog, DialogBackdrop, DialogPanel, DialogTitle } from '@headlessui/react';
+import {
+  ArrowPathIcon,
+  BoltIcon,
+  CheckCircleIcon,
+  CpuChipIcon,
+  ExclamationTriangleIcon,
+  ShieldExclamationIcon,
+  WrenchScrewdriverIcon,
+  XMarkIcon,
+} from '@heroicons/react/20/solid';
+import { callBridge, formatBridgeError } from '../backend';
+import type {
+  BridgeDongle,
+  BridgeDongleSlot,
+  FirmwareBaseStationDrive,
+  FirmwareBoardInfo,
+  FirmwareDfuDevice,
+  FirmwareScanUsb,
+  FirmwareSlimevrReceiver,
+  FirmwareUf2Drive,
+  FirmwareWiredDevice,
+  InstallerStatus,
+  JobStatus,
+  TelemetryReceiver,
+  TelemetryState,
+} from '../types';
+import {
+  BaseStationCrpGuide,
+  BoardBootloaderGuide,
+  type BoardGuideInfo,
+} from './BoardBootloaderGuide';
+import { HBadge, HButton, HSegmented, HSelect, HSwitchRow } from './ui';
+
+export type FlashTarget =
+  | {
+      kind: 'dongle';
+      dongle: BridgeDongle;
+    }
+  | {
+      kind: 'repeater';
+      dongle: BridgeDongle;
+      satId: number;
+      sat: BridgeDongle['relaySats'][number];
+    }
+  | {
+      kind: 'slotRadio';
+      dongle: BridgeDongle;
+      slot: BridgeDongleSlot;
+      receiver: TelemetryReceiver | null;
+    }
+  | {
+      kind: 'wired';
+      device: FirmwareWiredDevice;
+      defaultRestore?: boolean;
+    }
+  | {
+      kind: 'wiredBootloader';
+      device: FirmwareWiredDevice;
+      bootloaderCount: number;
+    }
+  | {
+      kind: 'uf2';
+      drive: FirmwareUf2Drive;
+      boards: FirmwareBoardInfo[];
+      initialBoardId?: number;
+    }
+  | {
+      kind: 'dfu';
+      device: FirmwareDfuDevice;
+      boards: FirmwareBoardInfo[];
+      initialBoardId?: number;
+    }
+  | {
+      kind: 'slimevr';
+      receiver: FirmwareSlimevrReceiver;
+    }
+  | {
+      kind: 'basestation';
+      drive: FirmwareBaseStationDrive;
+      hasLhbsImage: boolean;
+      hasStockBaseImage: boolean;
+    };
+
+export interface FlashUpdateModalProps {
+  target: FlashTarget | null;
+  installerStatus: InstallerStatus | null;
+  refreshInstallerStatus: () => Promise<InstallerStatus | null>;
+  steamvrRunning: boolean;
+  telemetryConnected: boolean;
+  liveState: TelemetryState | null;
+  refreshDongles: () => Promise<void>;
+  onUsbScanUpdate?: (scan: FirmwareScanUsb) => void;
+  pushLocalLog: (level: string, text: string) => void;
+  toast: (msg: string, err?: boolean) => void;
+  onBusyChange?: (busy: boolean) => void;
+  onClose: () => void;
+}
+
+type ModalPhase = 'preflight' | 'running' | 'success' | 'error';
+
+const FALLBACK_UF2_BOARDS: readonly FirmwareBoardInfo[] = [
+  {
+    id: 0,
+    name: 'promicro_nrf52840',
+    display: 'ProMicro nRF52840',
+    soc: 'nrf52840',
+    bootloader: 'uf2',
+    note: '',
+    indexRadio: false,
+    dfuByPads: false,
+  },
+];
+
+const FALLBACK_DFU_BOARDS: readonly FirmwareBoardInfo[] = [
+  {
+    id: 1,
+    name: 'holyiot_21017',
+    display: 'Holyiot 21017',
+    soc: 'nrf52840',
+    bootloader: 'nordic_dfu',
+    note: '',
+    indexRadio: false,
+    dfuByPads: false,
+  },
+  {
+    id: 2,
+    name: 'pca10059',
+    display: 'Nordic PCA10059',
+    soc: 'nrf52840',
+    bootloader: 'nordic_dfu',
+    note: '',
+    indexRadio: false,
+    dfuByPads: false,
+  },
+  {
+    id: 3,
+    name: 'kuroshin',
+    display: 'Kuroshin',
+    soc: 'nrf52840',
+    bootloader: 'nordic_dfu',
+    note: '',
+    indexRadio: false,
+    dfuByPads: true,
+  },
+];
+
+function fmtFwHex(v: number | undefined): string {
+  if (!v) return '--';
+  return `0x${v.toString(16).toUpperCase().padStart(4, '0')}`;
+}
+
+function fmtRadioHex(v: number | undefined): string {
+  if (!v) return '--';
+  return `0x${v.toString(16).toUpperCase().padStart(8, '0')}`;
+}
+
+function fmtPidHex(v: number | undefined): string {
+  if (!v) return '--';
+  return `0x${v.toString(16).toUpperCase().padStart(4, '0')}`;
+}
+
+function resolveDefaultBoardId(target: FlashTarget | null): number {
+  if (!target) return 1;
+  if (target.kind === 'uf2') {
+    const candidates = target.boards.filter((b) => !b.indexRadio && b.bootloader === 'uf2');
+    const list = candidates.length > 0 ? candidates : FALLBACK_UF2_BOARDS;
+    if (
+      target.initialBoardId !== undefined &&
+      list.some((b) => b.id === target.initialBoardId)
+    ) {
+      return target.initialBoardId;
+    }
+    const hint = `${target.drive.board} ${target.drive.model}`.toLowerCase();
+    const matched = list.find(
+      (b) =>
+        hint.includes(b.name.toLowerCase()) ||
+        hint.includes(b.display.toLowerCase()) ||
+        (target.drive.is52833 && b.soc.toLowerCase().includes('52833')),
+    );
+    return matched?.id ?? list[0].id;
+  }
+  if (target.kind === 'dfu') {
+    const candidates = target.boards.filter((b) => !b.indexRadio && b.bootloader === 'nordic_dfu');
+    const list = candidates.length > 0 ? candidates : FALLBACK_DFU_BOARDS;
+    if (
+      target.initialBoardId !== undefined &&
+      list.some((b) => b.id === target.initialBoardId)
+    ) {
+      return target.initialBoardId;
+    }
+    return list[0].id;
+  }
+  return 1;
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function buildSuccessSummary(
+  target: FlashTarget,
+  jobLogs: string[],
+  jobStatusText: string,
+): string {
+  if (target.kind === 'basestation') {
+    const imgLog = jobLogs.find((l) => /\.bin\b/i.test(l));
+    return imgLog
+      ? `1.0 基站固件写入完成（${imgLog.trim()}）。请断开 USB 并重新插拔 12V 电源使新固件生效。`
+      : `${jobStatusText || '1.0 基站固件写入完成'}。请断开 USB 并重新插拔 12V 电源使新固件生效。`;
+  }
+  if (jobStatusText) return jobStatusText;
+  switch (target.kind) {
+    case 'dongle':
+      return `${target.dongle.boardName} (${target.dongle.serial}) 固件刷写完成，正在后台刷新设备状态。`;
+    case 'repeater':
+      return `中继槽 #${target.satId} (${target.sat.autoSerial || '无线中继器'}) 无线升级完成，设备重启后将自动重连。`;
+    case 'slotRadio':
+      return `槽位 S${target.slot.slot} (${target.slot.serial || target.slot.pairId}) 无线电升级完成。`;
+    case 'wired':
+      return `${target.device.modelName || '有线设备'} (${target.device.serial}) 有线刷写完成。`;
+    case 'wiredBootloader':
+      return '设备已退出 Bootloader 模式。';
+    case 'slimevr':
+      return 'SlimeVR 接收器已转为 Doorman 接收器。';
+    case 'uf2':
+    case 'dfu':
+      return 'Doorman 接收器固件写入完成，等待设备重启上线。';
+  }
+}
+
+export function FlashUpdateModal({
+  target,
+  installerStatus,
+  refreshInstallerStatus,
+  steamvrRunning,
+  telemetryConnected,
+  refreshDongles,
+  onUsbScanUpdate,
+  pushLocalLog,
+  toast,
+  onBusyChange,
+  onClose,
+}: FlashUpdateModalProps) {
+  const open = target !== null;
+
+  const [phase, setPhase] = useState<ModalPhase>('preflight');
+  const [progress, setProgress] = useState(0);
+  const [stageText, setStageText] = useState('');
+  const [logs, setLogs] = useState<string[]>([]);
+  const [errorText, setErrorText] = useState('');
+  const [successSummary, setSuccessSummary] = useState('');
+  const [liveInstallerStatus, setLiveInstallerStatus] = useState<InstallerStatus | null>(
+    installerStatus,
+  );
+
+  // Preflight options
+  const [updateRadios, setUpdateRadios] = useState(true);
+  const [wiredMode, setWiredMode] = useState<'flash' | 'restore'>('flash');
+  const [selectedBoardId, setSelectedBoardId] = useState<number>(1);
+  const [bsConfirm, setBsConfirm] = useState(false);
+
+  // Runtime polling state
+  const [pollingJob, setPollingJob] = useState(false);
+
+  const mountedRef = useRef(true);
+  const logContainerRef = useRef<HTMLDivElement | null>(null);
+  const prevTargetKeyRef = useRef<string>('');
+  const activeRunIdRef = useRef(0);
+  const preflightLogsRef = useRef<string[]>([]);
+
+  const targetKey = useMemo(() => {
+    if (!target) return '';
+    switch (target.kind) {
+      case 'dongle':
+        return `dongle:${target.dongle.serial}`;
+      case 'repeater':
+        return `repeater:${target.dongle.serial}:${target.satId}`;
+      case 'slotRadio':
+        return `slotRadio:${target.dongle.serial}:${target.slot.slot}`;
+      case 'wired':
+        return `wired:${target.device.serial}`;
+      case 'wiredBootloader':
+        return `wiredBootloader:${target.device.serial}`;
+      case 'uf2':
+        return `uf2:${target.drive.mount}`;
+      case 'dfu':
+        return `dfu:${target.device.port}`;
+      case 'slimevr':
+        return `slimevr:${target.receiver.port}:${target.receiver.serial}`;
+      case 'basestation':
+        return `basestation:${target.drive.mount}`;
+    }
+  }, [target]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (installerStatus) {
+      setLiveInstallerStatus(installerStatus);
+    }
+  }, [installerStatus]);
+
+  const fetchLiveInstallerStatus = useCallback(async (): Promise<InstallerStatus | null> => {
+    try {
+      const live = await callBridge<InstallerStatus>('installer.status');
+      if (mountedRef.current && live) {
+        setLiveInstallerStatus(live);
+      }
+      void refreshInstallerStatus();
+      return live ?? null;
+    } catch {
+      const fallback = await refreshInstallerStatus().catch(() => null);
+      if (mountedRef.current && fallback) {
+        setLiveInstallerStatus(fallback);
+      }
+      return fallback;
+    }
+  }, [refreshInstallerStatus]);
+
+  const canClose = phase !== 'running';
+  const busy = !canClose;
+
+  useEffect(() => {
+    onBusyChange?.(busy);
+  }, [busy, onBusyChange]);
+
+  // Reset modal state and fetch live `installer.status` whenever modal opens/switches
+  useEffect(() => {
+    if (!target) {
+      prevTargetKeyRef.current = '';
+      setPollingJob(false);
+      return;
+    }
+    if (prevTargetKeyRef.current === targetKey) return;
+    prevTargetKeyRef.current = targetKey;
+    activeRunIdRef.current += 1;
+    preflightLogsRef.current = [];
+    setPhase('preflight');
+    setProgress(0);
+    setStageText('');
+    setLogs([]);
+    setErrorText('');
+    setSuccessSummary('');
+    setPollingJob(false);
+    setUpdateRadios(true);
+    setWiredMode(target.kind === 'wired' && target.defaultRestore ? 'restore' : 'flash');
+    setSelectedBoardId(resolveDefaultBoardId(target));
+    setBsConfirm(false);
+    void fetchLiveInstallerStatus();
+  }, [target, targetKey, fetchLiveInstallerStatus]);
+
+  // Auto-scroll log pane to bottom
+  useEffect(() => {
+    const el = logContainerRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [logs, phase]);
+
+  const appendLocalLogs = useCallback(
+    (level: 'info' | 'warn' | 'error', lines: string[]) => {
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (line) {
+          pushLocalLog(level, line);
+        }
+      }
+    },
+    [pushLocalLog],
+  );
+
+  const effectiveStatus = liveInstallerStatus ?? installerStatus;
+  const effectiveSteamvrRoot = effectiveStatus?.steamvrRoot ?? '';
+
+  // Non-blocking background refresh so badges update without ever failing or hanging a completed flash
+  const refreshBadgesInBackground = useCallback(
+    (currentTarget: FlashTarget) => {
+      const steamvr = effectiveSteamvrRoot;
+      const needsDongles =
+        currentTarget.kind === 'dongle' ||
+        currentTarget.kind === 'repeater' ||
+        currentTarget.kind === 'slotRadio' ||
+        currentTarget.kind === 'uf2' ||
+        currentTarget.kind === 'dfu' ||
+        currentTarget.kind === 'slimevr' ||
+        currentTarget.kind === 'wired';
+      const needsUsb =
+        currentTarget.kind === 'wired' ||
+        currentTarget.kind === 'wiredBootloader' ||
+        currentTarget.kind === 'uf2' ||
+        currentTarget.kind === 'dfu' ||
+        currentTarget.kind === 'slimevr' ||
+        currentTarget.kind === 'basestation';
+
+      if (needsDongles) {
+        void refreshDongles().catch(() => {});
+        // Follow-up refresh after brief reboot settle window
+        window.setTimeout(() => {
+          if (mountedRef.current) {
+            void refreshDongles().catch(() => {});
+          }
+        }, 1200);
+      }
+      if (needsUsb) {
+        void callBridge<FirmwareScanUsb>('firmware.scan_usb', {
+          ...(steamvr ? { steamvr } : {}),
+        })
+          .then((usb) => {
+            if (mountedRef.current && usb && !usb.busy) {
+              onUsbScanUpdate?.(usb);
+            }
+          })
+          .catch(() => {});
+      }
+    },
+    [effectiveSteamvrRoot, onUsbScanUpdate, refreshDongles],
+  );
+
+  const finishJobSuccess = useCallback(
+    (currentTarget: FlashTarget, jobLogs: string[], jobStatusText: string) => {
+      const summary = buildSuccessSummary(currentTarget, jobLogs, jobStatusText);
+      if (jobStatusText) {
+        pushLocalLog('info', jobStatusText);
+      }
+      setSuccessSummary(summary);
+      setProgress(1);
+      setPhase('success');
+      toast(summary);
+      refreshBadgesInBackground(currentTarget);
+    },
+    [pushLocalLog, refreshBadgesInBackground, toast],
+  );
+
+  // Poll bridge `job.status` every 300ms while a backend job is active
+  useEffect(() => {
+    if (!pollingJob || !target) return;
+    let cancelled = false;
+    let timerId: number | null = null;
+    const runId = activeRunIdRef.current;
+
+    const pollOnce = () => {
+      if (cancelled) return;
+      timerId = window.setTimeout(async () => {
+        timerId = null;
+        if (cancelled) return;
+        try {
+          const next = await callBridge<JobStatus>('job.status');
+          if (cancelled || !mountedRef.current || activeRunIdRef.current !== runId) return;
+
+          setProgress(
+            Math.max(0.1, Math.min(1, Number.isFinite(next.progress) ? next.progress : 0.1)),
+          );
+          if (next.statusText) setStageText(next.statusText);
+          if (Array.isArray(next.logs)) {
+            setLogs([...preflightLogsRef.current, ...next.logs]);
+          }
+
+          if (!next.running && next.finished) {
+            setPollingJob(false);
+            const jobLogs = Array.isArray(next.logs) ? next.logs : [];
+            appendLocalLogs(next.ok ? 'info' : 'error', jobLogs);
+
+            if (next.ok) {
+              finishJobSuccess(target, jobLogs, next.statusText);
+            } else {
+              const errMsg = next.error || next.statusText || '刷写任务失败，请查看下方详细日志';
+              pushLocalLog('error', errMsg);
+              setErrorText(errMsg);
+              setPhase('error');
+              toast(errMsg, true);
+              refreshBadgesInBackground(target);
+            }
+            return;
+          }
+        } catch {
+          // ignore transient poll error and keep polling
+        }
+        pollOnce();
+      }, 300);
+    };
+
+    pollOnce();
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [
+    pollingJob,
+    target,
+    appendLocalLogs,
+    finishJobSuccess,
+    pushLocalLog,
+    refreshBadgesInBackground,
+    toast,
+  ]);
+
+  const forceCloseSteamvrBeforeFlash = async (
+    runId: number,
+  ): Promise<{ ok: boolean; steamvrRoot: string }> => {
+    const pushPreLog = (line: string, level: 'info' | 'error' = 'info') => {
+      preflightLogsRef.current = [...preflightLogsRef.current, line];
+      setLogs([...preflightLogsRef.current]);
+      pushLocalLog(level, line);
+    };
+
+    setStageText('正在检查 Steam / SteamVR 运行状态...');
+    setProgress(0.04);
+
+    let liveSt: InstallerStatus | null = null;
+    try {
+      liveSt = await callBridge<InstallerStatus>('installer.status');
+      if (mountedRef.current && liveSt) setLiveInstallerStatus(liveSt);
+    } catch {
+      liveSt = effectiveStatus;
+    }
+    if (!mountedRef.current || activeRunIdRef.current !== runId) {
+      return { ok: false, steamvrRoot: effectiveSteamvrRoot };
+    }
+
+    const activeRuntimes = liveSt?.runningRuntimes ?? [];
+    const needsClose = activeRuntimes.length > 0 || telemetryConnected || steamvrRunning;
+
+    if (needsClose) {
+      const procSummary = activeRuntimes.length > 0 ? activeRuntimes.join('、') : 'SteamVR';
+      setStageText('正在强制结束 Steam / SteamVR...');
+      setProgress(0.08);
+      pushPreLog(`[前置检查] 检测到 Steam / SteamVR 正在运行 (${procSummary})，正在强制结束...`);
+
+      try {
+        await callBridge('runtimes.close');
+      } catch (e) {
+        if (!mountedRef.current || activeRunIdRef.current !== runId) {
+          return { ok: false, steamvrRoot: liveSt?.steamvrRoot ?? effectiveSteamvrRoot };
+        }
+        const errMsg = `强制结束 Steam / SteamVR 失败：${formatBridgeError(e)}`;
+        pushPreLog(`[前置检查] ${errMsg}`, 'error');
+        setErrorText(errMsg);
+        setPhase('error');
+        toast(errMsg, true);
+        return { ok: false, steamvrRoot: liveSt?.steamvrRoot ?? effectiveSteamvrRoot };
+      }
+
+      // Brief settle window for Windows process teardown & USB HID handle release
+      await delayMs(350);
+      if (!mountedRef.current || activeRunIdRef.current !== runId) {
+        return { ok: false, steamvrRoot: liveSt?.steamvrRoot ?? effectiveSteamvrRoot };
+      }
+
+      const stAfter = await fetchLiveInstallerStatus();
+      if (!mountedRef.current || activeRunIdRef.current !== runId) {
+        return { ok: false, steamvrRoot: stAfter?.steamvrRoot ?? effectiveSteamvrRoot };
+      }
+
+      const remaining = stAfter?.runningRuntimes ?? [];
+      if (remaining.length > 0) {
+        const errMsg = `以下进程未能强制结束：${remaining.join('、')}。请手动完全退出 Steam / SteamVR（或以管理员身份运行 XJBHouse）后重试。`;
+        pushPreLog(`[前置检查] ${errMsg}`, 'error');
+        setErrorText(errMsg);
+        setPhase('error');
+        toast(errMsg, true);
+        return { ok: false, steamvrRoot: stAfter?.steamvrRoot ?? effectiveSteamvrRoot };
+      }
+
+      pushPreLog('[前置检查] Steam / SteamVR 已强制结束，开始执行刷写任务');
+      return {
+        ok: true,
+        steamvrRoot: stAfter?.steamvrRoot ?? liveSt?.steamvrRoot ?? effectiveSteamvrRoot,
+      };
+    }
+
+    return { ok: true, steamvrRoot: liveSt?.steamvrRoot ?? effectiveSteamvrRoot };
+  };
+
+  const startBridgeJobAfterPreflight = async (
+    runId: number,
+    method: string,
+    params: Record<string, unknown>,
+    initialStatus: string,
+  ) => {
+    if (!mountedRef.current || activeRunIdRef.current !== runId) return;
+    setProgress(0.1);
+    setStageText(initialStatus);
+    preflightLogsRef.current = [...preflightLogsRef.current, initialStatus];
+    setLogs([...preflightLogsRef.current]);
+
+    try {
+      const snap = await callBridge<JobStatus>(method, params);
+      if (!mountedRef.current || activeRunIdRef.current !== runId) return;
+      setProgress(
+        Math.max(0.1, Math.min(1, Number.isFinite(snap.progress) ? snap.progress : 0.1)),
+      );
+      if (snap.statusText) setStageText(snap.statusText);
+      if (Array.isArray(snap.logs) && snap.logs.length > 0) {
+        setLogs([...preflightLogsRef.current, ...snap.logs]);
+      }
+      if (!snap.running && snap.finished) {
+        const jobLogs = Array.isArray(snap.logs) ? snap.logs : [];
+        appendLocalLogs(snap.ok ? 'info' : 'error', jobLogs);
+        if (snap.ok && target) {
+          finishJobSuccess(target, jobLogs, snap.statusText);
+        } else {
+          const errMsg = snap.error || snap.statusText || '刷写任务未能启动';
+          pushLocalLog('error', errMsg);
+          setErrorText(errMsg);
+          setPhase('error');
+          toast(errMsg, true);
+        }
+        return;
+      }
+      setPollingJob(true);
+    } catch (e) {
+      if (!mountedRef.current || activeRunIdRef.current !== runId) return;
+      const msg = formatBridgeError(e);
+      setErrorText(msg);
+      setLogs((prev) => [...prev, `错误: ${msg}`]);
+      pushLocalLog('error', msg);
+      setPhase('error');
+      toast(msg, true);
+    }
+  };
+
+  const handleStartFlash = async (basestationRestore?: boolean) => {
+    if (!target || !canClose) return;
+    const runId = activeRunIdRef.current + 1;
+    activeRunIdRef.current = runId;
+    preflightLogsRef.current = [];
+    setErrorText('');
+    setSuccessSummary('');
+    setLogs([]);
+    setPhase('running');
+
+    const pre = await forceCloseSteamvrBeforeFlash(runId);
+    if (!pre.ok) return;
+    const steamvr = pre.steamvrRoot;
+
+    switch (target.kind) {
+      case 'dongle': {
+        await startBridgeJobAfterPreflight(
+          runId,
+          'firmware.flash_dongle_existing',
+          {
+            serial: target.dongle.serial,
+            updateRadios,
+            force: true,
+            steamvr,
+          },
+          `正在准备升级接收器 ${target.dongle.serial}...`,
+        );
+        return;
+      }
+      case 'repeater': {
+        await startBridgeJobAfterPreflight(
+          runId,
+          'dongles.update_repeater_ota',
+          {
+            serial: target.dongle.serial,
+            satId: target.satId,
+          },
+          `正在通过主接收器 ${target.dongle.serial} 启动中继槽 #${target.satId} 无线升级...`,
+        );
+        return;
+      }
+      case 'slotRadio': {
+        // After force-closing SteamVR, always execute slot radio OTA via desktop bridge `dongles.update_radio`
+        await startBridgeJobAfterPreflight(
+          runId,
+          'dongles.update_radio',
+          {
+            serial: target.dongle.serial,
+            slot: target.slot.slot,
+          },
+          `正在通过接收器 ${target.dongle.serial} 升级槽位 S${target.slot.slot} 无线电...`,
+        );
+        return;
+      }
+      case 'wired': {
+        const restore = wiredMode === 'restore';
+        await startBridgeJobAfterPreflight(
+          runId,
+          'firmware.flash_wired',
+          {
+            restore,
+            serials: [target.device.serial],
+            steamvr,
+          },
+          restore
+            ? `正在恢复 ${target.device.serial} 的 SteamVR 原厂无线电固件...`
+            : `正在向 ${target.device.serial} 刷入 XJBHouse 无线电固件...`,
+        );
+        return;
+      }
+      case 'wiredBootloader': {
+        await startBridgeJobAfterPreflight(
+          runId,
+          'firmware.exit_wired_bootloader',
+          {
+            ...(steamvr ? { steamvr } : {}),
+          },
+          '正在执行 Watchman v3 退出 Bootloader 指令 (-Rw3)...',
+        );
+        return;
+      }
+      case 'uf2': {
+        await startBridgeJobAfterPreflight(
+          runId,
+          'firmware.flash_dongle_uf2',
+          {
+            board: selectedBoardId,
+            driveMount: target.drive.mount,
+          },
+          `正在向 UF2 刷机盘 ${target.drive.mount} 写入 Doorman 固件...`,
+        );
+        return;
+      }
+      case 'dfu': {
+        await startBridgeJobAfterPreflight(
+          runId,
+          'firmware.flash_dongle_dfu',
+          {
+            board: selectedBoardId,
+            port: target.device.port,
+          },
+          `正在通过串口 DFU (${target.device.port}) 刷入 Doorman 固件...`,
+        );
+        return;
+      }
+      case 'slimevr': {
+        await startBridgeJobAfterPreflight(
+          runId,
+          'firmware.flash_slimevr',
+          {
+            port: target.receiver.port,
+          },
+          `正在将 SlimeVR 接收器 (${target.receiver.port}) 转为 Doorman 固件...`,
+        );
+        return;
+      }
+      case 'basestation': {
+        const restore = Boolean(basestationRestore);
+        await startBridgeJobAfterPreflight(
+          runId,
+          'firmware.flash_basestation',
+          {
+            restore,
+            driveMount: target.drive.mount,
+            steamvr,
+          },
+          restore
+            ? `正在向 1.0 基站 (${target.drive.mount}) 还原 SteamVR 原厂固件...`
+            : `正在向 1.0 基站 (${target.drive.mount}) 刷入四基站固件...`,
+        );
+        return;
+      }
+    }
+  };
+
+  const handleRetry = () => {
+    setPhase('preflight');
+    setProgress(0);
+    setStageText('');
+    setErrorText('');
+    setSuccessSummary('');
+    void fetchLiveInstallerStatus();
+  };
+
+  // Board selector options for UF2 / DFU targets
+  const boardOptions = useMemo(() => {
+    if (!target) return [] as FirmwareBoardInfo[];
+    if (target.kind === 'uf2') {
+      const list = target.boards.filter((b) => !b.indexRadio && b.bootloader === 'uf2');
+      return list.length > 0 ? list : [...FALLBACK_UF2_BOARDS];
+    }
+    if (target.kind === 'dfu') {
+      const list = target.boards.filter((b) => !b.indexRadio && b.bootloader === 'nordic_dfu');
+      return list.length > 0 ? list : [...FALLBACK_DFU_BOARDS];
+    }
+    return [];
+  }, [target]);
+
+  const selectedBoardInfo = useMemo<BoardGuideInfo | null>(() => {
+    const found = boardOptions.find((b) => b.id === selectedBoardId) ?? boardOptions[0];
+    if (!found) return null;
+    return {
+      id: found.id,
+      display: found.display,
+      soc: found.soc,
+      bootloader: found.bootloader,
+      dfuByPads: found.dfuByPads,
+    };
+  }, [boardOptions, selectedBoardId]);
+
+  const runningRuntimes = effectiveStatus?.runningRuntimes ?? [];
+  const steamvrActive = runningRuntimes.length > 0 || telemetryConnected || steamvrRunning;
+
+  const headerMeta = useMemo(() => {
+    if (!target) {
+      return {
+        title: '固件刷写',
+        subtitle: '',
+        badgeText: '',
+        badgeTone: 'zinc' as const,
+        stripClass: 'bg-sky-500 dark:bg-sky-400',
+      };
+    }
+
+    let stripClass = 'bg-amber-500 dark:bg-amber-400';
+    if (phase === 'running') {
+      stripClass = 'bg-sky-500 dark:bg-sky-400';
+    } else if (phase === 'success') {
+      stripClass = 'bg-emerald-500 dark:bg-emerald-400';
+    } else if (phase === 'error' || target.kind === 'wiredBootloader') {
+      stripClass = 'bg-rose-500 dark:bg-rose-400';
+    }
+
+    switch (target.kind) {
+      case 'dongle':
+        return {
+          title: 'Doorman 接收器固件升级',
+          subtitle: `${target.dongle.boardName} · ${target.dongle.serial}`,
+          badgeText: '接收器升级',
+          badgeTone: 'amber' as const,
+          stripClass,
+        };
+      case 'repeater':
+        return {
+          title: `无线中继器 OTA 升级 · 中继槽 #${target.satId}`,
+          subtitle: `${target.sat.autoSerial || '无线中继器'}${target.sat.autoBoardName ? ` · ${target.sat.autoBoardName}` : ''}`,
+          badgeText: '无线 OTA',
+          badgeTone: 'amber' as const,
+          stripClass,
+        };
+      case 'slotRadio': {
+        const incompatible = Boolean(
+          target.receiver?.radioIncompatible || target.slot.radioIncompatible,
+        );
+        return {
+          title: `槽位 S${target.slot.slot} 无线电空中升级`,
+          subtitle: `${target.slot.model || 'Lighthouse 设备'} · ${target.slot.serial || target.slot.pairId}`,
+          badgeText: incompatible ? '需更新' : '可更新',
+          badgeTone: (incompatible ? 'rose' : 'amber') as 'rose' | 'amber',
+          stripClass:
+            phase === 'preflight' && incompatible ? 'bg-rose-500 dark:bg-rose-400' : stripClass,
+        };
+      }
+      case 'wired':
+        return {
+          title: 'USB 有线设备无线电刷写',
+          subtitle: `${target.device.modelName || '追踪器 / 手柄'} · ${target.device.serial}`,
+          badgeText: 'USB 有线',
+          badgeTone: 'sky' as const,
+          stripClass: phase === 'preflight' ? 'bg-sky-500 dark:bg-sky-400' : stripClass,
+        };
+      case 'wiredBootloader':
+        return {
+          title: 'Watchman v3 Bootloader 修复',
+          subtitle: `${target.device.modelName || 'Watchman v3 设备'} · ${target.device.serial}`,
+          badgeText: '需修复',
+          badgeTone: 'rose' as const,
+          stripClass,
+        };
+      case 'uf2':
+        return {
+          title: 'UF2 刷机盘 · 首刷 Doorman 固件',
+          subtitle: `${target.drive.name} (${target.drive.mount}) · ${target.drive.model || target.drive.board || 'UF2 设备'}`,
+          badgeText: 'UF2 刷机盘',
+          badgeTone: 'sky' as const,
+          stripClass: phase === 'preflight' ? 'bg-sky-500 dark:bg-sky-400' : stripClass,
+        };
+      case 'dfu':
+        return {
+          title: 'Nordic DFU 串口 · 首刷 Doorman 固件',
+          subtitle: `${target.device.port}${target.device.serial ? ` · ${target.device.serial}` : ''}`,
+          badgeText: 'Nordic DFU',
+          badgeTone: 'indigo' as const,
+          stripClass: phase === 'preflight' ? 'bg-indigo-500 dark:bg-indigo-400' : stripClass,
+        };
+      case 'slimevr':
+        return {
+          title: 'SlimeVR 接收器一键转为 Doorman',
+          subtitle: `${target.receiver.boardDisplay || target.receiver.board} · ${target.receiver.port}`,
+          badgeText: target.receiver.soc || 'SlimeVR',
+          badgeTone: 'sky' as const,
+          stripClass: phase === 'preflight' ? 'bg-sky-500 dark:bg-sky-400' : stripClass,
+        };
+      case 'basestation':
+        return {
+          title: 'HTC Vive 1.0 基站固件刷写',
+          subtitle: `${target.drive.name} (${target.drive.mount}) · ${target.drive.usbSerial || target.drive.usbPort || 'CRP 模式'}`,
+          badgeText: '1.0 基站 CRP',
+          badgeTone: 'amber' as const,
+          stripClass,
+        };
+    }
+  }, [target, phase]);
+
+  // Compute version comparison rows for preflight
+  const versionSummary = useMemo(() => {
+    if (!target) return null;
+    if (target.kind === 'dongle') {
+      const curFw = fmtFwHex(target.dongle.firmware);
+      const tgtFw = fmtFwHex(target.dongle.update?.packaged);
+      const extChanged =
+        target.dongle.update &&
+        target.dongle.firmware === target.dongle.update.packaged &&
+        target.dongle.update.ext < target.dongle.update.packagedExt;
+      return {
+        current: extChanged ? `${curFw} (ext ${target.dongle.update?.ext ?? 0})` : curFw,
+        next: extChanged ? `${tgtFw} (ext ${target.dongle.update?.packagedExt ?? 0})` : tgtFw,
+      };
+    }
+    if (target.kind === 'repeater') {
+      const tgt =
+        target.sat.packagedFirmware ||
+        target.dongle.update?.packaged ||
+        target.dongle.firmware;
+      return {
+        current: fmtFwHex(target.sat.autoFirmware),
+        next: fmtFwHex(tgt),
+      };
+    }
+    if (target.kind === 'slotRadio') {
+      const cur =
+        target.receiver?.radio || target.slot.radio || target.slot.storedRadio || 0;
+      const tgt = target.slot.radioPackaged || 0;
+      return {
+        current: fmtRadioHex(cur),
+        next: tgt ? fmtRadioHex(tgt) : '内置新版 Doorman 无线电',
+      };
+    }
+    return null;
+  }, [target]);
+
+  const pct = Math.max(0, Math.min(100, Math.round(progress * 100)));
+  const steamvrRootMissing = !effectiveSteamvrRoot.trim();
+  const isWiredKind = target?.kind === 'wired' || target?.kind === 'wiredBootloader';
+
+  // Determine whether primary start action is disabled (SteamVR running does NOT disable — clicking force-closes it automatically!)
+  const startDisabledReason = useMemo(() => {
+    if (!target) return '无目标设备';
+    if (target.kind === 'dongle' && target.dongle.update?.blocked) {
+      return target.dongle.update.blocked;
+    }
+    if (target.kind === 'slotRadio' && !target.slot.active) {
+      return '目标槽位当前离线，请先开启追踪器/手柄电源';
+    }
+    if (target.kind === 'wired') {
+      if (steamvrRootMissing) return '未检测到有效的 SteamVR 安装目录';
+      if (wiredMode === 'flash' && !target.device.hasOurImage) {
+        return '当前版本不含该型号的 XJBHouse 无线电固件';
+      }
+      if (wiredMode === 'restore' && !target.device.hasStockImage) {
+        return '未在 SteamVR 目录找到该型号的原厂无线电固件';
+      }
+    }
+    if (target.kind === 'wiredBootloader') {
+      if (steamvrRootMissing) return '未检测到有效的 SteamVR 安装目录';
+      if (target.bootloaderCount > 1) {
+        return '检测到多台 Bootloader 设备，请仅保留一台连接后重试';
+      }
+    }
+    if ((target.kind === 'uf2' || target.kind === 'dfu') && !selectedBoardInfo) {
+      return '请先选择匹配的接收器板型';
+    }
+    if (target.kind === 'slimevr' && !target.receiver.supported) {
+      return target.receiver.unsupportedReason || '该 SlimeVR 接收器暂不支持一键转换';
+    }
+    return '';
+  }, [target, steamvrRootMissing, wiredMode, selectedBoardInfo]);
+
+  const primaryActionLabel = useMemo(() => {
+    if (!target) return '开始刷写';
+    const baseVerb =
+      target.kind === 'dongle'
+        ? '开始升级接收器'
+        : target.kind === 'repeater'
+          ? '开始无线 OTA 升级'
+          : target.kind === 'slotRadio'
+            ? '开始无线电升级'
+            : target.kind === 'wired'
+              ? wiredMode === 'restore'
+                ? '恢复原厂固件'
+                : '刷入无线电'
+              : target.kind === 'wiredBootloader'
+                ? '退出 Bootloader'
+                : target.kind === 'uf2'
+                  ? '写入 UF2 固件'
+                  : target.kind === 'dfu'
+                    ? '串口 DFU 刷入'
+                    : '转为 Doorman';
+    return steamvrActive ? `强制结束 SteamVR 并${baseVerb}` : baseVerb;
+  }, [target, wiredMode, steamvrActive]);
+
+  return (
+    <Dialog
+      open={open}
+      onClose={() => {
+        if (canClose) onClose();
+      }}
+      className={`fixed inset-0 z-50 ${open ? '' : 'pointer-events-none'}`}
+    >
+      <DialogBackdrop
+        className={`fixed inset-0 bg-zinc-950/50 backdrop-blur-sm data-closed:pointer-events-none dark:bg-black/70 ${
+          open ? '' : 'pointer-events-none'
+        }`}
+      />
+
+      <div
+        className={`fixed inset-0 z-50 flex items-center justify-center p-4 ${
+          open ? '' : 'pointer-events-none'
+        }`}
+      >
+        <DialogPanel className="glass-modal flex max-h-[88vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl shadow-2xl dark:shadow-[0_24px_64px_rgba(0,0,0,0.85)]">
+          {/* Top Semantic Accent Strip */}
+          <div className={`h-[3px] w-full shrink-0 transition-colors ${headerMeta.stripClass}`} />
+
+          {/* Header */}
+          <div className="flex shrink-0 items-start justify-between gap-3 border-b border-zinc-900/[0.08] px-5 py-4 dark:border-white/10">
+            <div className="flex min-w-0 items-start gap-3">
+              <div
+                className={`mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-xl ring-1 ring-inset ${
+                  phase === 'success'
+                    ? 'bg-emerald-500/12 text-emerald-700 ring-emerald-500/25 dark:bg-emerald-400/14 dark:text-emerald-300 dark:ring-emerald-400/25'
+                    : phase === 'error' || target?.kind === 'wiredBootloader'
+                      ? 'bg-rose-500/12 text-rose-700 ring-rose-500/25 dark:bg-rose-400/14 dark:text-rose-300 dark:ring-rose-400/25'
+                      : 'bg-amber-500/12 text-amber-700 ring-amber-500/25 dark:bg-amber-400/14 dark:text-amber-300 dark:ring-amber-400/25'
+                }`}
+              >
+                {phase === 'success' ? (
+                  <CheckCircleIcon className="size-5" />
+                ) : phase === 'error' ? (
+                  <ShieldExclamationIcon className="size-5" />
+                ) : target?.kind === 'wiredBootloader' ? (
+                  <WrenchScrewdriverIcon className="size-5" />
+                ) : (
+                  <CpuChipIcon className="size-5" />
+                )}
+              </div>
+
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <DialogTitle className="text-[15px] font-bold tracking-tight text-zinc-900 dark:text-white">
+                    {headerMeta.title}
+                  </DialogTitle>
+                  {headerMeta.badgeText && (
+                    <HBadge tone={headerMeta.badgeTone} className="px-2 py-0.5 text-[11px]">
+                      {headerMeta.badgeText}
+                    </HBadge>
+                  )}
+                </div>
+                {headerMeta.subtitle && (
+                  <p className="mt-0.5 truncate font-mono text-xs text-zinc-500 dark:text-zinc-400">
+                    {headerMeta.subtitle}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              aria-label="关闭弹窗"
+              title={canClose ? '关闭' : '刷写进行中，禁止关闭'}
+              disabled={!canClose}
+              onClick={() => {
+                if (canClose) onClose();
+              }}
+              className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-zinc-500 transition-colors hover:bg-zinc-900/[0.06] hover:text-zinc-900 disabled:pointer-events-none disabled:opacity-30 dark:text-zinc-400 dark:hover:bg-white/[0.08] dark:hover:text-white"
+            >
+              <XMarkIcon className="size-4" />
+            </button>
+          </div>
+
+          {/* Scrollable Body */}
+          <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto px-5 py-4">
+            {target && phase === 'preflight' && (
+              <>
+                {/* Version Comparison Card */}
+                {versionSummary && (
+                  <div className="glass-well flex items-center justify-between gap-3 rounded-xl px-4 py-3">
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                        当前固件版本
+                      </div>
+                      <div className="mt-0.5 font-mono text-sm font-bold text-zinc-800 dark:text-zinc-200">
+                        {versionSummary.current}
+                      </div>
+                    </div>
+                    <span className="shrink-0 font-mono text-sm font-bold text-zinc-400 dark:text-zinc-500">
+                      →
+                    </span>
+                    <div className="min-w-0 text-right">
+                      <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                        目标固件版本
+                      </div>
+                      <div className="mt-0.5 font-mono text-sm font-bold text-emerald-700 dark:text-emerald-300">
+                        {versionSummary.next}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* SteamVR / Steam Running Warning & Auto Force-Terminate Prompt (ALL flash targets) */}
+                {steamvrActive && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2.5 rounded-xl bg-amber-500/[0.12] px-3.5 py-3 text-xs leading-relaxed ring-1 ring-inset ring-amber-600/28 dark:bg-amber-400/[0.11] dark:ring-amber-300/28"
+                  >
+                    <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-amber-700 dark:text-amber-300" />
+                    <div className="min-w-0 space-y-1">
+                      <div className="font-bold text-amber-950 dark:text-amber-100">
+                        刷机提示：开始刷写前将强制结束 Steam / SteamVR
+                      </div>
+                      <p className="text-[11.5px] text-amber-900/90 dark:text-amber-200/90">
+                        刷写固件期间需独占 USB 与无线通道以避免通信冲突。点击下方按钮后将自动强制结束正在运行的进程，确认退出后再立即开始刷写。
+                      </p>
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        <span className="text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                          检测到活动进程：
+                        </span>
+                        {(runningRuntimes.length > 0 ? runningRuntimes : ['SteamVR']).map((proc) => (
+                          <span
+                            key={proc}
+                            className="rounded-md bg-amber-600/15 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-amber-950 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-300/15 dark:text-amber-100 dark:ring-amber-300/25"
+                          >
+                            {proc}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Kind-Specific Preflight Controls */}
+                {target.kind === 'dongle' && (
+                  <div className="glass-well space-y-2.5 rounded-xl p-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-zinc-500 dark:text-zinc-400">引导方式 / 分区</span>
+                      <span className="font-mono font-semibold text-zinc-800 dark:text-zinc-100">
+                        {target.dongle.bootloader.toUpperCase()} · Bank {target.dongle.bank}
+                      </span>
+                    </div>
+                    <HSwitchRow
+                      label="同时无线升级已配对槽位无线电"
+                      checked={updateRadios}
+                      onChange={setUpdateRadios}
+                      disabled={Boolean(target.dongle.update?.blocked)}
+                    />
+                    <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                      若某个离线槽位无线电升级未完成，系统会记录警告并继续完成接收器本体升级。
+                    </p>
+                  </div>
+                )}
+
+                {target.kind === 'repeater' && (
+                  <div className="glass-well space-y-1.5 rounded-xl p-3.5 text-xs text-zinc-600 dark:text-zinc-300">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-zinc-500 dark:text-zinc-400">中继链路主接收器</span>
+                      <span className="font-mono font-semibold text-zinc-900 dark:text-white">
+                        {target.dongle.serial} · Sat #{target.satId}
+                      </span>
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                      将通过主接收器无线推送双分区固件到中继器，进度与日志会实时回报，切勿在传输途中拔掉主接收器或中继器电源。
+                    </p>
+                  </div>
+                )}
+
+                {target.kind === 'slotRadio' && (
+                  <div className="glass-well space-y-2 rounded-xl p-3.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-zinc-500 dark:text-zinc-400">升级通道</span>
+                      <HBadge tone="sky">桌面端独占无线通道（零冲突）</HBadge>
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                      结束 SteamVR 后由桌面端直接通过 Doorman 接收器向槽位 S{target.slot.slot} 推送无线电固件，全程提供实时进度与完整日志。请保持追踪器 / 手柄处于开机在线状态。
+                    </p>
+                  </div>
+                )}
+
+                {target.kind === 'wired' && (
+                  <div className="glass-well space-y-3 rounded-xl p-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-zinc-500 dark:text-zinc-400">设备标识</span>
+                      <span className="font-mono font-semibold text-zinc-800 dark:text-zinc-100">
+                        PID {fmtPidHex(target.device.pid)} · 家族 {target.device.family || '未知'}
+                      </span>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">
+                        选择刷写操作
+                      </div>
+                      <HSegmented<'flash' | 'restore'>
+                        value={wiredMode}
+                        items={[
+                          { id: 'flash', label: '刷入 XJBHouse 无线电' },
+                          { id: 'restore', label: '恢复 SteamVR 原厂固件' },
+                        ]}
+                        onChange={setWiredMode}
+                      />
+                    </div>
+
+                    <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                      刷写过程会实时输出工具日志并如实回报结果。
+                    </p>
+                  </div>
+                )}
+
+                {target.kind === 'wiredBootloader' && (
+                  <div className="space-y-3">
+                    <div className="flex items-start gap-2.5 rounded-xl bg-rose-500/[0.09] px-3.5 py-3 text-xs leading-relaxed text-rose-900 ring-1 ring-inset ring-rose-500/25 dark:bg-rose-400/[0.10] dark:text-rose-200 dark:ring-rose-400/25">
+                      <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-rose-600 dark:text-rose-300" />
+                      <div className="space-y-1">
+                        <div className="font-semibold">
+                          检测到 Watchman v3 设备停留在 Bootloader 模式 (28de:2301)
+                        </div>
+                        <p className="text-[11px] opacity-90">
+                          点击下方按钮尝试退出 Bootloader 恢复应用模式。若仍无法退出，请拔掉 USB 线并长按电源键约 15 秒强制重启；若因旧版 0x2C 无线电导致有线刷写被拒，重启后请配对至 Doorman 接收器走无线 OTA 修复。
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {(target.kind === 'uf2' || target.kind === 'dfu') && (
+                  <div className="space-y-3">
+                    <div className="glass-well space-y-2.5 rounded-xl p-3.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-zinc-800 dark:text-zinc-100">
+                          确认接收器硬件板型
+                        </span>
+                        {target.kind === 'uf2' && (
+                          <HBadge tone={target.drive.softDevice ? 'sky' : 'zinc'}>
+                            {target.drive.softDeviceText ||
+                              (target.drive.softDevice ? '含 SoftDevice' : '无 SoftDevice')}
+                          </HBadge>
+                        )}
+                      </div>
+                      <HSelect
+                        value={selectedBoardId}
+                        options={boardOptions.map((b) => ({
+                          value: b.id,
+                          label: b.display,
+                          sublabel: `${b.soc.toUpperCase()} · ${b.bootloader === 'nordic_dfu' ? 'Nordic DFU' : 'UF2'}`,
+                        }))}
+                        onChange={setSelectedBoardId}
+                        className="w-full"
+                      />
+                    </div>
+
+                    {selectedBoardInfo && (
+                      <BoardBootloaderGuide board={selectedBoardInfo} compact />
+                    )}
+                  </div>
+                )}
+
+                {target.kind === 'slimevr' && (
+                  <div className="glass-well space-y-2 rounded-xl p-3.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-zinc-500 dark:text-zinc-400">识别板型</span>
+                      <span className="font-mono font-semibold text-zinc-900 dark:text-white">
+                        {target.receiver.boardDisplay || target.receiver.board} ({target.receiver.soc || 'nRF52'})
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-zinc-500 dark:text-zinc-400">串口 / 序列号</span>
+                      <span className="font-mono text-zinc-700 dark:text-zinc-300">
+                        {target.receiver.port} · {target.receiver.serial || target.receiver.location || '--'}
+                      </span>
+                    </div>
+                    {!target.receiver.supported && target.receiver.unsupportedReason ? (
+                      <div className="rounded-lg bg-amber-500/10 px-3 py-2 text-[11px] font-medium text-amber-900 dark:text-amber-200">
+                        {target.receiver.unsupportedReason}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                        将自动触发该 SlimeVR 接收器进入刷机模式，并写入对应的 Doorman 接收器固件。
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {target.kind === 'basestation' && (
+                  <div className="space-y-3">
+                    <BaseStationCrpGuide />
+                    <div className="glass-well space-y-2.5 rounded-xl p-3.5">
+                      <HSwitchRow
+                        label="确认当前接入的是平前面板 1.0 基站（严禁 2.0 曲面基站）"
+                        accent
+                        checked={bsConfirm}
+                        onChange={setBsConfirm}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Disabled Reason Hint */}
+                {startDisabledReason && target.kind !== 'basestation' && (
+                  <div className="rounded-xl bg-zinc-900/[0.045] px-3.5 py-2.5 text-xs font-medium text-zinc-700 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-white/[0.045] dark:text-zinc-300 dark:ring-white/10">
+                    {startDisabledReason}
+                  </div>
+                )}
+              </>
+            )}
+
+            {/* RUNNING STATE */}
+            {phase === 'running' && (
+              <div className="space-y-3">
+                <div className="glass-well space-y-2.5 rounded-xl p-4">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="flex min-w-0 items-center gap-2 font-semibold text-zinc-900 dark:text-white">
+                      <ArrowPathIcon className="size-4 shrink-0 animate-spin text-sky-600 dark:text-sky-400" />
+                      <span className="truncate">{stageText || '正在刷写固件...'}</span>
+                    </span>
+                    <span className="shrink-0 font-mono text-xs font-bold tabular-nums text-zinc-700 dark:text-zinc-200">
+                      {pct}%
+                    </span>
+                  </div>
+
+                  <div className="relative h-2.5 w-full overflow-hidden rounded-[4px] bg-zinc-900/12 dark:bg-white/10">
+                    <div
+                      className="xjb-progress-fill h-full w-full origin-left transition-transform duration-200 motion-reduce:transition-none"
+                      style={{ transform: `scaleX(${Math.max(0.03, pct / 100)})` }}
+                    />
+                    <div className="pixel-segment-overlay absolute inset-0" />
+                  </div>
+
+                  <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    刷写期间请勿拔出设备、关闭电源或关闭窗口。
+                  </div>
+                </div>
+
+                {/* Live Log Console */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
+                    <span>实时刷写日志</span>
+                    <span className="font-mono tabular-nums">{logs.length} 行</span>
+                  </div>
+                  <div
+                    ref={logContainerRef}
+                    className="h-44 overflow-y-auto rounded-xl bg-zinc-950/[0.045] p-3 font-mono text-[11.5px] leading-relaxed text-zinc-700 ring-1 ring-inset ring-zinc-900/[0.09] dark:bg-black/45 dark:text-zinc-300 dark:ring-white/10"
+                  >
+                    {logs.length === 0 ? (
+                      <div className="text-zinc-400 dark:text-zinc-500">等待输出...</div>
+                    ) : (
+                      logs.map((line, idx) => (
+                        <div key={idx} className="break-all">
+                          {line}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* SUCCESS STATE */}
+            {phase === 'success' && (
+              <div className="space-y-3">
+                <div className="flex items-start gap-3 rounded-xl bg-emerald-500/[0.10] p-4 ring-1 ring-inset ring-emerald-600/25 dark:bg-emerald-400/[0.10] dark:ring-emerald-400/25">
+                  <CheckCircleIcon className="mt-0.5 size-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <div className="min-w-0 space-y-1">
+                    <div className="text-sm font-bold text-emerald-950 dark:text-emerald-100">
+                      刷写完成
+                    </div>
+                    <p className="text-xs leading-relaxed text-emerald-900/90 dark:text-emerald-200/90">
+                      {successSummary || '固件已写入完成，设备状态正在刷新。'}
+                    </p>
+                  </div>
+                </div>
+
+                {logs.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
+                      <span>完整刷写日志（已同步写入诊断日志）</span>
+                      <span className="font-mono tabular-nums">{logs.length} 行</span>
+                    </div>
+                    <div
+                      ref={logContainerRef}
+                      className="max-h-44 overflow-y-auto rounded-xl bg-zinc-950/[0.045] p-3 font-mono text-[11.5px] leading-relaxed text-zinc-700 ring-1 ring-inset ring-zinc-900/[0.09] dark:bg-black/45 dark:text-zinc-300 dark:ring-white/10"
+                    >
+                      {logs.map((line, idx) => (
+                        <div key={idx} className="break-all">
+                          {line}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* ERROR STATE */}
+            {phase === 'error' && (
+              <div className="space-y-3">
+                <div
+                  role="alert"
+                  className="flex items-start gap-3 rounded-xl bg-rose-500/[0.10] p-4 ring-1 ring-inset ring-rose-500/25 dark:bg-rose-400/[0.10] dark:ring-rose-400/25"
+                >
+                  <ShieldExclamationIcon className="mt-0.5 size-5 shrink-0 text-rose-600 dark:text-rose-400" />
+                  <div className="min-w-0 space-y-1">
+                    <div className="text-sm font-bold text-rose-950 dark:text-rose-100">
+                      刷写未完成
+                    </div>
+                    <p className="break-words text-xs leading-relaxed text-rose-900/90 dark:text-rose-200/90">
+                      {errorText || '刷写过程中发生错误，请查看下方详细日志。'}
+                    </p>
+                  </div>
+                </div>
+
+                {isWiredKind && (
+                  <div className="flex items-start gap-2.5 rounded-xl bg-amber-500/[0.10] px-3.5 py-2.5 text-xs leading-relaxed text-amber-950 ring-1 ring-inset ring-amber-600/25 dark:bg-amber-400/[0.09] dark:text-amber-200 dark:ring-amber-300/25">
+                    <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-300" />
+                    <div>
+                      <span className="font-semibold">建议改用无线 OTA 刷写：</span>
+                      若设备当前运行旧版 <span className="font-mono font-semibold">0x2C</span> 无线电，USB 有线刷写会因暂存校验被拒而停留在 Bootloader。请先执行「退出 Bootloader」或长按电源重启设备，然后连接至 Doorman 接收器，在设备页槽位点击「可更新」走无线 OTA 升级至新版无线电。
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
+                    <span>完整错误日志（已同步写入诊断日志）</span>
+                    <span className="font-mono tabular-nums">{logs.length} 行</span>
+                  </div>
+                  <div
+                    ref={logContainerRef}
+                    className="max-h-48 overflow-y-auto rounded-xl bg-zinc-950/[0.045] p-3 font-mono text-[11.5px] leading-relaxed text-zinc-700 ring-1 ring-inset ring-zinc-900/[0.09] dark:bg-black/45 dark:text-zinc-300 dark:ring-white/10"
+                  >
+                    {logs.length === 0 ? (
+                      <div className="text-zinc-400 dark:text-zinc-500">无额外输出日志</div>
+                    ) : (
+                      logs.map((line, idx) => (
+                        <div key={idx} className="break-all">
+                          {line}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Footer */}
+          <div className="glass-panel-header flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-b-0 border-zinc-900/[0.08] px-5 py-3.5 dark:border-white/10">
+            <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              {phase === 'running'
+                ? '刷写任务进行中...'
+                : phase === 'preflight' && steamvrActive
+                  ? '点击后将强制结束 SteamVR 并开始刷写'
+                  : ''}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {phase === 'preflight' && target && (
+                <>
+                  <HButton variant="secondary" size="sm" onClick={onClose}>
+                    取消
+                  </HButton>
+
+                  {target.kind === 'basestation' ? (
+                    <>
+                      <HButton
+                        variant="amber"
+                        size="sm"
+                        disabled={!bsConfirm || !target.hasStockBaseImage}
+                        onClick={() => void handleStartFlash(true)}
+                      >
+                        {steamvrActive ? '结束 SteamVR 并还原原厂' : '还原原厂 1.0 固件'}
+                      </HButton>
+                      <HButton
+                        variant="primary"
+                        size="sm"
+                        disabled={!bsConfirm || !target.hasLhbsImage}
+                        onClick={() => void handleStartFlash(false)}
+                      >
+                        <BoltIcon className="size-3.5" />
+                        {steamvrActive ? '结束 SteamVR 并刷四基站' : '刷入四基站固件'}
+                      </HButton>
+                    </>
+                  ) : (
+                    <HButton
+                      variant={
+                        steamvrActive || target.kind === 'wiredBootloader' ? 'amber' : 'primary'
+                      }
+                      size="sm"
+                      disabled={Boolean(startDisabledReason)}
+                      onClick={() => void handleStartFlash()}
+                    >
+                      <BoltIcon className="size-3.5" />
+                      {primaryActionLabel}
+                    </HButton>
+                  )}
+                </>
+              )}
+
+              {phase === 'running' && (
+                <HButton variant="secondary" size="sm" disabled>
+                  刷写进行中...
+                </HButton>
+              )}
+
+              {phase === 'success' && (
+                <HButton variant="primary" size="sm" onClick={onClose}>
+                  完成
+                </HButton>
+              )}
+
+              {phase === 'error' && (
+                <>
+                  <HButton variant="secondary" size="sm" onClick={onClose}>
+                    关闭
+                  </HButton>
+                  <HButton variant="primary" size="sm" onClick={handleRetry}>
+                    <ArrowPathIcon className="size-3.5" />
+                    重试
+                  </HButton>
+                </>
+              )}
+            </div>
+          </div>
+        </DialogPanel>
+      </div>
+    </Dialog>
+  );
+}

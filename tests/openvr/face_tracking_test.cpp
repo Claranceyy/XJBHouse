@@ -26,6 +26,19 @@ void WriteLEFloat(uint8_t* dst, float v) {
   dst[3] = static_cast<uint8_t>((bits >> 24) & 0xFF);
 }
 
+void WriteBE32(std::vector<uint8_t>& out, uint32_t v) {
+  out.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+  out.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+  out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+  out.push_back(static_cast<uint8_t>(v & 0xFF));
+}
+
+void WriteBEFloat(std::vector<uint8_t>& out, float v) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  WriteBE32(out, bits);
+}
+
 TEST(FaceTrackingEngineTest, PortEditsRejectInvalidInputsAtomically) {
   FaceTrackingConfig config;
   const int original = config.oscOutPort;
@@ -309,6 +322,138 @@ TEST(FaceTrackingEngineTest, OscQueryJsonAndConfigCommandRoundtrip) {
       &err, &dirty));
   EXPECT_TRUE(dirty);
   EXPECT_NEAR(engine.Config().globalTuning.jawGain, 1.45f, 1e-5f);
+}
+
+TEST(FaceTrackingTypesTest, CommunityAliasMatchingAndNoEyeXShadowing) {
+  UeParam p{};
+  ASSERT_TRUE(FindUeParamByName("RightEyeX", &p));
+  EXPECT_EQ(p, UeParam::EyeRightX);
+  ASSERT_TRUE(FindUeParamByName("EyeX", &p));
+  EXPECT_EQ(p, UeParam::EyeX);
+  ASSERT_TRUE(FindUeParamByName("EyesX", &p));
+  EXPECT_EQ(p, UeParam::EyeX);
+  ASSERT_TRUE(FindUeParamByName("jawOpen", &p));
+  EXPECT_EQ(p, UeParam::JawOpen);
+  ASSERT_TRUE(FindUeParamByName("Mouth_Smile_Left", &p));
+  EXPECT_EQ(p, UeParam::MouthCornerPullLeft);
+  ASSERT_TRUE(FindUeParamByName("eyeBlinkLeft", &p));
+  EXPECT_EQ(p, UeParam::EyeClosedLeft);
+  ASSERT_TRUE(FindUeParamByName("Mouth_Ape_Shape", &p));
+  EXPECT_EQ(p, UeParam::JawOpenApe);
+  ASSERT_TRUE(FindUeParamByName("SmileFrown", &p));
+  EXPECT_EQ(p, UeParam::SmileFrown);
+  ASSERT_TRUE(FindUeParamByName("EyesClosedAmount", &p));
+  EXPECT_EQ(p, UeParam::EyeClosed);
+}
+
+TEST(FaceTrackingOscTest, NestedModularAvatarAndCommunityPrefixes) {
+  const nlohmann::json avatarJson = {
+      {"id", "avtr_ma_001"},
+      {"name", "ModularAvatarModel"},
+      {"parameters",
+       {
+           {{"name", "OSCm/Proxy/FT/v2/JawOpen"}, {"input", {{"address", "/avatar/parameters/OSCm/Proxy/FT/v2/JawOpen"}, {"type", "Float"}}}},
+           {{"name", "MA_FT/v2/EyeRightX"}, {"input", {{"address", "/avatar/parameters/MA_FT/v2/EyeRightX"}, {"type", "Float"}}}},
+           {{"name", "ARKit/mouthSmileLeft"}, {"input", {{"address", "/avatar/parameters/ARKit/mouthSmileLeft"}, {"type", "Float"}}}},
+           {{"name", "FT/v2/SmileFrown"}, {"input", {{"address", "/avatar/parameters/FT/v2/SmileFrown"}, {"type", "Float"}}}},
+       }},
+  };
+
+  AvatarOscTable table;
+  ASSERT_TRUE(table.LoadFromJson(avatarJson));
+  EXPECT_EQ(table.MatchedParams(), 4);
+
+  std::array<float, kUeCount> ue{};
+  ue.fill(0.0f);
+  ue[static_cast<size_t>(UeParam::JawOpen)] = 0.8f;
+  ue[static_cast<size_t>(UeParam::EyeRightX)] = 0.35f;
+  ue[static_cast<size_t>(UeParam::MouthCornerPullLeft)] = 0.6f;
+  ue[static_cast<size_t>(UeParam::MouthCornerPullRight)] = 0.4f;
+  FinalizeDerivedUeParams(ue);
+
+  OscBundleWriter writer;
+  table.EmitFrame(ue, 0.005f, true, {}, writer);
+  std::unordered_map<std::string, float> sent;
+  ASSERT_TRUE(ParseOscPacket(writer.Data(), writer.Size(), [&](const OscMessageView& m) {
+    if (m.argCount >= 1) sent[std::string(m.address)] = m.args[0].f;
+  }));
+  EXPECT_NEAR(sent["/avatar/parameters/OSCm/Proxy/FT/v2/JawOpen"], 0.8f, 1e-4f);
+  EXPECT_NEAR(sent["/avatar/parameters/MA_FT/v2/EyeRightX"], 0.35f, 1e-4f);
+  EXPECT_NEAR(sent["/avatar/parameters/ARKit/mouthSmileLeft"], 0.6f, 1e-4f);
+  EXPECT_NEAR(sent["/avatar/parameters/FT/v2/SmileFrown"], 0.5f, 1e-4f);
+}
+
+TEST(FaceTrackingEngineTest, LiveLinkMeowFaceAndDualSourceMixing) {
+  // 1) LiveLinkFace v6 binary packet
+  std::vector<uint8_t> ll;
+  ll.push_back(6);  // version 6
+  const std::string devId = "iPhone15";
+  const std::string subj = "User";
+  WriteBE32(ll, static_cast<uint32_t>(devId.size()));
+  ll.insert(ll.end(), devId.begin(), devId.end());
+  WriteBE32(ll, static_cast<uint32_t>(subj.size()));
+  ll.insert(ll.end(), subj.begin(), subj.end());
+  WriteBE32(ll, 100);
+  WriteBE32(ll, 0);
+  WriteBE32(ll, 60);
+  WriteBE32(ll, 1);
+  ll.push_back(61);  // 61 blendshapes
+  std::array<float, 61> llVals{};
+  llVals[0] = 0.75f;   // eyeBlinkLeft
+  llVals[17] = 0.65f;  // jawOpen
+  llVals[23] = 0.80f;  // mouthSmileLeft
+  llVals[51] = 0.50f;  // tongueOut
+  llVals[55] = 0.392699f;  // leftEyeYaw = pi/8 -> +0.5
+  llVals[58] = 0.392699f;  // rightEyeYaw = pi/8 -> +0.5
+  for (float v : llVals) WriteBEFloat(ll, v);
+
+  std::array<float, 52> arkit{};
+  EyeGazePair eye{};
+  ASSERT_TRUE(DecodeLiveLinkUdpPacket(ll.data(), ll.size(), arkit, &eye));
+  EXPECT_TRUE(eye.leftValid);
+  EXPECT_NEAR(eye.leftX, 0.5f, 1e-3f);
+  std::array<float, kUeCount> llUe{};
+  MapArkit52ToUe(arkit.data(), &eye, llUe);
+  EXPECT_NEAR(llUe[static_cast<size_t>(UeParam::EyeOpennessLeft)], 0.25f, 1e-4f);
+  EXPECT_NEAR(llUe[static_cast<size_t>(UeParam::JawOpen)], 0.65f, 1e-4f);
+  EXPECT_NEAR(llUe[static_cast<size_t>(UeParam::TongueOut)], 0.50f, 1e-4f);
+
+  // 2) MeowFace JSON UDP packet
+  const std::string mfJson =
+      R"({"BlendShapes":[{"k":"jawOpen","v":0.9},{"k":"cheekPuff","v":0.45},{"k":"eyeBlinkRight","v":0.6}],"EyeLeft":{"x":0.2,"y":-0.1}})";
+  std::array<float, 52> mfArkit{};
+  EyeGazePair mfEye{};
+  ASSERT_TRUE(DecodeMeowFaceUdpPacket(
+      reinterpret_cast<const uint8_t*>(mfJson.data()), mfJson.size(), mfArkit, &mfEye));
+  EXPECT_TRUE(mfEye.leftValid);
+  EXPECT_NEAR(mfEye.leftX, 0.2f, 1e-4f);
+  std::array<float, kUeCount> mfUe{};
+  MapArkit52ToUe(mfArkit.data(), &mfEye, mfUe);
+  EXPECT_NEAR(mfUe[static_cast<size_t>(UeParam::JawOpen)], 0.9f, 1e-4f);
+  EXPECT_NEAR(mfUe[static_cast<size_t>(UeParam::CheekPuff)], 0.45f, 1e-4f);
+  EXPECT_NEAR(mfUe[static_cast<size_t>(UeParam::EyeOpennessRight)], 0.4f, 1e-4f);
+
+  // 3) Dual-source mixer: eye from LiveLink + mouth from MeowFace
+  std::array<float, kUeCount> mixed{};
+  MixDualSourceUe(&llUe, &mfUe, mixed);
+  EXPECT_NEAR(mixed[static_cast<size_t>(UeParam::EyeLeftX)], 0.5f, 1e-3f);
+  EXPECT_NEAR(mixed[static_cast<size_t>(UeParam::EyeOpennessLeft)], 0.25f, 1e-4f);
+  EXPECT_NEAR(mixed[static_cast<size_t>(UeParam::JawOpen)], 0.9f, 1e-4f);
+  EXPECT_NEAR(mixed[static_cast<size_t>(UeParam::CheekPuff)], 0.45f, 1e-4f);
+
+  // 4) Dual-source config validation
+  FaceTrackingConfig cfg{};
+  std::string err;
+  EXPECT_FALSE(ApplyConfigPatch({{"babblePort", cfg.liveLinkPort}}, cfg, &err));
+  EXPECT_TRUE(ApplyConfigPatch(
+      {{"sourceMode", "diy"}, {"eyeSource", "etvr"}, {"faceSource", "babble"},
+       {"babblePort", 8889}, {"customOscAllowLan", true}},
+      cfg, &err));
+  EXPECT_EQ(cfg.sourceMode, "diy");
+  EXPECT_EQ(cfg.eyeSource, "etvr");
+  EXPECT_EQ(cfg.faceSource, "babble");
+  EXPECT_EQ(cfg.babblePort, 8889);
+  EXPECT_TRUE(cfg.customOscAllowLan);
 }
 
 }  // namespace

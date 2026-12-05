@@ -243,7 +243,9 @@ export interface TelemetryState {
   };
 }
 
-export type FaceSourceMode = 'auto' | 'vd' | 'steamlink' | 'pico' | 'osc';
+export type FaceSourceMode = 'auto' | 'vd' | 'steamlink' | 'pico' | 'mobile' | 'diy' | 'osc';
+export type FaceEyeSource = 'auto' | 'vd' | 'steamlink' | 'pico' | 'mobile' | 'etvr' | 'osc' | 'none';
+export type FaceMouthSource = 'auto' | 'vd' | 'steamlink' | 'pico' | 'mobile' | 'babble' | 'osc' | 'none';
 
 export interface FaceTuningParams {
   eyeSmoothing: number;
@@ -286,11 +288,17 @@ export interface FaceTrackingConfig {
   eyeEnabled: boolean;
   faceEnabled: boolean;
   sourceMode: FaceSourceMode;
+  eyeSource?: FaceEyeSource;
+  faceSource?: FaceMouthSource;
   oscOutHost: string;
   oscOutPort: number;
   steamLinkPort: number;
   picoPort: number;
   customOscInPort: number;
+  liveLinkPort?: number;
+  meowFacePort?: number;
+  babblePort?: number;
+  customOscAllowLan?: boolean;
   sendVrcNativeEye: boolean;
   autoCloseOnOffHead: boolean;
   binaryEncoding: boolean;
@@ -330,7 +338,9 @@ export interface FaceTrackingState {
   offHeadMuted: boolean;
   vrcftConflict: boolean;
   sourceMode: FaceSourceMode;
-  activeSource: 'none' | 'vd' | 'steamlink' | 'pico' | 'osc';
+  activeSource: string;
+  activeEyeSource?: string;
+  activeFaceSource?: string;
   activePluginName: string;
   avatarId: string;
   avatarName: string;
@@ -403,11 +413,11 @@ export interface InstallerStatus {
 }
 
 export function formatVersionTag(ver: string | undefined): string {
-  const clean = (ver || '1.3.5').split('-')[0].replace(/^v/i, '');
+  const clean = (ver || '1.3.5.01').split('-')[0].replace(/^v/i, '');
   return `v${clean}`;
 }
 
-function parseSemverTuple(ver?: string): [number, number, number] | null {
+function parseSemverTuple(ver?: string): [number, number, number, number] | null {
   const base = (ver ?? '').trim().replace(/^v/i, '').split(/[-+]/)[0];
   if (!base) return null;
   const parts = base.split('.');
@@ -415,8 +425,9 @@ function parseSemverTuple(ver?: string): [number, number, number] | null {
   if (!Number.isFinite(major)) return null;
   const minor = parts.length > 1 ? Number.parseInt(parts[1] ?? '0', 10) : 0;
   const patch = parts.length > 2 ? Number.parseInt(parts[2] ?? '0', 10) : 0;
-  if (!Number.isFinite(minor) || !Number.isFinite(patch)) return null;
-  return [major, minor, patch];
+  const rev = parts.length > 3 ? Number.parseInt(parts[3] ?? '0', 10) : 0;
+  if (!Number.isFinite(minor) || !Number.isFinite(patch) || !Number.isFinite(rev)) return null;
+  return [major, minor, patch, rev];
 }
 
 export function isSemverOlder(installedVer?: string, targetVer?: string): boolean {
@@ -425,7 +436,7 @@ export function isSemverOlder(installedVer?: string, targetVer?: string): boolea
   const inst = parseSemverTuple(instRaw);
   const target = parseSemverTuple(targetVer);
   if (!inst || !target) return false;
-  for (let i = 0; i < 3; i += 1) {
+  for (let i = 0; i < 4; i += 1) {
     if (inst[i] < target[i]) return true;
     if (inst[i] > target[i]) return false;
   }
@@ -474,6 +485,17 @@ export interface BridgeDongleSlot {
   relayRssi: number;
   radio?: number;
   storedRadio?: number;
+  radioPackaged?: number;
+  radioUpdate?: boolean;
+  radioIncompatible?: boolean;
+}
+
+export interface BridgeDongleUpdateInfo {
+  packaged: number;
+  packagedExt: number;
+  ext: number;
+  available: boolean;
+  blocked: string;
 }
 
 export interface BridgeHopChannel {
@@ -588,8 +610,11 @@ export interface BridgeDongle {
     autoState?: number;
     hearsMainRssi: number;
     heardRssi: number;
+    packagedFirmware?: number;
+    updateAvailable?: boolean;
   }>;
   slots: BridgeDongleSlot[];
+  update?: BridgeDongleUpdateInfo;
   repeaterEnabled?: boolean;
   autoRepeater?: boolean;
   xjbFlashSupported?: boolean;
@@ -604,17 +629,89 @@ export interface DeviceTypeEntry {
   error: string;
 }
 
-export interface DeviceMismatchError {
-  message: string;
-  target: string;
-  expectedModel: string;
-  actualModel: string;
-  reason: string;
-}
-
 export interface DeviceTypeScan {
   devices: DeviceTypeEntry[];
   backupDir: string;
+}
+
+export interface FirmwareBoardInfo {
+  id: number;
+  name: string;
+  display: string;
+  soc: string;
+  bootloader: string;
+  note: string;
+  indexRadio: boolean;
+  dfuByPads: boolean;
+}
+
+export interface FirmwareBaseStationDrive {
+  name: string;
+  mount: string;
+  device: string;
+  usbSerial?: string;
+  usbPort?: string;
+  attachment?: string;
+}
+
+export interface FirmwareUf2Drive {
+  name: string;
+  mount: string;
+  board: string;
+  model: string;
+  softDevice: boolean;
+  softDeviceText?: string;
+  usbSerial?: string;
+  usbPort?: string;
+  attachment?: string;
+  is52833?: boolean;
+  is52840?: boolean;
+}
+
+export interface FirmwareDfuDevice {
+  port: string;
+  serial: string;
+  location: string;
+}
+
+export interface FirmwareSlimevrReceiver {
+  port: string;
+  serial: string;
+  board: string;
+  target: string;
+  location: string;
+  supported: boolean;
+  boardId: number;
+  boardDisplay: string;
+  soc: string;
+  bootloader: string;
+  unsupportedReason: string;
+}
+
+export interface FirmwareWiredDevice {
+  serial: string;
+  pid: number;
+  hwid: number;
+  modelName: string;
+  known: boolean;
+  family: string;
+  hasOurImage: boolean;
+  hasStockImage: boolean;
+  bootloader?: boolean;
+}
+
+export interface FirmwareScanUsb {
+  busy: boolean;
+  packagedDongleVersion?: number;
+  hasLhbsImage?: boolean;
+  hasStockBaseImage?: boolean;
+  boards?: FirmwareBoardInfo[];
+  baseStations?: FirmwareBaseStationDrive[];
+  uf2Drives?: FirmwareUf2Drive[];
+  dfuPorts?: string[];
+  dfuDevices?: FirmwareDfuDevice[];
+  slimevrReceivers?: FirmwareSlimevrReceiver[];
+  wiredDevices?: FirmwareWiredDevice[];
 }
 
 export interface FirmwareScanAll {
@@ -624,45 +721,12 @@ export interface FirmwareScanAll {
   xjbExtVersion?: number;
   hasLhbsImage: boolean;
   hasStockBaseImage: boolean;
-  boards: Array<{
-    id: number;
-    name: string;
-    display: string;
-    soc: string;
-    bootloader: string;
-    note: string;
-    indexRadio: boolean;
-    dfuByPads: boolean;
-  }>;
-  baseStations: Array<{ name: string; mount: string; device: string; usbSerial?: string; usbPort?: string; attachment?: string }>;
-  uf2Drives: Array<{
-    name: string;
-    mount: string;
-    board: string;
-    model: string;
-    softDevice: boolean;
-    softDeviceText?: string;
-    usbSerial?: string;
-    usbPort?: string;
-    attachment?: string;
-    is52833?: boolean;
-    is52840?: boolean;
-  }>;
+  boards: FirmwareBoardInfo[];
+  baseStations: FirmwareBaseStationDrive[];
+  uf2Drives: FirmwareUf2Drive[];
   dfuPorts: string[];
-  dfuDevices?: Array<{ port: string; serial: string; location: string }>;
-  slimevrReceivers?: Array<{
-    port: string;
-    serial: string;
-    board: string;
-    target: string;
-    location: string;
-    supported: boolean;
-    boardId: number;
-    boardDisplay: string;
-    soc: string;
-    bootloader: string;
-    unsupportedReason: string;
-  }>;
+  dfuDevices?: FirmwareDfuDevice[];
+  slimevrReceivers?: FirmwareSlimevrReceiver[];
   doormanDongles: Array<{
     serial: string;
     label: string;
@@ -680,16 +744,7 @@ export interface FirmwareScanAll {
   indexRadios: string[];
   pickedIndexRadio: string;
   indexBootloaders: Array<{ port: string; serial: string }>;
-  wiredDevices: Array<{
-    serial: string;
-    pid: number;
-    hwid: number;
-    modelName: string;
-    known: boolean;
-    family: string;
-    hasOurImage: boolean;
-    hasStockImage: boolean;
-  }>;
+  wiredDevices: FirmwareWiredDevice[];
   wirelessDevices: Array<{
     key: string;
     route: string;

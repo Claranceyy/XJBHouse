@@ -1042,6 +1042,84 @@ fn xjb_face_plugins_open_dir(state: State<'_, AppState>) -> Result<String, Strin
 }
 
 #[tauri::command]
+fn xjb_vr_overlay_set_high_fps(state: State<'_, AppState>, active: bool) -> Result<(), String> {
+    state.vr.set_high_fps(active);
+    Ok(())
+}
+
+#[tauri::command]
+fn xjb_configure_pico_connect_ft() -> Result<Value, String> {
+    let appdata = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| "无法读取 APPDATA 环境变量".to_string())?;
+    let pico_dir = appdata.join("PICO Connect");
+    if !pico_dir.is_dir() {
+        return Err(
+            "未检测到 PICO Connect 配置目录，请先安装并运行一次 PICO Connect 后再点此配置"
+                .to_string(),
+        );
+    }
+    let primary = pico_dir.join("setting.json");
+    let alt = pico_dir.join("settings.json");
+    let target = if primary.exists() {
+        primary
+    } else if alt.exists() {
+        alt
+    } else {
+        primary
+    };
+
+    let mut doc: Value = if target.exists() {
+        let raw = std::fs::read_to_string(&target)
+            .map_err(|e| format!("读取 PICO Connect 配置失败: {e}"))?;
+        let clean = raw.trim_start_matches('\u{feff}').trim();
+        if clean.is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str::<Value>(clean)
+                .map_err(|e| format!("解析 PICO Connect JSON 失败: {e}"))?
+        }
+    } else {
+        json!({})
+    };
+
+    if !doc.is_object() {
+        return Err("PICO Connect 配置文件根节点不是有效 JSON 对象".to_string());
+    }
+
+    if target.exists() {
+        let backup = target.with_extension("json.xjb.bak");
+        if !backup.exists() {
+            let _ = std::fs::copy(&target, &backup);
+        }
+    }
+
+    if let Some(map) = doc.as_object_mut() {
+        map.insert("faceTrackingTransferProtocol".to_string(), json!(2));
+        map.insert("faceTrackingMode".to_string(), json!(1));
+    }
+
+    let serialized = serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("序列化 PICO Connect 配置失败: {e}"))?;
+    let tmp = target.with_extension("json.xjb.tmp");
+    std::fs::write(&tmp, serialized.as_bytes())
+        .map_err(|e| format!("写入 PICO Connect 临时配置失败: {e}"))?;
+    std::fs::rename(&tmp, &target).or_else(|_| {
+        let res = std::fs::write(&target, serialized.as_bytes());
+        let _ = std::fs::remove_file(&tmp);
+        res
+    })
+    .map_err(|e| format!("保存 PICO Connect 配置失败: {e}"))?;
+
+    let path_str = target.to_string_lossy().to_string();
+    Ok(json!({
+        "ok": true,
+        "path": path_str,
+        "message": "已写入 PICO Connect 面捕兼容模式 (faceTrackingTransferProtocol=2, UDP 29765)，请重启 PICO Connect 后生效"
+    }))
+}
+
+#[tauri::command]
 fn xjb_set_always_on_top(app: AppHandle, enabled: bool) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("main") {
         win.set_always_on_top(enabled).map_err(|e| e.to_string())?;
@@ -1461,6 +1539,8 @@ pub fn run() {
             xjb_face_plugin_set_enabled,
             xjb_face_plugin_remove,
             xjb_face_plugins_open_dir,
+            xjb_vr_overlay_set_high_fps,
+            xjb_configure_pico_connect_ft,
         ])
         .build(tauri::generate_context!())
         .expect("error while building XJBHouse")

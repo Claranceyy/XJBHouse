@@ -83,6 +83,8 @@ json PatchFaceConfig(const json& section, const json& params) {
     } else {
       cfg.globalTuning = lh::face::FaceTuningParams{};
     }
+  } else if (action == "set_paused") {
+    cfg.paused = params.value("paused", !cfg.paused);
   } else if (action == "set_custom_rules" && params.contains("customRules") && params["customRules"].is_array()) {
     cfg.customRules.clear();
     for (const auto& item : params["customRules"]) {

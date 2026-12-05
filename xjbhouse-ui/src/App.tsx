@@ -78,7 +78,14 @@ import { BasesView } from './views/BasesView';
 import { DevicesView } from './views/DevicesView';
 import { FaceView } from './views/FaceView';
 import { FirmwareView } from './views/FirmwareView';
-import { parseFirmwareRoute, type FwSubTab, type FirmwareRoute } from './firmwareRoute';
+import {
+  buildDevicesActionFromRoute,
+  isDevicesFirmwareRoute,
+  parseFirmwareRoute,
+  type DevicesActionRequest,
+  type FwSubTab,
+  type FirmwareRoute,
+} from './firmwareRoute';
 import { HmdCalibView } from './views/HmdCalibView';
 import { LogsView } from './views/LogsView';
 import { RfView } from './views/RfView';
@@ -387,6 +394,36 @@ export function App() {
   const [firmwareRoute, setFirmwareRoute] = useState<FirmwareRoute>();
   const [guideRoute, setGuideRoute] = useState<FirmwareRoute>();
   const consumeFirmwareRoute = useCallback(() => setFirmwareRoute(undefined), []);
+  const [devicesAction, setDevicesAction] = useState<DevicesActionRequest | null>(null);
+  const devicesActionSeqRef = useRef(1);
+  const consumeDevicesAction = useCallback(() => setDevicesAction(null), []);
+  const flashModalBusyRef = useRef(false);
+  const handleFlashModalStateChange = useCallback(
+    (st: { open: boolean; running: boolean }) => {
+      flashModalBusyRef.current = st.running;
+    },
+    [],
+  );
+  const queueDevicesAction = useCallback(
+    (
+      kind: DevicesActionRequest['kind'],
+      opts?: {
+        prefer?: DevicesActionRequest['prefer'];
+        targetDevice?: string;
+        boardId?: number;
+      },
+    ) => {
+      const id = devicesActionSeqRef.current++;
+      setDevicesAction({
+        id,
+        kind,
+        prefer: opts?.prefer,
+        targetDevice: opts?.targetDevice,
+        boardId: opts?.boardId,
+      });
+    },
+    [],
+  );
 
   const [vrOverlayVisible, setVrOverlayVisible] = useState(false);
   const [windowMaximized, setWindowMaximized] = useState(false);
@@ -614,6 +651,7 @@ export function App() {
         window.setTimeout(() => {
           if (
             !guideOpenRef.current &&
+            !flashModalBusyRef.current &&
             (activeTabRef.current === 'rf' || activeTabRef.current === 'devices')
           ) {
             void refreshDongles();
@@ -622,6 +660,7 @@ export function App() {
         window.setTimeout(() => {
           if (
             !guideOpenRef.current &&
+            !flashModalBusyRef.current &&
             (activeTabRef.current === 'rf' || activeTabRef.current === 'devices')
           ) {
             void refreshDongles();
@@ -636,7 +675,16 @@ export function App() {
 
   const handleGuideNavigateTab = useCallback(
     (tab: TabId, fwSubTab?: FwSubTab) => {
-      if (fwSubTab) setFirmwareRoute({ subTab: fwSubTab });
+      if (fwSubTab) {
+        const route: FirmwareRoute = { subTab: fwSubTab };
+        if (isDevicesFirmwareRoute(route)) {
+          const act = buildDevicesActionFromRoute(route, devicesActionSeqRef.current++);
+          if (act) setDevicesAction(act);
+          void switchTab('devices');
+          return;
+        }
+        setFirmwareRoute(route);
+      }
       void switchTab(tab);
     },
     [switchTab],
@@ -724,13 +772,24 @@ export function App() {
           const raw = (p?.tab || '').toLowerCase();
           const fw = parseFirmwareRoute(raw);
           if (fw) {
+            if (isDevicesFirmwareRoute(fw)) {
+              const act = buildDevicesActionFromRoute(fw, devicesActionSeqRef.current++);
+              if (act) setDevicesAction(act);
+              void switchTab('devices');
+              return;
+            }
             setFirmwareRoute(fw);
             void switchTab('firmware');
             return;
           }
-          if (raw === 'guide:dongle') {
-            void switchTab('firmware');
-            openGuide(null, 'dongle');
+          if (
+            raw === 'guide:dongle' ||
+            raw === 'update-dongles' ||
+            raw === 'update-dongle' ||
+            raw === 'update'
+          ) {
+            queueDevicesAction('auto-update', { prefer: 'dongle' });
+            void switchTab('devices');
             return;
           }
           const nextTab = raw as TabId | undefined;
@@ -927,8 +986,20 @@ export function App() {
 
       const st = await checkDriverAfterStartup(info);
 
+      const deepLink = (info.launch.deep_link_url || '').toLowerCase();
+      const targetDevice = info.launch.target_device || undefined;
       const page = (info.launch.initial_page || info.launch.open_tab || '').toLowerCase();
-      if (page === 'guide' || page.startsWith('guide:')) {
+      const isUpdateDeepLink =
+        deepLink.includes('update-dongle') ||
+        deepLink.includes('openhouse://update') ||
+        page === 'guide:dongle' ||
+        page === 'update-dongles' ||
+        page === 'update-dongle' ||
+        page === 'update';
+      if (isUpdateDeepLink) {
+        queueDevicesAction('auto-update', { prefer: 'dongle', targetDevice });
+        await switchTab('devices');
+      } else if (page === 'guide' || page.startsWith('guide:')) {
         const rawStep = page.split(':')[1] as GuideStepId | undefined;
         if (rawStep && GUIDE_STEP_SET.has(rawStep)) {
           setGuideInitialStep(rawStep);
@@ -939,8 +1010,15 @@ export function App() {
         guideOpenRef.current = true;
         setGuideOpen(true);
       } else if (page === 'installer' || page === 'firmware' || page.startsWith('firmware:')) {
-        setFirmwareRoute(parseFirmwareRoute(page));
-        await switchTab('firmware');
+        const fw = parseFirmwareRoute(page);
+        if (fw && isDevicesFirmwareRoute(fw)) {
+          const act = buildDevicesActionFromRoute(fw, devicesActionSeqRef.current++, targetDevice);
+          if (act) setDevicesAction(act);
+          await switchTab('devices');
+        } else {
+          setFirmwareRoute(fw);
+          await switchTab('firmware');
+        }
       } else if (page === 'rf' || page === 'dongle' || page === 'rf:scan') {
         await switchTab('rf');
         if (page === 'rf:scan') {
@@ -994,8 +1072,15 @@ export function App() {
     let tickCount = 0;
     const pollId = window.setInterval(() => {
       tickCount += 1;
-      // Pause background polling in VR overlay mode, while onboarding wizard is open, or when hidden
-      if (isOverlayModeRef.current || guideOpenRef.current || document.hidden) return;
+      // Pause background polling in VR overlay mode, while onboarding wizard or flash job is active, or when hidden
+      if (
+        isOverlayModeRef.current ||
+        guideOpenRef.current ||
+        flashModalBusyRef.current ||
+        document.hidden
+      ) {
+        return;
+      }
       const cur = activeTabRef.current;
       if (cur === 'rf' && fastRfPollRef.current) {
         // High-frequency ~5 Hz live RF spectrum + continuous waterfall polling
@@ -1059,7 +1144,7 @@ export function App() {
       document.removeEventListener('visibilitychange', flushDeferredOnVisible);
       unsubs.forEach((fn) => fn());
     };
-  }, [isUrlOverlayMode, refreshDongles, refreshInstallerStatus, checkDriverAfterStartup, switchTab, toast]);
+  }, [isUrlOverlayMode, refreshDongles, refreshInstallerStatus, checkDriverAfterStartup, switchTab, toast, queueDevicesAction]);
 
   // Unified alert toast, log & native desktop/VR notification whenever a new OTA version is discovered
   useEffect(() => {
@@ -1934,7 +2019,7 @@ export function App() {
               </span>
               <div className="flex items-center gap-1.5">
                 <span className="xjb-val-pill rounded-md px-2 py-0.5 font-mono text-[10.5px] font-semibold">
-                  v{(appInfo?.version || '1.3.5').split('-')[0]}
+                  v{(appInfo?.version || '1.3.5.01').split('-')[0]}
                 </span>
                 <button
                   type="button"
@@ -2070,7 +2155,7 @@ export function App() {
                 发现 XJBHouse 新版本 {otaInfo.latestVersion}
               </span>
               <span className="text-[11px] text-sky-900/80 dark:text-sky-200/80">
-                当前 v{(appInfo?.version || '1.3.5').split('-')[0]} → {otaInfo.latestVersion}
+                当前 v{(appInfo?.version || '1.3.5.01').split('-')[0]} → {otaInfo.latestVersion}
                 {otaInfo.releaseName && otaInfo.releaseName !== otaInfo.latestVersion
                   ? ` · ${otaInfo.releaseName}`
                   : ''}
@@ -2151,8 +2236,11 @@ export function App() {
               rfRenderer={rfRenderer}
               toast={toast}
               onOpenDongleFirmware={() => {
-                setFirmwareRoute({ subTab: 'existing' });
-                void switchTab('firmware');
+                queueDevicesAction('auto-update', {
+                  prefer: 'dongle',
+                  targetDevice: selectedDongleSerial || undefined,
+                });
+                void switchTab('devices');
               }}
             />
           )}
@@ -2167,6 +2255,14 @@ export function App() {
               liveState={liveState}
               rfRenderer={rfRenderer}
               toast={toast}
+              installerStatus={installerStatus}
+              refreshInstallerStatus={refreshInstallerStatus}
+              steamvrRunning={isSteamvrActive}
+              pushLocalLog={pushLocalLog}
+              guideOpen={guideOpen}
+              devicesAction={devicesAction}
+              onDevicesActionHandled={consumeDevicesAction}
+              onFlashModalStateChange={handleFlashModalStateChange}
             />
           )}
           {activeTab === 'bases' && <BasesView liveState={liveState} toast={toast} />}
@@ -2181,7 +2277,7 @@ export function App() {
               onRouteHandled={consumeFirmwareRoute}
               otaInfo={otaInfo}
               onOtaInfoChange={setOtaInfo}
-              appVersion={appInfo?.version || '1.3.5'}
+              appVersion={appInfo?.version || '1.3.5.01'}
               onOpenGuide={openGuide}
             />
           )}

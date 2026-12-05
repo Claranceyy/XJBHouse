@@ -1,15 +1,21 @@
 import { BodyBindingsWriter, loadSharedBodyMap } from '../bodyMap';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BoltIcon, PowerIcon, TrashIcon, WifiIcon } from '@heroicons/react/20/solid';
+import {
+  ArrowPathIcon,
+  BoltIcon,
+  PowerIcon,
+  TrashIcon,
+  WifiIcon,
+} from '@heroicons/react/20/solid';
 import {
   callBridge,
   sendTelemetryCmd,
 } from '../backend';
+import { FlashUpdateModal, type FlashTarget } from '../components/FlashUpdateModal';
 import {
   TARKOV_BODY_SLOTS,
   TARKOV_SLOT_BY_ID,
   TarkovBodyHud,
-  applyTarkovHudSkinLocal,
   matchSlotByNickname,
   type TarkovBodySlotId,
   type TarkovSlotStatus,
@@ -23,10 +29,14 @@ import {
   HSelect,
   HSwitch,
 } from '../components/ui';
+import type { DevicesActionRequest } from '../firmwareRoute';
 import { RfAndTopologyRenderer } from '../render_rf';
 import type {
   BridgeDongle,
   BridgeDongleSlot,
+  FirmwareDfuDevice,
+  FirmwareScanUsb,
+  InstallerStatus,
   SharedBodyMapEntry,
   SharedBodyMapPayload,
   TelemetryDevice,
@@ -41,10 +51,17 @@ function fmtFwHex(v: number): string {
   return v ? `0x${v.toString(16).toUpperCase().padStart(4, '0')}` : '--';
 }
 
-function lossHealthTone(lossPct: number): 'emerald' | 'amber' | 'rose' {
-  if (lossPct < 1) return 'emerald';
-  if (lossPct < 5) return 'amber';
-  return 'rose';
+function fmtPidHex(v: number): string {
+  return v ? `0x${v.toString(16).toUpperCase().padStart(4, '0')}` : '--';
+}
+
+function fmtDongleUpdateBadge(dongle: BridgeDongle): string {
+  const upd = dongle.update;
+  if (!upd) return '可更新';
+  if (dongle.firmware === upd.packaged && upd.ext < upd.packagedExt) {
+    return `可更新 ${fmtFwHex(dongle.firmware)} (ext ${upd.ext} → ${upd.packagedExt})`;
+  }
+  return `可更新 ${fmtFwHex(dongle.firmware)} → ${fmtFwHex(upd.packaged)}`;
 }
 
 function batteryTone(pct: number | null): 'emerald' | 'amber' | 'rose' | 'zinc' {
@@ -221,6 +238,14 @@ export function DevicesView({
   liveState,
   rfRenderer,
   toast,
+  installerStatus,
+  refreshInstallerStatus,
+  steamvrRunning,
+  pushLocalLog,
+  guideOpen,
+  devicesAction,
+  onDevicesActionHandled,
+  onFlashModalStateChange,
 }: {
   isDark: boolean;
   dongles: BridgeDongle[];
@@ -231,6 +256,14 @@ export function DevicesView({
   liveState: TelemetryState | null;
   rfRenderer: RfAndTopologyRenderer;
   toast: (msg: string, err?: boolean) => void;
+  installerStatus: InstallerStatus | null;
+  refreshInstallerStatus: () => Promise<InstallerStatus | null>;
+  steamvrRunning: boolean;
+  pushLocalLog: (level: string, text: string) => void;
+  guideOpen: boolean;
+  devicesAction?: DevicesActionRequest | null;
+  onDevicesActionHandled?: () => void;
+  onFlashModalStateChange?: (state: { open: boolean; running: boolean }) => void;
 }) {
   const topoCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const dongle = dongles.find((d) => d.serial === selectedSerial) ?? dongles[0] ?? null;
@@ -248,10 +281,292 @@ export function DevicesView({
   const [repMainHex, setRepMainHex] = useState('');
   const [repSatId, setRepSatId] = useState<number>(0);
   const [linkingRepeater, setLinkingRepeater] = useState(false);
-  const [repeaterOtaSat, setRepeaterOtaSat] = useState<number | null>(null);
-  const [radioOtaBusy, setRadioOtaBusy] = useState<string | null>(null);
   const [confirmForgetOpen, setConfirmForgetOpen] = useState(false);
   const [forgetTriggerEl, setForgetTriggerEl] = useState<HTMLElement | null>(null);
+
+  // Universal flash modal + lightweight USB flashable device scan
+  const [flashTarget, setFlashTarget] = useState<FlashTarget | null>(null);
+  const [flashRunning, setFlashRunning] = useState(false);
+  const [usbScan, setUsbScan] = useState<FirmwareScanUsb | null>(null);
+  const [scanningUsb, setScanningUsb] = useState(false);
+  const [usbCardHighlight, setUsbCardHighlight] = useState(false);
+  const preferredBoardIdRef = useRef<number | undefined>(undefined);
+  const usbCardRef = useRef<HTMLDivElement | null>(null);
+  const usbScanInFlightRef = useRef<Promise<FirmwareScanUsb | null> | null>(null);
+  const handledActionIdRef = useRef<number>(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      onFlashModalStateChange?.({ open: false, running: false });
+    };
+  }, [onFlashModalStateChange]);
+
+  useEffect(() => {
+    onFlashModalStateChange?.({ open: flashTarget !== null, running: flashRunning });
+  }, [flashTarget, flashRunning, onFlashModalStateChange]);
+
+  const scanUsb = useCallback(
+    async (force = false): Promise<FirmwareScanUsb | null> => {
+      if (usbScanInFlightRef.current) {
+        return usbScanInFlightRef.current;
+      }
+      if (!force && (flashTarget !== null || flashRunning || guideOpen)) {
+        return null;
+      }
+      let task: Promise<FirmwareScanUsb | null> | null = null;
+      task = (async () => {
+        if (mountedRef.current) setScanningUsb(true);
+        try {
+          const steamvr = installerStatus?.steamvrRoot?.trim() || '';
+          const res = await callBridge<FirmwareScanUsb>(
+            'firmware.scan_usb',
+            steamvr ? { steamvr } : {},
+          );
+          if (!mountedRef.current) return null;
+          if (res && !res.busy) {
+            setUsbScan(res);
+          }
+          return res ?? null;
+        } catch {
+          return null;
+        } finally {
+          if (mountedRef.current) setScanningUsb(false);
+          if (usbScanInFlightRef.current === task) {
+            usbScanInFlightRef.current = null;
+          }
+        }
+      })();
+      usbScanInFlightRef.current = task;
+      return task;
+    },
+    [flashTarget, flashRunning, guideOpen, installerStatus?.steamvrRoot],
+  );
+
+  // Poll `firmware.scan_usb` every 4s ONLY while DevicesView is active, modal is closed, no flash job is running, and SetupGuideModal is closed
+  useEffect(() => {
+    if (flashTarget !== null || flashRunning || guideOpen) return;
+    if (!document.hidden) {
+      void scanUsb();
+    }
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        void scanUsb();
+      }
+    }, 4000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [flashTarget, flashRunning, guideOpen, scanUsb]);
+
+  const normalizedDfuDevices = useMemo<FirmwareDfuDevice[]>(() => {
+    if (usbScan?.dfuDevices && usbScan.dfuDevices.length > 0) {
+      return usbScan.dfuDevices;
+    }
+    return (usbScan?.dfuPorts ?? []).map((port) => ({ port, serial: '', location: '' }));
+  }, [usbScan]);
+
+  const wiredNormalDevices = useMemo(
+    () => (usbScan?.wiredDevices ?? []).filter((w) => !w.bootloader),
+    [usbScan],
+  );
+  const wiredBootloaderDevices = useMemo(
+    () => (usbScan?.wiredDevices ?? []).filter((w) => Boolean(w.bootloader)),
+    [usbScan],
+  );
+  const usbUf2Drives = usbScan?.uf2Drives ?? [];
+  const usbSlimevrReceivers = usbScan?.slimevrReceivers ?? [];
+  const usbBaseStations = usbScan?.baseStations ?? [];
+  const usbBoards = usbScan?.boards ?? [];
+
+  const usbFlashableCount =
+    wiredNormalDevices.length +
+    wiredBootloaderDevices.length +
+    usbUf2Drives.length +
+    normalizedDfuDevices.length +
+    usbSlimevrReceivers.length +
+    usbBaseStations.length;
+
+  // Handle routed deep-link / firmware actions (openhouse://update-dongles, firmware:*, RfView upgrade button)
+  const donglesRef = useRef(dongles);
+  donglesRef.current = dongles;
+  const liveStateRef = useRef(liveState);
+  liveStateRef.current = liveState;
+  const usbScanRef = useRef(usbScan);
+  usbScanRef.current = usbScan;
+
+  useEffect(() => {
+    if (!devicesAction || handledActionIdRef.current === devicesAction.id) return;
+    handledActionIdRef.current = devicesAction.id;
+    let cancelled = false;
+
+    const handleAction = async () => {
+      if (devicesAction.boardId !== undefined) {
+        preferredBoardIdRef.current = devicesAction.boardId;
+      }
+
+      if (devicesAction.kind === 'focus-usb') {
+        const latestUsb = await scanUsb(true);
+        if (cancelled || !mountedRef.current) return;
+        const scanData = latestUsb && !latestUsb.busy ? latestUsb : usbScanRef.current;
+        const count =
+          (scanData?.wiredDevices?.length ?? 0) +
+          (scanData?.uf2Drives?.length ?? 0) +
+          (scanData?.dfuDevices?.length ?? scanData?.dfuPorts?.length ?? 0) +
+          (scanData?.slimevrReceivers?.length ?? 0) +
+          (scanData?.baseStations?.length ?? 0);
+
+        if (count > 0) {
+          window.setTimeout(() => {
+            if (!mountedRef.current) return;
+            usbCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            setUsbCardHighlight(true);
+            window.setTimeout(() => {
+              if (mountedRef.current) setUsbCardHighlight(false);
+            }, 2200);
+          }, 80);
+        } else {
+          toast(
+            devicesAction.prefer === 'basestation'
+              ? '未检测到处于 CRP DISABLD 模式的 1.0 基站，接入后将自动显示在「USB 待刷写」区域'
+              : '未检测到处于刷机模式的 USB 设备，连接设备或进入刷机模式后将自动显示在「USB 待刷写」区域',
+          );
+        }
+        onDevicesActionHandled?.();
+        return;
+      }
+
+      // kind === 'auto-update': find first updatable device and open FlashUpdateModal
+      let list = donglesRef.current;
+      if (list.length === 0) {
+        try {
+          const snap = await callBridge<{ dongles: BridgeDongle[] }>('dongles.snapshot', {
+            ensureActive: true,
+          });
+          list = snap.dongles ?? [];
+        } catch {
+          list = donglesRef.current;
+        }
+        await refreshDongles();
+      }
+      if (cancelled || !mountedRef.current) return;
+
+      const curLive = liveStateRef.current;
+      const targetDev = devicesAction.targetDevice?.trim().toLowerCase() || '';
+
+      const findSlotTarget = (requireMatch?: string): FlashTarget | null => {
+        let fallback: FlashTarget | null = null;
+        for (const d of list) {
+          for (const sl of d.slots) {
+            if (!sl.used) continue;
+            const tel = resolveSlotTelemetry(d.serial, sl, curLive);
+            const rx = tel.receiver;
+            const needs = Boolean(
+              rx?.radioOld || rx?.radioIncompatible || sl.radioUpdate || sl.radioIncompatible,
+            );
+            if (!needs) continue;
+            if (requireMatch) {
+              const hit =
+                sl.serial.toLowerCase() === requireMatch ||
+                d.serial.toLowerCase() === requireMatch;
+              if (!hit) continue;
+            }
+            const cand: FlashTarget = { kind: 'slotRadio', dongle: d, slot: sl, receiver: rx };
+            if (rx?.radioIncompatible || sl.radioIncompatible || sl.active) {
+              return cand;
+            }
+            if (!fallback) fallback = cand;
+          }
+        }
+        return fallback;
+      };
+
+      const findDongleTarget = (requireMatch?: string): FlashTarget | null => {
+        const ordered = selectedSerial
+          ? [
+              ...list.filter((d) => d.serial === selectedSerial),
+              ...list.filter((d) => d.serial !== selectedSerial),
+            ]
+          : list;
+        for (const d of ordered) {
+          if (!d.update?.available) continue;
+          if (requireMatch && d.serial.toLowerCase() !== requireMatch) continue;
+          return { kind: 'dongle', dongle: d };
+        }
+        return null;
+      };
+
+      const findRepeaterTarget = (): FlashTarget | null => {
+        for (const d of list) {
+          for (const rs of d.relaySats) {
+            const canUpd = Boolean(
+              rs.autoSerial &&
+                (rs.updateAvailable === true ||
+                  (rs.updateAvailable === undefined &&
+                    rs.autoFirmware >= 0x0035 &&
+                    d.firmware > rs.autoFirmware)),
+            );
+            if (canUpd) {
+              return { kind: 'repeater', dongle: d, satId: rs.id, sat: rs };
+            }
+          }
+        }
+        return null;
+      };
+
+      let chosen: FlashTarget | null = null;
+      if (targetDev) {
+        chosen = findDongleTarget(targetDev) ?? findSlotTarget(targetDev);
+      }
+      if (!chosen) {
+        if (devicesAction.prefer === 'radio') {
+          chosen = findSlotTarget() ?? findDongleTarget() ?? findRepeaterTarget();
+        } else {
+          chosen = findDongleTarget() ?? findRepeaterTarget() ?? findSlotTarget();
+        }
+      }
+
+      if (!chosen) {
+        const latestUsb = await scanUsb(true);
+        if (cancelled || !mountedRef.current) return;
+        const scanData = latestUsb && !latestUsb.busy ? latestUsb : usbScanRef.current;
+        const bootList = (scanData?.wiredDevices ?? []).filter((w) => w.bootloader);
+        if (bootList.length > 0) {
+          chosen = {
+            kind: 'wiredBootloader',
+            device: bootList[0],
+            bootloaderCount: bootList.length,
+          };
+        }
+      }
+
+      if (chosen) {
+        if (
+          chosen.kind === 'dongle' ||
+          chosen.kind === 'repeater' ||
+          chosen.kind === 'slotRadio'
+        ) {
+          onSelectSerial(chosen.dongle.serial);
+        }
+        setFlashTarget(chosen);
+      } else {
+        const blocked = list.find((d) => d.update?.blocked);
+        if (blocked?.update?.blocked) {
+          toast(blocked.update.blocked, true);
+        } else {
+          toast('当前已连接的接收器与设备固件均为最新');
+        }
+      }
+      onDevicesActionHandled?.();
+    };
+
+    void handleAction();
+    return () => {
+      cancelled = true;
+    };
+  }, [devicesAction, onDevicesActionHandled, onSelectSerial, refreshDongles, scanUsb, selectedSerial, toast]);
 
   const [bodyMap, setBodyMap] = useState<Partial<Record<TarkovBodySlotId, string>>>(() =>
     loadBodyMap(),
@@ -846,6 +1161,22 @@ export function DevicesView({
             placeholder="未接入 Doorman（当前为原装接收器模式）"
             className="w-80"
           />
+          {dongle?.update?.available && (
+            <HBadge
+              tone="amber"
+              dot
+              title="点击打开接收器固件升级弹窗"
+              onClick={() => setFlashTarget({ kind: 'dongle', dongle })}
+              className="font-mono font-semibold"
+            >
+              {fmtDongleUpdateBadge(dongle)}
+            </HBadge>
+          )}
+          {dongle && !dongle.update?.available && dongle.update?.blocked && (
+            <HBadge tone="zinc" title={dongle.update.blocked}>
+              不支持升级
+            </HBadge>
+          )}
         </div>
 
         <div className="flex items-center gap-2">
@@ -899,6 +1230,277 @@ export function DevicesView({
           </HButton>
         </div>
       </HCard>
+
+      {/* 1.5 USB 待刷写设备卡片（检测到任意 USB 可刷写/待修复设备时显示） */}
+      {usbFlashableCount > 0 && (
+        <div
+          ref={usbCardRef}
+          className={`shrink-0 rounded-2xl transition-shadow duration-300 ${
+            usbCardHighlight ? 'ring-2 ring-amber-500/75 dark:ring-amber-400/75' : ''
+          }`}
+        >
+          <HCard className="flex flex-col gap-2.5 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-900/[0.08] pb-2 dark:border-white/10">
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-bold text-zinc-900 dark:text-white">
+                  USB 待刷写
+                </span>
+                <HBadge tone="amber" className="font-mono tabular-nums">
+                  检测到 {usbFlashableCount} 台
+                </HBadge>
+              </div>
+              <HButton
+                variant="secondary"
+                size="xs"
+                disabled={scanningUsb || flashTarget !== null}
+                onClick={() => void scanUsb(true)}
+              >
+                <ArrowPathIcon
+                  className={`size-3.5 text-zinc-500 dark:text-zinc-300 ${
+                    scanningUsb ? 'animate-spin' : ''
+                  }`}
+                />
+                刷新 USB
+              </HButton>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 lg:grid-cols-2">
+              {/* 1) Watchman v3 Bootloader (28de:2301) — 优先置顶显示 */}
+              {wiredBootloaderDevices.map((w) => (
+                <div
+                  key={`boot:${w.serial}:${w.pid}`}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-rose-500/[0.06] px-3 py-2 ring-1 ring-inset ring-rose-500/22 dark:bg-rose-400/[0.08] dark:ring-rose-400/24"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-zinc-900 dark:text-white">
+                      <span className="rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10.5px] text-rose-800 dark:text-rose-200">
+                        Bootloader
+                      </span>
+                      <span className="truncate font-mono">
+                        {w.modelName || 'Watchman v3 设备'} · {w.serial}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-rose-700/90 dark:text-rose-300/90">
+                      PID {fmtPidHex(w.pid)} · 停留在 Watchman v3 Bootloader 模式
+                    </div>
+                  </div>
+                  <HBadge
+                    tone="rose"
+                    dot
+                    title="点击打开修复弹窗退出 Bootloader"
+                    onClick={() =>
+                      setFlashTarget({
+                        kind: 'wiredBootloader',
+                        device: w,
+                        bootloaderCount: wiredBootloaderDevices.length,
+                      })
+                    }
+                    className="shrink-0 font-semibold"
+                  >
+                    需修复
+                  </HBadge>
+                </div>
+              ))}
+
+              {/* 2) 有线 TK / 手柄 */}
+              {wiredNormalDevices.map((w) => (
+                <div
+                  key={`wired:${w.serial}:${w.pid}`}
+                  className="glass-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-zinc-900 dark:text-white">
+                      <span className="rounded bg-zinc-900/[0.07] px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-700 dark:bg-white/[0.08] dark:text-zinc-200">
+                        有线
+                      </span>
+                      <span className="truncate font-mono">
+                        {w.modelName || '追踪器 / 手柄'} · {w.serial}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                      PID {fmtPidHex(w.pid)} · 可刷入 XJBHouse 无线电或恢复原厂
+                    </div>
+                  </div>
+                  <HBadge
+                    tone="amber"
+                    dot
+                    title="点击打开有线无线电刷写弹窗"
+                    onClick={() =>
+                      setFlashTarget({
+                        kind: 'wired',
+                        device: w,
+                      })
+                    }
+                    className="shrink-0 font-semibold"
+                  >
+                    可刷写
+                  </HBadge>
+                </div>
+              ))}
+
+              {/* 3a) UF2 刷机盘 */}
+              {usbUf2Drives.map((u) => (
+                <div
+                  key={`uf2:${u.mount}`}
+                  className="glass-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-zinc-900 dark:text-white">
+                      <span className="rounded bg-sky-500/12 px-1.5 py-0.5 font-mono text-[10.5px] text-sky-800 dark:text-sky-200">
+                        UF2
+                      </span>
+                      <span className="truncate font-mono">
+                        {u.name} ({u.mount})
+                      </span>
+                    </div>
+                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                      {u.model || u.board || 'UF2 Bootloader'} ·{' '}
+                      {u.softDeviceText || (u.softDevice ? 'SoftDevice' : '无 SoftDevice')}
+                    </div>
+                  </div>
+                  <HBadge
+                    tone="sky"
+                    dot
+                    title="点击选择板型并刷入 Doorman 接收器固件"
+                    onClick={() =>
+                      setFlashTarget({
+                        kind: 'uf2',
+                        drive: u,
+                        boards: usbBoards,
+                        initialBoardId: preferredBoardIdRef.current,
+                      })
+                    }
+                    className="shrink-0 font-semibold"
+                  >
+                    待刷入接收器固件
+                  </HBadge>
+                </div>
+              ))}
+
+              {/* 3b) Nordic DFU 串口 */}
+              {normalizedDfuDevices.map((d) => (
+                <div
+                  key={`dfu:${d.port}`}
+                  className="glass-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-zinc-900 dark:text-white">
+                      <span className="rounded bg-indigo-500/12 px-1.5 py-0.5 font-mono text-[10.5px] text-indigo-800 dark:text-indigo-200">
+                        DFU
+                      </span>
+                      <span className="truncate font-mono">Nordic DFU · {d.port}</span>
+                    </div>
+                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                      {d.serial || d.location || '串口刷机模式'}
+                    </div>
+                  </div>
+                  <HBadge
+                    tone="indigo"
+                    dot
+                    title="点击选择板型并通过串口 DFU 刷入 Doorman 接收器固件"
+                    onClick={() =>
+                      setFlashTarget({
+                        kind: 'dfu',
+                        device: d,
+                        boards: usbBoards,
+                        initialBoardId: preferredBoardIdRef.current,
+                      })
+                    }
+                    className="shrink-0 font-semibold"
+                  >
+                    待刷入接收器固件
+                  </HBadge>
+                </div>
+              ))}
+
+              {/* 4) SlimeVR 接收器 */}
+              {usbSlimevrReceivers.map((sv) => (
+                <div
+                  key={`slimevr:${sv.port}:${sv.serial}`}
+                  className="glass-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-zinc-900 dark:text-white">
+                      <span className="rounded bg-sky-500/12 px-1.5 py-0.5 font-mono text-[10.5px] text-sky-800 dark:text-sky-200">
+                        SlimeVR
+                      </span>
+                      <span className="truncate font-mono">
+                        {sv.boardDisplay || sv.board} · {sv.port}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                      {sv.soc || 'nRF52'}
+                      {sv.serial ? ` · ${sv.serial}` : ''}
+                    </div>
+                  </div>
+                  {sv.supported ? (
+                    <HBadge
+                      tone="sky"
+                      dot
+                      title="点击一键转为 Doorman 接收器"
+                      onClick={() =>
+                        setFlashTarget({
+                          kind: 'slimevr',
+                          receiver: sv,
+                        })
+                      }
+                      className="shrink-0 font-semibold"
+                    >
+                      可转为 Doorman
+                    </HBadge>
+                  ) : (
+                    <HBadge
+                      tone="zinc"
+                      title={sv.unsupportedReason || '该 SlimeVR 接收器暂不支持转换'}
+                      className="shrink-0"
+                    >
+                      暂不支持
+                    </HBadge>
+                  )}
+                </div>
+              ))}
+
+              {/* 5) 1.0 基站 CRP DISABLD */}
+              {usbBaseStations.map((b) => (
+                <div
+                  key={`bs:${b.mount}`}
+                  className="glass-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-zinc-900 dark:text-white">
+                      <span className="rounded bg-amber-500/14 px-1.5 py-0.5 font-mono text-[10.5px] text-amber-800 dark:text-amber-200">
+                        1.0 基站
+                      </span>
+                      <span className="truncate font-mono">
+                        {b.name} ({b.mount})
+                      </span>
+                    </div>
+                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                      {b.usbSerial || b.usbPort || 'CRP DISABLD 刷机盘'}
+                    </div>
+                  </div>
+                  <HBadge
+                    tone="amber"
+                    dot
+                    title="点击打开 1.0 基站四基站/原厂固件刷写弹窗"
+                    onClick={() =>
+                      setFlashTarget({
+                        kind: 'basestation',
+                        drive: b,
+                        hasLhbsImage: usbScan?.hasLhbsImage !== false,
+                        hasStockBaseImage: usbScan?.hasStockBaseImage !== false,
+                      })
+                    }
+                    className="shrink-0 font-semibold"
+                  >
+                    1.0 基站刷机模式
+                  </HBadge>
+                </div>
+              ))}
+            </div>
+          </HCard>
+        </div>
+      )}
 
       {/* 2. 上半主交互区：左侧塔科夫躯体电量小人 HUD + 右侧可拖拽槽位列表 */}
       <div className="grid shrink-0 grid-cols-12 gap-3.5">
@@ -967,7 +1569,14 @@ export function DevicesView({
                   const rxUpdating = Boolean(
                     rx?.update && rx.update !== 'none' && rx.update !== 'done',
                   );
-                  const rxNeedsOta = Boolean(rx && (rx.radioOld || rx.radioIncompatible));
+                  const rxIncompatible = Boolean(rx?.radioIncompatible || sl.radioIncompatible);
+                  const slotNeedsRadioUpdate = Boolean(
+                    sl.used &&
+                      (rx?.radioOld ||
+                        rx?.radioIncompatible ||
+                        sl.radioUpdate ||
+                        sl.radioIncompatible),
+                  );
                   const rxOtaPct = Math.round(
                     Math.max(0, Math.min(1, rx?.updateProgress ?? 0)) * 100,
                   );
@@ -1063,12 +1672,26 @@ export function DevicesView({
                             </HBadge>
                           )}
 
-                          {!rxUpdating && rxNeedsOta && (
+                          {!rxUpdating && slotNeedsRadioUpdate && (
                             <HBadge
-                              tone={rx?.radioIncompatible ? 'rose' : 'amber'}
-                              className="px-2 py-0.5 text-[10.5px]"
+                              tone={rxIncompatible ? 'rose' : 'amber'}
+                              dot
+                              title={
+                                rxIncompatible
+                                  ? '无线电固件与当前驱动不兼容，点击打开无线升级弹窗'
+                                  : '检测到新版 Doorman 无线电固件，点击打开无线升级弹窗'
+                              }
+                              onClick={() =>
+                                setFlashTarget({
+                                  kind: 'slotRadio',
+                                  dongle,
+                                  slot: sl,
+                                  receiver: rx,
+                                })
+                              }
+                              className="px-2 py-0.5 text-[10.5px] font-semibold"
                             >
-                              {rx?.radioIncompatible ? '无线电不兼容' : '无线电可升级'}
+                              {rxIncompatible ? '需更新' : '可更新'}
                             </HBadge>
                           )}
                         </div>
@@ -1112,29 +1735,6 @@ export function DevicesView({
                       </div>
 
                       <div className="flex shrink-0 items-center gap-1.5" data-no-drag>
-                        {!rxUpdating && rxNeedsOta && rx && telemetryConnected && (
-                          <HButton
-                            variant="amber"
-                            size="xs"
-                            disabled={radioOtaBusy === rx.serial}
-                            onClick={async () => {
-                              setRadioOtaBusy(rx.serial);
-                              try {
-                                await sendTelemetryCmd({
-                                  cmd: 'updateRadio',
-                                  receiver: rx.serial,
-                                });
-                                toast(`已启动槽位 S${sl.slot} 无线电空中升级`);
-                              } catch (e) {
-                                toast(String(e), true);
-                              } finally {
-                                setRadioOtaBusy(null);
-                              }
-                            }}
-                          >
-                            {radioOtaBusy === rx.serial ? '启动中...' : '空中升级'}
-                          </HButton>
-                        )}
                         {sl.active && (
                           <>
                             <HButton
@@ -1573,31 +2173,27 @@ export function DevicesView({
                                 {rs.autoSerial}
                                 {rs.autoFirmware ? ` · ${fmtFwHex(rs.autoFirmware)}` : ''}
                               </span>
-                              {rs.autoFirmware >= 0x0035 &&
-                                dongle.firmware > rs.autoFirmware && (
-                                  <HButton
-                                    variant="amber"
-                                    size="xs"
-                                    disabled={repeaterOtaSat !== null}
-                                    onClick={async () => {
-                                      setRepeaterOtaSat(id);
-                                      try {
-                                        await callBridge('dongles.update_repeater_ota', {
-                                          serial: dongle.serial,
-                                          satId: id,
-                                        });
-                                        toast(`中继槽 #${id} 无线 OTA 固件升级完成`);
-                                        await refreshDongles();
-                                      } catch (e) {
-                                        toast(String(e), true);
-                                      } finally {
-                                        setRepeaterOtaSat(null);
-                                      }
-                                    }}
-                                  >
-                                    {repeaterOtaSat === id ? 'OTA 中...' : '无线升级'}
-                                  </HButton>
-                                )}
+                              {(rs.updateAvailable === true ||
+                                (rs.updateAvailable === undefined &&
+                                  rs.autoFirmware >= 0x0035 &&
+                                  dongle.firmware > rs.autoFirmware)) && (
+                                <HBadge
+                                  tone="amber"
+                                  dot
+                                  title={`点击通过主接收器无线升级中继器 ${rs.autoSerial}`}
+                                  onClick={() =>
+                                    setFlashTarget({
+                                      kind: 'repeater',
+                                      dongle,
+                                      satId: id,
+                                      sat: rs,
+                                    })
+                                  }
+                                  className="px-2 py-0.5 text-[10.5px] font-semibold"
+                                >
+                                  可更新
+                                </HBadge>
+                              )}
                             </div>
                           )}
                         </div>
@@ -1772,6 +2368,26 @@ export function DevicesView({
           )}
         </div>
       )}
+
+      <FlashUpdateModal
+        target={flashTarget}
+        installerStatus={installerStatus}
+        refreshInstallerStatus={refreshInstallerStatus}
+        steamvrRunning={steamvrRunning}
+        telemetryConnected={telemetryConnected}
+        liveState={liveState}
+        refreshDongles={refreshDongles}
+        onUsbScanUpdate={(scan) => {
+          if (!scan.busy) setUsbScan(scan);
+        }}
+        pushLocalLog={pushLocalLog}
+        toast={toast}
+        onBusyChange={setFlashRunning}
+        onClose={() => {
+          setFlashTarget(null);
+          void refreshDongles();
+        }}
+      />
 
       <HConfirmDialog
         open={confirmForgetOpen}

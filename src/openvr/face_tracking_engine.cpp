@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <initializer_list>
 #include <vector>
 
 #ifdef _WIN32
@@ -88,6 +89,20 @@ float ReadLEFloat(const uint8_t* p) {
                   (static_cast<uint32_t>(p[1]) << 8) |
                   (static_cast<uint32_t>(p[2]) << 16) |
                   (static_cast<uint32_t>(p[3]) << 24);
+  float f = 0.0f;
+  std::memcpy(&f, &bits, sizeof(f));
+  return f;
+}
+
+uint32_t ReadBE32(const uint8_t* p) {
+  return (static_cast<uint32_t>(p[0]) << 24) |
+         (static_cast<uint32_t>(p[1]) << 16) |
+         (static_cast<uint32_t>(p[2]) << 8) |
+         static_cast<uint32_t>(p[3]);
+}
+
+float ReadBEFloat(const uint8_t* p) {
+  const uint32_t bits = ReadBE32(p);
   float f = 0.0f;
   std::memcpy(&f, &bits, sizeof(f));
   return f;
@@ -254,6 +269,122 @@ enum PicoWire : size_t {
   PICO_TongueOut = 51,
 };
 
+// Standard Apple ARKit 52 blendshape indices (LiveLinkFace v6 / MeowFace / /xjb/arkit52).
+enum Arkit52 : size_t {
+  ARKIT_EyeBlinkL = 0,
+  ARKIT_EyeLookDownL = 1,
+  ARKIT_EyeLookInL = 2,
+  ARKIT_EyeLookOutL = 3,
+  ARKIT_EyeLookUpL = 4,
+  ARKIT_EyeSquintL = 5,
+  ARKIT_EyeWideL = 6,
+  ARKIT_EyeBlinkR = 7,
+  ARKIT_EyeLookDownR = 8,
+  ARKIT_EyeLookInR = 9,
+  ARKIT_EyeLookOutR = 10,
+  ARKIT_EyeLookUpR = 11,
+  ARKIT_EyeSquintR = 12,
+  ARKIT_EyeWideR = 13,
+  ARKIT_JawForward = 14,
+  ARKIT_JawLeft = 15,
+  ARKIT_JawRight = 16,
+  ARKIT_JawOpen = 17,
+  ARKIT_MouthClose = 18,
+  ARKIT_MouthFunnel = 19,
+  ARKIT_MouthPucker = 20,
+  ARKIT_MouthLeft = 21,
+  ARKIT_MouthRight = 22,
+  ARKIT_MouthSmileL = 23,
+  ARKIT_MouthSmileR = 24,
+  ARKIT_MouthFrownL = 25,
+  ARKIT_MouthFrownR = 26,
+  ARKIT_MouthDimpleL = 27,
+  ARKIT_MouthDimpleR = 28,
+  ARKIT_MouthStretchL = 29,
+  ARKIT_MouthStretchR = 30,
+  ARKIT_MouthRollLower = 31,
+  ARKIT_MouthRollUpper = 32,
+  ARKIT_MouthShrugLower = 33,
+  ARKIT_MouthShrugUpper = 34,
+  ARKIT_MouthPressL = 35,
+  ARKIT_MouthPressR = 36,
+  ARKIT_MouthLowerDownL = 37,
+  ARKIT_MouthLowerDownR = 38,
+  ARKIT_MouthUpperUpL = 39,
+  ARKIT_MouthUpperUpR = 40,
+  ARKIT_BrowDownL = 41,
+  ARKIT_BrowDownR = 42,
+  ARKIT_BrowInnerUp = 43,
+  ARKIT_BrowOuterUpL = 44,
+  ARKIT_BrowOuterUpR = 45,
+  ARKIT_CheekPuff = 46,
+  ARKIT_CheekSquintL = 47,
+  ARKIT_CheekSquintR = 48,
+  ARKIT_NoseSneerL = 49,
+  ARKIT_NoseSneerR = 50,
+  ARKIT_TongueOut = 51,
+};
+
+int FindArkit52IndexByName(std::string_view rawName) {
+  static const std::unordered_map<std::string, int> kMap = {
+    {"eyeblinkleft", ARKIT_EyeBlinkL}, {"eyeblinkl", ARKIT_EyeBlinkL},
+    {"eyelookdownleft", ARKIT_EyeLookDownL}, {"eyelookdownl", ARKIT_EyeLookDownL},
+    {"eyelookinleft", ARKIT_EyeLookInL}, {"eyelookinl", ARKIT_EyeLookInL},
+    {"eyelookoutleft", ARKIT_EyeLookOutL}, {"eyelookoutl", ARKIT_EyeLookOutL},
+    {"eyelookupleft", ARKIT_EyeLookUpL}, {"eyelookupl", ARKIT_EyeLookUpL},
+    {"eyesquintleft", ARKIT_EyeSquintL}, {"eyesquintl", ARKIT_EyeSquintL},
+    {"eyewideleft", ARKIT_EyeWideL}, {"eyewidel", ARKIT_EyeWideL},
+    {"eyeblinkright", ARKIT_EyeBlinkR}, {"eyeblinkr", ARKIT_EyeBlinkR},
+    {"eyelookdownright", ARKIT_EyeLookDownR}, {"eyelookdownr", ARKIT_EyeLookDownR},
+    {"eyelookinright", ARKIT_EyeLookInR}, {"eyelookinr", ARKIT_EyeLookInR},
+    {"eyelookoutright", ARKIT_EyeLookOutR}, {"eyelookoutr", ARKIT_EyeLookOutR},
+    {"eyelookupright", ARKIT_EyeLookUpR}, {"eyelookupr", ARKIT_EyeLookUpR},
+    {"eyesquintright", ARKIT_EyeSquintR}, {"eyesquintr", ARKIT_EyeSquintR},
+    {"eyewideright", ARKIT_EyeWideR}, {"eyewider", ARKIT_EyeWideR},
+    {"jawforward", ARKIT_JawForward},
+    {"jawleft", ARKIT_JawLeft},
+    {"jawright", ARKIT_JawRight},
+    {"jawopen", ARKIT_JawOpen},
+    {"mouthclose", ARKIT_MouthClose}, {"mouthclosed", ARKIT_MouthClose},
+    {"mouthfunnel", ARKIT_MouthFunnel},
+    {"mouthpucker", ARKIT_MouthPucker},
+    {"mouthleft", ARKIT_MouthLeft},
+    {"mouthright", ARKIT_MouthRight},
+    {"mouthsmileleft", ARKIT_MouthSmileL}, {"mouthsmilel", ARKIT_MouthSmileL},
+    {"mouthsmileright", ARKIT_MouthSmileR}, {"mouthsmiler", ARKIT_MouthSmileR},
+    {"mouthfrownleft", ARKIT_MouthFrownL}, {"mouthfrownl", ARKIT_MouthFrownL},
+    {"mouthfrownright", ARKIT_MouthFrownR}, {"mouthfrownr", ARKIT_MouthFrownR},
+    {"mouthdimpleleft", ARKIT_MouthDimpleL}, {"mouthdimplel", ARKIT_MouthDimpleL},
+    {"mouthdimpleright", ARKIT_MouthDimpleR}, {"mouthdimpler", ARKIT_MouthDimpleR},
+    {"mouthstretchleft", ARKIT_MouthStretchL}, {"mouthstretchl", ARKIT_MouthStretchL},
+    {"mouthstretchright", ARKIT_MouthStretchR}, {"mouthstretchr", ARKIT_MouthStretchR},
+    {"mouthrolllower", ARKIT_MouthRollLower},
+    {"mouthrollupper", ARKIT_MouthRollUpper},
+    {"mouthshruglower", ARKIT_MouthShrugLower},
+    {"mouthshrugupper", ARKIT_MouthShrugUpper},
+    {"mouthpressleft", ARKIT_MouthPressL}, {"mouthpressl", ARKIT_MouthPressL},
+    {"mouthpressright", ARKIT_MouthPressR}, {"mouthpressr", ARKIT_MouthPressR},
+    {"mouthlowerdownleft", ARKIT_MouthLowerDownL}, {"mouthlowerdownl", ARKIT_MouthLowerDownL},
+    {"mouthlowerdownright", ARKIT_MouthLowerDownR}, {"mouthlowerdownr", ARKIT_MouthLowerDownR},
+    {"mouthupperupleft", ARKIT_MouthUpperUpL}, {"mouthupperupl", ARKIT_MouthUpperUpL},
+    {"mouthupperupright", ARKIT_MouthUpperUpR}, {"mouthupperupr", ARKIT_MouthUpperUpR},
+    {"browdownleft", ARKIT_BrowDownL}, {"browdownl", ARKIT_BrowDownL},
+    {"browdownright", ARKIT_BrowDownR}, {"browdownr", ARKIT_BrowDownR},
+    {"browinnerup", ARKIT_BrowInnerUp},
+    {"browouterupleft", ARKIT_BrowOuterUpL}, {"browouterupl", ARKIT_BrowOuterUpL},
+    {"browouterupright", ARKIT_BrowOuterUpR}, {"browouterupr", ARKIT_BrowOuterUpR},
+    {"cheekpuff", ARKIT_CheekPuff},
+    {"cheeksquintleft", ARKIT_CheekSquintL}, {"cheeksquintl", ARKIT_CheekSquintL},
+    {"cheeksquintright", ARKIT_CheekSquintR}, {"cheeksquintr", ARKIT_CheekSquintR},
+    {"nosesneerleft", ARKIT_NoseSneerL}, {"nosesneerl", ARKIT_NoseSneerL},
+    {"nosesneerright", ARKIT_NoseSneerR}, {"nosesneerr", ARKIT_NoseSneerR},
+    {"tongueout", ARKIT_TongueOut},
+  };
+  const std::string key = NormalizeParamKey(rawName);
+  if (auto it = kMap.find(key); it != kMap.end()) return it->second;
+  return -1;
+}
+
 int FindFb2IndexByName(std::string_view name) {
   static const std::unordered_map<std::string_view, int> kMap = {
     {"BrowLowererL", FB_BrowLowererL}, {"BrowLowererR", FB_BrowLowererR},
@@ -325,6 +456,233 @@ bool RegionEnabled(const FaceTuningParams& t, UeRegion r) {
     case UeRegion::Tongue: return t.regionTongue;
   }
   return true;
+}
+
+// Writes an incoming OSC / Babble / ETVR parameter into a UE state vector and fans out
+// bilateral or derived channels into their underlying primary channels so FinalizeDerivedUeParams preserves them.
+void SetUeParamFromInput(std::array<float, kUeCount>& ue, UeParam p, float v) {
+  At(ue, p) = v;
+  switch (p) {
+    case UeParam::EyeX:
+      At(ue, UeParam::EyeLeftX) = v;
+      At(ue, UeParam::EyeRightX) = v;
+      break;
+    case UeParam::EyeY:
+      At(ue, UeParam::EyeLeftY) = v;
+      At(ue, UeParam::EyeRightY) = v;
+      break;
+    case UeParam::EyeClosed:
+      At(ue, UeParam::EyeOpennessLeft) = ClampF(1.0f - v, 0.0f, 1.0f);
+      At(ue, UeParam::EyeOpennessRight) = ClampF(1.0f - v, 0.0f, 1.0f);
+      break;
+    case UeParam::EyeClosedLeft:
+      At(ue, UeParam::EyeOpennessLeft) = ClampF(1.0f - v, 0.0f, 1.0f);
+      break;
+    case UeParam::EyeClosedRight:
+      At(ue, UeParam::EyeOpennessRight) = ClampF(1.0f - v, 0.0f, 1.0f);
+      break;
+    case UeParam::EyeOpenness:
+    case UeParam::EyeLid:
+    case UeParam::EyeLidExpanded:
+    case UeParam::EyeLidExpandedSqueeze:
+      At(ue, UeParam::EyeOpennessLeft) = ClampF(v, 0.0f, 1.0f);
+      At(ue, UeParam::EyeOpennessRight) = ClampF(v, 0.0f, 1.0f);
+      break;
+    case UeParam::EyeLidLeft:
+    case UeParam::EyeLidExpandedLeft:
+    case UeParam::EyeLidExpandedSqueezeLeft:
+      At(ue, UeParam::EyeOpennessLeft) = ClampF(v, 0.0f, 1.0f);
+      break;
+    case UeParam::EyeLidRight:
+    case UeParam::EyeLidExpandedRight:
+    case UeParam::EyeLidExpandedSqueezeRight:
+      At(ue, UeParam::EyeOpennessRight) = ClampF(v, 0.0f, 1.0f);
+      break;
+    case UeParam::EyeWide:
+      At(ue, UeParam::EyeWideLeft) = v;
+      At(ue, UeParam::EyeWideRight) = v;
+      break;
+    case UeParam::EyeSquint:
+      At(ue, UeParam::EyeSquintLeft) = v;
+      At(ue, UeParam::EyeSquintRight) = v;
+      break;
+    case UeParam::BrowDown:
+      At(ue, UeParam::BrowPinchLeft) = v;
+      At(ue, UeParam::BrowLowererLeft) = v;
+      At(ue, UeParam::BrowPinchRight) = v;
+      At(ue, UeParam::BrowLowererRight) = v;
+      break;
+    case UeParam::BrowDownLeft:
+      At(ue, UeParam::BrowPinchLeft) = v;
+      At(ue, UeParam::BrowLowererLeft) = v;
+      break;
+    case UeParam::BrowDownRight:
+      At(ue, UeParam::BrowPinchRight) = v;
+      At(ue, UeParam::BrowLowererRight) = v;
+      break;
+    case UeParam::BrowInnerUp:
+      At(ue, UeParam::BrowInnerUpLeft) = v;
+      At(ue, UeParam::BrowInnerUpRight) = v;
+      break;
+    case UeParam::BrowOuterUp:
+      At(ue, UeParam::BrowOuterUpLeft) = v;
+      At(ue, UeParam::BrowOuterUpRight) = v;
+      break;
+    case UeParam::NoseSneer:
+      At(ue, UeParam::NoseSneerLeft) = v;
+      At(ue, UeParam::NoseSneerRight) = v;
+      break;
+    case UeParam::CheekSquint:
+      At(ue, UeParam::CheekSquintLeft) = v;
+      At(ue, UeParam::CheekSquintRight) = v;
+      break;
+    case UeParam::CheekPuff:
+      At(ue, UeParam::CheekPuffLeft) = v;
+      At(ue, UeParam::CheekPuffRight) = v;
+      break;
+    case UeParam::CheekSuck:
+      At(ue, UeParam::CheekSuckLeft) = v;
+      At(ue, UeParam::CheekSuckRight) = v;
+      break;
+    case UeParam::JawX:
+      At(ue, UeParam::JawRight) = std::max(0.0f, v);
+      At(ue, UeParam::JawLeft) = std::max(0.0f, -v);
+      break;
+    case UeParam::JawZ:
+      At(ue, UeParam::JawForward) = std::max(0.0f, v);
+      break;
+    case UeParam::LipSuckUpper:
+      At(ue, UeParam::LipSuckUpperLeft) = v;
+      At(ue, UeParam::LipSuckUpperRight) = v;
+      break;
+    case UeParam::LipSuckLower:
+      At(ue, UeParam::LipSuckLowerLeft) = v;
+      At(ue, UeParam::LipSuckLowerRight) = v;
+      break;
+    case UeParam::LipFunnel:
+      At(ue, UeParam::LipFunnelUpperLeft) = v;
+      At(ue, UeParam::LipFunnelUpperRight) = v;
+      At(ue, UeParam::LipFunnelLowerLeft) = v;
+      At(ue, UeParam::LipFunnelLowerRight) = v;
+      break;
+    case UeParam::LipFunnelUpper:
+      At(ue, UeParam::LipFunnelUpperLeft) = v;
+      At(ue, UeParam::LipFunnelUpperRight) = v;
+      break;
+    case UeParam::LipFunnelLower:
+      At(ue, UeParam::LipFunnelLowerLeft) = v;
+      At(ue, UeParam::LipFunnelLowerRight) = v;
+      break;
+    case UeParam::LipPucker:
+      At(ue, UeParam::LipPuckerUpperLeft) = v;
+      At(ue, UeParam::LipPuckerUpperRight) = v;
+      At(ue, UeParam::LipPuckerLowerLeft) = v;
+      At(ue, UeParam::LipPuckerLowerRight) = v;
+      break;
+    case UeParam::MouthUpperUp:
+      At(ue, UeParam::MouthUpperUpLeft) = v;
+      At(ue, UeParam::MouthUpperUpRight) = v;
+      At(ue, UeParam::MouthUpperDeepenLeft) = v;
+      At(ue, UeParam::MouthUpperDeepenRight) = v;
+      break;
+    case UeParam::MouthLowerDown:
+      At(ue, UeParam::MouthLowerDownLeft) = v;
+      At(ue, UeParam::MouthLowerDownRight) = v;
+      break;
+    case UeParam::MouthUpperUpLeft:
+      At(ue, UeParam::MouthUpperDeepenLeft) = v;
+      break;
+    case UeParam::MouthUpperUpRight:
+      At(ue, UeParam::MouthUpperDeepenRight) = v;
+      break;
+    case UeParam::MouthUpperLeft:
+      At(ue, UeParam::MouthLowerLeft) = v;
+      break;
+    case UeParam::MouthUpperRight:
+      At(ue, UeParam::MouthLowerRight) = v;
+      break;
+    case UeParam::MouthX:
+      At(ue, UeParam::MouthUpperRight) = std::max(0.0f, v);
+      At(ue, UeParam::MouthLowerRight) = std::max(0.0f, v);
+      At(ue, UeParam::MouthUpperLeft) = std::max(0.0f, -v);
+      At(ue, UeParam::MouthLowerLeft) = std::max(0.0f, -v);
+      break;
+    case UeParam::MouthCornerPullLeft:
+      At(ue, UeParam::MouthCornerSlantLeft) = v;
+      break;
+    case UeParam::MouthCornerPullRight:
+      At(ue, UeParam::MouthCornerSlantRight) = v;
+      break;
+    case UeParam::MouthSmile:
+      At(ue, UeParam::MouthCornerPullLeft) = v;
+      At(ue, UeParam::MouthCornerPullRight) = v;
+      At(ue, UeParam::MouthCornerSlantLeft) = v;
+      At(ue, UeParam::MouthCornerSlantRight) = v;
+      break;
+    case UeParam::MouthFrown:
+      At(ue, UeParam::MouthFrownLeft) = v;
+      At(ue, UeParam::MouthFrownRight) = v;
+      break;
+    case UeParam::MouthStretch:
+      At(ue, UeParam::MouthStretchLeft) = v;
+      At(ue, UeParam::MouthStretchRight) = v;
+      break;
+    case UeParam::MouthDimple:
+      At(ue, UeParam::MouthDimpleLeft) = v;
+      At(ue, UeParam::MouthDimpleRight) = v;
+      break;
+    case UeParam::MouthPress:
+      At(ue, UeParam::MouthPressLeft) = v;
+      At(ue, UeParam::MouthPressRight) = v;
+      break;
+    case UeParam::MouthTightener:
+      At(ue, UeParam::MouthTightenerLeft) = v;
+      At(ue, UeParam::MouthTightenerRight) = v;
+      break;
+    default:
+      break;
+  }
+}
+
+struct SourcePlan {
+  std::string effEye;
+  std::string effFace;
+  bool wantVd = false;
+  bool wantSl = false;
+  bool wantPico = false;
+  bool wantMobile = false;
+  bool wantBabble = false;
+  bool wantOsc = false;
+};
+
+SourcePlan ResolveSourcePlan(const FaceTrackingConfig& cfg) {
+  SourcePlan p{};
+  if (cfg.eyeSource != "auto") {
+    p.effEye = cfg.eyeSource;
+  } else if (cfg.sourceMode == "auto" || cfg.sourceMode == "diy") {
+    p.effEye = "auto";
+  } else {
+    p.effEye = cfg.sourceMode;
+  }
+
+  if (cfg.faceSource != "auto") {
+    p.effFace = cfg.faceSource;
+  } else if (cfg.sourceMode == "auto" || cfg.sourceMode == "diy") {
+    p.effFace = "auto";
+  } else {
+    p.effFace = cfg.sourceMode;
+  }
+
+  auto need = [&](const char* tag) {
+    return p.effEye == "auto" || p.effFace == "auto" || p.effEye == tag || p.effFace == tag;
+  };
+  p.wantVd = need("vd");
+  p.wantSl = need("steamlink");
+  p.wantPico = need("pico");
+  p.wantMobile = need("mobile");
+  p.wantBabble = (p.effFace == "auto" || p.effFace == "babble");
+  p.wantOsc = need("osc") || p.effEye == "etvr";
+  return p;
 }
 
 }  // namespace
@@ -460,6 +818,34 @@ void FinalizeDerivedUeParams(std::array<float, kUeCount>& out) {
   At(out, UeParam::SmileFrownRight) = ClampF(smileR - frownR, -1.0f, 1.0f);
   At(out, UeParam::SmileSadLeft) = ClampF(smileL - std::max(frownL, Get(out, UeParam::MouthStretchLeft)), -1.0f, 1.0f);
   At(out, UeParam::SmileSadRight) = ClampF(smileR - std::max(frownR, Get(out, UeParam::MouthStretchRight)), -1.0f, 1.0f);
+
+  // Combined / bilateral channels (VRCFT v2/v1 & Booth/community avatars)
+  At(out, UeParam::EyeClosed) = 0.5f * (Get(out, UeParam::EyeClosedLeft) + Get(out, UeParam::EyeClosedRight));
+  At(out, UeParam::EyeOpenness) = 0.5f * (openL + openR);
+  At(out, UeParam::EyeWide) = 0.5f * (wideL + wideR);
+  At(out, UeParam::EyeSquint) = 0.5f * (squintL + squintR);
+  At(out, UeParam::EyeLid) = 0.5f * (Get(out, UeParam::EyeLidLeft) + Get(out, UeParam::EyeLidRight));
+  At(out, UeParam::EyeLidExpanded) = 0.5f * (expL + expR);
+  At(out, UeParam::EyeLidExpandedSqueeze) =
+      0.5f * (Get(out, UeParam::EyeLidExpandedSqueezeLeft) + Get(out, UeParam::EyeLidExpandedSqueezeRight));
+  At(out, UeParam::BrowDown) = 0.5f * (browDownL + browDownR);
+  At(out, UeParam::BrowInnerUp) = 0.5f * (Get(out, UeParam::BrowInnerUpLeft) + Get(out, UeParam::BrowInnerUpRight));
+  At(out, UeParam::BrowOuterUp) = 0.5f * (Get(out, UeParam::BrowOuterUpLeft) + Get(out, UeParam::BrowOuterUpRight));
+  At(out, UeParam::BrowExpression) = 0.5f * (Get(out, UeParam::BrowExpressionLeft) + Get(out, UeParam::BrowExpressionRight));
+  At(out, UeParam::NoseSneer) = 0.5f * (Get(out, UeParam::NoseSneerLeft) + Get(out, UeParam::NoseSneerRight));
+  At(out, UeParam::CheekSquint) = 0.5f * (Get(out, UeParam::CheekSquintLeft) + Get(out, UeParam::CheekSquintRight));
+  At(out, UeParam::CheekPuff) = 0.5f * (Get(out, UeParam::CheekPuffLeft) + Get(out, UeParam::CheekPuffRight));
+  At(out, UeParam::CheekSuck) = 0.5f * (Get(out, UeParam::CheekSuckLeft) + Get(out, UeParam::CheekSuckRight));
+  At(out, UeParam::CheekPuffSuck) = 0.5f * (Get(out, UeParam::CheekPuffSuckLeft) + Get(out, UeParam::CheekPuffSuckRight));
+  At(out, UeParam::SmileFrown) = 0.5f * (Get(out, UeParam::SmileFrownLeft) + Get(out, UeParam::SmileFrownRight));
+  At(out, UeParam::SmileSad) = 0.5f * (Get(out, UeParam::SmileSadLeft) + Get(out, UeParam::SmileSadRight));
+  At(out, UeParam::MouthSmile) = 0.5f * (smileL + smileR);
+  At(out, UeParam::MouthFrown) = 0.5f * (frownL + frownR);
+  At(out, UeParam::MouthStretch) = 0.5f * (Get(out, UeParam::MouthStretchLeft) + Get(out, UeParam::MouthStretchRight));
+  At(out, UeParam::MouthDimple) = 0.5f * (Get(out, UeParam::MouthDimpleLeft) + Get(out, UeParam::MouthDimpleRight));
+  At(out, UeParam::MouthPress) = 0.5f * (Get(out, UeParam::MouthPressLeft) + Get(out, UeParam::MouthPressRight));
+  At(out, UeParam::MouthTightener) = 0.5f * (Get(out, UeParam::MouthTightenerLeft) + Get(out, UeParam::MouthTightenerRight));
+  At(out, UeParam::LipFunnel) = 0.5f * (Get(out, UeParam::LipFunnelUpper) + Get(out, UeParam::LipFunnelLower));
 }
 
 void MapFbFace2ToUe(
@@ -728,12 +1114,273 @@ bool DecodePicoUdpPacket(const uint8_t* data, size_t len, std::array<float, 52>&
   return true;
 }
 
+void MapArkit52ToUe(
+    const float arkit[52],
+    const EyeGazePair* nativeEye,
+    std::array<float, kUeCount>& out) {
+  out.fill(0.0f);
+  auto w = [&](size_t idx) -> float { return Sanitize(arkit[idx], 0.0f, 1.0f); };
+
+  if (nativeEye && nativeEye->leftValid) {
+    At(out, UeParam::EyeLeftX) = Sanitize(nativeEye->leftX, -1.0f, 1.0f);
+    At(out, UeParam::EyeLeftY) = Sanitize(nativeEye->leftY, -1.0f, 1.0f);
+  } else {
+    At(out, UeParam::EyeLeftX) = ClampF(w(ARKIT_EyeLookInL) - w(ARKIT_EyeLookOutL), -1.0f, 1.0f);
+    At(out, UeParam::EyeLeftY) = ClampF(w(ARKIT_EyeLookUpL) - w(ARKIT_EyeLookDownL), -1.0f, 1.0f);
+  }
+  if (nativeEye && nativeEye->rightValid) {
+    At(out, UeParam::EyeRightX) = Sanitize(nativeEye->rightX, -1.0f, 1.0f);
+    At(out, UeParam::EyeRightY) = Sanitize(nativeEye->rightY, -1.0f, 1.0f);
+  } else {
+    At(out, UeParam::EyeRightX) = ClampF(w(ARKIT_EyeLookOutR) - w(ARKIT_EyeLookInR), -1.0f, 1.0f);
+    At(out, UeParam::EyeRightY) = ClampF(w(ARKIT_EyeLookUpR) - w(ARKIT_EyeLookDownR), -1.0f, 1.0f);
+  }
+
+  if (nativeEye && nativeEye->hasOpenness) {
+    At(out, UeParam::EyeOpennessLeft) = Sanitize(nativeEye->leftOpen);
+    At(out, UeParam::EyeOpennessRight) = Sanitize(nativeEye->rightOpen);
+  } else {
+    At(out, UeParam::EyeOpennessLeft) = 1.0f - w(ARKIT_EyeBlinkL);
+    At(out, UeParam::EyeOpennessRight) = 1.0f - w(ARKIT_EyeBlinkR);
+  }
+  At(out, UeParam::EyeWideLeft) = w(ARKIT_EyeWideL);
+  At(out, UeParam::EyeWideRight) = w(ARKIT_EyeWideR);
+  At(out, UeParam::EyeSquintLeft) = w(ARKIT_EyeSquintL);
+  At(out, UeParam::EyeSquintRight) = w(ARKIT_EyeSquintR);
+  At(out, UeParam::EyeDilation) = 0.5f;
+
+  // Brows
+  At(out, UeParam::BrowInnerUpLeft) = w(ARKIT_BrowInnerUp);
+  At(out, UeParam::BrowInnerUpRight) = w(ARKIT_BrowInnerUp);
+  At(out, UeParam::BrowOuterUpLeft) = w(ARKIT_BrowOuterUpL);
+  At(out, UeParam::BrowOuterUpRight) = w(ARKIT_BrowOuterUpR);
+  At(out, UeParam::BrowPinchLeft) = w(ARKIT_BrowDownL);
+  At(out, UeParam::BrowLowererLeft) = w(ARKIT_BrowDownL);
+  At(out, UeParam::BrowPinchRight) = w(ARKIT_BrowDownR);
+  At(out, UeParam::BrowLowererRight) = w(ARKIT_BrowDownR);
+
+  // Cheeks & Nose
+  At(out, UeParam::CheekSquintLeft) = w(ARKIT_CheekSquintL);
+  At(out, UeParam::CheekSquintRight) = w(ARKIT_CheekSquintR);
+  At(out, UeParam::CheekPuffLeft) = w(ARKIT_CheekPuff);
+  At(out, UeParam::CheekPuffRight) = w(ARKIT_CheekPuff);
+  At(out, UeParam::NoseSneerLeft) = w(ARKIT_NoseSneerL);
+  At(out, UeParam::NoseSneerRight) = w(ARKIT_NoseSneerR);
+
+  // Jaw
+  At(out, UeParam::JawOpen) = w(ARKIT_JawOpen);
+  At(out, UeParam::JawLeft) = w(ARKIT_JawLeft);
+  At(out, UeParam::JawRight) = w(ARKIT_JawRight);
+  At(out, UeParam::JawForward) = w(ARKIT_JawForward);
+  At(out, UeParam::MouthClosed) = w(ARKIT_MouthClose);
+
+  // Lips & Mouth
+  At(out, UeParam::LipSuckUpperLeft) = w(ARKIT_MouthRollUpper);
+  At(out, UeParam::LipSuckUpperRight) = w(ARKIT_MouthRollUpper);
+  At(out, UeParam::LipSuckLowerLeft) = w(ARKIT_MouthRollLower);
+  At(out, UeParam::LipSuckLowerRight) = w(ARKIT_MouthRollLower);
+
+  const float funnel = w(ARKIT_MouthFunnel);
+  At(out, UeParam::LipFunnelUpperLeft) = funnel;
+  At(out, UeParam::LipFunnelUpperRight) = funnel;
+  At(out, UeParam::LipFunnelLowerLeft) = funnel;
+  At(out, UeParam::LipFunnelLowerRight) = funnel;
+
+  const float pucker = w(ARKIT_MouthPucker);
+  At(out, UeParam::LipPuckerUpperLeft) = pucker;
+  At(out, UeParam::LipPuckerUpperRight) = pucker;
+  At(out, UeParam::LipPuckerLowerLeft) = pucker;
+  At(out, UeParam::LipPuckerLowerRight) = pucker;
+
+  At(out, UeParam::MouthUpperUpLeft) = w(ARKIT_MouthUpperUpL);
+  At(out, UeParam::MouthUpperDeepenLeft) = w(ARKIT_MouthUpperUpL);
+  At(out, UeParam::MouthUpperUpRight) = w(ARKIT_MouthUpperUpR);
+  At(out, UeParam::MouthUpperDeepenRight) = w(ARKIT_MouthUpperUpR);
+  At(out, UeParam::MouthLowerDownLeft) = w(ARKIT_MouthLowerDownL);
+  At(out, UeParam::MouthLowerDownRight) = w(ARKIT_MouthLowerDownR);
+
+  At(out, UeParam::MouthUpperLeft) = w(ARKIT_MouthLeft);
+  At(out, UeParam::MouthLowerLeft) = w(ARKIT_MouthLeft);
+  At(out, UeParam::MouthUpperRight) = w(ARKIT_MouthRight);
+  At(out, UeParam::MouthLowerRight) = w(ARKIT_MouthRight);
+
+  At(out, UeParam::MouthCornerPullLeft) = w(ARKIT_MouthSmileL);
+  At(out, UeParam::MouthCornerSlantLeft) = w(ARKIT_MouthSmileL);
+  At(out, UeParam::MouthCornerPullRight) = w(ARKIT_MouthSmileR);
+  At(out, UeParam::MouthCornerSlantRight) = w(ARKIT_MouthSmileR);
+  At(out, UeParam::MouthFrownLeft) = w(ARKIT_MouthFrownL);
+  At(out, UeParam::MouthFrownRight) = w(ARKIT_MouthFrownR);
+  At(out, UeParam::MouthStretchLeft) = w(ARKIT_MouthStretchL);
+  At(out, UeParam::MouthStretchRight) = w(ARKIT_MouthStretchR);
+  At(out, UeParam::MouthDimpleLeft) = w(ARKIT_MouthDimpleL);
+  At(out, UeParam::MouthDimpleRight) = w(ARKIT_MouthDimpleR);
+  At(out, UeParam::MouthRaiserUpper) = w(ARKIT_MouthShrugUpper);
+  At(out, UeParam::MouthRaiserLower) = w(ARKIT_MouthShrugLower);
+  At(out, UeParam::MouthPressLeft) = w(ARKIT_MouthPressL);
+  At(out, UeParam::MouthPressRight) = w(ARKIT_MouthPressR);
+
+  // Tongue
+  At(out, UeParam::TongueOut) = w(ARKIT_TongueOut);
+
+  FinalizeDerivedUeParams(out);
+}
+
+bool DecodeLiveLinkUdpPacket(
+    const uint8_t* data,
+    size_t len,
+    std::array<float, 52>& outArkit,
+    EyeGazePair* outEye) {
+  if (!data || len < 26) return false;
+  if (outEye) *outEye = EyeGazePair{};
+
+  // LiveLinkFace v6 binary format:
+  // [0]: version == 6
+  // [1..4]: be32 devIdLen, followed by devIdLen bytes
+  // next 4: be32 subjectLen, followed by subjectLen bytes
+  // next 16: 4 x be32 (frame, subFrame, fpsNum, fpsDenom)
+  // next 1: uint8 blendShapeCount (>= 52, typically 61)
+  // next count*4: big-endian floats (0..51 ARKit 52; 55..60 eye yaw/pitch/roll rad)
+  if (data[0] != 6) return false;
+  size_t off = 1;
+  if (off + 4 > len) return false;
+  const uint32_t devIdLen = ReadBE32(data + off);
+  off += 4;
+  if (devIdLen > 256 || off + devIdLen + 4 > len) return false;
+  off += devIdLen;
+
+  const uint32_t subjLen = ReadBE32(data + off);
+  off += 4;
+  if (subjLen > 256 || off + subjLen + 17 > len) return false;
+  off += subjLen;
+
+  off += 16;  // frame, subFrame, fpsNum, fpsDenom
+  const uint8_t count = data[off++];
+  if (count < 52 || count > 128) return false;
+  if (off + static_cast<size_t>(count) * 4 > len) return false;
+
+  for (size_t i = 0; i < 52; ++i) {
+    outArkit[i] = Sanitize(ReadBEFloat(data + off + i * 4), 0.0f, 1.0f);
+  }
+  if (outEye && count >= 61) {
+    const float lyaw = ReadBEFloat(data + off + 55 * 4);
+    const float lpitch = ReadBEFloat(data + off + 56 * 4);
+    const float ryaw = ReadBEFloat(data + off + 58 * 4);
+    const float rpitch = ReadBEFloat(data + off + 59 * 4);
+    const float energy = std::fabs(lyaw) + std::fabs(lpitch) + std::fabs(ryaw) + std::fabs(rpitch);
+    if (std::isfinite(energy) && energy > 1e-4f) {
+      outEye->leftValid = true;
+      outEye->rightValid = true;
+      outEye->leftX = ClampF(lyaw / (kPi * 0.25f), -1.0f, 1.0f);
+      outEye->leftY = ClampF(lpitch / (kPi * 0.25f), -1.0f, 1.0f);
+      outEye->rightX = ClampF(ryaw / (kPi * 0.25f), -1.0f, 1.0f);
+      outEye->rightY = ClampF(rpitch / (kPi * 0.25f), -1.0f, 1.0f);
+    }
+  }
+  return true;
+}
+
+bool DecodeMeowFaceUdpPacket(
+    const uint8_t* data,
+    size_t len,
+    std::array<float, 52>& outArkit,
+    EyeGazePair* outEye) {
+  if (!data || len < 2 || len > 32768) return false;
+  if (outEye) *outEye = EyeGazePair{};
+  outArkit.fill(0.0f);
+
+  const nlohmann::json j = nlohmann::json::parse(data, data + len, nullptr, false);
+  if (j.is_discarded() || !j.is_object()) return false;
+
+  int matched = 0;
+  auto applyShapes = [&](const nlohmann::json& node) {
+    if (node.is_array()) {
+      for (const auto& item : node) {
+        if (!item.is_object()) continue;
+        const std::string key = item.value("k", item.value("key", item.value("name", "")));
+        const int idx = FindArkit52IndexByName(key);
+        if (idx >= 0 && idx < 52) {
+          float v = 0.0f;
+          if (item.contains("v") && item["v"].is_number()) v = item["v"].get<float>();
+          else if (item.contains("value") && item["value"].is_number()) v = item["value"].get<float>();
+          outArkit[static_cast<size_t>(idx)] = Sanitize(v, 0.0f, 1.0f);
+          ++matched;
+        }
+      }
+    } else if (node.is_object()) {
+      for (auto it = node.begin(); it != node.end(); ++it) {
+        if (!it.value().is_number()) continue;
+        const int idx = FindArkit52IndexByName(it.key());
+        if (idx >= 0 && idx < 52) {
+          outArkit[static_cast<size_t>(idx)] = Sanitize(it.value().get<float>(), 0.0f, 1.0f);
+          ++matched;
+        }
+      }
+    }
+  };
+
+  if (j.contains("BlendShapes")) applyShapes(j["BlendShapes"]);
+  else if (j.contains("blendShapes")) applyShapes(j["blendShapes"]);
+  else if (j.contains("blendshapes")) applyShapes(j["blendshapes"]);
+
+  if (outEye) {
+    auto parseEye = [&](const char* k1, const char* k2, bool& valid, float& gx, float& gy) {
+      const nlohmann::json* eyeNode = nullptr;
+      if (j.contains(k1) && j[k1].is_object()) eyeNode = &j[k1];
+      else if (j.contains(k2) && j[k2].is_object()) eyeNode = &j[k2];
+      if (!eyeNode) return;
+      if (eyeNode->contains("x") && eyeNode->contains("y") &&
+          (*eyeNode)["x"].is_number() && (*eyeNode)["y"].is_number()) {
+        float x = (*eyeNode)["x"].get<float>();
+        float y = (*eyeNode)["y"].get<float>();
+        if (std::fabs(x) > 1.5f || std::fabs(y) > 1.5f) {
+          x /= 45.0f;
+          y /= 45.0f;
+        }
+        if (std::isfinite(x) && std::isfinite(y) && (std::fabs(x) + std::fabs(y) > 1e-4f)) {
+          valid = true;
+          gx = ClampF(x, -1.0f, 1.0f);
+          gy = ClampF(y, -1.0f, 1.0f);
+        }
+      }
+    };
+    parseEye("EyeLeft", "LeftEye", outEye->leftValid, outEye->leftX, outEye->leftY);
+    parseEye("EyeRight", "RightEye", outEye->rightValid, outEye->rightX, outEye->rightY);
+  }
+
+  return matched > 0;
+}
+
+void MixDualSourceUe(
+    const std::array<float, kUeCount>* eyeUe,
+    const std::array<float, kUeCount>* faceUe,
+    std::array<float, kUeCount>& out) {
+  out.fill(0.0f);
+  At(out, UeParam::EyeOpennessLeft) = 1.0f;
+  At(out, UeParam::EyeOpennessRight) = 1.0f;
+  At(out, UeParam::EyeDilation) = 0.5f;
+
+  for (size_t i = 0; i < kUeCount; ++i) {
+    const auto region = kUeMeta[i].region;
+    const bool isEye = (region == UeRegion::EyeGaze || region == UeRegion::EyeLid);
+    if (isEye && eyeUe) {
+      out[i] = (*eyeUe)[i];
+    } else if (!isEye && faceUe) {
+      out[i] = (*faceUe)[i];
+    }
+  }
+  FinalizeDerivedUeParams(out);
+}
+
 // ==================== FaceTrackingEngine ====================
 
 FaceTrackingEngine::FaceTrackingEngine() {
   steamLinkUe_.fill(0.0f);
   steamLinkFb_.fill(0.0f);
   customOscUe_.fill(0.0f);
+  At(customOscUe_, UeParam::EyeOpennessLeft) = 1.0f;
+  At(customOscUe_, UeParam::EyeOpennessRight) = 1.0f;
+  At(customOscUe_, UeParam::EyeDilation) = 0.5f;
+  babbleUe_.fill(0.0f);
 }
 
 FaceTrackingEngine::~FaceTrackingEngine() {
@@ -927,6 +1574,14 @@ void FaceTrackingEngine::CloseInputSockets() {
   boundPicoPort_ = 0;
   CloseNativeSock(sockCustomOsc_);
   boundCustomOscPort_ = 0;
+  boundCustomOscLan_ = false;
+  CloseNativeSock(sockLiveLink_);
+  boundLiveLinkPort_ = 0;
+  CloseNativeSock(sockMeowFace_);
+  boundMeowFacePort_ = 0;
+  CloseNativeSock(sockBabble_);
+  boundBabblePort_ = 0;
+  lastBindError_.clear();
 }
 
 void FaceTrackingEngine::CloseOutSocket() {
@@ -943,36 +1598,41 @@ void FaceTrackingEngine::EnsureSockets(const FaceTrackingConfig& cfg) {
     }
   }
 
-  const bool wantSl = (cfg.sourceMode == "auto" || cfg.sourceMode == "steamlink");
-  const bool wantPico = (cfg.sourceMode == "auto" || cfg.sourceMode == "pico");
-  const bool wantOsc = (cfg.sourceMode == "auto" || cfg.sourceMode == "osc");
+  const SourcePlan plan = ResolveSourcePlan(cfg);
+  std::string bindErr;
+  auto recordBindErr = [&](const char* label, int port) {
+    if (!bindErr.empty()) bindErr += "; ";
+    bindErr += std::string(label) + " UDP " + std::to_string(port) + " 端口被占用";
+  };
 
-  if (!wantSl) {
-    CloseNativeSock(sockSteamLink_);
-    boundSteamLinkPort_ = 0;
-  } else if (sockSteamLink_ == -1 || boundSteamLinkPort_ != cfg.steamLinkPort) {
-    CloseNativeSock(sockSteamLink_);
-    sockSteamLink_ = BindUdpPort(cfg.steamLinkPort);
-    boundSteamLinkPort_ = (sockSteamLink_ != -1) ? cfg.steamLinkPort : 0;
-  }
+  auto manageUdp = [&](bool want, intptr_t& sock, int& boundPort, int targetPort,
+                       bool loopback, const char* label, bool forceRebind = false) {
+    if (!want) {
+      CloseNativeSock(sock);
+      boundPort = 0;
+      return;
+    }
+    if (sock == -1 || boundPort != targetPort || forceRebind) {
+      CloseNativeSock(sock);
+      sock = BindUdpPort(targetPort, loopback);
+      boundPort = (sock != -1) ? targetPort : 0;
+    }
+    if (sock == -1) {
+      recordBindErr(label, targetPort);
+    }
+  };
 
-  if (!wantPico) {
-    CloseNativeSock(sockPico_);
-    boundPicoPort_ = 0;
-  } else if (sockPico_ == -1 || boundPicoPort_ != cfg.picoPort) {
-    CloseNativeSock(sockPico_);
-    sockPico_ = BindUdpPort(cfg.picoPort);
-    boundPicoPort_ = (sockPico_ != -1) ? cfg.picoPort : 0;
-  }
+  manageUdp(plan.wantSl, sockSteamLink_, boundSteamLinkPort_, cfg.steamLinkPort, false, "Steam Link");
+  manageUdp(plan.wantPico, sockPico_, boundPicoPort_, cfg.picoPort, false, "PICO");
+  const bool oscLanChanged = (boundCustomOscLan_ != cfg.customOscAllowLan);
+  manageUdp(plan.wantOsc, sockCustomOsc_, boundCustomOscPort_, cfg.customOscInPort,
+            !cfg.customOscAllowLan, "OSC/ETVR", oscLanChanged);
+  boundCustomOscLan_ = (sockCustomOsc_ != -1) ? cfg.customOscAllowLan : false;
+  manageUdp(plan.wantMobile, sockLiveLink_, boundLiveLinkPort_, cfg.liveLinkPort, false, "LiveLinkFace");
+  manageUdp(plan.wantMobile, sockMeowFace_, boundMeowFacePort_, cfg.meowFacePort, false, "MeowFace");
+  manageUdp(plan.wantBabble, sockBabble_, boundBabblePort_, cfg.babblePort, false, "Babble");
 
-  if (!wantOsc) {
-    CloseNativeSock(sockCustomOsc_);
-    boundCustomOscPort_ = 0;
-  } else if (sockCustomOsc_ == -1 || boundCustomOscPort_ != cfg.customOscInPort) {
-    CloseNativeSock(sockCustomOsc_);
-    sockCustomOsc_ = BindUdpPort(cfg.customOscInPort, true);
-    boundCustomOscPort_ = (sockCustomOsc_ != -1) ? cfg.customOscInPort : 0;
-  }
+  lastBindError_ = std::move(bindErr);
 }
 
 void FaceTrackingEngine::TryOpenVirtualDesktop() {
@@ -1177,6 +1837,57 @@ bool FaceTrackingEngine::DrainCustomOscUdp(
         gotAny = true;
         return;
       }
+      if (msg.address == "/xjb/arkit52" && msg.argCount >= 52) {
+        float arkit[52]{};
+        for (size_t k = 0; k < 52; ++k) arkit[k] = Sanitize(msg.args[k].f);
+        MapArkit52ToUe(arkit, nullptr, customOscUe_);
+        customHasEye_ = true;
+        customHasFace_ = true;
+        gotAny = true;
+        return;
+      }
+      if (msg.address == "/xjb/eye" && msg.argCount >= 4) {
+        At(customOscUe_, UeParam::EyeLeftX) = Sanitize(msg.args[0].f, -1.0f, 1.0f);
+        At(customOscUe_, UeParam::EyeLeftY) = Sanitize(msg.args[1].f, -1.0f, 1.0f);
+        At(customOscUe_, UeParam::EyeRightX) = Sanitize(msg.args[2].f, -1.0f, 1.0f);
+        At(customOscUe_, UeParam::EyeRightY) = Sanitize(msg.args[3].f, -1.0f, 1.0f);
+        if (msg.argCount >= 6) {
+          At(customOscUe_, UeParam::EyeOpennessLeft) = Sanitize(msg.args[4].f);
+          At(customOscUe_, UeParam::EyeOpennessRight) = Sanitize(msg.args[5].f);
+        }
+        customHasEye_ = true;
+        gotAny = true;
+        return;
+      }
+      // EyeTrackVR / VRChat native OSC eye tracking intake
+      if (msg.address == "/tracking/eye/LeftRightPitchYaw" && msg.argCount >= 4) {
+        At(customOscUe_, UeParam::EyeLeftY) = ClampF(-msg.args[0].f / 45.0f, -1.0f, 1.0f);
+        At(customOscUe_, UeParam::EyeLeftX) = ClampF(msg.args[1].f / 45.0f, -1.0f, 1.0f);
+        At(customOscUe_, UeParam::EyeRightY) = ClampF(-msg.args[2].f / 45.0f, -1.0f, 1.0f);
+        At(customOscUe_, UeParam::EyeRightX) = ClampF(msg.args[3].f / 45.0f, -1.0f, 1.0f);
+        customHasEye_ = true;
+        gotAny = true;
+        return;
+      }
+      if (msg.address == "/tracking/eye/CenterPitchYaw" && msg.argCount >= 2) {
+        const float gy = ClampF(-msg.args[0].f / 45.0f, -1.0f, 1.0f);
+        const float gx = ClampF(msg.args[1].f / 45.0f, -1.0f, 1.0f);
+        At(customOscUe_, UeParam::EyeLeftX) = gx;
+        At(customOscUe_, UeParam::EyeRightX) = gx;
+        At(customOscUe_, UeParam::EyeLeftY) = gy;
+        At(customOscUe_, UeParam::EyeRightY) = gy;
+        customHasEye_ = true;
+        gotAny = true;
+        return;
+      }
+      if (msg.address == "/tracking/eye/EyesClosedAmount" && msg.argCount >= 1) {
+        const float open = 1.0f - Sanitize(msg.args[0].f);
+        At(customOscUe_, UeParam::EyeOpennessLeft) = open;
+        At(customOscUe_, UeParam::EyeOpennessRight) = open;
+        customHasEye_ = true;
+        gotAny = true;
+        return;
+      }
       if (msg.argCount < 1) return;
 
       std::string_view stem;
@@ -1188,6 +1899,9 @@ bool FaceTrackingEngine::DrainCustomOscUdp(
         stem = msg.address.substr(22);
       } else if (msg.address.rfind("/avatar/parameters/", 0) == 0) {
         stem = msg.address.substr(19);
+      } else if (msg.address.size() > 1 && msg.address[0] == '/') {
+        const size_t slash = msg.address.rfind('/');
+        stem = msg.address.substr(slash + 1);
       } else {
         return;
       }
@@ -1196,7 +1910,7 @@ bool FaceTrackingEngine::DrainCustomOscUdp(
       if (FindUeParamByName(std::string(stem), &param)) {
         const auto& meta = kUeMeta[static_cast<size_t>(param)];
         const float v = Sanitize(msg.args[0].f, meta.isSigned ? -1.0f : 0.0f, 1.0f);
-        At(customOscUe_, param) = v;
+        SetUeParamFromInput(customOscUe_, param, v);
         if (meta.region == UeRegion::EyeGaze || meta.region == UeRegion::EyeLid) {
           customHasEye_ = true;
         } else {
@@ -1212,6 +1926,143 @@ bool FaceTrackingEngine::DrainCustomOscUdp(
   outUe = customOscUe_;
   outEyeValid = customHasEye_;
   outFaceValid = customHasFace_;
+  return true;
+}
+
+bool FaceTrackingEngine::DrainLiveLinkUdp(
+    bool& outEyeValid,
+    bool& outFaceValid,
+    std::array<float, kUeCount>& outUe) {
+  if (sockLiveLink_ == -1) return false;
+  bool gotAny = false;
+  std::array<float, 52> arkit{};
+  EyeGazePair eye{};
+  uint8_t buf[2048];
+
+  for (int i = 0; i < 16; ++i) {
+    const int n = ::recv(
+        static_cast<NativeSocket>(sockLiveLink_),
+        reinterpret_cast<char*>(buf),
+        static_cast<int>(sizeof(buf)),
+        0);
+    if (n <= 0) break;
+    if (DecodeLiveLinkUdpPacket(buf, static_cast<size_t>(n), arkit, &eye)) {
+      gotAny = true;
+    }
+  }
+  if (!gotAny) return false;
+  MapArkit52ToUe(arkit.data(), (eye.leftValid || eye.rightValid) ? &eye : nullptr, outUe);
+  outEyeValid = true;
+  outFaceValid = true;
+  return true;
+}
+
+bool FaceTrackingEngine::DrainMeowFaceUdp(
+    bool& outEyeValid,
+    bool& outFaceValid,
+    std::array<float, kUeCount>& outUe) {
+  if (sockMeowFace_ == -1) return false;
+  bool gotAny = false;
+  std::array<float, 52> arkit{};
+  EyeGazePair eye{};
+  uint8_t buf[16384];
+
+  for (int i = 0; i < 16; ++i) {
+    const int n = ::recv(
+        static_cast<NativeSocket>(sockMeowFace_),
+        reinterpret_cast<char*>(buf),
+        static_cast<int>(sizeof(buf)),
+        0);
+    if (n <= 0) break;
+    if (DecodeMeowFaceUdpPacket(buf, static_cast<size_t>(n), arkit, &eye)) {
+      gotAny = true;
+    }
+  }
+  if (!gotAny) return false;
+  MapArkit52ToUe(arkit.data(), (eye.leftValid || eye.rightValid) ? &eye : nullptr, outUe);
+  outEyeValid = true;
+  outFaceValid = true;
+  return true;
+}
+
+bool FaceTrackingEngine::DrainBabbleUdp(
+    bool& outEyeValid,
+    bool& outFaceValid,
+    std::array<float, kUeCount>& outUe) {
+  if (sockBabble_ == -1) return false;
+  bool gotAny = false;
+  uint8_t buf[4096];
+
+  for (int i = 0; i < 32; ++i) {
+    const int n = ::recv(
+        static_cast<NativeSocket>(sockBabble_),
+        reinterpret_cast<char*>(buf),
+        static_cast<int>(sizeof(buf)),
+        0);
+    if (n <= 0) break;
+
+    ParseOscPacket(buf, static_cast<size_t>(n), [&](const OscMessageView& msg) {
+      if (msg.argCount < 1 || msg.address.size() <= 1 || msg.address[0] != '/') return;
+      const size_t slash = msg.address.rfind('/');
+      const std::string_view leaf = msg.address.substr(slash + 1);
+      const std::string norm = NormalizeParamKey(leaf);
+
+      // Handle Project Babble directional tongue & mouth helpers
+      if (norm == "tongueleft") {
+        babbleTongueLeft_ = Sanitize(msg.args[0].f);
+        At(babbleUe_, UeParam::TongueX) = ClampF(babbleTongueRight_ - babbleTongueLeft_, -1.0f, 1.0f);
+        gotAny = true;
+        return;
+      }
+      if (norm == "tongueright") {
+        babbleTongueRight_ = Sanitize(msg.args[0].f);
+        At(babbleUe_, UeParam::TongueX) = ClampF(babbleTongueRight_ - babbleTongueLeft_, -1.0f, 1.0f);
+        gotAny = true;
+        return;
+      }
+      if (norm == "tongueup") {
+        babbleTongueUp_ = Sanitize(msg.args[0].f);
+        At(babbleUe_, UeParam::TongueY) = ClampF(babbleTongueUp_ - babbleTongueDown_, -1.0f, 1.0f);
+        gotAny = true;
+        return;
+      }
+      if (norm == "tonguedown") {
+        babbleTongueDown_ = Sanitize(msg.args[0].f);
+        At(babbleUe_, UeParam::TongueY) = ClampF(babbleTongueUp_ - babbleTongueDown_, -1.0f, 1.0f);
+        gotAny = true;
+        return;
+      }
+      if (norm == "mouthleft") {
+        const float v = Sanitize(msg.args[0].f);
+        At(babbleUe_, UeParam::MouthUpperLeft) = v;
+        At(babbleUe_, UeParam::MouthLowerLeft) = v;
+        gotAny = true;
+        return;
+      }
+      if (norm == "mouthright") {
+        const float v = Sanitize(msg.args[0].f);
+        At(babbleUe_, UeParam::MouthUpperRight) = v;
+        At(babbleUe_, UeParam::MouthLowerRight) = v;
+        gotAny = true;
+        return;
+      }
+
+      UeParam param{};
+      if (FindUeParamByName(std::string(leaf), &param)) {
+        const auto& meta = kUeMeta[static_cast<size_t>(param)];
+        if (meta.region == UeRegion::EyeGaze || meta.region == UeRegion::EyeLid) return;
+        const float v = Sanitize(msg.args[0].f, meta.isSigned ? -1.0f : 0.0f, 1.0f);
+        SetUeParamFromInput(babbleUe_, param, v);
+        gotAny = true;
+      }
+    });
+  }
+
+  if (!gotAny) return false;
+  FinalizeDerivedUeParams(babbleUe_);
+  outUe = babbleUe_;
+  outEyeValid = false;
+  outFaceValid = true;
   return true;
 }
 
@@ -1261,6 +2112,8 @@ bool FaceTrackingEngine::CheckVrcftConflict() {
 void FaceTrackingEngine::ProcessAndSendFrame(
     const FaceTrackingConfig& cfg,
     const std::string& sourceTag,
+    const std::string& eyeSourceTag,
+    const std::string& faceSourceTag,
     bool eyeValid,
     bool faceValid,
     const std::array<float, kUeCount>& rawUe,
@@ -1410,7 +2263,11 @@ void FaceTrackingEngine::ProcessAndSendFrame(
   tel_.faceValid = faceValid;
   tel_.offHeadMuted = offHeadMuted;
   tel_.activeSource = sourceTag;
-  tel_.activePluginName = (sourceTag == "osc") ? customPluginName_ : std::string{};
+  tel_.activeEyeSource = eyeSourceTag;
+  tel_.activeFaceSource = faceSourceTag;
+  tel_.activePluginName =
+      (eyeSourceTag == "osc" || faceSourceTag == "osc") ? customPluginName_ : std::string{};
+  tel_.lastError = lastBindError_;
   tel_.usingAvatarOverride = usingAvatarOverride;
   tel_.processLatencyMs = tel_.processLatencyMs * 0.8 + latencyMs * 0.2;
   if (sentPacket) ++tel_.packetsSent;
@@ -1456,6 +2313,28 @@ void FaceTrackingEngine::WorkerLoop() {
   uint32_t outFramesWindow = 0;
   bool lastVrcftConflict = false;
 
+  enum SrcId : size_t {
+    SRC_OSC = 0,
+    SRC_VD,
+    SRC_SL,
+    SRC_PICO,
+    SRC_LIVELINK,
+    SRC_MEOWFACE,
+    SRC_BABBLE,
+    SRC_COUNT
+  };
+  static constexpr const char* kSrcTags[SRC_COUNT] = {
+      "osc", "vd", "steamlink", "pico", "livelink", "meowface", "babble"
+  };
+  struct SourceSlot {
+    std::array<float, kUeCount> ue{};
+    bool eyeValid = false;
+    bool faceValid = false;
+    bool everReceived = false;
+    Clock::time_point lastUpdate = Clock::now() - std::chrono::seconds(10);
+  };
+  std::array<SourceSlot, SRC_COUNT> slots{};
+
   while (!stop_.load(std::memory_order_acquire)) {
     bool reloadAvatar = false;
     bool forceSync = false;
@@ -1481,6 +2360,7 @@ void FaceTrackingEngine::WorkerLoop() {
       }
       CloseInputSockets();
       CloseVirtualDesktop();
+      for (auto& sl : slots) sl.everReceived = false;
       {
         std::lock_guard<std::mutex> lk(telMu_);
         tel_.enabled = false;
@@ -1488,12 +2368,15 @@ void FaceTrackingEngine::WorkerLoop() {
         tel_.running = true;
         tel_.sourceMode = cfg.sourceMode;
         tel_.activeSource = "none";
+        tel_.activeEyeSource = "none";
+        tel_.activeFaceSource = "none";
         tel_.eyeValid = false;
         tel_.faceValid = false;
         tel_.inputHz = 0.0;
         tel_.oscOutHz = 0.0;
         tel_.oscQueryHttpPort = 0;
         tel_.oscQueryUdpPort = 0;
+        tel_.lastError.clear();
         tel_.config = cfg;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(80));
@@ -1509,6 +2392,7 @@ void FaceTrackingEngine::WorkerLoop() {
 
     // Ensure UDP input & output sockets match current config
     EnsureSockets(cfg);
+    const SourcePlan plan = ResolveSourcePlan(cfg);
 
     // Handle pending /avatar/change from OSCQuery
     std::string newAvatarId;
@@ -1522,6 +2406,7 @@ void FaceTrackingEngine::WorkerLoop() {
       }
     }
     if (avatarChanged) requestedAvatar = newAvatarId;
+    if (reloadAvatar) requestedAvatar.clear();
     if (avatarChanged || reloadAvatar || (!avatarTable_.Loaded() && now - lastAvatarScan >= std::chrono::seconds(2))) {
       lastAvatarScan = now;
       avatarTable_.Clear();
@@ -1543,8 +2428,7 @@ void FaceTrackingEngine::WorkerLoop() {
     }
 
     // Try opening Virtual Desktop MMF if selected/auto; reopen if stale > 5s (e.g. VD Streamer restarted)
-    const bool wantVd = (cfg.sourceMode == "auto" || cfg.sourceMode == "vd");
-    if (!wantVd) {
+    if (!plan.wantVd) {
       CloseVirtualDesktop();
     } else if (vdView_ && (now - lastVdFrame) >= std::chrono::seconds(5)) {
       CloseVirtualDesktop();
@@ -1576,6 +2460,9 @@ void FaceTrackingEngine::WorkerLoop() {
       addSock(sockSteamLink_);
       addSock(sockPico_);
       addSock(sockCustomOsc_);
+      addSock(sockLiveLink_);
+      addSock(sockMeowFace_);
+      addSock(sockBabble_);
       if (maxFd != -1) {
         timeval tv{};
         tv.tv_sec = 0;
@@ -1592,35 +2479,91 @@ void FaceTrackingEngine::WorkerLoop() {
     const auto frameNow = Clock::now();
     const double startUs = std::chrono::duration<double, std::micro>(frameNow.time_since_epoch()).count();
 
-    std::array<float, kUeCount> rawUe{};
-    bool gotFrame = false;
-    bool eyeValid = false;
-    bool faceValid = false;
-    std::string sourceTag = "none";
+    bool anyNewFrame = false;
+    auto pollInto = [&](SrcId id, bool enabled, auto&& fn) {
+      if (!enabled) return;
+      bool ev = false;
+      bool fv = false;
+      std::array<float, kUeCount> tmp{};
+      if (fn(ev, fv, tmp)) {
+        slots[id].ue = tmp;
+        slots[id].eyeValid = ev;
+        slots[id].faceValid = fv;
+        slots[id].everReceived = true;
+        slots[id].lastUpdate = frameNow;
+        anyNewFrame = true;
+        if (id == SRC_VD) lastVdFrame = frameNow;
+      }
+    };
 
-    // Priority order in "auto": Custom Plugin OSC -> Virtual Desktop -> Steam Link -> PICO Connect
-    if ((cfg.sourceMode == "osc" || cfg.sourceMode == "auto") &&
-        DrainCustomOscUdp(eyeValid, faceValid, rawUe)) {
-      gotFrame = true;
-      sourceTag = "osc";
+    pollInto(SRC_OSC, plan.wantOsc, [&](bool& e, bool& f, auto& u) { return DrainCustomOscUdp(e, f, u); });
+    pollInto(SRC_VD, plan.wantVd, [&](bool& e, bool& f, auto& u) { return PollVirtualDesktop(e, f, u); });
+    pollInto(SRC_SL, plan.wantSl, [&](bool& e, bool& f, auto& u) { return DrainSteamLinkUdp(e, f, u); });
+    pollInto(SRC_PICO, plan.wantPico, [&](bool& e, bool& f, auto& u) { return DrainPicoUdp(e, f, u); });
+    pollInto(SRC_LIVELINK, plan.wantMobile, [&](bool& e, bool& f, auto& u) { return DrainLiveLinkUdp(e, f, u); });
+    pollInto(SRC_MEOWFACE, plan.wantMobile, [&](bool& e, bool& f, auto& u) { return DrainMeowFaceUdp(e, f, u); });
+    pollInto(SRC_BABBLE, plan.wantBabble, [&](bool& e, bool& f, auto& u) { return DrainBabbleUdp(e, f, u); });
+
+    auto isFreshEye = [&](SrcId id) -> bool {
+      return slots[id].everReceived && slots[id].eyeValid &&
+             (frameNow - slots[id].lastUpdate) <= std::chrono::seconds(2);
+    };
+    auto isFreshFace = [&](SrcId id) -> bool {
+      return slots[id].everReceived && slots[id].faceValid &&
+             (frameNow - slots[id].lastUpdate) <= std::chrono::seconds(2);
+    };
+
+    auto pickFirst = [](const std::initializer_list<SrcId>& list, auto&& pred) -> int {
+      for (SrcId id : list) {
+        if (pred(id)) return static_cast<int>(id);
+      }
+      return -1;
+    };
+
+    int chosenEye = -1;
+    if (plan.effEye == "vd") chosenEye = isFreshEye(SRC_VD) ? SRC_VD : -1;
+    else if (plan.effEye == "steamlink") chosenEye = isFreshEye(SRC_SL) ? SRC_SL : -1;
+    else if (plan.effEye == "pico") chosenEye = isFreshEye(SRC_PICO) ? SRC_PICO : -1;
+    else if (plan.effEye == "mobile") chosenEye = pickFirst({SRC_LIVELINK, SRC_MEOWFACE}, isFreshEye);
+    else if (plan.effEye == "etvr" || plan.effEye == "osc") chosenEye = isFreshEye(SRC_OSC) ? SRC_OSC : -1;
+    else if (plan.effEye == "auto") {
+      chosenEye = pickFirst({SRC_OSC, SRC_VD, SRC_SL, SRC_PICO, SRC_LIVELINK, SRC_MEOWFACE}, isFreshEye);
     }
-    if (!gotFrame && wantVd && PollVirtualDesktop(eyeValid, faceValid, rawUe)) {
-      gotFrame = true;
-      sourceTag = "vd";
-      lastVdFrame = frameNow;
+
+    int chosenFace = -1;
+    if (plan.effFace == "vd") chosenFace = isFreshFace(SRC_VD) ? SRC_VD : -1;
+    else if (plan.effFace == "steamlink") chosenFace = isFreshFace(SRC_SL) ? SRC_SL : -1;
+    else if (plan.effFace == "pico") chosenFace = isFreshFace(SRC_PICO) ? SRC_PICO : -1;
+    else if (plan.effFace == "mobile") chosenFace = pickFirst({SRC_LIVELINK, SRC_MEOWFACE}, isFreshFace);
+    else if (plan.effFace == "babble") chosenFace = isFreshFace(SRC_BABBLE) ? SRC_BABBLE : -1;
+    else if (plan.effFace == "osc") chosenFace = isFreshFace(SRC_OSC) ? SRC_OSC : -1;
+    else if (plan.effFace == "auto") {
+      if (cfg.sourceMode == "diy") {
+        chosenFace = pickFirst({SRC_BABBLE, SRC_OSC, SRC_LIVELINK, SRC_MEOWFACE, SRC_VD, SRC_SL, SRC_PICO}, isFreshFace);
+      } else {
+        chosenFace = pickFirst({SRC_OSC, SRC_BABBLE, SRC_VD, SRC_SL, SRC_PICO, SRC_LIVELINK, SRC_MEOWFACE}, isFreshFace);
+      }
     }
-    if (!gotFrame && (cfg.sourceMode == "steamlink" || cfg.sourceMode == "auto") &&
-        DrainSteamLinkUdp(eyeValid, faceValid, rawUe)) {
-      gotFrame = true;
-      sourceTag = "steamlink";
-    }
-    if (!gotFrame && (cfg.sourceMode == "pico" || cfg.sourceMode == "auto") &&
-        DrainPicoUdp(eyeValid, faceValid, rawUe)) {
-      gotFrame = true;
-      sourceTag = "pico";
-    }
+
+    const bool gotFrame = anyNewFrame && (chosenEye >= 0 || chosenFace >= 0);
 
     if (gotFrame) {
+      std::array<float, kUeCount> rawUe{};
+      MixDualSourceUe(
+          chosenEye >= 0 ? &slots[static_cast<size_t>(chosenEye)].ue : nullptr,
+          chosenFace >= 0 ? &slots[static_cast<size_t>(chosenFace)].ue : nullptr,
+          rawUe);
+      const std::string eyeTag = (chosenEye >= 0) ? kSrcTags[chosenEye] : "none";
+      const std::string faceTag = (chosenFace >= 0) ? kSrcTags[chosenFace] : "none";
+      std::string sourceTag = "none";
+      if (chosenEye >= 0 && chosenFace >= 0) {
+        sourceTag = (chosenEye == chosenFace) ? eyeTag : (eyeTag + "+" + faceTag);
+      } else if (chosenEye >= 0) {
+        sourceTag = eyeTag;
+      } else if (chosenFace >= 0) {
+        sourceTag = faceTag;
+      }
+
       ++inFramesWindow;
       lastSourceActiveTime = frameNow;
       {
@@ -1634,12 +2577,16 @@ void FaceTrackingEngine::WorkerLoop() {
         const double dtSec = std::chrono::duration<double>(frameNow - lastFrameTime).count();
         lastFrameTime = frameNow;
         lastSendTime = frameNow;
-        ProcessAndSendFrame(cfg, sourceTag, eyeValid, faceValid, rawUe, dtSec, startUs);
+        ProcessAndSendFrame(
+            cfg, sourceTag, eyeTag, faceTag,
+            chosenEye >= 0, chosenFace >= 0,
+            rawUe, dtSec, startUs);
         ++outFramesWindow;
       }
     } else if (forceSync) {
       // Push updated config snapshot immediately even if idle
       std::lock_guard<std::mutex> lk(telMu_);
+      tel_.lastError = lastBindError_;
       tel_.config = cfg;
     }
 
@@ -1668,9 +2615,12 @@ void FaceTrackingEngine::WorkerLoop() {
       tel_.binaryParams = avatarTable_.BinaryParamCount();
       tel_.inputHz = inHz;
       tel_.oscOutHz = outHz;
+      tel_.lastError = lastBindError_;
       tel_.config = cfg;
       if (sourceStale) {
         tel_.activeSource = "none";
+        tel_.activeEyeSource = "none";
+        tel_.activeFaceSource = "none";
         tel_.eyeValid = false;
         tel_.faceValid = false;
         tel_.processLatencyMs = 0.0;
@@ -1690,6 +2640,7 @@ void FaceTrackingEngine::WorkerLoop() {
       tel_.matchedParams = avatarTable_.MatchedParams();
       tel_.totalAvatarParams = avatarTable_.TotalParams();
       tel_.binaryParams = avatarTable_.BinaryParamCount();
+      tel_.lastError = lastBindError_;
       tel_.config = cfg;
     }
   }

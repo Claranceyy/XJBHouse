@@ -20,7 +20,7 @@ from unicorn.arm_const import UC_ARM_REG_SP, UC_ARM_REG_PC
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from radio_image import radio_signature   # same algorithm the PC uses
+from radio_image import radio_signature, trailer   # same algorithm the PC uses
 
 IDX = '--idx' in sys.argv
 ARGS = [a for a in sys.argv[1:] if a != '--idx']
@@ -251,6 +251,37 @@ def main():
         check(f'  ...marker 0x01051974 at +{MARK_OFF:#x}', r.r32(STAGE + MARK_OFF) == 0x01051974)
         check("'[' again without 'Y' is refused", r.cmd(b'[' + sig, ACK('[')) == AB('[') + b'\x01')
 
+    print(f'stage {len(fw)} B in 48-byte chunks with 0xFF tail padding (Valve main MCU style)')
+    pad48 = (-len(fw)) % 48
+    img48 = fw + b'\xff' * (pad48 if pad48 else 48)
+    check("'Y' (48B padded) -> 59 00", r.cmd(b'Y', ACK('Y')) == AB('Y') + b'\x00')
+    for off in range(0, len(img48), 48):
+        rep = r.cmd(b'Z' + img48[off:off + 48], ACK('Z'))
+        if rep != AB('Z') + b'\x00': check(f'Z(48B) at {off:#x}', False)
+    check("'[' (48B padded) -> 5b 00", r.cmd(b'[' + radio_signature(fw), ACK('[')) == AB('[') + b'\x00')
+    check(f'  ...marker 0x01051974 at +{MARK_OFF:#x}', r.r32(STAGE + MARK_OFF) == 0x01051974)
+
+    print(f'stage {len(fw)} B + 56-byte .fw trailer in 48-byte chunks')
+    fw_trailer = fw + trailer(fw)
+    fw_trailer += b'\xff' * (-len(fw_trailer) % 48)
+    check("'Y' (.fw trailer) -> 59 00", r.cmd(b'Y', ACK('Y')) == AB('Y') + b'\x00')
+    for off in range(0, len(fw_trailer), 48):
+        rep = r.cmd(b'Z' + fw_trailer[off:off + 48], ACK('Z'))
+        if rep != AB('Z') + b'\x00': check(f'Z(.fw) at {off:#x}', False)
+    check("'[' (.fw trailer) -> 5b 00", r.cmd(b'[' + radio_signature(fw), ACK('[')) == AB('[') + b'\x00')
+    check(f'  ...marker 0x01051974 at +{MARK_OFF:#x}', r.r32(STAGE + MARK_OFF) == 0x01051974)
+
+    print('stage truncated image (must still be refused)')
+    trunc = fw[:max(64, (len(fw) - 48) & ~3)]
+    check("'Y' (truncated) -> 59 00", r.cmd(b'Y', ACK('Y')) == AB('Y') + b'\x00')
+    for off in range(0, len(trunc), 48):
+        blk = trunc[off:off + 48]
+        blk += b'\xff' * (-len(blk) % 4)
+        rep = r.cmd(b'Z' + blk, ACK('Z'))
+        if rep != AB('Z') + b'\x00': check(f'Z(trunc) at {off:#x}', False)
+    check("'[' (truncated) -> 5b 01", r.cmd(b'[' + radio_signature(fw), ACK('[')) == AB('[') + b'\x01')
+    check('  ...no marker written', r.r32(STAGE + MARK_OFF) == 0xFFFFFFFF)
+
     print('updater with the radio link running (t > 1 s)')
     r.t_us = 3_000_000
     for _ in range(5): r.xfer(b'\x00')
@@ -265,6 +296,7 @@ def main():
     r.cmd(b'Y', ACK('Y'))
     check("'Z' unaligned length -> 5a 01", r.cmd(b'Z' + b'\0' * 7, ACK('Z')) == AB('Z') + b'\x01')
     check('0x20 while staging open -> refused', r.cmd(b'\x20', 0x20) == b'\x20\x01')
+    r.cmd(b'[' + bytes(16), ACK('['))   # close SPI staging before air staging tests
 
     print('over-the-air updater (downlink 0xF0 frames through handle_poll)')
     a = Air(r, syms(os.path.join(HERE, '..', 'radio-fw', 'build-idx' if IDX else 'build', 'radio.elf')))

@@ -15,6 +15,7 @@ import {
 } from '@heroicons/react/20/solid';
 import {
   callBridge,
+  configurePicoConnectFaceTracking,
   facePluginId,
   importFacePlugin,
   listFacePlugins,
@@ -37,6 +38,8 @@ import {
 } from '../components/ui';
 import type {
   FaceCustomRule,
+  FaceEyeSource,
+  FaceMouthSource,
   FacePluginBundleState,
   FacePreviewValues,
   FaceSourceMode,
@@ -72,11 +75,17 @@ const DEFAULT_CONFIG: FaceTrackingConfig = {
   eyeEnabled: true,
   faceEnabled: true,
   sourceMode: 'auto',
+  eyeSource: 'auto',
+  faceSource: 'auto',
   oscOutHost: '127.0.0.1',
   oscOutPort: 9000,
   steamLinkPort: 9015,
   picoPort: 29765,
   customOscInPort: 9025,
+  liveLinkPort: 11111,
+  meowFacePort: 21412,
+  babblePort: 8888,
+  customOscAllowLan: false,
   sendVrcNativeEye: true,
   autoCloseOnOffHead: true,
   binaryEncoding: true,
@@ -109,19 +118,96 @@ const EMPTY_PREVIEW: FacePreviewValues = {
 
 const SOURCE_OPTIONS: Array<{ id: FaceSourceMode; label: string }> = [
   { id: 'auto', label: '自动识别' },
-  { id: 'vd', label: 'Virtual Desktop' },
+  { id: 'vd', label: 'VD' },
   { id: 'steamlink', label: 'Steam Link' },
-  { id: 'pico', label: 'PICO Connect' },
-  { id: 'osc', label: '自定义插件' },
+  { id: 'pico', label: 'PICO' },
+  { id: 'mobile', label: '手机面捕' },
+  { id: 'diy', label: 'DIY 混搭' },
+  { id: 'osc', label: 'OSC 插件' },
+];
+
+const EYE_SOURCE_OPTIONS: Array<{ value: FaceEyeSource; label: string }> = [
+  { value: 'auto', label: '自动' },
+  { value: 'vd', label: 'Virtual Desktop' },
+  { value: 'steamlink', label: 'Steam Link' },
+  { value: 'pico', label: 'PICO Connect' },
+  { value: 'mobile', label: '手机' },
+  { value: 'etvr', label: 'EyeTrackVR' },
+  { value: 'osc', label: 'OSC 插件' },
+  { value: 'none', label: '关闭' },
+];
+
+const FACE_SOURCE_OPTIONS: Array<{ value: FaceMouthSource; label: string }> = [
+  { value: 'auto', label: '自动' },
+  { value: 'vd', label: 'Virtual Desktop' },
+  { value: 'steamlink', label: 'Steam Link' },
+  { value: 'pico', label: 'PICO Connect' },
+  { value: 'mobile', label: '手机' },
+  { value: 'babble', label: 'Project Babble' },
+  { value: 'osc', label: 'OSC 插件' },
+  { value: 'none', label: '关闭' },
 ];
 
 const SOURCE_LABELS: Record<string, string> = {
   none: '待机等待数据',
-  vd: 'Virtual Desktop 共享内存',
+  vd: 'Virtual Desktop',
   steamlink: 'Steam Link OSC',
   pico: 'PICO Connect UDP',
-  osc: '自定义插件总线',
+  livelink: 'iPhone LiveLinkFace',
+  meowface: 'Android MeowFace',
+  babble: 'Project Babble',
+  etvr: 'EyeTrackVR',
+  osc: 'OSC / ETVR 总线',
 };
+
+const SHORT_SOURCE_LABELS: Record<string, string> = {
+  vd: 'VD',
+  steamlink: 'Steam Link',
+  pico: 'PICO',
+  livelink: 'LiveLink',
+  meowface: 'MeowFace',
+  babble: 'Babble',
+  etvr: 'ETVR',
+  osc: 'OSC/ETVR',
+};
+
+function formatActiveSourceLabel(key: string): string {
+  if (!key || key === 'none') return SOURCE_LABELS.none;
+  if (key.includes('+')) {
+    const [e, f] = key.split('+');
+    return `眼:${SHORT_SOURCE_LABELS[e] || e} + 嘴:${SHORT_SOURCE_LABELS[f] || f}`;
+  }
+  return SOURCE_LABELS[key] || key;
+}
+
+const COMMUNITY_PRESET_PACKS = [
+  {
+    id: 'preset-sranipal-legacy',
+    kind: 'mapping_pack' as const,
+    name: 'SRanipal 老模兼容补丁',
+    version: '1.0.0',
+    author: 'XJBHouse 社区预置',
+    description: '为旧款 VIVE Pro Eye / Booth SRanipal 模型补充常见无前缀参数输出',
+    rules: [
+      { sourceParam: 'JawOpen', targetAddress: '/avatar/parameters/JawOpen', scale: 1, offset: 0, clampMin: 0, clampMax: 1, invert: false, asBool: false, boolThreshold: 0.5 },
+      { sourceParam: 'MouthSmile', targetAddress: '/avatar/parameters/MouthSmile', scale: 1, offset: 0, clampMin: 0, clampMax: 1, invert: false, asBool: false, boolThreshold: 0.5 },
+      { sourceParam: 'TongueOut', targetAddress: '/avatar/parameters/TongueOut', scale: 1, offset: 0, clampMin: 0, clampMax: 1, invert: false, asBool: false, boolThreshold: 0.5 },
+      { sourceParam: 'CheekPuff', targetAddress: '/avatar/parameters/CheekPuff', scale: 1, offset: 0, clampMin: 0, clampMax: 1, invert: false, asBool: false, boolThreshold: 0.5 },
+    ],
+  },
+  {
+    id: 'preset-wink-ear-trigger',
+    kind: 'mapping_pack' as const,
+    name: '挑眉吐舌互动包',
+    version: '1.0.0',
+    author: 'XJBHouse 社区预置',
+    description: '将挑眉与吐舌映射到常见模型互动开关（EarPerk / TongueTrigger）',
+    rules: [
+      { sourceParam: 'BrowInnerUp', targetAddress: '/avatar/parameters/EarPerk', scale: 1.2, offset: 0, clampMin: 0, clampMax: 1, invert: false, asBool: false, boolThreshold: 0.5 },
+      { sourceParam: 'TongueOut', targetAddress: '/avatar/parameters/TongueTrigger', scale: 1.0, offset: 0, clampMin: 0, clampMax: 1, invert: false, asBool: true, boolThreshold: 0.35 },
+    ],
+  },
+];
 
 const COMMON_UE_PARAMS = [
   { value: 'JawOpen', label: 'JawOpen（张嘴）' },
@@ -461,7 +547,11 @@ export function FaceView({
   const [slPortDraft, setSlPortDraft] = useState('9015');
   const [picoPortDraft, setPicoPortDraft] = useState('29765');
   const [customPortDraft, setCustomPortDraft] = useState('9025');
+  const [liveLinkPortDraft, setLiveLinkPortDraft] = useState('11111');
+  const [meowFacePortDraft, setMeowFacePortDraft] = useState('21412');
+  const [babblePortDraft, setBabblePortDraft] = useState('8888');
   const [maxHzDraft, setMaxHzDraft] = useState('90');
+  const autoSyncedRulesRef = useRef(false);
 
   // Inline quick mapping rule builder state
   const [showQuickRule, setShowQuickRule] = useState(false);
@@ -507,6 +597,9 @@ export function FaceView({
     setSlPortDraft(String(activeConfig.steamLinkPort || 9015));
     setPicoPortDraft(String(activeConfig.picoPort || 29765));
     setCustomPortDraft(String(activeConfig.customOscInPort || 9025));
+    setLiveLinkPortDraft(String(activeConfig.liveLinkPort || 11111));
+    setMeowFacePortDraft(String(activeConfig.meowFacePort || 21412));
+    setBabblePortDraft(String(activeConfig.babblePort || 8888));
     setMaxHzDraft(String(activeConfig.maxSendHz || 90));
   }, [
     activeConfig.oscOutHost,
@@ -514,6 +607,9 @@ export function FaceView({
     activeConfig.steamLinkPort,
     activeConfig.picoPort,
     activeConfig.customOscInPort,
+    activeConfig.liveLinkPort,
+    activeConfig.meowFacePort,
+    activeConfig.babblePort,
     activeConfig.maxSendHz,
   ]);
 
@@ -592,6 +688,16 @@ export function FaceView({
     [dispatchFaceUpdate],
   );
 
+  // Auto-sync enabled mapping_pack rules from disk to live driver once on connect
+  useEffect(() => {
+    if (!telemetryConnected || !liveFt) return;
+    if (autoSyncedRulesRef.current) return;
+    if (pluginsState.activeRules.length > 0 && (liveFt.config.customRules?.length ?? 0) === 0) {
+      autoSyncedRulesRef.current = true;
+      void pushActiveRulesToDriver(pluginsState.activeRules);
+    }
+  }, [telemetryConnected, liveFt, pluginsState.activeRules, pushActiveRulesToDriver]);
+
   // 20 Hz direct canvas rendering via subscribeTelemetry (zero React tree re-renders)
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -641,15 +747,28 @@ export function FaceView({
   }, [isDark, accentRgb, liveStateRef, subscribeTelemetry, telemetryConnected]);
 
   const handleApplyPorts = () => {
-    const fields = [oscPortDraft, slPortDraft, picoPortDraft, customPortDraft];
+    const fields = [
+      oscPortDraft,
+      slPortDraft,
+      picoPortDraft,
+      customPortDraft,
+      liveLinkPortDraft,
+      meowFacePortDraft,
+      babblePortDraft,
+    ];
     const ports = fields.map((p) => Number(p.trim()));
     if (fields.some((p, i) => !/^\d+$/.test(p.trim()) || ports[i] < 1024 || ports[i] > 65535)) {
-      toast('端口必须是 1024 至 65535 的整数', true); return;
+      toast('所有端口必须是 1024 至 65535 的整数', true);
+      return;
     }
-    if (new Set(ports.slice(1)).size !== 3) { toast('三个输入端口必须各不相同', true); return; }
+    if (new Set(ports.slice(1)).size !== 6) {
+      toast('6 个输入端口必须各不相同', true);
+      return;
+    }
     const hz = Number(maxHzDraft.trim());
     if (!/^\d+$/.test(maxHzDraft.trim()) || hz < 30 || hz > 120) {
-      toast('帧率必须是 30 至 120 的整数', true); return;
+      toast('帧率必须是 30 至 120 的整数', true);
+      return;
     }
     updateConfigPatch(
       {
@@ -658,10 +777,45 @@ export function FaceView({
         steamLinkPort: ports[1],
         picoPort: ports[2],
         customOscInPort: ports[3],
+        liveLinkPort: ports[4],
+        meowFacePort: ports[5],
+        babblePort: ports[6],
         maxSendHz: hz,
       },
       '端口与帧率配置已保存并持久化',
     );
+  };
+
+  const handleConfigurePicoConnect = async () => {
+    setBusy(true);
+    try {
+      const res = await configurePicoConnectFaceTracking();
+      toast(res.message);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleInstallPresetPack = async (preset: (typeof COMMUNITY_PRESET_PACKS)[number]) => {
+    setBusy(true);
+    try {
+      const existing = pluginsState.plugins.find((p) => p.id === preset.id);
+      const next = await importFacePlugin(
+        JSON.stringify(preset, null, 2),
+        `${preset.id}.json`,
+        existing?.revision,
+      );
+      setPluginsState(next);
+      if (await pushActiveRulesToDriver(next.activeRules)) {
+        toast(`已一键载入社区映射包：${preset.name}`);
+      }
+    } catch (err) {
+      toast(`载入社区包失败：${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleFileImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -798,6 +952,17 @@ export function FaceView({
           </HBadge>
         </div>
       )}
+      {liveFt?.lastError && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-400/40 bg-rose-500/10 px-4 py-2.5 text-[13px] text-rose-800 dark:border-rose-400/35 dark:bg-rose-500/15 dark:text-rose-200">
+          <div className="flex items-center gap-2">
+            <ExclamationTriangleIcon className="size-4 shrink-0 text-rose-500" />
+            <span>面捕输入端口异常：{liveFt.lastError}（可在下方修改对应端口避免冲突）</span>
+          </div>
+          <HBadge tone="rose" dot>
+            端口占用
+          </HBadge>
+        </div>
+      )}
 
       {/* Main 12-column workspace */}
       <div className="grid grid-cols-12 items-start gap-4">
@@ -813,7 +978,7 @@ export function FaceView({
                 </span>
                 <HBadge
                   tone={
-                    !activeConfig.enabled
+                    !activeConfig.enabled || !telemetryConnected
                       ? 'zinc'
                       : liveFt?.paused
                         ? 'amber'
@@ -825,9 +990,13 @@ export function FaceView({
                 >
                   {!activeConfig.enabled
                     ? '未启用'
-                    : liveFt?.paused
-                      ? '输出已暂停'
-                      : SOURCE_LABELS[activeSourceKey] || activeSourceKey}
+                    : !telemetryConnected
+                      ? steamvrRunning
+                        ? '等待遥测'
+                        : '离线配置'
+                      : liveFt?.paused
+                        ? '输出已暂停'
+                        : formatActiveSourceLabel(activeSourceKey)}
                 </HBadge>
                 {liveFt?.offHeadMuted && (
                   <HBadge tone="amber">摘头显自动闭眼</HBadge>
@@ -880,16 +1049,9 @@ export function FaceView({
             {/* 20 Hz Canvas */}
             <div className="relative h-[228px] w-full select-none">
               <canvas ref={canvasRef} className="block h-full w-full" />
-              {!telemetryConnected && (
-                <div className="pointer-events-none absolute right-3 top-2.5">
-                  <HBadge tone="zinc">
-                    {steamvrRunning ? '等待驱动遥测' : '离线配置模式 · 启动 SteamVR 自动生效'}
-                  </HBadge>
-                </div>
-              )}
             </div>
 
-            {/* Avatar & OSCQuery status bar */}
+            {/* Avatar & OSCQuery diagnostics bar */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-200/80 bg-zinc-50/70 px-4 py-2.5 text-[12px] text-zinc-600 dark:border-white/[0.07] dark:bg-white/[0.02] dark:text-zinc-400">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-semibold text-zinc-800 dark:text-zinc-200">
@@ -897,16 +1059,24 @@ export function FaceView({
                 </span>
                 {liveFt && liveFt.totalAvatarParams > 0 && (
                   <>
-                    <HBadge tone="accent">
-                      UE v2 {liveFt.matchedParams}/{liveFt.totalAvatarParams}
+                    <HBadge tone={liveFt.matchedParams > 0 ? 'accent' : 'amber'}>
+                      参数匹配 {liveFt.matchedParams}/{liveFt.totalAvatarParams}
                     </HBadge>
                     {liveFt.binaryParams > 0 && (
                       <HBadge tone="sky">{liveFt.binaryParams} 二进制</HBadge>
                     )}
+                    {liveFt.enabled && liveFt.matchedParams === 0 && (
+                      <HBadge tone="amber">仅原生眼追</HBadge>
+                    )}
                   </>
                 )}
               </div>
-              <div className="flex items-center gap-3 font-mono text-[11.5px] tabular-nums">
+              <div className="flex flex-wrap items-center gap-3 font-mono text-[11.5px] tabular-nums">
+                {liveFt && liveFt.enabled && (
+                  <span className="text-zinc-500 dark:text-zinc-400">
+                    入 {liveFt.packetsIn} · 发 {liveFt.packetsSent}
+                  </span>
+                )}
                 <span>
                   {activeConfig.oscOutHost}:{activeConfig.oscOutPort}
                 </span>
@@ -919,84 +1089,241 @@ export function FaceView({
             </div>
           </HCard>
 
-          {/* Card 2: Data Source & Hardware Transport */}
+          {/* Card 2: Data Source & Tab-Scoped Options / Ports */}
           <HCard className="p-4 space-y-3">
-            <div className="flex items-center gap-2">
-              <SparklesIcon className="xjb-accent-label size-4" />
-              <span className="text-[13.5px] font-bold text-zinc-900 dark:text-zinc-100">
-                头显数据源与端口
-              </span>
-            </div>
+            {(() => {
+              const mode = activeConfig.sourceMode;
+              const eye = activeConfig.eyeSource || 'auto';
+              const face = activeConfig.faceSource || 'auto';
 
-            <HSegmented
-              value={activeConfig.sourceMode}
-              onChange={(mode) => updateConfigPatch({ sourceMode: mode }, `数据源已切换为 ${mode}`)}
-              items={SOURCE_OPTIONS}
-            />
+              const showSteamLink =
+                mode === 'steamlink' || (mode === 'diy' && (eye === 'steamlink' || face === 'steamlink'));
+              const showPico =
+                mode === 'pico' || (mode === 'diy' && (eye === 'pico' || face === 'pico'));
+              const showMobile =
+                mode === 'mobile' || (mode === 'diy' && (eye === 'mobile' || face === 'mobile'));
+              const showOscIn = mode === 'osc' || mode === 'diy';
+              const showBabble = mode === 'diy';
 
-            {/* Port configuration strip */}
-            <div className="grid grid-cols-2 gap-2.5 pt-1 sm:grid-cols-5">
-              <div>
-                <label htmlFor="face-oscPortDraft" className="mb-1 block font-mono text-[10.5px] text-zinc-500">
-                  VRChat OSC 端口
-                </label>
-                <HInput id="face-oscPortDraft"
-                  value={oscPortDraft}
-                  onChange={setOscPortDraft}
-                  mono
-                  className="w-full"
-                />
-              </div>
-              <div>
-                <label htmlFor="face-slPortDraft" className="mb-1 block font-mono text-[10.5px] text-zinc-500">
-                  Steam Link 端口
-                </label>
-                <HInput id="face-slPortDraft"
-                  value={slPortDraft}
-                  onChange={setSlPortDraft}
-                  mono
-                  className="w-full"
-                />
-              </div>
-              <div>
-                <label htmlFor="face-picoPortDraft" className="mb-1 block font-mono text-[10.5px] text-zinc-500">
-                  PICO UDP 端口
-                </label>
-                <HInput id="face-picoPortDraft"
-                  value={picoPortDraft}
-                  onChange={setPicoPortDraft}
-                  mono
-                  className="w-full"
-                />
-              </div>
-              <div>
-                <label htmlFor="face-customPortDraft" className="mb-1 block font-mono text-[10.5px] text-zinc-500">
-                  插件接入端口
-                </label>
-                <HInput id="face-customPortDraft"
-                  value={customPortDraft}
-                  onChange={setCustomPortDraft}
-                  mono
-                  className="w-full"
-                />
-              </div>
-              <div>
-                <label htmlFor="face-maxHzDraft" className="mb-1 block font-mono text-[10.5px] text-zinc-500">
-                  上限帧率 (Hz)
-                </label>
-                <div className="flex gap-1.5">
-                  <HInput id="face-maxHzDraft"
-                    value={maxHzDraft}
-                    onChange={setMaxHzDraft}
-                    mono
-                    className="w-full min-w-0"
+              const fieldCount =
+                2 +
+                (showSteamLink ? 1 : 0) +
+                (showPico ? 1 : 0) +
+                (showMobile ? 2 : 0) +
+                (showOscIn ? 1 : 0) +
+                (showBabble ? 1 : 0);
+
+              const gridColsCls =
+                fieldCount <= 2
+                  ? 'grid-cols-2'
+                  : fieldCount === 3
+                    ? 'grid-cols-2 sm:grid-cols-3'
+                    : 'grid-cols-2 sm:grid-cols-4';
+
+              return (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <SparklesIcon className="xjb-accent-label size-4" />
+                      <span className="text-[13.5px] font-bold text-zinc-900 dark:text-zinc-100">
+                        数据源与端口
+                      </span>
+                    </div>
+                    {(showOscIn || showPico) && (
+                      <div className="flex items-center gap-3">
+                        {showOscIn && (
+                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] font-medium text-zinc-600 dark:text-zinc-300">
+                            <HSwitch
+                              ariaLabel="允许局域网接入插件端口"
+                              checked={Boolean(activeConfig.customOscAllowLan)}
+                              disabled={!activeConfig.enabled}
+                              onChange={(v) =>
+                                updateConfigPatch(
+                                  { customOscAllowLan: v },
+                                  v ? '已允许局域网设备接入' : '已限制仅本机接入',
+                                )
+                              }
+                            />
+                            局域网 9025
+                          </label>
+                        )}
+                        {showPico && (
+                          <HButton
+                            variant="secondary"
+                            size="sm"
+                            disabled={busy}
+                            onClick={handleConfigurePicoConnect}
+                          >
+                            配置 PICO Connect
+                          </HButton>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <HSegmented
+                    value={activeConfig.sourceMode}
+                    onChange={(nextMode) =>
+                      updateConfigPatch(
+                        nextMode === 'diy'
+                          ? { sourceMode: nextMode }
+                          : { sourceMode: nextMode, eyeSource: 'auto', faceSource: 'auto' },
+                        `数据源已切换为 ${nextMode}`,
+                      )
+                    }
+                    items={SOURCE_OPTIONS}
                   />
-                  <HButton variant="secondary" size="sm" className="shrink-0" onClick={handleApplyPorts}>
-                    应用
-                  </HButton>
-                </div>
-              </div>
-            </div>
+
+                  <div className="space-y-2.5 pt-0.5">
+                    {mode === 'diy' && (
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                        <div>
+                          <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                            眼追源
+                          </label>
+                          <HSelect
+                            value={eye}
+                            onChange={(v) =>
+                              updateConfigPatch({ eyeSource: v as FaceEyeSource }, '眼追源已更新')
+                            }
+                            options={EYE_SOURCE_OPTIONS}
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                            面捕源
+                          </label>
+                          <HSelect
+                            value={face}
+                            onChange={(v) =>
+                              updateConfigPatch({ faceSource: v as FaceMouthSource }, '面捕源已更新')
+                            }
+                            options={FACE_SOURCE_OPTIONS}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Tab-scoped ports + common VRChat OSC / Hz output */}
+                    <div className={`grid gap-2.5 ${gridColsCls}`}>
+                      {showSteamLink && (
+                        <div>
+                          <label htmlFor="face-slPortDraft" className="mb-1 block font-mono text-[10.5px] text-zinc-500">
+                            Steam Link
+                          </label>
+                          <HInput
+                            id="face-slPortDraft"
+                            value={slPortDraft}
+                            onChange={setSlPortDraft}
+                            mono
+                            className="w-full"
+                          />
+                        </div>
+                      )}
+                      {showPico && (
+                        <div>
+                          <label htmlFor="face-picoPortDraft" className="mb-1 block font-mono text-[10.5px] text-zinc-500">
+                            PICO UDP
+                          </label>
+                          <HInput
+                            id="face-picoPortDraft"
+                            value={picoPortDraft}
+                            onChange={setPicoPortDraft}
+                            mono
+                            className="w-full"
+                          />
+                        </div>
+                      )}
+                      {showMobile && (
+                        <>
+                          <div>
+                            <label htmlFor="face-liveLinkPortDraft" className="mb-1 block font-mono text-[10.5px] text-zinc-500">
+                              LiveLink
+                            </label>
+                            <HInput
+                              id="face-liveLinkPortDraft"
+                              value={liveLinkPortDraft}
+                              onChange={setLiveLinkPortDraft}
+                              mono
+                              className="w-full"
+                            />
+                          </div>
+                          <div>
+                            <label htmlFor="face-meowFacePortDraft" className="mb-1 block font-mono text-[10.5px] text-zinc-500">
+                              MeowFace
+                            </label>
+                            <HInput
+                              id="face-meowFacePortDraft"
+                              value={meowFacePortDraft}
+                              onChange={setMeowFacePortDraft}
+                              mono
+                              className="w-full"
+                            />
+                          </div>
+                        </>
+                      )}
+                      {showOscIn && (
+                        <div>
+                          <label htmlFor="face-customPortDraft" className="mb-1 block font-mono text-[10.5px] text-zinc-500">
+                            {mode === 'diy' ? 'ETVR / OSC' : '插件端口'}
+                          </label>
+                          <HInput
+                            id="face-customPortDraft"
+                            value={customPortDraft}
+                            onChange={setCustomPortDraft}
+                            mono
+                            className="w-full"
+                          />
+                        </div>
+                      )}
+                      {showBabble && (
+                        <div>
+                          <label htmlFor="face-babblePortDraft" className="mb-1 block font-mono text-[10.5px] text-zinc-500">
+                            Babble
+                          </label>
+                          <HInput
+                            id="face-babblePortDraft"
+                            value={babblePortDraft}
+                            onChange={setBabblePortDraft}
+                            mono
+                            className="w-full"
+                          />
+                        </div>
+                      )}
+                      <div>
+                        <label htmlFor="face-oscPortDraft" className="mb-1 block font-mono text-[10.5px] text-zinc-500">
+                          VRChat OSC
+                        </label>
+                        <HInput
+                          id="face-oscPortDraft"
+                          value={oscPortDraft}
+                          onChange={setOscPortDraft}
+                          mono
+                          className="w-full"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="face-maxHzDraft" className="mb-1 block font-mono text-[10.5px] text-zinc-500">
+                          上限帧率
+                        </label>
+                        <div className="flex gap-1.5">
+                          <HInput
+                            id="face-maxHzDraft"
+                            value={maxHzDraft}
+                            onChange={setMaxHzDraft}
+                            mono
+                            className="w-full min-w-0"
+                          />
+                          <HButton variant="secondary" size="sm" className="shrink-0" onClick={handleApplyPorts}>
+                            应用
+                          </HButton>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
           </HCard>
 
           {/* Card 3: Custom Plugins & Declarative Mapping Packs */}
@@ -1047,6 +1374,25 @@ export function FaceView({
                   目录
                 </HButton>
               </div>
+            </div>
+
+            {/* Built-in community preset quick installers */}
+            <div className="flex flex-wrap items-center gap-2">
+              {COMMUNITY_PRESET_PACKS.map((preset) => {
+                const installed = pluginsState.plugins.some((p) => p.id === preset.id);
+                return (
+                  <HButton
+                    key={preset.id}
+                    variant={installed ? 'ghost' : 'secondary'}
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => void handleInstallPresetPack(preset)}
+                  >
+                    <PlusIcon className="size-3.5" />
+                    {preset.name}
+                  </HButton>
+                );
+              })}
             </div>
 
             {/* Quick rule creator */}

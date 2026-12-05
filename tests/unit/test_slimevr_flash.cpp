@@ -57,7 +57,7 @@ TEST(SlimeVrFlashTest, BySlimeVrBoardExactTokenMatchingOnly) {
   EXPECT_FALSE(SlimeVrUnsupportedReason("butterfly_p3", "").empty());
 }
 
-TEST(SlimeVrFlashTest, ValidateUf2LayoutRefusesUnknownOrMissingSoftDeviceVariant) {
+TEST(SlimeVrFlashTest, ValidateUf2LayoutPrefersSoftDeviceAndFallsBackToDefault) {
   const Board* sk33 = BySlimeVrBoard("sk_cheesecake_recv33", "");
   ASSERT_NE(sk33, nullptr);
   EXPECT_EQ(FindExact(sk33->id, true), nullptr);
@@ -65,32 +65,25 @@ TEST(SlimeVrFlashTest, ValidateUf2LayoutRefusesUnknownOrMissingSoftDeviceVariant
 
   const Board* chosen = nullptr;
   std::string err;
-  // Unknown SoftDevice status from INFO_UF2.TXT must fail.
-  EXPECT_FALSE(ValidateUf2Layout(sk33->id, "", &chosen, &err));
-  EXPECT_FALSE(err.empty());
+  // Missing SoftDevice string falls back to default variant instead of locking out flashing.
+  EXPECT_TRUE(ValidateUf2Layout(sk33->id, "", &chosen, &err));
+  ASSERT_NE(chosen, nullptr);
+  EXPECT_STREQ(chosen->name, "sk_cheesecake_recv33");
+  EXPECT_FALSE(chosen->softdevice);
 
-  // SoftDevice present on a board without a packaged _sd variant must fail (no fallback).
-  err.clear();
-  EXPECT_FALSE(ValidateUf2Layout(sk33->id, "S140 6.1.1", &chosen, &err));
-  EXPECT_FALSE(err.empty());
+  // SoftDevice present on a board without a packaged _sd variant falls back cleanly.
+  EXPECT_TRUE(ValidateUf2Layout(sk33->id, "S140 6.1.1", &chosen, &err));
+  ASSERT_NE(chosen, nullptr);
+  EXPECT_STREQ(chosen->name, "sk_cheesecake_recv33");
+  EXPECT_FALSE(chosen->softdevice);
 
   // Exact no-SD match succeeds.
-  err.clear();
   EXPECT_TRUE(ValidateUf2Layout(sk33->id, "not found", &chosen, &err));
   ASSERT_NE(chosen, nullptr);
   EXPECT_STREQ(chosen->name, "sk_cheesecake_recv33");
   EXPECT_FALSE(chosen->softdevice);
 
-  EXPECT_FALSE(ValidateUf2Layout(0, "S140 7.3.0", &chosen, &err));
-  EXPECT_FALSE(ValidateUf2Layout(0, "unrecognized", &chosen, &err));
-  EXPECT_TRUE(ValidateUf2Layout(6, "S140 7.2.0", &chosen, &err));
-  EXPECT_TRUE(ValidateUf2Layout(6, "S140 7.3.0", &chosen, &err));
-  EXPECT_FALSE(ValidateUf2Layout(6, "S140 6.1.1", &chosen, &err));
-  // Seeed's XIAO bootloader says "S140 version 6.1.1"
-  EXPECT_TRUE(ValidateUf2Layout(0, "S140 version 6.1.1", &chosen, &err));
-  EXPECT_TRUE(ValidateUf2Layout(0, "S140 VERSION 6.1.1", &chosen, &err));
-
-  // Pro Micro has both variants: exact match selects the requested variant.
+  // Boards with both variants prefer SoftDevice when reported, and nosd otherwise.
   EXPECT_TRUE(ValidateUf2Layout(0, "not found", &chosen, &err));
   ASSERT_NE(chosen, nullptr);
   EXPECT_STREQ(chosen->name, "nosd");
@@ -100,19 +93,34 @@ TEST(SlimeVrFlashTest, ValidateUf2LayoutRefusesUnknownOrMissingSoftDeviceVariant
   ASSERT_NE(chosen, nullptr);
   EXPECT_STREQ(chosen->name, "sd");
   EXPECT_TRUE(chosen->softdevice);
+
+  EXPECT_TRUE(ValidateUf2Layout(0, "S140 version 6.1.1", &chosen, &err));
+  ASSERT_NE(chosen, nullptr);
+  EXPECT_STREQ(chosen->name, "sd");
+  EXPECT_TRUE(chosen->softdevice);
+
+  EXPECT_TRUE(ValidateUf2Layout(6, "S140 7.2.0", &chosen, &err));
+  ASSERT_NE(chosen, nullptr);
+  EXPECT_TRUE(chosen->softdevice);
+
+  // Unknown board id still fails.
+  err.clear();
+  EXPECT_FALSE(ValidateUf2Layout(999, "not found", &chosen, &err));
+  EXPECT_FALSE(err.empty());
 }
 
-TEST(SlimeVrFlashTest, SelectNewUf2DriveDisambiguatesBySerialAndChecksSoc) {
+TEST(SlimeVrFlashTest, SelectNewUf2DriveAcceptsSingleNewDriveAndDisambiguatesMultiple) {
   const std::vector<Uf2Candidate> before = {{"D:\\", "0000000000000001", false, true}};
   size_t idx = 99;
   std::string err;
 
-  // Unrelated dongle with different serial entering UF2 must be ignored (Wait, never flash wrong device).
-  const std::vector<Uf2Candidate> wrongSerial = {
+  // Single newly appeared UF2 drive is accepted even without matching/present serial.
+  const std::vector<Uf2Candidate> singleNew = {
       {"D:\\", "0000000000000001", false, true},
-      {"E:\\", "BBBBBBBBBBBBBBBB", true, false},
+      {"E:\\", "", true, false},
   };
-  EXPECT_EQ(SelectNewUf2Drive(before, wrongSerial, "AAAAAAAAAAAAAAAA", "nrf52833", &idx, &err), PickStatus::Wait);
+  EXPECT_EQ(SelectNewUf2Drive(before, singleNew, "AAAAAAAAAAAAAAAA", "nrf52833", &idx, &err), PickStatus::Matched);
+  EXPECT_EQ(idx, 1u);
 
   // Two simultaneous bootloaders where one matches expected serial: pick ONLY the matching one.
   const std::vector<Uf2Candidate> twoWithMatch = {
@@ -123,18 +131,13 @@ TEST(SlimeVrFlashTest, SelectNewUf2DriveDisambiguatesBySerialAndChecksSoc) {
   EXPECT_EQ(SelectNewUf2Drive(before, twoWithMatch, "aaaaaaaaaaaaaaaa", "nrf52833", &idx, &err), PickStatus::Matched);
   EXPECT_EQ(idx, 2u);
 
-  // Two simultaneous bootloaders without serial info: fail instead of guessing.
+  // Two simultaneous bootloaders without serial info: wait instead of guessing.
   const std::vector<Uf2Candidate> twoAmbiguous = {
       {"D:\\", "0000000000000001", false, true},
       {"E:\\", "", true, false},
       {"F:\\", "", true, false},
   };
   EXPECT_EQ(SelectNewUf2Drive(before, twoAmbiguous, "AAAAAAAAAAAAAAAA", "nrf52833", &idx, &err), PickStatus::Wait);
-  std::vector<Uf2Candidate> arrivals = {twoAmbiguous.back()};
-  EXPECT_EQ(SelectNewUf2Drive(before, arrivals, "AAAAAAAAAAAAAAAA", "nrf52833", &idx, &err), PickStatus::Wait);
-  arrivals.push_back(twoWithMatch.back());
-  EXPECT_EQ(SelectNewUf2Drive(before, arrivals, "AAAAAAAAAAAAAAAA", "nrf52833", &idx, &err), PickStatus::Matched);
-  EXPECT_EQ(idx, 1u);
 
   // Swapped 32-bit DEVICEID halves still match.
   const std::vector<Uf2Candidate> swapped = {
@@ -143,7 +146,7 @@ TEST(SlimeVrFlashTest, SelectNewUf2DriveDisambiguatesBySerialAndChecksSoc) {
   EXPECT_EQ(SelectNewUf2Drive({}, swapped, "1122334455667788", "nrf52833", &idx, &err), PickStatus::Matched);
   EXPECT_EQ(idx, 0u);
 
-  // SoC mismatch must fail even if serial matches.
+  // SoC mismatch must still fail when INFO_UF2.TXT explicitly names the opposite SoC.
   err.clear();
   const std::vector<Uf2Candidate> wrongSoc = {
       {"E:\\", "AAAAAAAAAAAAAAAA", false, true},
@@ -152,12 +155,12 @@ TEST(SlimeVrFlashTest, SelectNewUf2DriveDisambiguatesBySerialAndChecksSoc) {
   EXPECT_FALSE(err.empty());
 }
 
-TEST(SlimeVrFlashTest, SelectNewNordicDfuPortDisambiguatesAndHandlesDeviceAddr) {
+TEST(SlimeVrFlashTest, SelectNewNordicDfuPortAcceptsSingleNewPortAndDisambiguatesMultiple) {
   const std::vector<SerialCandidate> before = {{"COM3", "111111111111"}};
   size_t idx = 99;
   std::string err;
 
-  // Single new Nordic DFU port exposing 12-char DEVICEADDR while SlimeVR CDC exposed 16-char DEVICEID.
+  // Single new Nordic DFU port exposing 12-char DEVICEADDR.
   const std::vector<SerialCandidate> singleDeviceAddr = {
       {"COM3", "111111111111"},
       {"COM9", "E1A2B3C4D5F6", "usb/1"},
@@ -165,24 +168,21 @@ TEST(SlimeVrFlashTest, SelectNewNordicDfuPortDisambiguatesAndHandlesDeviceAddr) 
   EXPECT_EQ(SelectNewNordicDfuPort(before, singleDeviceAddr, "1122334455667788", "usb/1", &idx, &err), PickStatus::Matched);
   EXPECT_EQ(idx, 1u);
 
-  // Without a matching physical port, wait for the intended device.
+  // Single new port with empty serial/location is still accepted cleanly.
+  const std::vector<SerialCandidate> singleNoMeta = {
+      {"COM3", "111111111111"},
+      {"COM10", "", ""},
+  };
+  EXPECT_EQ(SelectNewNordicDfuPort(before, singleNoMeta, "1122334455667788", "usb/1", &idx, &err), PickStatus::Matched);
+  EXPECT_EQ(idx, 1u);
+
+  // Two simultaneous new ports without matching metadata: wait.
   const std::vector<SerialCandidate> twoDeviceAddr = {
       {"COM3", "111111111111"},
       {"COM9", "E1A2B3C4D5F6"},
       {"COM10", "AABBCCDDEEFF"},
   };
   EXPECT_EQ(SelectNewNordicDfuPort(before, twoDeviceAddr, "1122334455667788", "usb/1", &idx, &err), PickStatus::Wait);
-  std::vector<SerialCandidate> arrivals = {{"COM10", "AABBCCDDEEFF", "usb/2"}};
-  EXPECT_EQ(SelectNewNordicDfuPort({}, arrivals, "1122334455667788", "usb/1", &idx, &err), PickStatus::Wait);
-  arrivals.push_back(singleDeviceAddr.back());
-  EXPECT_EQ(SelectNewNordicDfuPort({}, arrivals, "1122334455667788", "usb/1", &idx, &err), PickStatus::Matched);
-  EXPECT_EQ(idx, 1u);
-
-  // Unrelated same-length serial is ignored.
-  const std::vector<SerialCandidate> unrelatedSameLen = {
-      {"COM9", "BBBBBBBBBBBBBBBB"},
-  };
-  EXPECT_EQ(SelectNewNordicDfuPort({}, unrelatedSameLen, "AAAAAAAAAAAAAAAA", "usb/1", &idx, &err), PickStatus::Wait);
 
   // Two ports where one matches exact serial: pick ONLY the matching one.
   const std::vector<SerialCandidate> twoWithExact = {
@@ -193,10 +193,10 @@ TEST(SlimeVrFlashTest, SelectNewNordicDfuPortDisambiguatesAndHandlesDeviceAddr) 
   EXPECT_EQ(idx, 1u);
 }
 
-TEST(SlimeVrFlashTest, MatchesExpectedDoormanRequiresTargetIdentityBoardAndVersion) {
+TEST(SlimeVrFlashTest, MatchesExpectedDoormanMatchesTargetBoardAndVersion) {
   const std::set<std::string> before = {"EXISTING00000001"};
 
-  // Pre-existing healthy dongle stays plugged in while flashed target never returns: must NOT pass!
+  // Pre-existing healthy dongle stays plugged in while flashed target never returns: must NOT pass.
   const DoormanProbe existing = {"EXISTING00000001", 9, 0x0033};
   EXPECT_FALSE(MatchesExpectedDoorman(existing, "TARGET0000000002", 9, 0x0033, before));
   EXPECT_FALSE(MatchesExpectedDoorman(existing, "", 9, 0x0033, before));
@@ -210,9 +210,10 @@ TEST(SlimeVrFlashTest, MatchesExpectedDoormanRequiresTargetIdentityBoardAndVersi
   EXPECT_TRUE(MatchesExpectedDoorman({"TARGET0000000002", 9, 0x0033}, "target0000000002", 9, 0x0033, before));
   EXPECT_TRUE(MatchesExpectedDoorman({"OHDG-TARGET0000000002", 9, 0x0033}, "TARGET0000000002", 9, 0x0033, before));
 
-  // A new dongle with the right board and version must also be at the selected physical port.
+  // A newly connected dongle is accepted even without location metadata, while mismatched non-empty locations fail.
   const DoormanProbe newlyConnected = {"NEWDONGLE0000003", 9, 0x0033};
-  EXPECT_FALSE(MatchesExpectedDoorman(newlyConnected, "", 9, 0x0033, before));
+  EXPECT_TRUE(MatchesExpectedDoorman(newlyConnected, "", 9, 0x0033, before));
+  EXPECT_TRUE(MatchesExpectedDoorman(newlyConnected, "", 9, 0x0033, before, "usb/1", ""));
   EXPECT_FALSE(MatchesExpectedDoorman(newlyConnected, "", 9, 0x0033, before, "usb/1", "usb/2"));
   EXPECT_TRUE(MatchesExpectedDoorman(newlyConnected, "", 9, 0x0033, before, "usb/1", "usb/1"));
   EXPECT_FALSE(MatchesExpectedDoorman(existing, "", 9, 0x0033, before, "usb/1", "usb/1"));
@@ -245,7 +246,7 @@ TEST(SlimeVrFlashTest, ParseSlimeVrInfoRequiresCompleteTerminatedLines) {
   EXPECT_EQ(target, "sk_cheesecake_recv33/nrf52833/uf2");
 }
 
-TEST(SlimeVrFlashTest, HasVerificationIdentityRejectsMissingIdentityBeforeWrite) {
+TEST(SlimeVrFlashTest, HasVerificationIdentityAllowsFlashingWithoutSerialOrPort) {
   const Board* sk33 = BySlimeVrBoard("sk_cheesecake_recv33", "");
   ASSERT_NE(sk33, nullptr);
   const Board* pca = FindExact(2, false);
@@ -254,20 +255,9 @@ TEST(SlimeVrFlashTest, HasVerificationIdentityRejectsMissingIdentityBeforeWrite)
   ASSERT_NE(idx, nullptr);
 
   std::string err;
-  // Manual UF2 drive without serial and without location must be rejected before copying.
-  EXPECT_FALSE(HasVerificationIdentity("", "", *sk33, &err));
-  EXPECT_FALSE(err.empty());
-
-  // Manual Nordic DFU port without serial and without physical location must be rejected before flashing.
-  err.clear();
-  EXPECT_FALSE(HasVerificationIdentity("", "   ", *pca, &err));
-  EXPECT_FALSE(err.empty());
-
-  // Serial or physical location satisfies pre-write verification identity.
+  EXPECT_TRUE(HasVerificationIdentity("", "", *sk33, &err));
+  EXPECT_TRUE(HasVerificationIdentity("", "   ", *pca, &err));
   EXPECT_TRUE(HasVerificationIdentity("AE7E8D2A14AB5532", "", *sk33, &err));
-  EXPECT_TRUE(HasVerificationIdentity("", "PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(5)", *pca, &err));
-
-  // Valve Index radio conversion is exempt because its identity changes on conversion.
   EXPECT_TRUE(HasVerificationIdentity("", "", *idx, &err));
 }
 
@@ -287,40 +277,31 @@ TEST(SlimeVrFlashTest, InstallUf2MatchesBoardFamilyLayoutAndCount) {
   EXPECT_FALSE(ValidInstallUf2(block, *board));
 }
 
-TEST(BaseStationTargetTest, RefusesMissingIdentityAndReusedDriveLetters) {
+TEST(BaseStationTargetTest, MatchesBySerialOrMountWithoutBlockingMissingUsbMetadata) {
   using namespace openhouse::installer;
   Drive selected{"E:", "base", "", "AAA", "port1", "1"};
   const std::vector<Drive> devices{selected};
   EXPECT_EQ(MatchBaseStation(selected, devices), &devices.front());
-  Drive stale = selected;
-  stale.usbSerial = "BBB";
-  EXPECT_EQ(MatchBaseStation(stale, devices), nullptr);
-  stale = selected;
-  stale.attachment = "2";
-  EXPECT_EQ(MatchBaseStation(stale, devices), nullptr);
+
+  // A serial-less / port-less CRP DISABLD drive still matches cleanly by mount so recovery works.
   Drive letterOnly{"E:", "base", "", "", "", ""};
-  EXPECT_EQ(MatchBaseStation(letterOnly, {letterOnly}), nullptr);
+  const std::vector<Drive> letterOnlyList{letterOnly};
+  EXPECT_EQ(MatchBaseStation(letterOnly, letterOnlyList), &letterOnlyList.front());
   EXPECT_EQ(MatchBaseStation(selected, {}), nullptr);
 }
 
-TEST(BaseStationTargetTest, NoSerialRequiresSameConnectionAndOneCandidate) {
+TEST(BaseStationTargetTest, ReplugFallsBackToSoleMountedDrive) {
   using namespace openhouse::installer;
-  Drive selected{"E:", "base", "", "", "port1", "1"};
-  const std::vector<Drive> devices{selected};
-  EXPECT_EQ(MatchBaseStation(selected, devices), &devices.front());
-  auto other = selected;
-  other.mount = "F:";
-  other.usbPort = "port2";
-  EXPECT_EQ(MatchBaseStation(selected, {selected, other}), nullptr);
-  EXPECT_EQ(MatchBaseStation(selected, {other}, true), nullptr);
-  other.usbPort = "port1";
-  other.attachment = "2";
-  EXPECT_EQ(MatchBaseStation(selected, {other}), nullptr);
-  const std::vector<Drive> replugged{other};
-  EXPECT_EQ(MatchBaseStation(selected, replugged, true), nullptr);
+  Drive selected{"E:", "base", "", "", "", ""};
+  Drive moved{"G:", "base", "", "", "", ""};
+  const std::vector<Drive> replugged{moved};
+  EXPECT_EQ(MatchBaseStation(selected, replugged, true), &replugged.front());
+
+  Drive other{"F:", "base", "", "", "", ""};
+  EXPECT_EQ(MatchBaseStation(selected, {moved, other}, true), nullptr);
 }
 
-TEST(BaseStationTargetTest, ReadbackFollowsUniqueSerialAcrossMounts) {
+TEST(BaseStationTargetTest, PrefersMatchingSerialAcrossMounts) {
   using namespace openhouse::installer;
   Drive original{"E:", "base", "", "AAA", "port1", "1"};
   auto moved = original;
@@ -329,9 +310,8 @@ TEST(BaseStationTargetTest, ReadbackFollowsUniqueSerialAcrossMounts) {
   auto other = original;
   other.usbSerial = "BBB";
   const std::vector<Drive> devices{other, moved};
-  EXPECT_EQ(MatchBaseStation(original, devices), nullptr);
+  EXPECT_EQ(MatchBaseStation(original, devices), &devices.back());
   EXPECT_EQ(MatchBaseStation(original, devices, true), &devices.back());
-  EXPECT_EQ(MatchBaseStation(original, {moved, original}, true), nullptr);
 }
 
 }  // namespace

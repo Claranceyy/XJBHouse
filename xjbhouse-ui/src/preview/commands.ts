@@ -1,5 +1,130 @@
-import { popcount16, syncMockActiveMask, isMockHopTuningEqual, cloneMockDongle, cloneMockTelemetry, syncMockSpaceCalibFromSaved, getWebPreviewState, emitWebEvent, type WebPreviewState } from './state';
-import type { FaceCustomRule, FaceSourceMode, FaceTrackingConfig, FaceTuningParams, InstallerStatus, TelemetryState } from '../types';
+import {
+  popcount16,
+  syncMockActiveMask,
+  isMockHopTuningEqual,
+  cloneMockDongle,
+  cloneMockTelemetry,
+  syncMockSpaceCalibFromSaved,
+  getWebPreviewState,
+  emitWebEvent,
+  type MockFlashJobStep,
+  type WebPreviewState,
+} from './state';
+import type {
+  FaceCustomRule,
+  FaceEyeSource,
+  FaceMouthSource,
+  FaceSourceMode,
+  FaceTrackingConfig,
+  FaceTuningParams,
+  InstallerStatus,
+  JobStatus,
+  TelemetryState,
+} from '../types';
+
+function shouldForceMockFlashFail(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('flashFail') === '1'
+  );
+}
+
+function startMockFlashJob(
+  st: WebPreviewState,
+  cfg: {
+    steps: MockFlashJobStep[];
+    ok: boolean;
+    error?: string;
+    finalStatusText: string;
+    finalLogs?: string[];
+    onFinish?: () => void;
+  },
+): JobStatus {
+  const forceFail = shouldForceMockFlashFail();
+  const willOk = forceFail ? false : cfg.ok;
+  const errMsg = forceFail
+    ? cfg.error || '模拟刷写失败（flashFail=1）'
+    : (cfg.error ?? '');
+  const first = cfg.steps[0] ?? { progress: 0.15, statusText: '正在准备刷写...' };
+  const initialLogs = first.log ? [first.log] : [];
+  const snapshot: JobStatus = {
+    running: true,
+    finished: false,
+    ok: false,
+    progress: first.progress,
+    statusText: first.statusText,
+    error: '',
+    logs: [...initialLogs],
+  };
+  st.mockJob = {
+    steps: cfg.steps,
+    stepIndex: 0,
+    ok: willOk,
+    error: errMsg,
+    finalStatusText: cfg.finalStatusText,
+    finalLogs: cfg.finalLogs ?? [],
+    onFinish: willOk ? cfg.onFinish : undefined,
+    snapshot,
+  };
+  return { ...snapshot, logs: [...snapshot.logs] };
+}
+
+function pollMockFlashJob(st: WebPreviewState): JobStatus {
+  const job = st.mockJob;
+  if (!job) {
+    return {
+      running: false,
+      finished: true,
+      ok: true,
+      progress: 1,
+      statusText: '已恢复追踪器原厂 Watchman 固件',
+      error: '',
+      logs: ['VIVE Tracker 3.0 (LHR-9A120001): 原厂固件恢复成功'],
+    };
+  }
+  if (!job.snapshot.running) {
+    return { ...job.snapshot, logs: [...job.snapshot.logs] };
+  }
+
+  job.stepIndex += 1;
+  if (job.stepIndex < job.steps.length) {
+    const step = job.steps[job.stepIndex];
+    const nextLogs = step.log ? [...job.snapshot.logs, step.log] : [...job.snapshot.logs];
+    job.snapshot = {
+      running: true,
+      finished: false,
+      ok: false,
+      progress: step.progress,
+      statusText: step.statusText,
+      error: '',
+      logs: nextLogs,
+    };
+    return { ...job.snapshot, logs: [...job.snapshot.logs] };
+  }
+
+  const finalLogs = [...job.snapshot.logs, ...job.finalLogs];
+  if (job.ok) {
+    job.onFinish?.();
+  }
+  job.snapshot = {
+    running: false,
+    finished: true,
+    ok: job.ok,
+    progress: job.ok ? 1 : job.snapshot.progress,
+    statusText: job.ok ? job.finalStatusText : job.error || '刷写失败',
+    error: job.ok ? '' : job.error,
+    logs: finalLogs,
+  };
+  return { ...job.snapshot, logs: [...job.snapshot.logs] };
+}
+
+let mockCalibTimer: number | null = null;
+function clearMockCalibTimer() {
+  if (mockCalibTimer !== null && typeof window !== 'undefined') {
+    window.clearInterval(mockCalibTimer);
+    mockCalibTimer = null;
+  }
+}
 
 export function mockBridgeInvoke<T>(method: string, params: Record<string, unknown>): T {
   const st = getWebPreviewState();
@@ -10,7 +135,11 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
       const stockPreview =
         typeof window !== 'undefined' &&
         new URLSearchParams(window.location.search).get('stock') === '1';
-      return { dongles: stockPreview ? [] : [cloneMockDongle(d)] } as unknown as T;
+      return {
+        dongles: stockPreview
+          ? []
+          : [cloneMockDongle(d), ...st.extraDongles.map(cloneMockDongle)],
+      } as unknown as T;
     }
 
     case 'dongles.set_name': {
@@ -198,8 +327,89 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
       d.repeaterEnabled = Boolean(params.enabled);
       return { ok: true, enabled: d.repeaterEnabled } as unknown as T;
 
-    case 'dongles.update_repeater_ota':
-      return { ok: true, message: '无线中继器 OTA 升级完成' } as unknown as T;
+    case 'dongles.update_repeater_ota': {
+      const satId = Number(params.satId ?? 0);
+      const sat = d.relaySats.find((r) => r.id === satId);
+      return startMockFlashJob(st, {
+        steps: [
+          {
+            progress: 0.12,
+            statusText: `正在通过主接收器连接中继槽 #${satId}...`,
+            log: `[OTA] 目标主收 ${d.serial} · 中继槽 #${satId} (${sat?.autoSerial || 'Repeater'})`,
+          },
+          {
+            progress: 0.42,
+            statusText: '正在无线写入中继器备用固件分区 (42%)...',
+            log: '[OTA] 使用镜像 holyiot_21017-bankB.bin (0x0038)',
+          },
+          {
+            progress: 0.78,
+            statusText: '正在无线写入中继器备用固件分区 (78%)...',
+            log: '[OTA] 传输校验中，丢包重传 0 块',
+          },
+          {
+            progress: 0.94,
+            statusText: '正在提交分区并触发中继器重启...',
+            log: '[OTA] BankUpdate 提交确认成功，中继器正在重启',
+          },
+        ],
+        ok: true,
+        finalStatusText: `中继槽 #${satId} 无线固件已升级至 0x0038`,
+        finalLogs: [`[OTA] 中继槽 #${satId} (${sat?.autoSerial || 'Repeater'}) 升级完成`],
+        onFinish: () => {
+          if (sat) {
+            sat.autoFirmware = 0x0038;
+            sat.updateAvailable = false;
+          }
+        },
+      }) as unknown as T;
+    }
+
+    case 'dongles.update_radio': {
+      const slotIdx = Number(params.slot ?? 0);
+      const sl = d.slots.find((s) => s.slot === slotIdx);
+      const rx = st.telemetry.receivers.find((r) => r.slot === slotIdx);
+      return startMockFlashJob(st, {
+        steps: [
+          {
+            progress: 0.15,
+            statusText: `正在通过接收器向槽位 S${slotIdx} 加载无线电固件...`,
+            log: `[Radio] 目标槽位 S${slotIdx} (${sl?.serial || 'Tracker'}) · 镜像 doorman-radio-wm3.fw (0x6A00002D)`,
+          },
+          {
+            progress: 0.48,
+            statusText: `正在无线发送无线电分块 (48%)...`,
+            log: '[Radio] 按 4 字节对齐分块发送中...',
+          },
+          {
+            progress: 0.82,
+            statusText: `正在无线发送无线电分块 (82%)...`,
+            log: '[Radio] 数据发送完成，准备提交暂存区',
+          },
+          {
+            progress: 0.95,
+            statusText: '正在提交无线电固件并等待设备校验...',
+            log: '[Radio] 签名校验通过，已切换至 0x6A00002D',
+          },
+        ],
+        ok: true,
+        finalStatusText: `槽位 S${slotIdx} 无线电固件已升级至 0x6A00002D`,
+        finalLogs: [`[Radio] ${sl?.serial || `S${slotIdx}`} 无线电升级成功 (0x6A00002D)`],
+        onFinish: () => {
+          if (sl) {
+            sl.radio = 0x6a00002d;
+            sl.storedRadio = 0x6a00002d;
+            sl.radioUpdate = false;
+            sl.radioIncompatible = false;
+          }
+          if (rx) {
+            rx.radio = 0x6a00002d;
+            rx.radioOld = false;
+            rx.radioIncompatible = false;
+          }
+        },
+      }) as unknown as T;
+    }
 
     case 'dongles.reset':
       d.homeMask = d.savedHomeMask ?? 0xffff;
@@ -217,27 +427,41 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
         new URLSearchParams(window.location.search).get('outdated') === '1';
       const mockInstaller: InstallerStatus = {
         product: 'XJBHouse',
-        version: '1.3.5-web',
+        version: '1.3.5.01-web',
         steamvrRoot: 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR',
         steamvrSaved: true,
         steamvrValid: true,
         driverFound: true,
         installed: true,
-        installedVersion: isOutdatedMock ? '1.3.0' : '1.3.5',
+        installedVersion: isOutdatedMock ? '1.3.0' : '1.3.5.01',
         driverOutdated: isOutdatedMock,
         buildTime: 0,
         hasStockBackup: true,
         replaced: false,
         packageHasDriver: true,
         deviceAccessInstalled: true,
-        runningRuntimes: ['vrserver.exe'],
+        runningRuntimes: [...st.runningRuntimes],
         dataDir: '',
       };
       return mockInstaller as unknown as T;
     }
 
     case 'runtimes.list':
-      return { running: ['vrserver.exe'] } as unknown as T;
+      return { running: [...st.runningRuntimes] } as unknown as T;
+
+    case 'runtimes.close': {
+      const closed = [...st.runningRuntimes];
+      st.runningRuntimes = [];
+      emitWebEvent('xjb://telemetry-status', { connected: false });
+      return { ok: true, closed } as unknown as T;
+    }
+
+    case 'firmware.scan_usb': {
+      if (st.mockJob?.snapshot.running) {
+        return { busy: true } as unknown as T;
+      }
+      return structuredClone(st.usbScan) as unknown as T;
+    }
 
     case 'firmware.scan_all':
       return {
@@ -311,28 +535,316 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
       } as unknown as T;
 
     case 'job.status':
-      return {
-        running: false,
-        finished: true,
-        ok: true,
-        progress: 1,
-        statusText: '已恢复追踪器原厂 Watchman 固件',
-        error: '',
-        logs: ['VIVE Tracker 3.0 (LHR-9A120001): 原厂固件恢复成功'],
-      } as unknown as T;
+      return pollMockFlashJob(st) as unknown as T;
 
-    case 'firmware.flash_wired':
+    case 'firmware.flash_dongle_existing': {
+      const serial = String(params.serial ?? d.serial);
+      const blockedDongle = st.extraDongles.find((x) => x.serial === serial && x.update?.blocked);
+      if (blockedDongle?.update?.blocked) {
+        throw new Error(blockedDongle.update.blocked);
+      }
+      const updateRadios = params.updateRadios !== false;
+      return startMockFlashJob(st, {
+        steps: [
+          {
+            progress: 0.16,
+            statusText: `正在核对接收器 ${serial} 硬件身份...`,
+            log: `[Dongle] 目标接收器 ${d.boardName} (${serial}) · 当前 ${`0x${d.firmware.toString(16).toUpperCase().padStart(4, '0')}`}`,
+          },
+          ...(updateRadios
+            ? [
+                {
+                  progress: 0.38,
+                  statusText: '正在检查已配对槽位无线电版本...',
+                  log: '[Dongle] 槽位 S1 无线电固件同步升级完成 (0x6A00002D)',
+                },
+              ]
+            : []),
+          {
+            progress: 0.68,
+            statusText: '正在写入双分区备用固件 (Bank 0)...',
+            log: '[Dongle] 写入镜像 holyiot_21017-bankA.bin (0x0038, ext 2)',
+          },
+          {
+            progress: 0.9,
+            statusText: '正在等待目标接收器重启并核验身份...',
+            log: `[Dongle] BankUpdate 提交完成，已释放旧 HID 句柄，等待重新枚举`,
+          },
+        ],
+        ok: true,
+        finalStatusText: `${d.boardName} (${serial}) 已升级至 0x0038 并通过核验`,
+        finalLogs: [`${d.boardName} ${serial} 已就绪 (固件版本 0038, ext 2)`],
+        onFinish: () => {
+          d.firmware = 0x0038;
+          d.update = {
+            packaged: 0x0038,
+            packagedExt: 2,
+            ext: 2,
+            available: false,
+            blocked: '',
+          };
+          if (updateRadios) {
+            d.slots.forEach((s) => {
+              if (s.used && s.active) {
+                s.radio = 0x6a00002d;
+                s.storedRadio = 0x6a00002d;
+                s.radioUpdate = false;
+                s.radioIncompatible = false;
+              }
+            });
+            st.telemetry.receivers.forEach((r) => {
+              r.radio = 0x6a00002d;
+              r.radioOld = false;
+              r.radioIncompatible = false;
+            });
+          }
+        },
+      }) as unknown as T;
+    }
+
+    case 'firmware.flash_wired': {
+      const restore = Boolean(params.restore);
+      const serials = Array.isArray(params.serials) ? params.serials.map(String) : ['LHR-4B7A3AB9'];
+      const targetSerial = serials[0] || 'LHR-4B7A3AB9';
+      st.wiredFlashAttempts += 1;
+      const simulateFirstFail = st.wiredFlashAttempts === 1 && targetSerial === 'LHR-4B7A3AB9';
+      if (simulateFirstFail) {
+        return startMockFlashJob(st, {
+          steps: [
+            {
+              progress: 0.12,
+              statusText: `${targetSerial}: 正在启动 lighthouse_watchman_update.exe...`,
+              log: `Searching for device ${targetSerial}...`,
+            },
+            {
+              progress: 0.35,
+              statusText: `${targetSerial}: 正在通过 USB 写入无线电镜像...`,
+              log: `Attempting to update ${targetSerial} (--target=nrf52)...`,
+            },
+            {
+              progress: 0.68,
+              statusText: `${targetSerial}: 等待设备应用固件并重启...`,
+              log: 'Sending firmware image to nRF52 radio...',
+            },
+            {
+              progress: 0.85,
+              statusText: `${targetSerial}: 等待设备重新连接...`,
+              log: 'Waiting for firmware to apply update...',
+            },
+          ],
+          ok: false,
+          error: `${targetSerial}: 设备重连后停留在 Bootloader 模式 (28de:2301)，固件未提交成功`,
+          finalStatusText: `${targetSerial}: 刷写失败`,
+          finalLogs: [
+            'Device reconnected in the wrong mode',
+            `[复检] 检测到设备 ${targetSerial} 处于 Watchman v3 Bootloader (VID 28DE / PID 2301)`,
+            `Valve Index Controller (${targetSerial}): 失败 - 设备停留在 Bootloader 模式`,
+          ],
+        }) as unknown as T;
+      }
+
+      return startMockFlashJob(st, {
+        steps: [
+          {
+            progress: 0.15,
+            statusText: `${targetSerial}: 正在准备纯 ASCII 临时固件路径...`,
+            log: `[F3] 已复制镜像到纯英文临时路径 C:\\ProgramData\\xjbhouse\\tmp\\radio-wm3.fw`,
+          },
+          {
+            progress: 0.45,
+            statusText: `${targetSerial}: 正在写入${restore ? '原厂' : ' XJBHouse '}无线电固件...`,
+            log: `Attempting to update ${targetSerial} (--target=nrf52)...`,
+          },
+          {
+            progress: 0.78,
+            statusText: `${targetSerial}: 等待设备应用更新并重新连接...`,
+            log: 'Waiting for firmware to apply update...',
+          },
+          {
+            progress: 0.94,
+            statusText: `${targetSerial}: 正在复检 USB 应用态枚举...`,
+            log: 'Successfully updated firmware.',
+          },
+        ],
+        ok: true,
+        finalStatusText: restore
+          ? `${targetSerial}: SteamVR 原厂无线电固件已恢复并通过复检`
+          : `${targetSerial}: XJBHouse 无线电固件已刷入并通过复检`,
+        finalLogs: [
+          'Done',
+          `[复检] ${targetSerial} 已回到应用态 PID 0x2300，无 28de:2301 残留`,
+        ],
+      }) as unknown as T;
+    }
+
+    case 'firmware.exit_wired_bootloader': {
+      return startMockFlashJob(st, {
+        steps: [
+          {
+            progress: 0.25,
+            statusText: '正在检查 Watchman v3 Bootloader 设备...',
+            log: '[Bootloader] 检测到 1 台 28de:2301 设备，准备执行 lighthouse_watchman_update -Rw3',
+          },
+          {
+            progress: 0.65,
+            statusText: '已发送退出 Bootloader 指令，等待设备重启...',
+            log: 'Rebooting Watchman v3 bootloader into application mode...',
+          },
+          {
+            progress: 0.92,
+            statusText: '正在复检 USB 设备枚举状态...',
+            log: 'Device reconnected in application mode (PID 0x2300)',
+          },
+        ],
+        ok: true,
+        finalStatusText: 'Watchman v3 设备已成功退出 Bootloader 模式',
+        finalLogs: ['[Bootloader] 28de:2301 已清除，设备恢复正常'],
+        onFinish: () => {
+          st.usbScan.wiredDevices = (st.usbScan.wiredDevices ?? []).filter((w) => !w.bootloader);
+        },
+      }) as unknown as T;
+    }
+
+    case 'firmware.flash_dongle_uf2': {
+      const mount = String(params.driveMount ?? 'E:\\');
+      return startMockFlashJob(st, {
+        steps: [
+          {
+            progress: 0.2,
+            statusText: `正在校验 UF2 刷机盘 (${mount}) 布局...`,
+            log: `[UF2] 使用固件包: promicro_nrf52840-sd.zip`,
+          },
+          {
+            progress: 0.6,
+            statusText: '正在写入 UF2 分区 (最后 8KiB 按 512B 逐块写入)...',
+            log: `[UF2] 写入 ${mount}NEW.UF2 (末块复位容错已启用)`,
+          },
+          {
+            progress: 0.9,
+            statusText: '正在等待新 Doorman 接收器上线核验...',
+            log: '[UF2] 末块写入后设备自动复位，等待 HID 重新枚举',
+          },
+        ],
+        ok: true,
+        finalStatusText: 'ProMicro nRF52840 已刷入 Doorman 0x0038 并上线',
+        finalLogs: ['ProMicro nRF52840 F1A2B3C4 已就绪 (固件版本 0038)'],
+        onFinish: () => {
+          st.usbScan.uf2Drives = (st.usbScan.uf2Drives ?? []).filter((u) => u.mount !== mount);
+        },
+      }) as unknown as T;
+    }
+
+    case 'firmware.flash_dongle_dfu': {
+      const port = String(params.port ?? 'COM7');
+      return startMockFlashJob(st, {
+        steps: [
+          {
+            progress: 0.2,
+            statusText: `正在打开 Nordic DFU 串口 (${port})...`,
+            log: `[DFU] 使用固件包: holyiot_21017.zip · 端口 ${port}`,
+          },
+          {
+            progress: 0.65,
+            statusText: '正在通过串口 DFU 刷写固件...',
+            log: '[DFU] 传输 HEX 镜像至基址 0x1000...',
+          },
+          {
+            progress: 0.9,
+            statusText: '正在等待 Doorman 接收器重启并核验身份...',
+            log: '[DFU] 串口刷写完成，等待 HID 枚举',
+          },
+        ],
+        ok: true,
+        finalStatusText: `Nordic DFU (${port}) 已刷入 Doorman 0x0038 并上线`,
+        finalLogs: ['Holyiot 21017 DFU 刷写并核验完成 (固件版本 0038)'],
+        onFinish: () => {
+          st.usbScan.dfuDevices = (st.usbScan.dfuDevices ?? []).filter((x) => x.port !== port);
+          st.usbScan.dfuPorts = (st.usbScan.dfuPorts ?? []).filter((p) => p !== port);
+        },
+      }) as unknown as T;
+    }
+
+    case 'firmware.flash_slimevr': {
+      const port = String(params.port ?? 'COM9');
+      return startMockFlashJob(st, {
+        steps: [
+          {
+            progress: 0.2,
+            statusText: `正在向 SlimeVR 接收器 (${port}) 发送进入 DFU 指令...`,
+            log: `[SlimeVR] 目标 ${port} (SlimeVR nRF52840 Dongle)`,
+          },
+          {
+            progress: 0.6,
+            statusText: '已进入 UF2 刷机模式，正在写入 Doorman 固件...',
+            log: '[SlimeVR] 使用固件包: promicro_nrf52840-sd.zip',
+          },
+          {
+            progress: 0.9,
+            statusText: '正在等待新 Doorman 接收器上线核验...',
+            log: '[SlimeVR] 设备已重启并枚举为 Doorman Dongle',
+          },
+        ],
+        ok: true,
+        finalStatusText: 'SlimeVR 接收器已一键转为 Doorman (0x0038)',
+        finalLogs: ['SlimeVR nRF52840 已就绪 (固件版本 0038)'],
+        onFinish: () => {
+          st.usbScan.slimevrReceivers = (st.usbScan.slimevrReceivers ?? []).filter(
+            (s) => s.port !== port,
+          );
+        },
+      }) as unknown as T;
+    }
+
+    case 'firmware.flash_basestation': {
+      const restore = Boolean(params.restore);
+      const mount = String(params.driveMount ?? 'F:\\');
+      const chosenImg = restore
+        ? 'lighthouse_tx_htc_2_0-436.bin'
+        : 'lhbs-v1-4bs-35680a1.bin';
+      return startMockFlashJob(st, {
+        steps: [
+          {
+            progress: 0.25,
+            statusText: `正在校验 1.0 基站刷机盘 (${mount})...`,
+            log: `[BaseStation] 选定固件镜像: ${chosenImg}`,
+          },
+          {
+            progress: 0.72,
+            statusText: '正在写入 firmware.bin 至 CRP DISABLD 分区...',
+            log: `[BaseStation] 正在写入 ${mount}firmware.bin (65536 bytes)`,
+          },
+          {
+            progress: 0.95,
+            statusText: '正在刷新磁盘缓存并校验写入字节...',
+            log: '[BaseStation] 写入与同步刷盘完成',
+          },
+        ],
+        ok: true,
+        finalStatusText: restore
+          ? `1.0 基站已还原原厂固件 (${chosenImg})`
+          : `1.0 基站已刷入四基站固件 (${chosenImg})`,
+        finalLogs: [`[BaseStation] 完成: ${chosenImg}`],
+      }) as unknown as T;
+    }
+
     case 'firmware.flash_wireless':
-    case 'firmware.flash_slimevr':
-      return {
-        running: true,
-        finished: false,
-        ok: false,
-        progress: 0.45,
-        statusText: '正在写入 SteamVR 原厂无线电固件...',
-        error: '',
-        logs: [],
-      } as unknown as T;
+      return startMockFlashJob(st, {
+        steps: [
+          {
+            progress: 0.35,
+            statusText: '正在无线写入设备无线电固件...',
+            log: '[Wireless] 正在发送分块...',
+          },
+          {
+            progress: 0.85,
+            statusText: '正在提交暂存区...',
+            log: '[Wireless] 提交校验通过',
+          },
+        ],
+        ok: true,
+        finalStatusText: '无线设备固件已暂存',
+        finalLogs: ['无线设备无线电刷写完成'],
+      }) as unknown as T;
 
     case 'spacecalib.external_status':
       return { ...st.extCalib } as unknown as T;
@@ -472,15 +984,45 @@ function applyMockFaceTrackingCommand(
       src.sourceMode === 'vd' ||
       src.sourceMode === 'steamlink' ||
       src.sourceMode === 'pico' ||
+      src.sourceMode === 'mobile' ||
+      src.sourceMode === 'diy' ||
       src.sourceMode === 'osc'
     ) {
       cfg.sourceMode = src.sourceMode as FaceSourceMode;
+    }
+    if (
+      src.eyeSource === 'auto' ||
+      src.eyeSource === 'vd' ||
+      src.eyeSource === 'steamlink' ||
+      src.eyeSource === 'pico' ||
+      src.eyeSource === 'mobile' ||
+      src.eyeSource === 'etvr' ||
+      src.eyeSource === 'osc' ||
+      src.eyeSource === 'none'
+    ) {
+      cfg.eyeSource = src.eyeSource as FaceEyeSource;
+    }
+    if (
+      src.faceSource === 'auto' ||
+      src.faceSource === 'vd' ||
+      src.faceSource === 'steamlink' ||
+      src.faceSource === 'pico' ||
+      src.faceSource === 'mobile' ||
+      src.faceSource === 'babble' ||
+      src.faceSource === 'osc' ||
+      src.faceSource === 'none'
+    ) {
+      cfg.faceSource = src.faceSource as FaceMouthSource;
     }
     if (typeof src.oscOutHost === 'string' && src.oscOutHost) cfg.oscOutHost = src.oscOutHost;
     if (typeof src.oscOutPort === 'number') cfg.oscOutPort = src.oscOutPort;
     if (typeof src.steamLinkPort === 'number') cfg.steamLinkPort = src.steamLinkPort;
     if (typeof src.picoPort === 'number') cfg.picoPort = src.picoPort;
     if (typeof src.customOscInPort === 'number') cfg.customOscInPort = src.customOscInPort;
+    if (typeof src.liveLinkPort === 'number') cfg.liveLinkPort = src.liveLinkPort;
+    if (typeof src.meowFacePort === 'number') cfg.meowFacePort = src.meowFacePort;
+    if (typeof src.babblePort === 'number') cfg.babblePort = src.babblePort;
+    if (typeof src.customOscAllowLan === 'boolean') cfg.customOscAllowLan = src.customOscAllowLan;
     if (typeof src.sendVrcNativeEye === 'boolean') cfg.sendVrcNativeEye = src.sendVrcNativeEye;
     if (typeof src.autoCloseOnOffHead === 'boolean') cfg.autoCloseOnOffHead = src.autoCloseOnOffHead;
     if (typeof src.binaryEncoding === 'boolean') cfg.binaryEncoding = src.binaryEncoding;
@@ -494,11 +1036,44 @@ function applyMockFaceTrackingCommand(
     ft.enabled = cfg.enabled;
     ft.paused = cfg.paused;
     ft.sourceMode = cfg.sourceMode;
-    ft.activeSource = cfg.enabled
-      ? cfg.sourceMode === 'auto'
-        ? 'vd'
-        : cfg.sourceMode
-      : 'none';
+    const eyeResolved = !cfg.enabled
+      ? 'none'
+      : cfg.eyeSource && cfg.eyeSource !== 'auto'
+        ? cfg.eyeSource === 'etvr'
+          ? 'osc'
+          : cfg.eyeSource === 'mobile'
+            ? 'livelink'
+            : cfg.eyeSource
+        : cfg.sourceMode === 'auto'
+          ? 'vd'
+          : cfg.sourceMode === 'mobile'
+            ? 'livelink'
+            : cfg.sourceMode === 'diy'
+              ? 'osc'
+              : cfg.sourceMode;
+    const faceResolved = !cfg.enabled
+      ? 'none'
+      : cfg.faceSource && cfg.faceSource !== 'auto'
+        ? cfg.faceSource === 'mobile'
+          ? 'livelink'
+          : cfg.faceSource
+        : cfg.sourceMode === 'auto'
+          ? 'vd'
+          : cfg.sourceMode === 'mobile'
+            ? 'livelink'
+            : cfg.sourceMode === 'diy'
+              ? 'babble'
+              : cfg.sourceMode;
+    ft.activeEyeSource = eyeResolved;
+    ft.activeFaceSource = faceResolved;
+    ft.activeSource =
+      eyeResolved === 'none' && faceResolved === 'none'
+        ? 'none'
+        : eyeResolved === 'none'
+          ? faceResolved
+          : faceResolved === 'none' || eyeResolved === faceResolved
+            ? eyeResolved
+            : `${eyeResolved}+${faceResolved}`;
     ft.usingAvatarOverride = Boolean(
       cfg.usePerAvatarConfig && ft.avatarId && cfg.avatarOverrides[ft.avatarId],
     );
@@ -565,16 +1140,35 @@ export function mockHandleTelemetryCmd(command: Record<string, unknown>): number
   if (command.cmd === 'updateRadio') {
     const rx = st.telemetry.receivers.find((r) => r.serial === String(command.receiver ?? ''));
     if (rx) {
-      rx.update = 'updating';
-      rx.updateProgress = 0.5;
+      rx.update = 'sending';
+      rx.updateProgress = 0.25;
+      rx.updateError = '';
       emitWebEvent('xjb://telemetry-state', cloneMockTelemetry(st.telemetry));
+      window.setTimeout(() => {
+        rx.update = 'updating';
+        rx.updateProgress = 0.62;
+        emitWebEvent('xjb://telemetry-state', cloneMockTelemetry(st.telemetry));
+      }, 420);
+      window.setTimeout(() => {
+        rx.update = 'committing';
+        rx.updateProgress = 0.9;
+        emitWebEvent('xjb://telemetry-state', cloneMockTelemetry(st.telemetry));
+      }, 850);
       window.setTimeout(() => {
         rx.update = 'done';
         rx.updateProgress = 1;
+        rx.radio = 0x6a00002d;
         rx.radioOld = false;
         rx.radioIncompatible = false;
+        const sl = st.dongle.slots.find((s) => s.slot === rx.slot);
+        if (sl) {
+          sl.radio = 0x6a00002d;
+          sl.storedRadio = 0x6a00002d;
+          sl.radioUpdate = false;
+          sl.radioIncompatible = false;
+        }
         emitWebEvent('xjb://telemetry-state', cloneMockTelemetry(st.telemetry));
-      }, 900);
+      }, 1300);
     }
     return 1;
   }
@@ -606,15 +1200,32 @@ export function mockHandleTelemetryCmd(command: Record<string, unknown>): number
       sv.hideHeadTracker = hide;
       syncMockSpaceCalibFromSaved(st);
     } else if (action === 'resetMount') {
+      clearMockCalibTimer();
       sc.state = 'learning_mount';
       sc.mountLearned = false;
-      window.setTimeout(() => {
-        sc.mountLearned = true;
-        sc.state = 'aligned';
-        sc.liveOffsetMm = 1.2;
-        emitWebEvent('xjb://telemetry-state', cloneMockTelemetry(st.telemetry));
-      }, 900);
+      sc.samplesCollected = 18;
+      sc.samplesTarget = 90;
+      sc.progress = 0.2;
+      sc.qualityHint = '正在连续学习头显支架偏移，请缓慢左右转头、抬头低头与歪头';
+      if (typeof window !== 'undefined') {
+        mockCalibTimer = window.setInterval(() => {
+          sc.samplesCollected = Math.min(sc.samplesTarget, sc.samplesCollected + 9);
+          sc.progress = sc.samplesCollected / Math.max(1, sc.samplesTarget);
+          if (sc.samplesCollected >= sc.samplesTarget) {
+            clearMockCalibTimer();
+            sc.mountLearned = true;
+            sc.state = 'aligned';
+            sc.liveOffsetMm = 1.2;
+            sc.rmsErrorMm = 1.12;
+            sc.axisCoveragePct = 94;
+            sc.qualityGrade = 'excellent';
+            sc.qualityHint = '支架学习完成，已进入实时连续对齐';
+          }
+          emitWebEvent('xjb://telemetry-state', cloneMockTelemetry(st.telemetry));
+        }, 350);
+      }
     } else if (action === 'startStatic') {
+      clearMockCalibTimer();
       if (typeof command.refSerial === 'string') sc.refSerial = command.refSerial;
       if (typeof command.targetSerial === 'string') sc.targetSerial = command.targetSerial;
       sc.mode = 'static';
@@ -628,10 +1239,35 @@ export function mockHandleTelemetryCmd(command: Record<string, unknown>): number
           ? '保持追踪器紧贴头显，缓慢左右转头、抬头低头与歪头'
           : '捏牢手柄与追踪器，在胸前小范围缓慢三轴翻腕转动';
       sc.lastError = '';
-      sc.samplesCollected = 48;
+      sc.samplesCollected = 24;
       sc.samplesTarget = 150;
-      sc.progress = 0.32;
+      sc.progress = 24 / 150;
+      if (typeof window !== 'undefined') {
+        mockCalibTimer = window.setInterval(() => {
+          sc.samplesCollected = Math.min(sc.samplesTarget, sc.samplesCollected + 10);
+          sc.progress = sc.samplesCollected / Math.max(1, sc.samplesTarget);
+          if (sc.samplesCollected >= 60 && sc.samplesCollected < 90) {
+            sc.needsMultiAxisHint = true;
+            sc.qualityHint = '再多加一点抬头/低头与左右歪头（俯仰+翻滚），不要只水平转圈';
+          } else {
+            sc.needsMultiAxisHint = false;
+            sc.qualityHint = '旋转覆盖良好，继续缓慢 8 字画圈直到采样完成';
+          }
+          if (sc.samplesCollected >= sc.samplesTarget) {
+            clearMockCalibTimer();
+            sc.state = 'aligned';
+            sc.active = true;
+            sc.rmsErrorMm = 1.15;
+            sc.axisCoveragePct = 95;
+            sc.qualityScore = 97;
+            sc.qualityGrade = 'excellent';
+            sc.qualityHint = '校准数据质量极佳，多轴覆盖充分，可长期稳定使用';
+          }
+          emitWebEvent('xjb://telemetry-state', cloneMockTelemetry(st.telemetry));
+        }, 350);
+      }
     } else if (action === 'cancel') {
+      clearMockCalibTimer();
       sc.state = sc.rmsErrorMm > 0 ? 'aligned' : 'idle';
       sc.qualityGrade = sc.rmsErrorMm > 0 ? 'excellent' : 'none';
       sc.qualityHint = sc.rmsErrorMm > 0 ? '校准数据质量极佳，多轴覆盖充分，可长期稳定使用' : '';
@@ -664,6 +1300,23 @@ export function mockHandleTelemetryCmd(command: Record<string, unknown>): number
       sc.state = 'idle';
     }
     emitWebEvent('xjb://telemetry-state', cloneMockTelemetry(st.telemetry));
+    return 1;
+  }
+  if (command.cmd === 'renameTracker') {
+    const serial = String(command.serial ?? '').trim();
+    const name = String(command.name ?? '').trim();
+    if (serial) {
+      if (st.telemetry.settings) {
+        const cur = (st.telemetry.settings.trackerNames as Record<string, string> | undefined) ?? {};
+        const next = { ...cur };
+        if (name) next[serial] = name;
+        else delete next[serial];
+        st.telemetry.settings.trackerNames = next;
+      }
+      const slot = st.dongle.slots.find((s) => s.serial === serial);
+      if (slot) slot.nickname = name;
+      emitWebEvent('xjb://telemetry-state', cloneMockTelemetry(st.telemetry));
+    }
     return 1;
   }
   if (command.cmd === 'set' && typeof command.key === 'string' && st.telemetry.settings) {

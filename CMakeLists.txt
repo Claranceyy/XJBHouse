@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(liblighthouse VERSION 1.3.5 LANGUAGES CXX)
+project(liblighthouse VERSION 1.3.5.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -551,7 +551,7 @@ if(LH_BUILD_TESTS)
   if(LH_BUILD_USB)
     target_sources(lh_unit_tests PRIVATE tests/unit/test_report_parser.cpp tests/unit/test_device_config.cpp
       tests/unit/test_raw_capture.cpp tests/unit/test_radio_mode.cpp tests/unit/test_hid_list.cpp
-      tests/unit/test_doorman_channels.cpp)
+      tests/unit/test_doorman_channels.cpp tests/unit/test_flash_core.cpp)
     add_library(lh_test_stock_driver SHARED tests/common/stock_driver_fixture.cpp)
     target_sources(lh_unit_tests PRIVATE tests/unit/test_stock_driver.cpp)
     target_compile_definitions(lh_unit_tests PRIVATE LH_TEST_STOCK_DRIVER="$<TARGET_FILE:lh_test_stock_driver>")

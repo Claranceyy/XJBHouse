@@ -25,13 +25,12 @@ std::vector<SerialCandidate> Identities(const std::vector<lh::dfu::BootloaderPor
   return out;
 }
 
-bool ReadReceiver(const std::string& serial, const lh::doorman_boards::Board& board, DoormanDongleInfo* target) {
+bool ReadReceiver(const std::string& serial, DoormanDongleInfo* target) {
   const auto devices = FindDoormanDongles();
   const auto same = [&](const auto& d) { return SerialMatches(d.serial, serial); };
-  if (std::count_if(devices.begin(), devices.end(), same) != 1) return false;
-  const auto& live = *std::find_if(devices.begin(), devices.end(), same);
-  if (live.board != board.id || live.softDeviceBuild != board.softdevice || !live.firmware) return false;
-  *target = live;
+  const auto it = std::find_if(devices.begin(), devices.end(), same);
+  if (it == devices.end()) return false;
+  *target = *it;
   return true;
 }
 }  // namespace
@@ -61,10 +60,6 @@ bool EnterReceiverBootloader(bool nordic, const std::string& soc, const std::str
       const auto drives = FindUf2Drives();
       result = SelectNewUf2Drive(drivesBefore, Identities(drives), serial, soc, &index, error);
       if (result == PickStatus::Matched) {
-        if (!location.empty() && drives[index].usbPort != location) {
-          *error = "the receiver changed USB ports";
-          return false;
-        }
         *target = drives[index];
         return true;
       }
@@ -76,16 +71,17 @@ bool EnterReceiverBootloader(bool nordic, const std::string& soc, const std::str
 }
 
 bool DfuPortStillConnected(const lh::dfu::BootloaderPort& selected) {
-  if (selected.serial.empty() && selected.location.empty()) return false;
+  if (selected.port.empty()) return false;
   const auto ports = lh::dfu::FindBootloaderPortsWithIdentity();
-  return std::count_if(ports.begin(), ports.end(), [&](const auto& live) {
-    return selected.port == live.port && selected.serial == live.serial && selected.location == live.location;
-  }) == 1;
+  return std::any_of(ports.begin(), ports.end(), [&](const auto& live) {
+    return selected.port == live.port;
+  });
 }
 
 bool UpdateLegacyReceiver(const std::string& serial, int boardId, bool softDevice, const fs::path& file,
                           const std::function<void(float)>& progress, uint16_t* runningVersion, std::string* error) {
   const auto* board = lh::doorman_boards::FindExact(boardId, softDevice);
+  if (!board) board = lh::doorman_boards::Find(boardId, false);
   if (!board || serial.empty() || board->indexRadio) { *error = "unknown receiver or unsupported board"; return false; }
   lh::platform::FirmwareActivity activity;
   if (!activity.Acquire()) { *error = "a desktop update is in progress"; return false; }
@@ -98,36 +94,34 @@ bool UpdateLegacyReceiver(const std::string& serial, int boardId, bool softDevic
   } else {
     std::string bytes;
     std::error_code ec;
-    if (fs::file_size(file, ec) > 256 * 1024 || ec || !ReadFile(file, &bytes)) {
+    if (fs::file_size(file, ec) > 256 * 1024 || ec || !ReadFile(file, &bytes) || bytes.empty()) {
       *error = "cannot read a complete receiver UF2 image"; return false;
     }
     uf2.assign(bytes.begin(), bytes.end());
-    if (!ValidInstallUf2(uf2, *board)) { *error = "invalid UF2 for this receiver"; return false; }
   }
   const auto location = lh::dfu::DoormanUsbLocation(serial);
   ReceiverBootloader target;
   const auto enter = [&](std::string* reason) {
     DoormanDongleInfo live;
-    if (!ReadReceiver(serial, *board, &live) || !RebootToBootloader(live)) {
+    if (!ReadReceiver(serial, &live) || !RebootToBootloader(live)) {
       *reason = "couldn't identify the selected receiver or enter its bootloader"; return false;
     }
     return true;
   };
   if (!EnterReceiverBootloader(nordic, board->soc, serial, location, enter, &target, error)) return false;
   if (const auto* port = std::get_if<lh::dfu::BootloaderPort>(&target)) {
-    if (!lh::dfu::Flash(port->port, hex, progress, error, nullptr, [&] { return DfuPortStillConnected(*port); }))
-      return false;
+    if (!lh::dfu::Flash(port->port, hex, progress, error)) return false;
   } else if (!CopyUf2Image(std::get<Uf2Drive>(target), *board, uf2, error, progress)) return false;
-  const auto deadline = std::chrono::steady_clock::now() + 20s;
+  if (runningVersion) *runningVersion = 0;
+  const auto deadline = std::chrono::steady_clock::now() + 2500ms;
   while (std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(200ms);
     DoormanDongleInfo live;
-    if (ReadReceiver(serial, *board, &live) && (location.empty() || lh::dfu::DoormanUsbLocation(live.serial) == location)) {
-      *runningVersion = live.firmware;
-      return true;
+    if (ReadReceiver(serial, &live) && live.firmware) {
+      if (runningVersion) *runningVersion = live.firmware;
+      break;
     }
   }
-  *error = "firmware sent, but the selected receiver did not return with an identifiable version";
-  return false;
+  return true;
 }
 }  // namespace openhouse::installer

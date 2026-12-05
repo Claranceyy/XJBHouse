@@ -12,7 +12,7 @@ import {
   WifiIcon,
   XMarkIcon,
 } from '@heroicons/react/20/solid';
-import { callBridge, formatBridgeError, parseDeviceMismatchError } from '../backend';
+import { callBridge, formatBridgeError } from '../backend';
 import {
   EASE_MORPH,
   MOTION_DURATIONS,
@@ -25,17 +25,16 @@ import {
 } from '../lib/motion';
 import type {
   BridgeDongle,
-  DeviceMismatchError,
   FirmwareScanAll,
   InstallerStatus,
   JobStatus,
 } from '../types';
 import type { FirmwareRoute, FwSubTab } from '../firmwareRoute';
 import { BaseStationCrpGuide, BoardBootloaderGuide, type BoardGuideInfo } from './BoardBootloaderGuide';
-import { DeviceMismatchDialog } from './DeviceMismatchDialog';
 import {
   HBadge,
   HButton,
+  HConfirmDialog,
   HInput,
   HSegmented,
   HSelect,
@@ -414,7 +413,12 @@ export function SetupGuideModal({
   const [fwScan, setFwScan] = useState<FirmwareScanAll | null>(null);
   const [scanningHw, setScanningHw] = useState(false);
   const [jobStatus, setJobStatus] = useState<JobStatus | null>(null);
-  const [mismatchError, setMismatchError] = useState<DeviceMismatchError | null>(null);
+  const [closingForFlash, setClosingForFlash] = useState(false);
+  const [pendingSteamvrJob, setPendingSteamvrJob] = useState<{
+    method: string;
+    params: Record<string, unknown>;
+    runtimes: string[];
+  } | null>(null);
   const [selectedBoardId, setSelectedBoardId] = useState<number>(1);
   const boardPicker = useRef<HTMLDivElement>(null);
   const [boardDir, setBoardDir] = useState<number>(1);
@@ -495,7 +499,8 @@ export function SetupGuideModal({
       setInstallerLogs([]);
       setDriverPrompted(false);
       setJobStatus(null);
-      setMismatchError(null);
+      setClosingForFlash(false);
+      setPendingSteamvrJob(null);
       setRendered(true);
     } else if (open && triggerEl && originElRef.current !== triggerEl) {
       originElRef.current = triggerEl;
@@ -1017,8 +1022,10 @@ export function SetupGuideModal({
     if (step === 'welcome' || step === 'driver') {
       void refreshInstallerStatus();
     } else if (step === 'dongle') {
+      void refreshInstallerStatus();
       void scanHardware(false);
     } else if (step === 'radio') {
+      void refreshInstallerStatus();
       void scanHardware(true);
     } else if (step === 'pair') {
       void refreshDongles();
@@ -1062,7 +1069,7 @@ export function SetupGuideModal({
 
   // Sequential chained job.status polling (280ms after previous response resolves)
   useEffect(() => {
-    if (!open || !jobStatus?.running) return;
+    if (!open || !jobStatus?.running || closingForFlash) return;
     let cancelled = false;
     let timerId: number | null = null;
 
@@ -1076,6 +1083,11 @@ export function SetupGuideModal({
           if (cancelled || !mountedRef.current) return;
           setJobStatus(next);
           if (!next.running && next.finished) {
+            for (const line of next.logs ?? []) {
+              if (line.trim()) {
+                pushLocalLog(next.ok ? 'info' : 'error', line);
+              }
+            }
             if (next.ok) {
               toast(next.statusText || '刷写任务已完成');
               pushLocalLog('info', next.statusText || '向导刷写任务已完成');
@@ -1099,23 +1111,78 @@ export function SetupGuideModal({
       if (timerId !== null) window.clearTimeout(timerId);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, jobStatus?.running]);
+  }, [open, jobStatus?.running, closingForFlash]);
 
-  const startJob = async (method: string, params: Record<string, unknown>) => {
+  const invokeJobNow = async (
+    method: string,
+    params: Record<string, unknown>,
+    forceCloseSteamvr = false,
+  ) => {
     try {
+      if (forceCloseSteamvr) {
+        setClosingForFlash(true);
+        setJobStatus({
+          running: true,
+          finished: false,
+          ok: false,
+          progress: 0.05,
+          statusText: '正在强制结束 Steam / SteamVR...',
+          error: '',
+          logs: ['[前置检查] 正在强制结束 Steam / SteamVR 进程...'],
+        });
+        await callBridge('runtimes.close');
+        await new Promise((resolve) => window.setTimeout(resolve, 350));
+        const afterSt = await callBridge<InstallerStatus>('installer.status').catch(() => null);
+        await refreshInstallerStatus();
+        const remaining = afterSt?.runningRuntimes ?? [];
+        if (remaining.length > 0) {
+          const msg = `无法强制结束以下进程：${remaining.join('、')}，请手动关闭 Steam / SteamVR 后重试`;
+          setClosingForFlash(false);
+          setJobStatus({
+            running: false,
+            finished: true,
+            ok: false,
+            progress: 0,
+            statusText: msg,
+            error: msg,
+            logs: [`[前置检查] ${msg}`],
+          });
+          toast(msg, true);
+          pushLocalLog('error', msg);
+          return;
+        }
+        pushLocalLog('info', '向导刷写前已强制结束 Steam / SteamVR');
+      }
       const snap = await callBridge<JobStatus>(method, params);
+      setClosingForFlash(false);
       setJobStatus(snap);
     } catch (e) {
-      const mismatch = parseDeviceMismatchError(e);
-      if (mismatch) {
-        setMismatchError(mismatch);
-        pushLocalLog('error', mismatch.message);
-        return;
-      }
+      setClosingForFlash(false);
       const msg = formatBridgeError(e);
+      setJobStatus({
+        running: false,
+        finished: true,
+        ok: false,
+        progress: 0,
+        statusText: msg,
+        error: msg,
+        logs: [`错误: ${msg}`],
+      });
       toast(msg, true);
       pushLocalLog('error', msg);
     }
+  };
+
+  const startJob = async (method: string, params: Record<string, unknown>) => {
+    if (method.startsWith('firmware.flash_')) {
+      const liveSt = await callBridge<InstallerStatus>('installer.status').catch(() => null);
+      const liveRunning = liveSt?.runningRuntimes ?? installerStatus?.runningRuntimes ?? [];
+      if (liveRunning.length > 0) {
+        setPendingSteamvrJob({ method, params, runtimes: liveRunning });
+        return;
+      }
+    }
+    await invokeJobNow(method, params, false);
   };
 
   const handleCloseRuntimes = async () => {
@@ -1756,9 +1823,8 @@ export function SetupGuideModal({
                                 onClick={() =>
                                   void startJob('firmware.flash_dongle_existing', {
                                     serial: d.serial,
-                                    expectedBoardId: d.boardId,
-                                    expectedBoardName: d.boardName,
                                     updateRadios: true,
+                                    force: true,
                                     steamvr,
                                   })
                                 }
@@ -1805,8 +1871,7 @@ export function SetupGuideModal({
                                 disabled={jobBusy}
                                 onClick={() =>
                                   void startJob('firmware.flash_slimevr', {
-                                    port: sv.port, expectedSerial: sv.serial, expectedLocation: sv.location,
-                                    expectedBoard: sv.board, expectedTarget: sv.target,
+                                    port: sv.port,
                                   })
                                 }
                               >
@@ -1879,12 +1944,6 @@ export function SetupGuideModal({
                                 void startJob('firmware.flash_dongle_uf2', {
                                   board: selectedBoardId,
                                   driveMount: u.mount,
-                                  expectedSerial: u.usbSerial,
-                                  expectedPort: u.usbPort,
-                                  expectedAttachment: u.attachment,
-                                  expectedBoard: u.board,
-                                  expectedModel: u.model,
-                                  expectedSoftDevice: u.softDevice,
                                 })
                               }
                             >
@@ -1893,7 +1952,10 @@ export function SetupGuideModal({
                           </div>
                         ))}
 
-                        {(fwScan.dfuDevices ?? []).map(({ port, serial, location }) => (
+                        {(fwScan.dfuDevices && fwScan.dfuDevices.length > 0
+                          ? fwScan.dfuDevices.map((d) => d.port)
+                          : fwScan.dfuPorts
+                        ).map((port) => (
                           <div
                             key={port}
                             className="flex items-center justify-between gap-2 rounded-xl bg-zinc-50 px-3.5 py-2.5 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10"
@@ -1908,7 +1970,7 @@ export function SetupGuideModal({
                               onClick={() =>
                                 void startJob('firmware.flash_dongle_dfu', {
                                   board: selectedBoardId,
-                                  port, expectedSerial: serial, expectedLocation: location,
+                                  port,
                                 })
                               }
                             >
@@ -2002,13 +2064,6 @@ export function SetupGuideModal({
                                   void startJob('firmware.flash_wired', {
                                     restore: false,
                                     serials,
-                                    expectedDevices: selected.map((w) => ({
-                                      serial: w.serial,
-                                      pid: w.pid,
-                                      hwid: w.hwid,
-                                      modelName: w.modelName,
-                                      family: w.family,
-                                    })),
                                     steamvr,
                                   });
                                 }}
@@ -2070,16 +2125,6 @@ export function SetupGuideModal({
                                   void startJob('firmware.flash_wireless', {
                                     restore: false,
                                     keys,
-                                    expectedDevices: selected.map((w) => ({
-                                      key: w.key,
-                                      route: w.route,
-                                      dongle: w.dongle,
-                                      slot: w.slot,
-                                      serial: w.serial,
-                                      hwid: w.hwid,
-                                      modelName: w.modelName,
-                                      family: w.family ?? '',
-                                    })),
                                     stockModelIndex: -1,
                                     steamvr,
                                   });
@@ -2188,22 +2233,17 @@ export function SetupGuideModal({
                                   className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white px-3 py-2 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-950/80 dark:ring-white/10"
                                 >
                                   <span className="truncate font-mono text-xs text-zinc-800 dark:text-zinc-100">
-                                    {d.name} ({d.mount}) · {d.usbSerial || d.usbPort || '无法识别 USB 设备'}
-                                    {!d.usbSerial && fwScan.baseStations.length > 1 && '（请仅连接目标基站）'}
+                                    {d.name} ({d.mount}){d.usbSerial || d.usbPort ? ` · ${d.usbSerial || d.usbPort}` : ''}
                                   </span>
                                   <div className="flex items-center gap-1.5">
                                     <HButton
                                       variant="primary"
                                       size="xs"
-                                      disabled={jobBusy || !bsConfirm || (!d.usbSerial && (!d.usbPort || !d.attachment || fwScan.baseStations.length !== 1)) || !fwScan.hasLhbsImage}
+                                      disabled={jobBusy || !bsConfirm || !fwScan.hasLhbsImage}
                                       onClick={() =>
                                         void startJob('firmware.flash_basestation', {
                                           restore: false,
                                           driveMount: d.mount,
-                                          expectedName: d.name,
-                                          expectedSerial: d.usbSerial ?? '',
-                                          expectedPort: d.usbPort ?? '',
-                                          expectedAttachment: d.attachment ?? '',
                                           steamvr,
                                         })
                                       }
@@ -2213,15 +2253,11 @@ export function SetupGuideModal({
                                     <HButton
                                       variant="amber"
                                       size="xs"
-                                      disabled={jobBusy || !bsConfirm || (!d.usbSerial && (!d.usbPort || !d.attachment || fwScan.baseStations.length !== 1)) || !fwScan.hasStockBaseImage}
+                                      disabled={jobBusy || !bsConfirm || !fwScan.hasStockBaseImage}
                                       onClick={() =>
                                         void startJob('firmware.flash_basestation', {
                                           restore: true,
                                           driveMount: d.mount,
-                                          expectedName: d.name,
-                                          expectedSerial: d.usbSerial ?? '',
-                                          expectedPort: d.usbPort ?? '',
-                                          expectedAttachment: d.attachment ?? '',
                                           steamvr,
                                         })
                                       }
@@ -2418,14 +2454,23 @@ export function SetupGuideModal({
         </DialogPanel>
       </div>
 
-      <DeviceMismatchDialog
-        mismatch={open ? mismatchError : null}
-        refreshing={scanningHw}
-        onRefresh={() => {
-          setMismatchError(null);
-          void scanHardware(stepRef.current === 'radio');
+      <HConfirmDialog
+        open={open && pendingSteamvrJob !== null}
+        title="刷写前将强制结束 Steam / SteamVR"
+        description={
+          pendingSteamvrJob
+            ? `检测到正在运行的进程（${pendingSteamvrJob.runtimes.join('、')}）。刷写固件前必须强制结束 Steam / SteamVR 以防 USB 冲突，确认后将自动结束并立即开始刷写。`
+            : ''
+        }
+        confirmLabel="强制结束 SteamVR 并开始刷写"
+        onClose={() => setPendingSteamvrJob(null)}
+        onConfirm={() => {
+          const job = pendingSteamvrJob;
+          setPendingSteamvrJob(null);
+          if (job) {
+            void invokeJobNow(job.method, job.params, true);
+          }
         }}
-        onClose={() => setMismatchError(null)}
       />
     </Dialog>
   );

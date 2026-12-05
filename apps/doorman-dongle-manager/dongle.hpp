@@ -223,6 +223,8 @@ struct DongleState {
   std::array<int, kSlots> satHeardRssi{};
   // --- XJBHouse extensions (kept at tail) ---
   bool xjbFlashSupported = false;      // dongle answered XJB_CMD_RF_FLASH (0xE0)
+  bool xjbFlashProbed = false;         // XJB_CMD_RF_FLASH (0xE0) probe has completed for current boot
+  unsigned xjbExtension = 0;           // XJBHouse extension version from cmd 0xE0 data[0]
 };
 
 class Dongle {

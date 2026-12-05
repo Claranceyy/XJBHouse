@@ -1,0 +1,290 @@
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <cstdint>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "drives.hpp"
+#include "radio.hpp"
+
+namespace {
+using namespace openhouse::installer;
+
+// ---- F1: ClassifyWatchmanOutput ----
+
+TEST(WatchmanOutputTest, RecognizesPositiveCompletionOnZeroExit) {
+  std::string reason = "stale";
+  EXPECT_EQ(ClassifyWatchmanOutput(
+                0,
+                {
+                    "Searching for matching devices...",
+                    "Attempting to update LHR-4B7A3AB9...",
+                    "Sending firmware...",
+                    "Waiting for firmware to apply update...",
+                    "Done",
+                },
+                &reason),
+            WatchmanOutcome::Ok);
+  EXPECT_TRUE(reason.empty());
+
+  EXPECT_EQ(ClassifyWatchmanOutput(0, {"Successfully updated firmware."}, &reason), WatchmanOutcome::Ok);
+  EXPECT_TRUE(reason.empty());
+
+  EXPECT_EQ(ClassifyWatchmanOutput(0, {"Waiting for firmware to apply update... Done"}, &reason),
+            WatchmanOutcome::Ok);
+  EXPECT_EQ(ClassifyWatchmanOutput(0, {"Waiting for firmware to apply update...Done"}, &reason),
+            WatchmanOutcome::Ok);
+}
+
+TEST(WatchmanOutputTest, DetectsWrongModeEvenWhenExitCodeIsZero) {
+  std::string reason;
+  EXPECT_EQ(ClassifyWatchmanOutput(
+                0,
+                {
+                    "Searching for matching devices...",
+                    "Attempting to update LHR-4B7A3AB9...",
+                    "Waiting for firmware to apply update...",
+                    "Device LHR-4B7A3AB9 reconnected in the wrong mode",
+                },
+                &reason),
+            WatchmanOutcome::WrongMode);
+  EXPECT_NE(reason.find("reconnected in the wrong mode"), std::string::npos);
+
+  // WrongMode must win even if a trailing "Done" line appears.
+  EXPECT_EQ(ClassifyWatchmanOutput(
+                0,
+                {
+                    "Device LHR-4B7A3AB9 reconnected in the wrong mode",
+                    "Done",
+                },
+                &reason),
+            WatchmanOutcome::WrongMode);
+}
+
+TEST(WatchmanOutputTest, DetectsNotFoundSkippedAndErrorLinesOnZeroExit) {
+  std::string reason;
+  EXPECT_EQ(ClassifyWatchmanOutput(0, {"Searching...", "Found 0 matching devices"}, &reason),
+            WatchmanOutcome::NotFound);
+  EXPECT_NE(reason.find("Found 0 matching devices"), std::string::npos);
+
+  EXPECT_EQ(ClassifyWatchmanOutput(0, {"Skipping device LHR-4B7A3AB9 (already up to date)", "Done"}, &reason),
+            WatchmanOutcome::Skipped);
+  EXPECT_NE(reason.find("Skipping"), std::string::npos);
+
+  EXPECT_EQ(ClassifyWatchmanOutput(0, {"Error: invalid firmware header", "Done"}, &reason),
+            WatchmanOutcome::Failed);
+  EXPECT_NE(reason.find("Error:"), std::string::npos);
+
+  EXPECT_EQ(ClassifyWatchmanOutput(0, {"Failed to send image"}, &reason), WatchmanOutcome::Failed);
+  EXPECT_EQ(ClassifyWatchmanOutput(0, {"Unable to read image"}, &reason), WatchmanOutcome::Failed);
+}
+
+TEST(WatchmanOutputTest, NonZeroExitCodeIsAlwaysFailed) {
+  std::string reason;
+  EXPECT_EQ(ClassifyWatchmanOutput(20, {"Unable to read image"}, &reason), WatchmanOutcome::Failed);
+  EXPECT_EQ(reason, "Unable to read image");
+
+  EXPECT_EQ(ClassifyWatchmanOutput(22, {"Device LHR-4B7A3AB9 did not reconnect"}, &reason),
+            WatchmanOutcome::Failed);
+  EXPECT_EQ(reason, "Device LHR-4B7A3AB9 did not reconnect");
+
+  EXPECT_EQ(ClassifyWatchmanOutput(1, {"Done"}, &reason), WatchmanOutcome::Failed);
+
+  EXPECT_EQ(ClassifyWatchmanOutput(-1, {}, &reason), WatchmanOutcome::Failed);
+  EXPECT_FALSE(reason.empty());
+}
+
+TEST(WatchmanOutputTest, ZeroExitWithoutPositiveMarkerIsFailed) {
+  std::string reason;
+  EXPECT_EQ(ClassifyWatchmanOutput(0, {}, &reason), WatchmanOutcome::Failed);
+  EXPECT_FALSE(reason.empty());
+
+  EXPECT_EQ(ClassifyWatchmanOutput(0, {"Searching for matching devices...", "Attempting to update LHR-4B7A3AB9..."},
+                                   &reason),
+            WatchmanOutcome::Failed);
+  EXPECT_EQ(reason, "Attempting to update LHR-4B7A3AB9...");
+
+  EXPECT_EQ(ClassifyWatchmanOutput(0, {"Not Done"}, &reason), WatchmanOutcome::Failed);
+}
+
+// ---- F4: WriteUf2Blocks ----
+
+TEST(Uf2TailWriteTest, WritesBulk8KiBChunksThen512ByteTailBlocks) {
+  // 20480 = 2 * 8192 + 8 * 512
+  std::vector<uint8_t> data(20480);
+  for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+
+  std::vector<size_t> chunkSizes;
+  std::vector<bool> finalFlags;
+  std::vector<uint8_t> received;
+  float lastProgress = 0.0f;
+
+  const bool ok = WriteUf2Blocks(
+      data,
+      [&](const uint8_t* ptr, size_t size, bool isFinal) {
+        chunkSizes.push_back(size);
+        finalFlags.push_back(isFinal);
+        received.insert(received.end(), ptr, ptr + size);
+        return true;
+      },
+      [&](float p) { lastProgress = p; });
+
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(received, data);
+  EXPECT_FLOAT_EQ(lastProgress, 1.0f);
+  const std::vector<size_t> expectedSizes = {8192, 8192, 512, 512, 512, 512, 512, 512, 512, 512};
+  EXPECT_EQ(chunkSizes, expectedSizes);
+  for (size_t i = 0; i + 1 < finalFlags.size(); ++i) EXPECT_FALSE(finalFlags[i]);
+  ASSERT_FALSE(finalFlags.empty());
+  EXPECT_TRUE(finalFlags.back());
+}
+
+TEST(Uf2TailWriteTest, ExactMultipleOf8KiBStillSplitsFinal8KiBInto512ByteBlocks) {
+  std::vector<uint8_t> data(16384, 0x5Au);
+  std::vector<size_t> chunkSizes;
+  ASSERT_TRUE(WriteUf2Blocks(data, [&](const uint8_t*, size_t size, bool) {
+    chunkSizes.push_back(size);
+    return true;
+  }));
+  ASSERT_EQ(chunkSizes.size(), 17u);
+  EXPECT_EQ(chunkSizes[0], 8192u);
+  for (size_t i = 1; i < chunkSizes.size(); ++i) EXPECT_EQ(chunkSizes[i], 512u);
+}
+
+TEST(Uf2TailWriteTest, FailureBeforeFinalBlockFailsImmediately) {
+  std::vector<uint8_t> data(20480, 0xA5u);
+
+  // Fail on bulk chunk 0.
+  int calls = 0;
+  EXPECT_FALSE(WriteUf2Blocks(data, [&](const uint8_t*, size_t, bool) {
+    ++calls;
+    return false;
+  }));
+  EXPECT_EQ(calls, 1);
+
+  // Fail on the second-to-last 512-byte tail block (call index 8 out of 0..9).
+  calls = 0;
+  EXPECT_FALSE(WriteUf2Blocks(data, [&](const uint8_t*, size_t, bool isFinal) {
+    const int idx = calls++;
+    EXPECT_FALSE(isFinal);
+    return idx != 8;
+  }));
+  EXPECT_EQ(calls, 9);
+}
+
+TEST(Uf2TailWriteTest, Final512ByteBlockDetachIsTolerated) {
+  std::vector<uint8_t> data(20480, 0x3Cu);
+  int calls = 0;
+  float lastProgress = 0.0f;
+
+  // Simulate Windows WriteFile returning ERROR_GEN_FAILURE on the final 512-byte UF2 block
+  // because the bootloader auto-resets immediately upon receiving the last block.
+  const bool ok = WriteUf2Blocks(
+      data,
+      [&](const uint8_t*, size_t size, bool isFinal) {
+        ++calls;
+        if (isFinal) {
+          EXPECT_EQ(size, 512u);
+          return false;
+        }
+        return true;
+      },
+      [&](float p) { lastProgress = p; },
+      /*tolerateFinalBlockDetach=*/true);
+
+  EXPECT_TRUE(ok);
+  EXPECT_EQ(calls, 10);
+  EXPECT_FLOAT_EQ(lastProgress, 1.0f);
+
+  // With tolerance disabled, final block error must fail.
+  EXPECT_FALSE(WriteUf2Blocks(
+      data,
+      [&](const uint8_t*, size_t, bool isFinal) { return !isFinal; },
+      nullptr,
+      /*tolerateFinalBlockDetach=*/false));
+}
+
+TEST(Uf2TailWriteTest, EmptyDataFails) {
+  std::vector<uint8_t> empty;
+  EXPECT_FALSE(WriteUf2Blocks(empty, [](const uint8_t*, size_t, bool) { return true; }));
+}
+
+// ---- F8: SelectBaseStationImage ----
+
+TEST(BaseStationImageSelectionTest, PrefersBuildJsonCommitOverNewerOrLexicographicallyLarger) {
+  const std::vector<BaseStationImageCandidate> candidates = {
+      {Path("/pkg/firmwares/basestation/lhbs-20261205-02536d9.bin"), 2000},
+      {Path("/pkg/firmwares/basestation/lhbs-20261118-35680a1.bin"), 1000},
+      {Path("/pkg/firmwares/basestation/README.txt"), 9999},
+  };
+  // Full 40-char git SHA from BUILD.json: must match 7-char prefix case-insensitively.
+  EXPECT_EQ(SelectBaseStationImage(candidates, "35680a1deadbeef0123456789abcdef012345678"),
+            Path("/pkg/firmwares/basestation/lhbs-20261118-35680a1.bin"));
+  EXPECT_EQ(SelectBaseStationImage(candidates, "35680A1"),
+            Path("/pkg/firmwares/basestation/lhbs-20261118-35680a1.bin"));
+}
+
+TEST(BaseStationImageSelectionTest, FallsBackToNewestMtimeThenLexicographicalFilename) {
+  const std::vector<BaseStationImageCandidate> differentMtime = {
+      {Path("/fw/lhbs-20261205-02536d9.bin"), 1000},
+      {Path("/fw/lhbs-20261205-35680a1.bin"), 2000},
+  };
+  EXPECT_EQ(SelectBaseStationImage(differentMtime, ""), Path("/fw/lhbs-20261205-35680a1.bin"));
+  EXPECT_EQ(SelectBaseStationImage(differentMtime, "fffffff"), Path("/fw/lhbs-20261205-35680a1.bin"));
+
+  const std::vector<BaseStationImageCandidate> tiedMtime = {
+      {Path("/fw/lhbs-20261205-02536d9.bin"), 5000},
+      {Path("/fw/lhbs-20261205-35680a1.bin"), 5000},
+  };
+  EXPECT_EQ(SelectBaseStationImage(tiedMtime, ""), Path("/fw/lhbs-20261205-35680a1.bin"));
+}
+
+TEST(BaseStationImageSelectionTest, IgnoresNonBinFilesAndEmptyList) {
+  EXPECT_TRUE(SelectBaseStationImage(std::vector<BaseStationImageCandidate>{}, "35680a1").empty());
+  const std::vector<BaseStationImageCandidate> nonBins = {
+      {Path("/fw/lhbs-20261205-35680a1.txt"), 5000},
+      {Path("/fw/BUILD.json"), 6000},
+  };
+  EXPECT_TRUE(SelectBaseStationImage(nonBins, "35680a1").empty());
+}
+
+TEST(BaseStationImageSelectionTest, FilesystemOverloadUsesAdjacentBuildJson) {
+  const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+  const fs::path root = fs::temp_directory_path() / ("xjb-bs-select-test-" + stamp);
+  const fs::path bsDir = root / "firmwares" / "basestation";
+  std::error_code ec;
+  ASSERT_TRUE(fs::create_directories(bsDir, ec));
+
+  const fs::path oldBin = bsDir / "lhbs-20261205-02536d9.bin";
+  const fs::path targetBin = bsDir / "lhbs-20261205-35680a1.bin";
+  const fs::path noteTxt = bsDir / "notes.txt";
+  {
+    std::ofstream(oldBin, std::ios::binary) << "old";
+    std::ofstream(targetBin, std::ios::binary) << "new";
+    std::ofstream(noteTxt, std::ios::binary) << "ignore";
+    std::ofstream(root / "BUILD.json", std::ios::binary)
+        << R"({"version":"1.3.5","source_commit":"35680a1abcdef012345678901234567890abcdef"})";
+  }
+
+  // With BUILD.json pointing to 35680a1, selects targetBin deterministically.
+  EXPECT_EQ(SelectBaseStationImage(bsDir), targetBin);
+
+  // Even if BUILD.json points to 02536d9, honors BUILD.json commit preference.
+  {
+    std::ofstream(root / "BUILD.json", std::ios::binary | std::ios::trunc)
+        << R"({"version":"1.3.5","source_commit":"02536d9abcdef012345678901234567890abcdef"})";
+  }
+  EXPECT_EQ(SelectBaseStationImage(bsDir), oldBin);
+
+  // Without BUILD.json, falls back cleanly to mtime / lexicographical filename (never notes.txt).
+  fs::remove(root / "BUILD.json", ec);
+  const fs::path picked = SelectBaseStationImage(bsDir);
+  EXPECT_TRUE(picked == oldBin || picked == targetBin);
+  EXPECT_EQ(picked.extension(), ".bin");
+
+  fs::remove_all(root, ec);
+}
+
+}  // namespace

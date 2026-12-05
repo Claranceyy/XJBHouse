@@ -183,6 +183,8 @@ export interface TarkovSlotStatus {
   detailRight?: string;
   /** 有线供电文案覆盖（如头显无电池时显示“有线”而非“在线”） */
   wiredLabel?: string;
+  /** 为 false 时隐藏右上角取下按钮（如自动映射的串流手柄） */
+  allowUnbind?: boolean;
 }
 
 interface Palette {
@@ -510,6 +512,7 @@ export function TarkovBodyHud({
   showSkinToggle = false,
   onUnbindSlot,
   onSelectSlot,
+  onSlotPointerDown,
   className = '',
   svgClassName = 'h-full max-h-[440px] w-full',
 }: {
@@ -530,6 +533,7 @@ export function TarkovBodyHud({
   showSkinToggle?: boolean;
   onUnbindSlot?: (slotId: TarkovBodySlotId) => void;
   onSelectSlot?: (slotId: TarkovHudSlotKey) => void;
+  onSlotPointerDown?: (slotId: TarkovBodySlotId, e: React.PointerEvent) => void;
   className?: string;
   svgClassName?: string;
 }) {
@@ -704,6 +708,11 @@ export function TarkovBodyHud({
                 key={meta.id}
                 data-body-slot={meta.id}
                 data-vr-action={interactiveSelect ? 'true' : undefined}
+                onPointerDown={
+                  onSlotPointerDown && slotStatuses[meta.id]?.bound
+                    ? (e) => onSlotPointerDown(meta.id, e)
+                    : undefined
+                }
                 onClick={
                   interactiveSelect
                     ? () => {
@@ -827,7 +836,9 @@ export function TarkovBodyHud({
               : 0;
           const barMaxW = BOX_W - 12;
           const barFillW = Math.round((barMaxW * pct) / 100);
-          const showUnbind = Boolean(onUnbindSlot && dropSlotId && st?.bound);
+          const showUnbind = Boolean(
+            onUnbindSlot && dropSlotId && st?.bound && st.allowUnbind !== false,
+          );
 
           const hpRightLabel = !st?.bound
             ? draggingActive && !isHmd
@@ -908,6 +919,11 @@ export function TarkovBodyHud({
               key={box.slotId}
               data-body-slot={dropSlotId ?? undefined}
               data-vr-action={interactiveSelect ? 'true' : undefined}
+              onPointerDown={
+                onSlotPointerDown && dropSlotId && st?.bound
+                  ? (e) => onSlotPointerDown(dropSlotId, e)
+                  : undefined
+              }
               onClick={interactiveSelect ? () => onSelectSlot?.(box.slotId) : undefined}
               className={`group ${interactiveSelect ? 'cursor-pointer' : ''}`}
             >
@@ -1093,7 +1109,11 @@ export function TarkovBodyHud({
                 <g
                   role="button"
                   tabIndex={0}
+                  data-vr-action="true"
                   aria-label={`取下${box.title}绑定的设备`}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                  }}
                   onClick={(e) => {
                     e.stopPropagation();
                     onUnbindSlot?.(dropSlotId);

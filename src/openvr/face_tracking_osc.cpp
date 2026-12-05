@@ -74,9 +74,10 @@ size_t Align4(size_t n) {
   return (n + 3u) & ~size_t(3u);
 }
 
-// Extract stripped UE name & optional binary bit weight from a VRChat parameter name.
-// Recognizes both "FT/v2/<Name>" and "v2/<Name>", plus direct "<Name>".
-bool MatchParameterPrefix(std::string_view fullAddr, std::string_view& outStem) {
+// Extract stripped UE name & priority from a VRChat parameter path.
+// Supports canonical "FT/v2/<Name>", "v2/<Name>", "FT/<Name>", direct "<Name>",
+// as well as Modular Avatar / VRCFury / OSCmooth nested prefixes (e.g. "/avatar/parameters/OSCm/Proxy/FT/v2/<Name>").
+bool MatchParameterPrefix(std::string_view fullAddr, std::string_view& outStem, int& outPrio) {
   constexpr std::string_view kRoot = "/avatar/parameters/";
   if (fullAddr.size() <= kRoot.size() || fullAddr.substr(0, kRoot.size()) != kRoot) {
     return false;
@@ -84,18 +85,43 @@ bool MatchParameterPrefix(std::string_view fullAddr, std::string_view& outStem) 
   std::string_view rest = fullAddr.substr(kRoot.size());
   if (rest.rfind("FT/v2/", 0) == 0) {
     outStem = rest.substr(6);
-    return true;
+    outPrio = 5;
+    return !outStem.empty();
   }
   if (rest.rfind("v2/", 0) == 0) {
     outStem = rest.substr(3);
-    return true;
+    outPrio = 4;
+    return !outStem.empty();
   }
   if (rest.rfind("FT/", 0) == 0) {
     outStem = rest.substr(3);
-    return true;
+    outPrio = 3;
+    return !outStem.empty();
+  }
+  // Nested sub-paths (Modular Avatar / OSCmooth / VRCFury)
+  if (const size_t pos = rest.find("/FT/v2/"); pos != std::string_view::npos) {
+    outStem = rest.substr(pos + 7);
+    outPrio = 4;
+    return !outStem.empty();
+  }
+  if (const size_t pos = rest.find("/v2/"); pos != std::string_view::npos) {
+    outStem = rest.substr(pos + 4);
+    outPrio = 3;
+    return !outStem.empty();
+  }
+  if (const size_t pos = rest.find("/FT/"); pos != std::string_view::npos) {
+    outStem = rest.substr(pos + 4);
+    outPrio = 2;
+    return !outStem.empty();
+  }
+  if (const size_t slash = rest.rfind('/'); slash != std::string_view::npos) {
+    outStem = rest.substr(slash + 1);
+    outPrio = 1;
+    return !outStem.empty();
   }
   outStem = rest;
-  return true;
+  outPrio = 2;
+  return !outStem.empty();
 }
 
 bool TryParseBinarySuffix(
@@ -461,8 +487,12 @@ bool AvatarOscTable::LoadFromJson(const nlohmann::json& j) {
   avatarName_ = j.value("name", "");
   totalAvatarParams_ = static_cast<int>(paramsIt->size());
 
-  // Track binary groups by UeParam index, prioritizing FT/v2/ > v2/ > direct.
-  std::unordered_map<uint16_t, CompiledBinaryParam> binaryMap;
+  // Track binary groups by UeParam index, prioritizing canonical FT/v2/ > v2/ > FT/ > direct/nested.
+  struct BinaryEntry {
+    int prio = 0;
+    CompiledBinaryParam grp{};
+  };
+  std::unordered_map<uint16_t, BinaryEntry> binaryMap;
   std::unordered_map<uint16_t, std::pair<int, std::string>> floatMap;  // param -> (priority, addr)
 
   for (const auto& p : *paramsIt) {
@@ -476,11 +506,8 @@ bool AvatarOscTable::LoadFromJson(const nlohmann::json& j) {
     if (addr.empty()) continue;
 
     std::string_view stem;
-    if (!MatchParameterPrefix(addr, stem)) continue;
-
     int prio = 1;
-    if (addr.find("/FT/v2/") != std::string::npos) prio = 3;
-    else if (addr.find("/v2/") != std::string::npos) prio = 2;
+    if (!MatchParameterPrefix(addr, stem, prio)) continue;
 
     if (type == "Bool") {
       std::string base;
@@ -488,7 +515,13 @@ bool AvatarOscTable::LoadFromJson(const nlohmann::json& j) {
       bool isNeg = false;
       UeParam ue{};
       if (TryParseBinarySuffix(stem, base, weight, isNeg) && FindUeParamByName(base, &ue)) {
-        auto& grp = binaryMap[static_cast<uint16_t>(ue)];
+        auto& entry = binaryMap[static_cast<uint16_t>(ue)];
+        if (entry.prio > prio) continue;
+        if (entry.prio < prio) {
+          entry.prio = prio;
+          entry.grp = CompiledBinaryParam{};
+        }
+        auto& grp = entry.grp;
         grp.param = ue;
         grp.isSigned = kUeMeta[static_cast<size_t>(ue)].isSigned;
         if (isNeg) {
@@ -522,9 +555,9 @@ bool AvatarOscTable::LoadFromJson(const nlohmann::json& j) {
     }
   }
 
-  for (auto& [key, grp] : binaryMap) {
-    if (grp.bitCount > 0) {
-      binaryParams_.push_back(std::move(grp));
+  for (auto& [key, entry] : binaryMap) {
+    if (entry.grp.bitCount > 0) {
+      binaryParams_.push_back(std::move(entry.grp));
     }
   }
   for (auto& [key, entry] : floatMap) {
@@ -555,52 +588,87 @@ bool AvatarOscTable::LoadFromVrchatDir(
     return false;
   }
 
-  std::filesystem::path bestPath;
-  std::filesystem::file_time_type bestTime{};
-  bool found = false;
+  auto parseAvatarFile = [&](const std::filesystem::path& filePath, nlohmann::json& outJson) -> bool {
+    if (std::filesystem::file_size(filePath, ec) > 4 * 1024 * 1024 || ec) return false;
+    std::ifstream in(filePath, std::ios::binary);
+    if (!in.is_open()) return false;
+    // Skip UTF-8 BOM if present (VRChat writes UTF-8 with BOM on Windows!)
+    char bom[3] = {};
+    in.read(bom, 3);
+    if (!(in.gcount() == 3 &&
+          static_cast<unsigned char>(bom[0]) == 0xEF &&
+          static_cast<unsigned char>(bom[1]) == 0xBB &&
+          static_cast<unsigned char>(bom[2]) == 0xBF)) {
+      in.clear();
+      in.seekg(0);
+    }
+    auto parsed = nlohmann::json::parse(in, nullptr, false);
+    if (!parsed.is_object()) return false;
+    if (!avatarId.empty() && (!parsed.contains("id") || parsed["id"] != avatarId)) return false;
+    outJson = std::move(parsed);
+    return true;
+  };
 
+  if (!avatarId.empty()) {
+    std::filesystem::path exactPath;
+    bool found = false;
+    for (const auto& userEntry : std::filesystem::directory_iterator(root, ec)) {
+      if (!userEntry.is_directory(ec)) continue;
+      const auto avatarsDir = userEntry.path() / "Avatars";
+      if (!std::filesystem::is_directory(avatarsDir, ec)) continue;
+      const auto exact = avatarsDir / lh::platform::FsPath(avatarId + ".json");
+      if (std::filesystem::is_regular_file(exact, ec)) {
+        exactPath = exact;
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
+    nlohmann::json parsed;
+    if (!parseAvatarFile(exactPath, parsed)) return false;
+    return LoadFromJson(parsed);
+  }
+
+  // Fallback scan (when no /avatar/change received yet):
+  // collect recent avatar JSONs sorted newest-first, preferring the newest one with matched FT params.
+  struct Candidate {
+    std::filesystem::path path;
+    std::filesystem::file_time_type mtime{};
+  };
+  std::vector<Candidate> candidates;
   for (const auto& userEntry : std::filesystem::directory_iterator(root, ec)) {
     if (!userEntry.is_directory(ec)) continue;
     const auto avatarsDir = userEntry.path() / "Avatars";
     if (!std::filesystem::is_directory(avatarsDir, ec)) continue;
-
-    if (!avatarId.empty()) {
-      const auto exact = avatarsDir / lh::platform::FsPath(avatarId + ".json");
-      if (std::filesystem::is_regular_file(exact, ec)) {
-        bestPath = exact;
-        found = true;
-        break;
-      }
-    } else {
-      for (const auto& fileEntry : std::filesystem::directory_iterator(avatarsDir, ec)) {
-        if (!fileEntry.is_regular_file(ec)) continue;
-        if (fileEntry.path().extension() != ".json") continue;
-        const auto t = fileEntry.last_write_time(ec);
-        if (!found || t > bestTime) {
-          bestTime = t;
-          bestPath = fileEntry.path();
-          found = true;
-        }
-      }
+    for (const auto& fileEntry : std::filesystem::directory_iterator(avatarsDir, ec)) {
+      if (!fileEntry.is_regular_file(ec)) continue;
+      if (fileEntry.path().extension() != ".json") continue;
+      candidates.push_back({fileEntry.path(), fileEntry.last_write_time(ec)});
     }
   }
+  if (candidates.empty()) return false;
+  std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+    return a.mtime > b.mtime;
+  });
 
-  if (!found || std::filesystem::file_size(bestPath, ec) > 4 * 1024 * 1024 || ec) return false;
-  std::ifstream in(bestPath, std::ios::binary);
-  if (!in.is_open()) return false;
-  // Skip UTF-8 BOM if present (VRChat writes UTF-8 with BOM on Windows!)
-  char bom[3] = {};
-  in.read(bom, 3);
-  if (!(in.gcount() == 3 &&
-        static_cast<unsigned char>(bom[0]) == 0xEF &&
-        static_cast<unsigned char>(bom[1]) == 0xBB &&
-        static_cast<unsigned char>(bom[2]) == 0xBF)) {
-    in.clear();
-    in.seekg(0);
+  nlohmann::json newestValid;
+  bool hasNewestValid = false;
+  const size_t limit = std::min<size_t>(candidates.size(), 24);
+  for (size_t i = 0; i < limit; ++i) {
+    nlohmann::json parsed;
+    if (!parseAvatarFile(candidates[i].path, parsed)) continue;
+    if (!hasNewestValid) {
+      newestValid = parsed;
+      hasNewestValid = true;
+    }
+    if (LoadFromJson(parsed) && MatchedParams() > 0) {
+      return true;
+    }
   }
-  auto parsed = nlohmann::json::parse(in, nullptr, false);
-  if (!parsed.is_object() || (!avatarId.empty() && (!parsed.contains("id") || parsed["id"] != avatarId))) return false;
-  return LoadFromJson(parsed);
+  if (hasNewestValid) {
+    return LoadFromJson(newestValid);
+  }
+  return false;
 }
 
 void AvatarOscTable::EmitFrame(
@@ -840,31 +908,83 @@ void OscQueryServer::SendMdnsAnnouncement() {
 
   const auto p1 = BuildMdnsServicePacket(
       "_oscjson._tcp.local", "XJBHouse-FaceTracking", "xjbhouse-ft.local", static_cast<uint16_t>(hp));
-  ::sendto(
-      static_cast<NativeSocket>(mdnsSock_),
-      reinterpret_cast<const char*>(p1.data()),
-      static_cast<int>(p1.size()),
-      0,
-      reinterpret_cast<const sockaddr*>(&dst),
-      sizeof(dst));
-
   const auto p2 = BuildMdnsServicePacket(
       "_osc._udp.local", "XJBHouse-FaceTracking", "xjbhouse-ft.local", static_cast<uint16_t>(up));
-  ::sendto(
+
+  auto sendPair = [&]() {
+    ::sendto(
+        static_cast<NativeSocket>(mdnsSock_),
+        reinterpret_cast<const char*>(p1.data()),
+        static_cast<int>(p1.size()),
+        0,
+        reinterpret_cast<const sockaddr*>(&dst),
+        sizeof(dst));
+    ::sendto(
+        static_cast<NativeSocket>(mdnsSock_),
+        reinterpret_cast<const char*>(p2.data()),
+        static_cast<int>(p2.size()),
+        0,
+        reinterpret_cast<const sockaddr*>(&dst),
+        sizeof(dst));
+  };
+
+  // Send on default route AND explicitly on 127.0.0.1 loopback so VPN/TUN adapters
+  // (Mihomo, Tailscale, WSL) do not swallow local VRChat OSCQuery mDNS discovery.
+  in_addr ifAny{};
+  ifAny.s_addr = htonl(INADDR_ANY);
+  ::setsockopt(
       static_cast<NativeSocket>(mdnsSock_),
-      reinterpret_cast<const char*>(p2.data()),
-      static_cast<int>(p2.size()),
-      0,
-      reinterpret_cast<const sockaddr*>(&dst),
-      sizeof(dst));
+      IPPROTO_IP,
+      IP_MULTICAST_IF,
+      reinterpret_cast<const char*>(&ifAny),
+      sizeof(ifAny));
+  sendPair();
+
+  in_addr ifLoop{};
+  ifLoop.s_addr = htonl(INADDR_LOOPBACK);
+  if (::setsockopt(
+          static_cast<NativeSocket>(mdnsSock_),
+          IPPROTO_IP,
+          IP_MULTICAST_IF,
+          reinterpret_cast<const char*>(&ifLoop),
+          sizeof(ifLoop)) == 0) {
+    sendPair();
+  }
 }
 
 void OscQueryServer::HandleHttpClient(intptr_t clientSock) {
   NativeSocket c = static_cast<NativeSocket>(clientSock);
+  // Windows Winsock2 inherits FIONBIO=1 from the listening socket on accept().
+  // Wait briefly with select() and read until the full HTTP request header arrives
+  // instead of closing immediately on WSAEWOULDBLOCK.
   char req[2048] = {};
-  const int n = ::recv(c, req, sizeof(req) - 1, 0);
-  if (n > 0) {
-    std::string_view sv(req, static_cast<size_t>(n));
+  size_t total = 0;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+  while (total + 1 < sizeof(req)) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) break;
+    const auto remainMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(c, &rfds);
+    timeval tv{};
+    tv.tv_sec = static_cast<long>(remainMs / 1000);
+    tv.tv_usec = static_cast<long>((remainMs % 1000) * 1000);
+#ifdef _WIN32
+    const int ready = ::select(0, &rfds, nullptr, nullptr, &tv);
+#else
+    const int ready = ::select(c + 1, &rfds, nullptr, nullptr, &tv);
+#endif
+    if (ready <= 0) break;
+    const int n = ::recv(c, req + total, static_cast<int>(sizeof(req) - 1 - total), 0);
+    if (n <= 0) break;
+    total += static_cast<size_t>(n);
+    req[total] = '\0';
+    if (std::strstr(req, "\r\n\r\n") != nullptr || std::strstr(req, "\n\n") != nullptr) break;
+  }
+
+  if (total > 0) {
+    std::string_view sv(req, total);
     const bool isHostInfo = sv.find("HOST_INFO") != std::string_view::npos;
     const std::string body = isHostInfo
                                  ? BuildHostInfoJson(udpPort_.load(std::memory_order_relaxed))
@@ -876,7 +996,25 @@ void OscQueryServer::HandleHttpClient(intptr_t clientSock) {
         << "Connection: close\r\n\r\n"
         << body;
     const std::string resp = oss.str();
-    ::send(c, resp.data(), static_cast<int>(resp.size()), 0);
+    size_t sent = 0;
+    const auto sendDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    while (sent < resp.size() && std::chrono::steady_clock::now() < sendDeadline) {
+      fd_set wfds;
+      FD_ZERO(&wfds);
+      FD_SET(c, &wfds);
+      timeval tv{};
+      tv.tv_sec = 0;
+      tv.tv_usec = 50000;
+#ifdef _WIN32
+      const int ready = ::select(0, nullptr, &wfds, nullptr, &tv);
+#else
+      const int ready = ::select(c + 1, nullptr, &wfds, nullptr, &tv);
+#endif
+      if (ready <= 0) break;
+      const int n = ::send(c, resp.data() + sent, static_cast<int>(resp.size() - sent), 0);
+      if (n <= 0) break;
+      sent += static_cast<size_t>(n);
+    }
   }
   CloseNativeSock(c);
 }

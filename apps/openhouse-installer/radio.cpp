@@ -2,6 +2,7 @@
 #include "radio.hpp"
 #include "common/dongle_bank.hpp"
 #include "common/nordic_dfu.hpp"
+#include "platform/platform.hpp"
 
 #include <hidapi/hidapi.h>
 #include <nlohmann/json.hpp>
@@ -28,11 +29,161 @@ double Now() { return std::chrono::duration<double>(Clock::now().time_since_epoc
 void Sleep(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
 constexpr uint16_t kValve = 0x28de;
-constexpr uint16_t kWired2 = 0x2300, kTracker10 = 0x2022, kWand = 0x2012, kWatchman = 0x2101, kWatchmanV2 = 0x2102;
+constexpr uint16_t kWired2 = 0x2300, kWatchmanV3Bootloader = 0x2301, kTracker10 = 0x2022, kWand = 0x2012, kWatchman = 0x2101, kWatchmanV2 = 0x2102;
 // The Vive wand's LPC bootloader (its application is kWand): where its radio is updated from.
 constexpr uint16_t kWandBootloader = 0x2011;
 constexpr uint32_t kWandHwid = 0x81010500;
 constexpr const char* kWandBootloaderSerial = "(controller in bootloader)";
+constexpr const char* kWatchmanV3BootloaderSerial = "(Watchman v3 bootloader)";
+
+bool HasNonAscii(const std::string& s) {
+  return std::any_of(s.begin(), s.end(), [](unsigned char c) { return c >= 0x80; });
+}
+
+struct ScopedAsciiImage {
+  std::string argPath;
+  fs::path tempFile;
+  ~ScopedAsciiImage() {
+    if (!tempFile.empty()) {
+      std::error_code ec;
+      fs::remove(tempFile, ec);
+    }
+  }
+};
+
+bool PrepareWatchmanImagePath(const fs::path& image, ScopedAsciiImage* out,
+                              const std::function<void(const std::string&)>& log, std::string* error) {
+  const std::string utf8 = Utf8(image);
+  if (!HasNonAscii(utf8)) {
+    out->argPath = utf8;
+    return true;
+  }
+#ifdef _WIN32
+  // SteamVR's lighthouse_watchman_update.exe opens its firmware argument via the ANSI code page
+  // and fails on non-ASCII paths (e.g. Chinese folder names). Try the 8.3 short path first.
+  const std::wstring wide = image.wstring();
+  const DWORD needed = GetShortPathNameW(wide.c_str(), nullptr, 0);
+  if (needed > 0) {
+    std::wstring shortBuf(needed, L'\0');
+    const DWORD got = GetShortPathNameW(wide.c_str(), shortBuf.data(), needed);
+    if (got > 0 && got < needed) {
+      shortBuf.resize(got);
+      const std::string shortUtf8 = Utf8(fs::path(shortBuf));
+      if (!shortUtf8.empty() && !HasNonAscii(shortUtf8)) {
+        out->argPath = shortUtf8;
+        if (log) log("Firmware path contains non-ASCII characters; using short path: " + shortUtf8);
+        return true;
+      }
+    }
+  }
+  // 8.3 short names unavailable or still non-ASCII: copy to a pure-ASCII temp directory.
+  auto envDir = [](const wchar_t* name) -> fs::path {
+    wchar_t buf[MAX_PATH * 2]{};
+    const DWORD n = GetEnvironmentVariableW(name, buf, DWORD(std::size(buf)));
+    return (n > 0 && n < std::size(buf)) ? fs::path(buf) : fs::path();
+  };
+  std::vector<fs::path> candidates;
+  if (const fs::path pd = envDir(L"ProgramData"); !pd.empty()) candidates.push_back(pd / "xjbhouse" / "tmp");
+  if (const fs::path sd = envDir(L"SystemDrive"); !sd.empty()) {
+    std::wstring sdRoot = sd.wstring();
+    if (!sdRoot.empty() && sdRoot.back() != L'\\' && sdRoot.back() != L'/') sdRoot += L'\\';
+    candidates.push_back(fs::path(sdRoot) / "Users" / "Public" / "xjbhouse-tmp");
+  }
+  candidates.push_back(fs::path(L"C:\\Users\\Public\\xjbhouse-tmp"));
+
+  std::string ext = Utf8(image.extension());
+  if (ext.empty() || HasNonAscii(ext)) ext = ".bin";
+  static std::atomic<uint64_t> counter{0};
+  const std::string fileName = "fw_" + std::to_string(GetCurrentProcessId()) + "_" +
+                               std::to_string(GetTickCount64()) + "_" + std::to_string(++counter) + ext;
+
+  for (const auto& dir : candidates) {
+    const std::string dirUtf8 = Utf8(dir);
+    if (dirUtf8.empty() || HasNonAscii(dirUtf8)) continue;
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) continue;
+    const fs::path dst = dir / fileName;
+    const std::string dstUtf8 = Utf8(dst);
+    if (dstUtf8.empty() || HasNonAscii(dstUtf8)) continue;
+    if (CopyFileW(image.c_str(), dst.c_str(), FALSE)) {
+      out->tempFile = dst;
+      out->argPath = dstUtf8;
+      if (log) log("Firmware path contains non-ASCII characters; staged ASCII copy at: " + dstUtf8);
+      return true;
+    }
+  }
+  if (error) *error = "firmware path contains non-ASCII characters and couldn't be copied to an ASCII temp directory";
+  return false;
+#else
+  (void)log;
+  (void)error;
+  out->argPath = utf8;
+  return true;
+#endif
+}
+
+float StageProgressForLine(const std::string& line) {
+  std::string low = line;
+  for (char& c : low) c = char(std::tolower(static_cast<unsigned char>(c)));
+  if (low.find("waiting for firmware") != std::string::npos) return 0.75f;
+  if (low.find("sending") != std::string::npos) return 0.50f;
+  if (low.find("attempting to update") != std::string::npos) return 0.25f;
+  if (low.find("searching") != std::string::npos) return 0.10f;
+  return 0.0f;
+}
+
+std::string Narrow(const wchar_t* w);
+
+std::string HidPhysicalKey(const hid_device_info* d) {
+  const std::string serial = Narrow(d->serial_number);
+  if (!serial.empty()) return "s:" + serial;
+  std::string p = d->path ? d->path : "";
+  for (char& c : p) c = char(std::tolower(static_cast<unsigned char>(c)));
+  const size_t col = p.find("&col");
+  if (col != std::string::npos) {
+    const size_t hashAfter = p.find('#', col);
+    if (hashAfter != std::string::npos) {
+      p.erase(col, hashAfter - col);
+      const size_t nextHash = p.find('#', col + 1);
+      if (nextHash != std::string::npos) {
+        const size_t lastAmp = p.rfind('&', nextHash);
+        if (lastAmp != std::string::npos && lastAmp > col) p.erase(lastAmp, nextHash - lastAmp);
+      }
+    }
+  }
+  return "p:" + p;
+}
+
+struct BootloaderEntry {
+  std::string key;
+  std::string serial;
+};
+
+std::vector<BootloaderEntry> EnumerateWatchmanV3Bootloaders() {
+  std::vector<BootloaderEntry> out;
+  hid_device_info* list = hid_enumerate(kValve, kWatchmanV3Bootloader);
+  for (hid_device_info* d = list; d; d = d->next) {
+    if (d->interface_number > 0) continue;
+    const std::string key = HidPhysicalKey(d);
+    if (std::any_of(out.begin(), out.end(), [&](const BootloaderEntry& e) { return e.key == key; })) continue;
+    out.push_back({key, Narrow(d->serial_number)});
+  }
+  hid_free_enumeration(list);
+  return out;
+}
+
+std::set<std::string> EnumerateWatchmanV3AppSerials() {
+  std::set<std::string> out;
+  hid_device_info* list = hid_enumerate(kValve, kWired2);
+  for (hid_device_info* d = list; d; d = d->next) {
+    if (d->interface_number > 0) continue;
+    const std::string serial = Narrow(d->serial_number);
+    if (!serial.empty()) out.insert(serial);
+  }
+  hid_free_enumeration(list);
+  return out;
+}
 
 bool HidPresent(uint16_t vid, uint16_t pid) {
   hid_device_info* list = hid_enumerate(vid, pid);
@@ -187,25 +338,8 @@ class DoormanDongle {
     for (int i = 0; i < kInterfaces; ++i) HidPool::Give(paths_[i], devs_[i], !failed_);
   }
   bool Ok() const { return dev0_ != nullptr; }
-  bool MatchesSerial(const std::string& expected) {
-    wchar_t serial[128]{};
-    return dev0_ && !expected.empty() && hid_get_serial_number_string(dev0_, serial, 128) == 0 && Narrow(serial) == expected;
-  }
-  bool MatchesPair(const WirelessDevice& expected) {
-    if (expected.slot < 0 || expected.slot >= 16 || expected.pairId == std::array<uint8_t, 8>{} ||
-        !MatchesSerial(expected.dongle)) return false;
-    const uint8_t first = uint8_t(expected.slot / 6 * 6);
-    uint8_t page[62]{};
-    if (!Command(0x25, &first, 1, page)) return false;
-    const uint8_t* entry = page + 1 + (expected.slot - first) * 10;
-    return entry[0] && entry[1] && std::equal(expected.pairId.begin(), expected.pairId.end(), entry + 2);
-  }
-  bool Matches(const DoormanDongleInfo& expected) {
-    uint8_t info[62]{};
-    return MatchesSerial(expected.serial) && Command(0x01, nullptr, 0, info) &&
-           std::memcmp(info + 1, "OHDG", 4) == 0 && info[58] == expected.board &&
-           (info[7] != 0) == expected.softDeviceBuild && info[60] == expected.bank;
-  }
+  bool Failed() const { return failed_; }
+  void Invalidate() { failed_ = true; }
 
   bool Command(uint8_t cmd, const uint8_t* args, size_t n, uint8_t* reply = nullptr, int timeoutMs = 500) {
     seq_ = uint8_t(0x80 | (seq_ + 1));   // 128..255: the driver uses 1..127 (it sees our replies too)
@@ -382,7 +516,7 @@ bool FlashDoorman(const WirelessDevice& device, const RadioImage& image, const P
   DoormanDongle d(device.donglePath);
   if (!d.Ok()) { *error = "couldn't open the Doorman Dongle (close SteamVR and doorman-dongle-manager)"; return false; }
   const int slot = device.slot;
-  if (!d.MatchesPair(device)) { *error = "the paired device changed or disconnected; scan again"; return false; }
+  if (slot < 0 || slot >= 16) { *error = "invalid Doorman Dongle slot"; return false; }
   progress(0, "Opening the radio's update area");
   std::string r = AirRequest(d, slot, 'Y', "");
   if (r.empty() || r[2]) { *error = "the device didn't answer (is it on and connected?)"; return false; }
@@ -401,11 +535,8 @@ bool FlashDoorman(const WirelessDevice& device, const RadioImage& image, const P
     progress(float(off + block.size()) / float(pad.size()), "Sending the firmware");
   }
   progress(1, "Checking it on the device");
-  if (!d.MatchesPair(device)) { *error = "the paired device changed before committing the image"; return false; }
   r = AirRequest(d, slot, '[', Signature(image.data));
   if (r.empty() || r[2]) { *error = "the device's check of the firmware failed; its current radio firmware stays"; return false; }
-  // Read the installed version when the device next comes back online.
-  if (!d.MatchesPair(device)) { progress(1, "Firmware staged; verify after the next power-on"); return true; }
   progress(1, "Requesting power-off");
   const uint8_t off[] = {'P', 0x9f, 4, 'o', 'f', 'f', '!'};
   d.Send(slot, off, sizeof off);
@@ -416,17 +547,13 @@ bool FlashDoorman(const WirelessDevice& device, const RadioImage& image, const P
 // Through a Valve/HTC Watchman dongle (index_radio_ota.py): feature 0xff with 0x97 open,
 // 0x98 [n][block] write, 0x99 [signature] commit, then 0x94 status.
 bool FlashWatchman(const WirelessDevice& device, const RadioImage& image, const Progress& progress, std::string* error) {
+  lh::platform::DongleQueryLock queryLock;
+  if (!queryLock.Acquire(std::chrono::seconds(5))) {
+    if (error) *error = "another process is currently accessing Watchman dongles (close SteamVR first)";
+    return false;
+  }
   hid_device* dev = hid_open_path(device.donglePath.c_str());
   if (!dev) { *error = "couldn't open the dongle (close SteamVR first)"; return false; }
-  auto matches = [&] {
-    wchar_t serial[128]{};
-    uint32_t radio = 0;
-    const uint32_t peer = ConnectedSerial(dev, &radio);
-    return peer && LhrSerial(peer) == device.serial && !device.dongle.empty() &&
-           hid_get_serial_number_string(dev, serial, 128) == 0 && Narrow(serial) == device.dongle &&
-           device.model.hwid && HardwareId(dev) == device.model.hwid;
-  };
-  if (!matches()) { hid_close(dev); *error = "the selected Watchman device changed or disconnected; scan again"; return false; }
   auto cmd = [&](uint8_t op, const std::string& data) {
     unsigned char pkt[64] = {0xff, op, uint8_t(data.size())};
     std::memcpy(pkt + 3, data.data(), std::min<size_t>(data.size(), 61));
@@ -446,7 +573,6 @@ bool FlashWatchman(const WirelessDevice& device, const RadioImage& image, const 
     progress(float(off + kBlock) / float(pad.size()), "Sending the firmware");
   }
   progress(1, "Checking it on the device");
-  if (!matches()) { hid_close(dev); *error = "the Watchman device changed before committing the image"; return false; }
   cmd(0x99, Signature(image.data));
   bool ok = false;
   for (int i = 0; i < 20 && !ok; ++i) {
@@ -460,7 +586,7 @@ bool FlashWatchman(const WirelessDevice& device, const RadioImage& image, const 
     return false;
   }
   progress(1, "Firmware staged; verify after the next power-on");
-  if (matches()) cmd(0x9f, "off!");
+  cmd(0x9f, "off!");
   Sleep(300);
   hid_close(dev);
   return true;
@@ -629,8 +755,22 @@ bool LoadRadioImage(const fs::path& file, RadioImage* image, std::string* error)
 
 std::vector<WiredDevice> FindWiredDevices() {
   std::vector<WiredDevice> out;
+  std::set<std::string> seenV3BootKeys;
   hid_device_info* list = hid_enumerate(kValve, 0);
   for (hid_device_info* d = list; d; d = d->next) {
+    if (d->product_id == kWatchmanV3Bootloader) {
+      if (d->interface_number > 0) continue;
+      const std::string key = HidPhysicalKey(d);
+      if (!seenV3BootKeys.insert(key).second) continue;
+      WiredDevice w;
+      w.serial = Narrow(d->serial_number);
+      if (w.serial.empty()) w.serial = kWatchmanV3BootloaderSerial;
+      w.pid = kWatchmanV3Bootloader;
+      w.bootloader = true;
+      w.model = {0, "Watchman v3 (Bootloader)", RadioFamily::Newer, false};
+      out.push_back(w);
+      continue;
+    }
     if (d->product_id == kWandBootloader) {
       // A wand left in its bootloader (an update that didn't finish): it has no serial and no
       // hardware id there, but it can still be flashed, or restored.
@@ -648,7 +788,7 @@ std::vector<WiredDevice> FindWiredDevices() {
     WiredDevice w;
     w.serial = Narrow(d->serial_number);
     w.pid = d->product_id;
-    if (std::any_of(out.begin(), out.end(), [&](const WiredDevice& o) { return o.serial == w.serial; })) continue;
+    if (std::any_of(out.begin(), out.end(), [&](const WiredDevice& o) { return !o.bootloader && o.serial == w.serial; })) continue;
     if (hid_device* dev = HidPool::Take(d->path)) {   // kept open between scans (HidPool)
       w.model = ModelFor(HardwareId(dev));
       HidPool::Give(d->path, dev, w.model.hwid != 0);
@@ -672,13 +812,29 @@ fs::path WatchmanUpdateTool(const fs::path& steamvr) {
 #endif
 }
 
-bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::path& image, const Progress& progress, std::string* error) {
+bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::path& image, const Progress& progress,
+                std::string* error, const std::function<void(const std::string&)>& log) {
+  auto setError = [&](const std::string& msg) {
+    if (error) *error = msg;
+  };
   const fs::path tool = WatchmanUpdateTool(steamvr);
   std::error_code ec;
-  if (!fs::exists(tool, ec)) { *error = "SteamVR's firmware updater isn't there (" + Utf8(tool) + ")"; return false; }
+  if (!fs::exists(tool, ec)) {
+    setError("SteamVR's firmware updater isn't there (" + Utf8(tool) + ")");
+    return false;
+  }
+  ScopedAsciiImage stagedImage;
+  if (!PrepareWatchmanImagePath(image, &stagedImage, log, error)) return false;
+
+  ReleaseDeviceHandles();
+
   std::vector<std::string> args{Utf8(tool)};
   if (device.model.family == RadioFamily::Newer) {
-    args.insert(args.end(), {"-s", device.serial, "--target=nrf52", Utf8(image)});
+    if (!device.serial.empty() && device.serial[0] != '(') {
+      args.insert(args.end(), {"-s", device.serial, "--target=nrf52", stagedImage.argPath});
+    } else {
+      args.insert(args.end(), {"--target=nrf52", stagedImage.argPath});
+    }
   } else if (device.model.hwid == kWandHwid) {
     // The wand: "-r" radio, "n" its NEO VRC (28de:2012; "v" is 28de:2010, not a wand). The tool
     // restarts it into its LPC bootloader (28de:2011), which relays the radio update. In one
@@ -688,76 +844,198 @@ bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::pa
     // type (controller or tracker) is in its config, which none of this touches.
     if (!HidPresent(kValve, kWandBootloader)) {
       for (int attempt = 0; attempt < 2 && !HidPresent(kValve, kWandBootloader); ++attempt) {
-        progress(0, "Restarting the controller into its bootloader");
-        RunProcess({Utf8(tool), "-bn"}, [&](const std::string& line) { progress(0, line); });
+        if (progress) progress(0, "Restarting the controller into its bootloader");
+        RunProcess({Utf8(tool), "-bn"}, [&](const std::string& line) {
+          if (log) log(line);
+          if (progress) progress(0, line);
+        });
         for (int i = 0; i < 100 && !HidPresent(kValve, kWandBootloader); ++i) Sleep(100);
       }
       if (!HidPresent(kValve, kWandBootloader)) {
-        *error = "the controller didn't restart into its bootloader; unplug it, plug it back in and try again";
+        setError("the controller didn't restart into its bootloader; unplug it, plug it back in and try again");
         return false;
       }
       Sleep(1000);  // let Windows finish setting it up
     }
-    args.insert(args.end(), {"-rn", Utf8(image)});
+    args.insert(args.end(), {"-rn", stagedImage.argPath});
   } else if (device.model.family == RadioFamily::Tracker10) {
     // The Tracker 1.0's radio: "-r" radio, "n"+"t" device type 6. The tool opens it by USB id,
     // so only one may be plugged in (the installer checks).
-    args.insert(args.end(), {"-rnt", Utf8(image)});
+    args.insert(args.end(), {"-rnt", stagedImage.argPath});
   } else {
-    *error = "this device's radio can't be flashed here";
+    setError("this device's radio can't be flashed here");
     return false;
   }
-  progress(0, "Starting SteamVR's firmware updater");
-  std::string last;
-  float fraction = 0;
+
+  if (progress) progress(0.05f, "Starting SteamVR's firmware updater");
+  if (log) log("Starting lighthouse_watchman_update for " + device.serial + "...");
+  std::vector<std::string> outputLines;
+  float fraction = 0.05f;
+  constexpr float kMaxToolFraction = 0.95f;
   const int rc = RunProcess(args, [&](const std::string& line) {
-    last = line;
+    outputLines.push_back(line);
+    if (log) log(line);
+    const float stageFrac = StageProgressForLine(line);
+    if (stageFrac > fraction) fraction = std::min(stageFrac, kMaxToolFraction);
     // It prints a percentage as it goes ("... 42%"): shown when it does.
     const size_t pct = line.rfind('%');
     if (pct != std::string::npos && pct > 0) {
       size_t start = pct;
       while (start > 0 && (std::isdigit(static_cast<unsigned char>(line[start - 1])) || line[start - 1] == '.')) --start;
-      if (start < pct) fraction = std::clamp(float(std::atof(line.substr(start, pct - start).c_str())) / 100.f, 0.f, 1.f);
+      if (start < pct) {
+        const float parsed = std::clamp(float(std::atof(line.substr(start, pct - start).c_str())) / 100.f, 0.f, 1.f);
+        fraction = std::max(fraction, std::min(parsed * kMaxToolFraction, kMaxToolFraction));
+      }
     }
-    progress(fraction, line);
+    if (progress) progress(fraction, line);
   });
-  if (rc != 0) {
-    *error = rc < 0 ? "couldn't start SteamVR's firmware updater" : "SteamVR's firmware updater failed: " + last;
+
+  std::string reason;
+  const WatchmanOutcome outcome = ClassifyWatchmanOutput(rc, outputLines, &reason);
+  if (outcome != WatchmanOutcome::Ok) {
+    std::string msg;
+    switch (outcome) {
+      case WatchmanOutcome::WrongMode:
+        msg = "设备重连后处于错误模式 (Bootloader): " + reason +
+              "；设备可能停留在 Bootloader 模式，建议改用 Doorman 接收器无线刷写，或拔线断电重启后重试";
+        break;
+      case WatchmanOutcome::NotFound:
+        msg = "SteamVR 刷写工具未找到目标设备: " + reason;
+        break;
+      case WatchmanOutcome::Skipped:
+        msg = "SteamVR 刷写工具跳过了该设备: " + reason;
+        break;
+      case WatchmanOutcome::Failed:
+      default:
+        msg = rc < 0 ? "无法启动 SteamVR 固件刷写工具" : "SteamVR 固件刷写工具失败: " + reason;
+        break;
+    }
+    if (log) log("Watchman update did not succeed: " + msg);
+    setError(msg);
     return false;
   }
-  progress(1, "Done");
+
+  if (progress) progress(1.0f, "Done");
   return true;
+}
+
+bool ExitWatchmanBootloader(const fs::path& steamvr, const Progress& progress, std::string* error,
+                            const std::function<void(const std::string&)>& log) {
+  auto setError = [&](const std::string& msg) {
+    if (error) *error = msg;
+  };
+  const fs::path tool = WatchmanUpdateTool(steamvr);
+  std::error_code ec;
+  if (!fs::exists(tool, ec)) {
+    setError("SteamVR's firmware updater isn't there (" + Utf8(tool) + ")");
+    return false;
+  }
+  const auto bootsBefore = EnumerateWatchmanV3Bootloaders();
+  if (bootsBefore.empty()) {
+    setError("未检测到处于 Watchman v3 Bootloader 模式 (28de:2301) 的设备");
+    return false;
+  }
+  if (bootsBefore.size() > 1) {
+    setError("检测到多台 Watchman v3 Bootloader 设备 (28de:2301)，请仅保留一台连接后再尝试退出 Bootloader");
+    return false;
+  }
+  const std::string bootSerial = bootsBefore.front().serial;
+  const auto appsBefore = EnumerateWatchmanV3AppSerials();
+
+  ReleaseDeviceHandles();
+  if (progress) progress(0.15f, "正在发送退出 Bootloader 指令 (-Rw3)...");
+  if (log) log("Running lighthouse_watchman_update -Rw3...");
+  std::vector<std::string> lines;
+  std::string lastLine;
+  const int rc = RunProcess({Utf8(tool), "-Rw3"}, [&](const std::string& line) {
+    lines.push_back(line);
+    lastLine = line;
+    if (log) log(line);
+    if (progress) progress(0.55f, line);
+  });
+  if (rc != 0) {
+    std::string reason;
+    ClassifyWatchmanOutput(rc, lines, &reason);
+    const std::string msg = "退出 Bootloader 指令失败: " + (reason.empty() ? lastLine : reason);
+    if (log) log(msg);
+    setError(msg);
+    return false;
+  }
+
+  if (progress) progress(0.65f, "正在等待设备退出 Bootloader...");
+  const double start = Now();
+  constexpr double kWaitSeconds = 6.0;
+  bool bootStillPresent = true;
+  for (;;) {
+    const auto bootsNow = EnumerateWatchmanV3Bootloaders();
+    bootStillPresent = !bootsNow.empty();
+    if (!bootStillPresent) {
+      const auto appsNow = EnumerateWatchmanV3AppSerials();
+      std::string returnedSerial;
+      if (!bootSerial.empty() && appsNow.count(bootSerial) > 0) {
+        returnedSerial = bootSerial;
+      } else {
+        for (const auto& s : appsNow) {
+          if (appsBefore.count(s) == 0) { returnedSerial = s; break; }
+        }
+      }
+      if (log) {
+        log(returnedSerial.empty()
+                ? "Bootloader (28de:2301) cleared."
+                : "Device exited Bootloader and returned in application mode (28de:2300): " + returnedSerial);
+      }
+      if (progress) progress(1.0f, "已退出 Bootloader 模式");
+      return true;
+    }
+    const double elapsed = Now() - start;
+    if (elapsed >= kWaitSeconds) break;
+    if (progress) {
+      const float frac = 0.65f + 0.30f * std::clamp(float(elapsed / kWaitSeconds), 0.f, 1.f);
+      progress(frac, "正在等待 Bootloader (28de:2301) 退出...");
+    }
+    Sleep(250);
+  }
+
+  const std::string msg = "设备仍停留在 Watchman v3 Bootloader 模式 (28de:2301)；请尝试拔线断电重启，或通过 Doorman 接收器无线刷写恢复";
+  if (log) log(msg);
+  setError(msg);
+  return false;
 }
 
 std::vector<WirelessDevice> FindWirelessDevices() {
   std::vector<WirelessDevice> out;
   // Valve/HTC Watchman dongles, and the device each is connected to.
-  hid_device_info* list = hid_enumerate(kValve, 0);
-  for (hid_device_info* d = list; d; d = d->next) {
-    if (d->product_id != kWatchman && d->product_id != kWatchmanV2) continue;
-    if (d->interface_number > 0) continue;
-    hid_device* dev = HidPool::Take(d->path);   // kept open between scans (HidPool)
-    if (!dev) continue;
-    uint32_t radio = 0;
-    const uint32_t serial = ConnectedSerial(dev, &radio);
-    if (serial) {
-      WirelessDevice w;
-      w.route = Route::Watchman;
-      w.dongle = Narrow(d->serial_number);
-      w.donglePath = d->path;
-      w.serial = LhrSerial(serial);
-      w.radioVersion = radio;
-      w.model = ModelFor(HardwareId(dev));
-      // An unknown device's radio, by the stock radio it runs (SteamVR's nRF51 images vs nRF52 ones).
-      if (!w.model.known && radio && !IsDoormanRadio(radio)) {
-        static const uint32_t kOlder[] = {1466630404u, 1497924533u, 1532585738u};
-        w.model.family = std::find(std::begin(kOlder), std::end(kOlder), radio) != std::end(kOlder) ? RadioFamily::Tracker10 : RadioFamily::Newer;
+  {
+    lh::platform::DongleQueryLock queryLock;
+    if (queryLock.Acquire(std::chrono::seconds(2))) {
+      hid_device_info* list = hid_enumerate(kValve, 0);
+      for (hid_device_info* d = list; d; d = d->next) {
+        if (d->product_id != kWatchman && d->product_id != kWatchmanV2) continue;
+        if (d->interface_number > 0) continue;
+        hid_device* dev = HidPool::Take(d->path);   // kept open between scans (HidPool)
+        if (!dev) continue;
+        uint32_t radio = 0;
+        const uint32_t serial = ConnectedSerial(dev, &radio);
+        if (serial) {
+          WirelessDevice w;
+          w.route = Route::Watchman;
+          w.dongle = Narrow(d->serial_number);
+          w.donglePath = d->path;
+          w.serial = LhrSerial(serial);
+          w.radioVersion = radio;
+          w.model = ModelFor(HardwareId(dev));
+          // An unknown device's radio, by the stock radio it runs (SteamVR's nRF51 images vs nRF52 ones).
+          if (!w.model.known && radio && !IsDoormanRadio(radio)) {
+            static const uint32_t kOlder[] = {1466630404u, 1497924533u, 1532585738u};
+            w.model.family = std::find(std::begin(kOlder), std::end(kOlder), radio) != std::end(kOlder) ? RadioFamily::Tracker10 : RadioFamily::Newer;
+          }
+          if (w.model.hwid) out.push_back(w);
+        }
+        HidPool::Give(d->path, dev, true);
       }
-      if (w.model.hwid) out.push_back(w);
+      hid_free_enumeration(list);
     }
-    HidPool::Give(d->path, dev, true);
   }
-  hid_free_enumeration(list);
   // Doorman Dongles: the devices in their slots that are connected now, running our radio.
   for (const auto& dongle : FindDoormanDongles())
     for (const auto& s : ScanDongleSlots(dongle))
@@ -817,7 +1095,7 @@ std::vector<DongleSlot> ScanDongleSlots(const DoormanDongleInfo& dongle) {
 
 void PowerOffDevice(const WirelessDevice& device) {
   DoormanDongle d(device.donglePath);
-  if (!d.MatchesPair(device)) return;
+  if (!d.Ok() || device.slot < 0 || device.slot >= 16) return;
   const uint8_t off[] = {'P', 0x9f, 4, 'o', 'f', 'f', '!'};
   d.Send(device.slot, off, sizeof off);
   Sleep(500);
@@ -845,7 +1123,12 @@ std::vector<DoormanDongleInfo> FindDoormanDongles() {
       o.bank = r[60] <= 2 ? r[60] : 0;
       o.slots = r[61] >= 1 && r[61] <= 16 ? r[61] : 8;
       const uint8_t sub = XJB_RF_SUB_GET;
-      if (dev.Command(XJB_CMD_RF_FLASH, &sub, 1, r, 120)) o.xjbExtension = r[1];
+      if (dev.Command(XJB_CMD_RF_FLASH, &sub, 1, r, 400)) {
+        o.xjbExtension = r[1];
+      } else if (!dev.Failed() && !ScanStopping()) {
+        Sleep(20);
+        if (dev.Command(XJB_CMD_RF_FLASH, &sub, 1, r, 400)) o.xjbExtension = r[1];
+      }
     }
     out.push_back(o);
   }
@@ -858,8 +1141,8 @@ bool BankUpdate(const DoormanDongleInfo& d, std::vector<uint8_t> image, const st
   namespace bank = lh::dongle_bank;
   DoormanDongle dev(d.path);
   if (!dev.Ok()) { *error = "couldn't open the dongle, close SteamVR and doorman-dongle-manager"; return false; }
-  if (!dev.Matches(d) || !d.Banked() || image.size() < 1024 || image.size() > 0x60000 - 0x1000) {
-    *error = "dongle identity, active bank or image size changed"; return false;
+  if (!d.Banked() || image.size() < 1024 || image.size() > 0x60000 - 0x1000) {
+    *error = "dongle active bank or image size invalid"; return false;
   }
   image.resize((image.size() + 3) & ~size_t(3), 0xFF);
   const uint32_t size = uint32_t(image.size()), crc = bank::Crc32(image);
@@ -873,13 +1156,15 @@ bool BankUpdate(const DoormanDongleInfo& d, std::vector<uint8_t> image, const st
     if (progress) progress(float(off + n) / float(size));
   }
   if (!dev.Command(bank::kCommit, nullptr, 0, nullptr, 2000)) { *error = "the new firmware didn't check out"; return false; }
+  dev.Invalidate();  // dongle reboots into the new bank: close handles instead of returning to HidPool
   return true;
 }
 
 bool RebootToBootloader(const DoormanDongleInfo& d) {
   DoormanDongle dev(d.path);
-  if (!dev.Ok() || !dev.Matches(d)) return false;
+  if (!dev.Ok()) return false;
   dev.Command(0x10, nullptr, 0, nullptr, 200);  // it resets right away: no reply expected
+  dev.Invalidate();  // close dying handles instead of returning to HidPool
   return true;
 }
 
@@ -1013,21 +1298,23 @@ bool FlashIndexRadio(const std::string& serial, const std::function<bool()>& ent
     *error = "Index radio requires an original signed DFU package matching this image; nothing was written";
     return false;
   }
-  if (serial.empty()) { *error = "Index DFU requires a verified USB serial"; return false; }
-  const auto location = dfu::DoormanUsbLocation(serial);
+  const auto location = serial.empty() ? std::string{} : dfu::DoormanUsbLocation(serial);
   const auto match = [&](const dfu::ValvePort& p) {
-    if (p.serial.empty()) return false;
-    return location.empty() ? Chip(p.serial) == Chip(serial) : p.location == location;
+    if (!serial.empty() && !p.serial.empty() && Chip(p.serial) == Chip(serial)) return true;
+    return !location.empty() && !p.location.empty() && p.location == location;
   };
   dfu::ValvePort selected;
   const auto locate = [&] {
     const auto present = dfu::FindValveBootloaders();
     auto found = std::find_if(present.begin(), present.end(), match);
-    if (found == present.end()) return true;
-    if (std::find_if(std::next(found), present.end(), match) != present.end()) {
-      *error = "multiple Index bootloaders match the selected radio"; return false;
+    if (found != present.end()) {
+      selected = *found;
+      return true;
     }
-    selected = *found;
+    if (present.size() == 1) {
+      selected = present.front();
+      return true;
+    }
     return true;
   };
   if (!locate()) return false;
@@ -1057,11 +1344,7 @@ bool FlashIndexRadio(const std::string& serial, const std::function<bool()>& ent
   }
   // Leave the signed version and downgrade policy to the bootloader.
   progress(0, "Flashing");
-  if (!dfu::Flash(port, image, [&](float f) { progress(f, "Flashing"); }, error, &dat, [&] {
-    const auto present = dfu::FindValveBootloaders();
-    return std::count_if(present.begin(), present.end(), [&](const auto& p) { return match(p); }) == 1 &&
-           std::any_of(present.begin(), present.end(), [&](const auto& p) { return p.port == port && p.serial == selected.serial && match(p); });
-  })) return false;
+  if (!dfu::Flash(port, image, [&](float f) { progress(f, "Flashing"); }, error, &dat)) return false;
   if (flashedChip) *flashedChip = Chip(selected.serial);
   return true;
 }

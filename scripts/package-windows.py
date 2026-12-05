@@ -35,7 +35,13 @@ for source, target in files.items():
             sys.exit(f'Unbundled Windows dependency in {target}: {name}')
     artifacts.append({'file': str(target.relative_to(out)), 'imports': imports,
                       'sha256': hashlib.sha256(target.read_bytes()).hexdigest()})
+fw_dir = out / 'firmwares'
+if fw_dir.exists():
+    shutil.rmtree(fw_dir)
 subprocess.run([sys.executable, str(repo / 'scripts/stage-firmwares.py'), str(out)], check=True)
+bs_bins = sorted((fw_dir / 'basestation').glob('*.bin'))
+if len(bs_bins) > 1:
+    sys.exit(f'Expected at most 1 basestation firmware image in {fw_dir / "basestation"}, found {[p.name for p in bs_bins]}')
 subprocess.run([sys.executable, str(repo / 'scripts/stage-update-verifier.py'), 'windows', str(out)], check=True)
 licenses = out / 'licenses'
 licenses.mkdir(exist_ok=True)

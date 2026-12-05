@@ -204,17 +204,29 @@ static int stage_write(const uint8_t *d, uint32_t n)       /* HTC FUN_000021c8 *
   stg_last_us = now_us();
   return 1;
 }
+static uint32_t stage_word(uint32_t off, uint32_t len)
+{
+  if (off + 4u <= len) return *(const volatile uint32_t *)(STAGE_BASE + off);
+  if (off >= len) return 0xFFFFFFFFu;
+  uint32_t w = *(const volatile uint32_t *)(STAGE_BASE + off);
+  uint32_t shift = (len - off) * 8u;
+  return (w & ((1u << shift) - 1u)) | (~0u << shift);
+}
 static void signature(uint32_t s[4], uint32_t len)          /* HTC FUN_000020cc */
 {
-  uint32_t end = (len + STAGE_BASE + 15) & ~15u;
+  uint32_t end = (len + 15u) & ~15u;
   uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-  for (const volatile uint32_t *p = (const uint32_t *)STAGE_BASE; (uint32_t)p < end; p += 4) {
+  for (uint32_t off = 0; off < end; off += 16u) {
+    uint32_t w0 = stage_word(off, len);
+    uint32_t w1 = stage_word(off + 4u, len);
+    uint32_t w2 = stage_word(off + 8u, len);
+    uint32_t w3 = stage_word(off + 12u, len);
     uint32_t top = s1 << 31;
-    uint32_t n1 = (s1 >> 1) ^ (s2 << 31) ^ p[1];
-    uint32_t n2 = p[2] ^ ((s2 >> 1) | (s3 << 31));
-    uint32_t t = s0 ^ (p[3] >> 31);
-    uint32_t n3 = ((p[3] & 0x7FFFFFFFu) ^ (s3 >> 1)) | (((t ^ (s0 >> 2) ^ (s0 >> 27) ^ (s0 >> 29)) & 1u) << 31);
-    s0 = ((s0 >> 1) | top) ^ p[0];
+    uint32_t n1 = (s1 >> 1) ^ (s2 << 31) ^ w1;
+    uint32_t n2 = w2 ^ ((s2 >> 1) | (s3 << 31));
+    uint32_t t = s0 ^ (w3 >> 31);
+    uint32_t n3 = ((w3 & 0x7FFFFFFFu) ^ (s3 >> 1)) | (((t ^ (s0 >> 2) ^ (s0 >> 27) ^ (s0 >> 29)) & 1u) << 31);
+    s0 = ((s0 >> 1) | top) ^ w0;
     s1 = n1; s2 = n2; s3 = n3;
   }
   s[0] = s0; s[1] = s1; s[2] = s2; s[3] = s3;
@@ -225,7 +237,7 @@ static int stage_commit(const uint8_t *sig, uint32_t marker)
   stg_open = 0;
   if (stg_off < HDR_MARK + 8u) return 0;
   const uint32_t len = *(volatile uint32_t *)(STAGE_BASE + HDR_LEN);
-  if (len < HDR_MARK + 8u || len > STAGE_MAX || stg_off != ((len + 3u) & ~3u) ||
+  if (len < HDR_MARK + 8u || len > STAGE_MAX || stg_off < ((len + 3u) & ~3u) ||
       *(volatile uint32_t *)(STAGE_BASE + HDR_MARK) != 0xFFFFFFFFu) return 0;
   uint32_t s[4];
   signature(s, len);

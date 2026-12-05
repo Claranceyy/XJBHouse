@@ -3301,7 +3301,7 @@ class Provider : public IServerTrackedDeviceProvider {
 
       if (isHmd) {
         int actCode = hmdActivityCode_.load();
-        if (actCode == 0 && rp.bPoseIsValid && (linSpeed > 0.02 || angSpeed > 0.05)) {
+        if ((actCode == 0 || actCode == 2) && rp.bPoseIsValid && (linSpeed > 0.04 || angSpeed > 0.08)) {
           hmdActivityCode_ = 1;
           actCode = 1;
         }

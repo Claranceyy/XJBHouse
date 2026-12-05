@@ -1,4 +1,4 @@
-import type { BridgeDongle, BridgeHopChannel, ExternalSpaceCalibStatus, FacePluginBundleState, FaceTrackingConfig, FaceTuningParams, SavedSpaceCalibConfig, SpaceCalibManual, TelemetryState } from '../types';
+import type { BridgeDongle, BridgeHopChannel, ExternalSpaceCalibStatus, FacePluginBundleState, FaceTrackingConfig, FaceTuningParams, FirmwareScanUsb, JobStatus, SavedSpaceCalibConfig, SpaceCalibManual, TelemetryState } from '../types';
 
 export function popcount16(mask: number): number {
   let m = mask & 0xffff;
@@ -72,8 +72,30 @@ function buildMockSpectrumBins(): {
   return { scan, scanAvg, hopChannels };
 }
 
+export interface MockFlashJobStep {
+  progress: number;
+  statusText: string;
+  log?: string;
+}
+
+export interface MockFlashJobRuntime {
+  steps: MockFlashJobStep[];
+  stepIndex: number;
+  ok: boolean;
+  error: string;
+  finalStatusText: string;
+  finalLogs: string[];
+  onFinish?: () => void;
+  snapshot: JobStatus;
+}
+
 export interface WebPreviewState {
   dongle: BridgeDongle;
+  extraDongles: BridgeDongle[];
+  runningRuntimes: string[];
+  usbScan: FirmwareScanUsb;
+  mockJob: MockFlashJobRuntime | null;
+  wiredFlashAttempts: number;
   extCalib: ExternalSpaceCalibStatus;
   savedSpaceCalib: SavedSpaceCalibConfig;
   savedFaceTracking: FaceTrackingConfig;
@@ -135,11 +157,17 @@ export function getWebPreviewState(): WebPreviewState {
     eyeEnabled: true,
     faceEnabled: true,
     sourceMode: 'auto',
+    eyeSource: 'auto',
+    faceSource: 'auto',
     oscOutHost: '127.0.0.1',
     oscOutPort: 9000,
     steamLinkPort: 9015,
     picoPort: 29765,
     customOscInPort: 9025,
+    liveLinkPort: 11111,
+    meowFacePort: 21412,
+    babblePort: 8888,
+    customOscAllowLan: false,
     sendVrcNativeEye: true,
     autoCloseOnOffHead: true,
     binaryEncoding: true,
@@ -165,26 +193,25 @@ export function getWebPreviewState(): WebPreviewState {
       },
     ],
   };
-  webPreviewState = {
-    dongle: {
+  const primaryDongle: BridgeDongle = {
       serial: 'DML-35A8C012',
       open: true,
       error: '',
-      firmware: 0x0038,
+      firmware: 0x0034,
       boardId: 1,
-      boardName: 'nRF52840 Dongle',
-      bootloader: 'UF2',
+      boardName: 'Holyiot 21017',
+      bootloader: 'nordic_dfu',
       bank: 1,
-      slotCount: 3,
+      slotCount: 6,
       uptimeMs: 428_000,
-      joined: 3,
-      paired: 3,
+      joined: 4,
+      paired: 5,
       pairing: false,
       pairTarget: -1,
       pairUntil: 0,
-      kBytesPerSec: 27.6,
+      kBytesPerSec: 36.8,
       currentChannel: 49,
-      joinsHeard: 3,
+      joinsHeard: 4,
       hopLossSamples: 640,
       channelMask: 0xffbf,
       homeMask: 0xffff,
@@ -229,11 +256,50 @@ export function getWebPreviewState(): WebPreviewState {
       satId: 0,
       netBase: '35A8C012',
       mainBase: '35A8C012',
-      relaying: false,
-      satMask: 0,
-      satSynced: false,
-      satMainRssi: 0,
-      relaySats: [],
+      relaying: true,
+      satMask: 1,
+      satSynced: true,
+      satMainRssi: -58,
+      relaySats: [
+        {
+          id: 0,
+          enabled: true,
+          asksPerSec: 85,
+          srepsPerSec: 84,
+          acceptedPerSec: 42,
+          msSinceSrep: 12,
+          autoSerial: 'DML-REP001A2',
+          autoFirmware: 0x0036,
+          autoBoard: 1,
+          autoBoardName: 'Holyiot 21017',
+          autoState: 2,
+          hearsMainRssi: -58,
+          heardRssi: -56,
+          packagedFirmware: 0x0038,
+          updateAvailable: true,
+        },
+        {
+          id: 1,
+          enabled: false,
+          asksPerSec: 0,
+          srepsPerSec: 0,
+          acceptedPerSec: 0,
+          msSinceSrep: 0,
+          autoSerial: '',
+          autoFirmware: 0,
+          hearsMainRssi: 0,
+          heardRssi: 0,
+          packagedFirmware: 0,
+          updateAvailable: false,
+        },
+      ],
+      update: {
+        packaged: 0x0038,
+        packagedExt: 2,
+        ext: 1,
+        available: true,
+        blocked: '',
+      },
       repeaterEnabled: true,
       autoRepeater: true,
       xjbFlashSupported: true,
@@ -259,6 +325,11 @@ export function getWebPreviewState(): WebPreviewState {
           lightPerSec: 120,
           relayPerSec: 0,
           relayRssi: 0,
+          radio: 0x6a00002d,
+          storedRadio: 0x6a00002d,
+          radioPackaged: 0x6a00002d,
+          radioUpdate: false,
+          radioIncompatible: false,
         },
         {
           slot: 1,
@@ -281,6 +352,11 @@ export function getWebPreviewState(): WebPreviewState {
           lightPerSec: 118,
           relayPerSec: 0,
           relayRssi: 0,
+          radio: 0x6a00002c,
+          storedRadio: 0x6a00002c,
+          radioPackaged: 0x6a00002d,
+          radioUpdate: true,
+          radioIncompatible: false,
         },
         {
           slot: 2,
@@ -303,6 +379,11 @@ export function getWebPreviewState(): WebPreviewState {
           lightPerSec: 0,
           relayPerSec: 0,
           relayRssi: 0,
+          radio: 0x6a000029,
+          storedRadio: 0x6a000029,
+          radioPackaged: 0x6a00002d,
+          radioUpdate: true,
+          radioIncompatible: true,
         },
         {
           slot: 3,
@@ -325,6 +406,11 @@ export function getWebPreviewState(): WebPreviewState {
           lightPerSec: 120,
           relayPerSec: 0,
           relayRssi: 0,
+          radio: 0x6a00002d,
+          storedRadio: 0x6a00002d,
+          radioPackaged: 0x6a00002d,
+          radioUpdate: false,
+          radioIncompatible: false,
         },
         {
           slot: 4,
@@ -369,6 +455,165 @@ export function getWebPreviewState(): WebPreviewState {
           lightPerSec: 0,
           relayPerSec: 0,
           relayRssi: 0,
+        },
+      ],
+  };
+
+  const blockedIndexDongle: BridgeDongle = {
+    ...primaryDongle,
+    serial: 'OHDG-IDX77201A01',
+    firmware: 0x0034,
+    boardId: 7,
+    boardName: 'Valve Index Radio',
+    bootloader: 'valve_serial',
+    slotCount: 2,
+    joined: 0,
+    paired: 0,
+    satMask: 0,
+    relaying: false,
+    relaySats: [],
+    slots: primaryDongle.slots.slice(0, 2).map((s, idx) => ({
+      ...s,
+      slot: idx,
+      used: false,
+      active: false,
+      serial: '',
+      pairId: '',
+      nickname: '',
+      radioUpdate: false,
+      radioIncompatible: false,
+    })),
+    update: {
+      packaged: 0x0038,
+      packagedExt: 2,
+      ext: 0,
+      available: false,
+      blocked: 'Index 头显无线电仅支持原厂签名恢复，不支持自定义升级',
+    },
+  };
+
+  webPreviewState = {
+    dongle: primaryDongle,
+    extraDongles: [blockedIndexDongle],
+    runningRuntimes: ['vrserver.exe', 'vrmonitor.exe', 'steam.exe'],
+    mockJob: null,
+    wiredFlashAttempts: 0,
+    usbScan: {
+      busy: false,
+      packagedDongleVersion: 0x0038,
+      hasLhbsImage: true,
+      hasStockBaseImage: true,
+      boards: [
+        {
+          id: 0,
+          name: 'promicro_nrf52840',
+          display: 'ProMicro nRF52840',
+          soc: 'nrf52840',
+          bootloader: 'uf2',
+          note: '',
+          indexRadio: false,
+          dfuByPads: false,
+        },
+        {
+          id: 1,
+          name: 'holyiot_21017',
+          display: 'Holyiot 21017',
+          soc: 'nrf52840',
+          bootloader: 'nordic_dfu',
+          note: '',
+          indexRadio: false,
+          dfuByPads: false,
+        },
+        {
+          id: 2,
+          name: 'pca10059',
+          display: 'Nordic PCA10059',
+          soc: 'nrf52840',
+          bootloader: 'nordic_dfu',
+          note: '',
+          indexRadio: false,
+          dfuByPads: false,
+        },
+        {
+          id: 3,
+          name: 'kuroshin',
+          display: 'Kuroshin',
+          soc: 'nrf52840',
+          bootloader: 'nordic_dfu',
+          note: '',
+          indexRadio: false,
+          dfuByPads: true,
+        },
+      ],
+      wiredDevices: [
+        {
+          serial: 'LHR-4B7A3AB9',
+          pid: 0x2300,
+          hwid: 0x0900000a,
+          modelName: 'Valve Index Controller',
+          known: true,
+          family: 'newer',
+          hasOurImage: true,
+          hasStockImage: true,
+          bootloader: false,
+        },
+        {
+          serial: 'LHR-8F20C104',
+          pid: 0x2301,
+          hwid: 0x0900000a,
+          modelName: 'Valve Index Controller',
+          known: true,
+          family: 'newer',
+          hasOurImage: true,
+          hasStockImage: true,
+          bootloader: true,
+        },
+      ],
+      uf2Drives: [
+        {
+          name: 'NICENANO',
+          mount: 'E:\\',
+          board: 'ProMicro-nRF52840',
+          model: 'ProMicro nRF52840',
+          softDevice: true,
+          softDeviceText: 'S140 v6.1.1',
+          usbSerial: 'F1A2B3C4D5E60718',
+          usbPort: 'Port_#0002.Hub_#0001',
+          attachment: '1.2',
+          is52840: true,
+        },
+      ],
+      dfuPorts: ['COM7'],
+      dfuDevices: [
+        {
+          port: 'COM7',
+          serial: 'HOLYIOT21017DFU',
+          location: 'USB\\VID_1915&PID_521F\\HOLYIOT21017DFU',
+        },
+      ],
+      slimevrReceivers: [
+        {
+          port: 'COM9',
+          serial: 'SLM-8840219A',
+          board: 'promicro_uf2',
+          target: 'nrf52840',
+          location: 'USB\\VID_1209&PID_7690\\SLM-8840219A',
+          supported: true,
+          boardId: 0,
+          boardDisplay: 'SlimeVR nRF52840 Dongle',
+          soc: 'nrf52840',
+          bootloader: 'uf2',
+          unsupportedReason: '',
+        },
+      ],
+      baseStations: [
+        {
+          name: 'CRP DISABLD',
+          mount: 'F:\\',
+          device: '\\\\.\\PhysicalDrive3',
+          usbSerial: 'LHB-100048A2',
+          usbPort: 'Port_#0004.Hub_#0002',
+          attachment: '1.4',
         },
       ],
     },
@@ -601,6 +846,9 @@ export function getWebPreviewState(): WebPreviewState {
           rssi: [-61, -62],
           kBytesPerSec: 9.2,
           framesPerSec: 249,
+          radio: 0x6a00002c,
+          radioOld: true,
+          radioIncompatible: false,
         },
         {
           serial: 'DML-35A8C012:2',
@@ -613,6 +861,9 @@ export function getWebPreviewState(): WebPreviewState {
           rssi: [-68, -70],
           kBytesPerSec: 9.2,
           framesPerSec: 245,
+          radio: 0x6a000029,
+          radioOld: true,
+          radioIncompatible: true,
         },
         {
           serial: 'DML-35A8C012:3',
@@ -733,6 +984,8 @@ export function getWebPreviewState(): WebPreviewState {
         vrcftConflict: false,
         sourceMode: 'auto',
         activeSource: 'vd',
+        activeEyeSource: 'vd',
+        activeFaceSource: 'vd',
         activePluginName: '',
         avatarId: 'avtr_a84f0e1c-9b2a-4c7e-82d0-1f49a02e1b88',
         avatarName: 'Karin · FT v2',
@@ -865,6 +1118,8 @@ export function cloneMockDongle(d: BridgeDongle): BridgeDongle {
     savedHopTuning: d.savedHopTuning ? { ...d.savedHopTuning } : undefined,
     hopChannels: d.hopChannels.map((c) => ({ ...c })),
     diag: { ...d.diag },
+    relaySats: d.relaySats.map((r) => ({ ...r })),
+    update: d.update ? { ...d.update } : undefined,
     slots: d.slots.map((s) => ({ ...s })),
   };
 }

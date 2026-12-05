@@ -280,6 +280,7 @@ pub fn prepare_overlay_window(app: &AppHandle) {
 pub struct VrOverlayController {
     running: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
+    high_fps: Arc<AtomicBool>,
     headless_overlay_only: bool,
     ipc: Option<OverlayIpcGuard>,
 }
@@ -289,9 +290,14 @@ impl VrOverlayController {
         Self {
             running: Arc::new(AtomicBool::new(false)),
             visible: Arc::new(AtomicBool::new(false)),
+            high_fps: Arc::new(AtomicBool::new(false)),
             headless_overlay_only,
             ipc,
         }
+    }
+
+    pub fn set_high_fps(&self, active: bool) {
+        self.high_fps.store(active, Ordering::Relaxed);
     }
 
     pub fn is_running(&self) -> bool {
@@ -338,6 +344,7 @@ impl VrOverlayController {
 
         let running_flag = self.running.clone();
         let visible_flag = self.visible.clone();
+        let high_fps_flag = self.high_fps.clone();
         let headless = self.headless_overlay_only;
         let ipc_guard = self.ipc.clone();
 
@@ -406,10 +413,11 @@ impl VrOverlayController {
                     }
 
                     // Dynamic capture pacing while visible:
-                    // - 30 ms (~33 FPS) during initial 1000 ms open warmup or within 600 ms of laser input
+                    // - 30 ms (~33 FPS) during high-FPS calibration/drag animations, initial 1000 ms open warmup, or within 600 ms of laser input
                     // - 180 ms (~5.5 FPS) while stationary
                     let now = Instant::now();
-                    let active_fast = now.duration_since(opened_at) < Duration::from_millis(1000)
+                    let active_fast = high_fps_flag.load(Ordering::Relaxed)
+                        || now.duration_since(opened_at) < Duration::from_millis(1000)
                         || now.duration_since(last_interaction) < Duration::from_millis(600);
                     let target_gap = if active_fast {
                         Duration::from_millis(30)

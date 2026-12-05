@@ -2,6 +2,7 @@
 #include "bridge_runtime.hpp"
 #include "common/doorman_channel_settings.hpp"
 #include "common/dongle_firmware.hpp"
+#include "common/radio_image.hpp"
 #include "dongle.hpp"
 #include "radio.hpp"
 
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <future>
+#include <map>
 
 namespace xjb::bridge {
 // ---- Dongle Manager Singleton ----
@@ -63,11 +65,73 @@ void ShutdownDongles() {
 }
 
 namespace {
+struct PackagedBoardMeta {
+  uint16_t firmware = 0;
+  unsigned ext = 0;
+};
+
+struct PackagedRadioMeta {
+  uint32_t newer = 0;
+  uint32_t tracker10 = 0;
+};
+
+PackagedBoardMeta GetPackagedBoardMeta(const lh::doorman_boards::Board* b) {
+  if (!b || !b->name) return {};
+  static std::mutex mu;
+  static std::map<std::string, PackagedBoardMeta> cache;
+  std::lock_guard lock(mu);
+  const std::string key(b->name);
+  if (const auto it = cache.find(key); it != cache.end()) return it->second;
+  const fs::path fwDir = DongleFwFolder();
+  PackagedBoardMeta meta;
+  meta.firmware = lh::dongle_firmware::Version(fwDir, *b);
+  meta.ext = lh::dongle_firmware::ExtensionVersion(fwDir, *b);
+  cache.emplace(key, meta);
+  return meta;
+}
+
+PackagedRadioMeta GetPackagedRadioMeta() {
+  static std::mutex mu;
+  static bool loaded = false;
+  static PackagedRadioMeta cached{};
+  std::lock_guard lock(mu);
+  if (!loaded) {
+    cached.newer = openhouse::installer::OurRadioVersion(openhouse::installer::RadioFamily::Newer);
+    cached.tracker10 = openhouse::installer::OurRadioVersion(openhouse::installer::RadioFamily::Tracker10);
+    loaded = true;
+  }
+  return cached;
+}
+
 json SerializeDongleState(const openhouse::dongle::DongleState& s) {
   const auto* boardInfo = lh::doorman_boards::Find(s.board, s.softdeviceVariant);
+  const auto boardMeta = boardInfo ? GetPackagedBoardMeta(boardInfo) : PackagedBoardMeta{};
+  const auto radioMeta = GetPackagedRadioMeta();
+  const bool isIndexRadio = s.IndexRadio();
+  const std::string updateBlocked = isIndexRadio
+      ? std::string("Index 头显无线电仅支持原厂签名恢复，不支持自定义升级")
+      : std::string{};
+  const bool dongleUpdateAvailable = !isIndexRadio && s.firmware > 0 && boardMeta.firmware > 0 &&
+      (static_cast<uint16_t>(s.firmware) < boardMeta.firmware ||
+       (static_cast<uint16_t>(s.firmware) == boardMeta.firmware && s.xjbFlashProbed && s.xjbExtension < boardMeta.ext));
+
   json slots = json::array();
   for (int i = 0; i < s.slotCount && i < openhouse::dongle::kSlots; ++i) {
     const auto& sl = s.slots[size_t(i)];
+    const uint32_t effectiveRadio = sl.radio ? sl.radio : sl.storedRadio;
+    uint32_t radioPackaged = 0;
+    bool radioUpdate = false;
+    bool radioIncompatible = false;
+    if (sl.used && effectiveRadio != 0 && openhouse::installer::IsDoormanRadio(effectiveRadio)) {
+      const auto fam = lh::radio::FamilyOf(effectiveRadio);
+      if (fam == lh::radio::Family::Newer) {
+        radioPackaged = radioMeta.newer;
+      } else if (fam == lh::radio::Family::Tracker10) {
+        radioPackaged = radioMeta.tracker10;
+      }
+      radioUpdate = radioPackaged != 0 && effectiveRadio < radioPackaged;
+      radioIncompatible = lh::radio::Incompatible(effectiveRadio);
+    }
     slots.push_back({
       {"slot", i},
       {"used", sl.used},
@@ -90,7 +154,10 @@ json SerializeDongleState(const openhouse::dongle::DongleState& s) {
       {"relayPerSec", s.relayAcceptedPerSec[size_t(i)]},
       {"relayRssi", s.relaySatRssi[size_t(i)]},
       {"radio", sl.radio},
-      {"storedRadio", sl.storedRadio}
+      {"storedRadio", sl.storedRadio},
+      {"radioPackaged", radioPackaged},
+      {"radioUpdate", radioUpdate},
+      {"radioIncompatible", radioIncompatible}
     });
   }
 
@@ -121,6 +188,19 @@ json SerializeDongleState(const openhouse::dongle::DongleState& s) {
   for (int i = 0; i < openhouse::dongle::kMaxRepeaters; ++i) {
     const auto& rs = s.relaySats[size_t(i)];
     const auto& ar = s.autoReps[size_t(i)];
+    uint16_t repPackaged = 0;
+    if (ar.board >= 0) {
+      if (const auto* repBoard = lh::doorman_boards::Find(ar.board, false)) {
+        if (!repBoard->indexRadio) {
+          repPackaged = GetPackagedBoardMeta(repBoard).firmware;
+        }
+      }
+    }
+    if (repPackaged == 0 && s.firmware > 0) {
+      repPackaged = static_cast<uint16_t>(s.firmware);
+    }
+    const bool repUpdateAvailable =
+        !ar.serial.empty() && s.firmware >= 0x0035 && ar.firmware >= 0x0035 && repPackaged > ar.firmware;
     relaySats.push_back({
       {"id", i},
       {"enabled", ((s.satMask >> i) & 1) != 0},
@@ -134,7 +214,9 @@ json SerializeDongleState(const openhouse::dongle::DongleState& s) {
       {"autoBoardName", openhouse::dongle::BoardName(ar.board)},
       {"autoState", ar.state},
       {"hearsMainRssi", ar.hearsMainRssi},
-      {"heardRssi", ar.heardRssi}
+      {"heardRssi", ar.heardRssi},
+      {"packagedFirmware", repPackaged},
+      {"updateAvailable", repUpdateAvailable}
     });
   }
 
@@ -231,7 +313,14 @@ json SerializeDongleState(const openhouse::dongle::DongleState& s) {
     {"slots", slots},
     {"repeaterEnabled", s.repeaterEnabled},
     {"autoRepeater", s.autoRepeater},
-    {"xjbFlashSupported", s.xjbFlashSupported}
+    {"xjbFlashSupported", s.xjbFlashSupported},
+    {"update", {
+      {"packaged", boardMeta.firmware},
+      {"packagedExt", boardMeta.ext},
+      {"ext", s.xjbExtension},
+      {"available", dongleUpdateAvailable},
+      {"blocked", updateBlocked}
+    }}
   };
 }
 
@@ -564,10 +653,12 @@ char* DongleCommand(const std::string& method, const json& params) {
       dongle = FindDongleBySerial(serial);
     }
     if (!dongle) return Err("未检测到目标主接收器");
-    if (!g_job.Start([dongle, satId](BackgroundJob& job) {
+    if (!g_job.Start([dongle, satId, serial](BackgroundJob& job) {
+      job.Log("开始通过主接收器 " + serial + " 无线升级中继器 Sat #" + std::to_string(satId) + "...");
       job.Status(0.05f, "正在通过主接收器连接无线中继器...");
       auto prom = std::make_shared<std::promise<std::pair<bool, std::string>>>();
       auto fut = prom->get_future();
+      int lastMilestone = 0;
       dongle->RepeaterBankUpdate(
           satId,
           [](int board, bool sd, int bank) {
@@ -577,7 +668,14 @@ char* DongleCommand(const std::string& method, const json& params) {
             }
             return img;
           },
-          [&](float p) { job.Status(0.1f + p * 0.85f, "正在无线写入中继器固件分区..."); },
+          [&](float p) {
+            job.Status(0.1f + p * 0.85f, "正在无线写入中继器固件分区...");
+            const int milestone = (static_cast<int>(p * 100.0f) / 25) * 25;
+            if (milestone >= 25 && milestone > lastMilestone) {
+              lastMilestone = milestone;
+              job.Log("中继器 OTA 写入进度: " + std::to_string(milestone) + "%");
+            }
+          },
           [prom](bool ok, const std::string& msg) {
             try { prom->set_value({ok, msg}); } catch (...) {}
           });
@@ -585,11 +683,107 @@ char* DongleCommand(const std::string& method, const json& params) {
       // Hold the maintenance lock until the transfer actually finishes.
       const auto [ok, msg] = fut.get();
       if (!ok) {
-        job.Fail(msg.empty() ? "无线中继器 OTA 升级失败" : msg);
+        const std::string errText = msg.empty() ? "无线中继器 OTA 升级失败" : msg;
+        job.Log("无线中继器升级失败: " + errText);
+        job.Fail(errText);
         return false;
       }
-      job.Log(msg);
+      if (!msg.empty()) job.Log(msg);
       job.Status(1.0f, "无线中继器升级完成，正在重启生效");
+      return true;
+    }, false)) {
+      return Err("当前已有另一个刷写任务正在运行");
+    }
+    return Ok(g_job.Snapshot());
+  }
+
+  if (method == "dongles.update_radio") {
+    if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
+    const std::string serial = params.value("serial", std::string{});
+    const int slot = params.value("slot", -1);
+    std::shared_ptr<openhouse::dongle::Dongle> dongle;
+    {
+      std::lock_guard lock(g_dongleMutex);
+      EnsureDongleManager().SetPaused(false);
+      dongle = FindDongleBySerial(serial);
+    }
+    if (!dongle) return Err("未检测到目标 Doorman 接收器");
+    const auto snap = dongle->Snapshot();
+    if (slot < 0 || slot >= snap.slotCount || slot >= openhouse::dongle::kSlots) {
+      return Err("无效的接收器槽位编号");
+    }
+    const auto& sl = snap.slots[size_t(slot)];
+    if (!sl.used) return Err("所选槽位未配对设备");
+    if (!sl.active) return Err("目标设备当前未在线，请先开机并连接至接收器后再升级无线电");
+
+    const uint32_t curRadio = sl.radio ? sl.radio : sl.storedRadio;
+    openhouse::installer::RadioFamily family = openhouse::installer::RadioFamily::Unsupported;
+    if ((curRadio >> 24) == 0x6A) {
+      family = openhouse::installer::RadioFamily::Newer;
+    } else if ((curRadio >> 24) == 0x0A) {
+      family = openhouse::installer::RadioFamily::Tracker10;
+    } else if (curRadio == 0) {
+      return Err("尚未读取到该槽位设备的无线电版本，请确认设备已开机且已刷入 Doorman 无线电固件");
+    } else {
+      return Err("该槽位设备当前运行的不是 Doorman 无线电固件，不支持通过接收器空中升级");
+    }
+
+    const fs::path imgPath = openhouse::installer::OurRadioImage(family);
+    openhouse::installer::RadioImage rImg;
+    std::string loadErr;
+    if (imgPath.empty() || !openhouse::installer::LoadRadioImage(imgPath, &rImg, &loadErr)) {
+      return Err(loadErr.empty() ? "未找到匹配的无线电固件镜像" : "读取无线电固件失败: " + loadErr);
+    }
+
+    const std::string devLabel = !sl.nickname.empty()
+        ? sl.nickname
+        : (!sl.id.serial.empty() ? sl.id.serial : ("槽位 " + std::to_string(slot + 1)));
+    const std::string dongleSerial = snap.serial;
+    const std::string imgFileName = openhouse::installer::Utf8(imgPath.filename());
+
+    if (!g_job.Start([dongle, slot, rImg = std::move(rImg), curRadio, devLabel, dongleSerial, imgFileName](BackgroundJob& job) mutable {
+      const uint32_t targetVer = rImg.version;
+      job.Log("开始通过接收器 " + dongleSerial + " 槽位 " + std::to_string(slot + 1) + " (" + devLabel +
+              ") 无线升级无线电：" + FormatHex32(curRadio) + " → " + FormatHex32(targetVer) +
+              " (" + imgFileName + ")");
+      job.Status(0.05f, "正在连接槽位设备并准备无线传输...");
+      auto prom = std::make_shared<std::promise<std::pair<bool, std::string>>>();
+      auto fut = prom->get_future();
+      int lastMilestone = 0;
+      dongle->UpdateRadio(
+          slot,
+          std::move(rImg.data),
+          targetVer,
+          [&](float p) {
+            job.Status(0.08f + p * 0.87f, "正在无线写入设备无线电固件...");
+            const int milestone = (static_cast<int>(p * 100.0f) / 25) * 25;
+            if (milestone >= 25 && milestone > lastMilestone) {
+              lastMilestone = milestone;
+              job.Log("无线传输进度: " + std::to_string(milestone) + "%");
+            }
+          },
+          [prom](bool ok, const std::string& msg) {
+            try { prom->set_value({ok, msg}); } catch (...) {}
+          });
+      const auto [ok, msg] = fut.get();
+      if (!ok) {
+        const std::string errText = msg.empty() ? "槽位无线电 OTA 升级失败" : msg;
+        job.Log("无线电升级失败: " + errText);
+        job.Fail(errText);
+        return false;
+      }
+      if (msg == "restarting") {
+        job.Log("槽位 " + std::to_string(slot + 1) + " (" + devLabel + ") 无线电已升级至 " +
+                FormatHex32(targetVer) + " 并重启生效");
+        job.Status(1.0f, "无线电固件升级完成，设备已重启生效");
+      } else if (msg == "turnOn") {
+        job.Log("槽位 " + std::to_string(slot + 1) + " (" + devLabel + ") 无线电固件 (" +
+                FormatHex32(targetVer) + ") 已暂存并关机，请重新开机完成安装");
+        job.Status(1.0f, "固件已暂存，请重新打开设备电源完成安装");
+      } else {
+        if (!msg.empty()) job.Log(msg);
+        job.Status(1.0f, "无线电固件升级完成");
+      }
       return true;
     }, false)) {
       return Err("当前已有另一个刷写任务正在运行");

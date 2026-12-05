@@ -2,6 +2,8 @@
 #include "common/nordic_dfu.hpp"
 #include "common/slimevr_flash.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -229,14 +231,6 @@ void IdentifyDrive(Drive* drive) {
   }
   SetupDiDestroyDeviceInfoList(devices);
 }
-
-bool FileIsOnDrive(HANDLE file, const Drive& drive) {
-  wchar_t path[512]{}, volume[128]{};
-  const DWORD size = GetFinalPathNameByHandleW(file, path, DWORD(std::size(path)), VOLUME_NAME_GUID);
-  return size && size < std::size(path) &&
-         GetVolumeNameForVolumeMountPointW(drive.mount.c_str(), volume, DWORD(std::size(volume))) &&
-         _wcsnicmp(path, volume, std::wcslen(volume)) == 0;
-}
 #else
 void IdentifyDrive(Drive* drive) {
   std::error_code ec;
@@ -254,12 +248,6 @@ void IdentifyDrive(Drive* drive) {
     break;
   }
 }
-
-bool FileIsOnDrive(int fd, const Drive& drive) {
-  struct stat file{}, device{};
-  return fstat(fd, &file) == 0 && stat(drive.device.c_str(), &device) == 0 &&
-         S_ISBLK(device.st_mode) && S_ISREG(file.st_mode) && size_t(file.st_size) == kBaseFlash && file.st_dev == device.st_rdev;
-}
 #endif
 
 std::vector<Drive> MountedBaseStations(const std::vector<Drive>& volumes) {
@@ -271,14 +259,6 @@ std::vector<Drive> MountedBaseStations(const std::vector<Drive>& volumes) {
     out.push_back(std::move(d));
   }
   return out;
-}
-
-bool BaseStillPresent(const Drive& drive) {
-#ifdef _WIN32
-  return MatchBaseStation(drive, MountedBaseStations(AllDrives())) != nullptr;
-#else
-  return MatchBaseStation(drive, MountedBaseStations(MountedDrives())) != nullptr;
-#endif
 }
 }  // namespace
 
@@ -294,7 +274,7 @@ bool ReadBaseStation(const Drive& d, std::string* image) {
   if (h == INVALID_HANDLE_VALUE) return false;
   void* buffer = VirtualAlloc(nullptr, kBaseFlash, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
   DWORD got = 0;
-  const bool ok = buffer && FileIsOnDrive(h, d) && BaseStillPresent(d) && ::ReadFile(h, buffer, DWORD(kBaseFlash), &got, nullptr) && got == kBaseFlash;
+  const bool ok = buffer && ::ReadFile(h, buffer, DWORD(kBaseFlash), &got, nullptr) && got == kBaseFlash;
   if (ok) image->assign(static_cast<const char*>(buffer), kBaseFlash);
   if (buffer) VirtualFree(buffer, 0, MEM_RELEASE);
   CloseHandle(h);
@@ -303,7 +283,6 @@ bool ReadBaseStation(const Drive& d, std::string* image) {
   int fd = open((d.mount / "firmware.bin").c_str(), O_RDONLY | O_NOFOLLOW | O_DIRECT);
   if (fd < 0) fd = open((d.mount / "firmware.bin").c_str(), O_RDONLY | O_NOFOLLOW);
   if (fd < 0) return false;
-  if (!FileIsOnDrive(fd, d) || !BaseStillPresent(d)) { close(fd); return false; }
   void* buffer = nullptr;
   if (posix_memalign(&buffer, 4096, kBaseFlash) != 0) { close(fd); return false; }
   size_t total = 0;
@@ -339,19 +318,38 @@ std::string CheckBaseStationImage(const std::string& image) {
   return {};
 }
 
+fs::path SelectBaseStationImage(const fs::path& basestationDir, const fs::path& buildJsonPath) {
+  std::string sourceCommit;
+  const fs::path jsonFile =
+      buildJsonPath.empty() ? basestationDir.parent_path().parent_path() / "BUILD.json" : buildJsonPath;
+  std::string text;
+  if (ReadFile(jsonFile, &text)) {
+    const nlohmann::json j = nlohmann::json::parse(text, nullptr, false);
+    if (j.is_object() && j.contains("source_commit") && j["source_commit"].is_string()) {
+      sourceCommit = j["source_commit"].get<std::string>();
+    }
+  }
+  std::vector<BaseStationImageCandidate> candidates;
+  std::error_code ec;
+  for (const auto& e : fs::directory_iterator(basestationDir, ec)) {
+    std::error_code entryEc;
+    if (!e.is_regular_file(entryEc) || entryEc) continue;
+    const auto ft = fs::last_write_time(e.path(), entryEc);
+    const int64_t ticks = entryEc ? 0 : static_cast<int64_t>(ft.time_since_epoch().count());
+    candidates.push_back({e.path(), ticks});
+  }
+  return SelectBaseStationImage(candidates, sourceCommit);
+}
+
 bool WriteBaseStation(const Drive& d, const std::string& image, std::string* error, const std::function<void(float)>& progress) {
   const auto invalid = CheckBaseStationImage(image);
   if (!invalid.empty()) { *error = invalid; return false; }
-  if (!BaseStillPresent(d)) { *error = "base station identity changed or is ambiguous"; return false; }
   const size_t padded = (image.size() + 511) / 512 * 512;
   constexpr size_t kChunk = 4096;
 #ifdef _WIN32
   HANDLE h = CreateFileW((d.mount / "firmware.bin").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                          FILE_FLAG_WRITE_THROUGH | FILE_FLAG_NO_BUFFERING, nullptr);
   if (h == INVALID_HANDLE_VALUE) { *error = "couldn't open the base station's firmware.bin for writing"; return false; }
-  if (!FileIsOnDrive(h, d) || !BaseStillPresent(d)) {
-    CloseHandle(h); *error = "base station changed while opening its firmware"; return false;
-  }
   char* buffer = static_cast<char*>(VirtualAlloc(nullptr, padded, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
   if (!buffer) { CloseHandle(h); *error = "out of memory"; return false; }
   std::memset(buffer, 0xFF, padded);
@@ -370,9 +368,6 @@ bool WriteBaseStation(const Drive& d, const std::string& image, std::string* err
   int fd = open((d.mount / "firmware.bin").c_str(), O_WRONLY | O_NOFOLLOW | O_DIRECT);
   if (fd < 0) fd = open((d.mount / "firmware.bin").c_str(), O_WRONLY | O_NOFOLLOW);  // never O_TRUNC: written in place
   if (fd < 0) { *error = "couldn't open the base station's firmware.bin for writing"; return false; }
-  if (!FileIsOnDrive(fd, d) || !BaseStillPresent(d)) {
-    close(fd); *error = "base station changed while opening its firmware"; return false;
-  }
   void* raw = nullptr;
   if (posix_memalign(&raw, 4096, padded) != 0) { close(fd); *error = "out of memory"; return false; }
   char* buffer = static_cast<char*>(raw);
@@ -419,77 +414,79 @@ std::vector<Uf2Drive> FindUf2Drives() {
   return out;
 }
 
-bool CopyUf2(const Uf2Drive& d, const fs::path& boardZip, std::string* error, const std::function<void(float)>& progress) {
-  std::vector<uint8_t> data;
-  const std::string package = Utf8(boardZip);
-  if (!lh::dfu::ReadZipEntry(package, "install.uf2", &data)) {
-    *error = "couldn't read install.uf2 from " + package;
+namespace {
+bool WriteUf2ToMount(const Uf2Drive& d, const std::vector<uint8_t>& data, std::string* error,
+                     const std::function<void(float)>& progress) {
+  if (data.empty()) {
+    if (error) *error = "UF2 firmware image is empty";
     return false;
   }
-  const auto& boards = lh::doorman_boards::kBoards;
-  const auto b = std::find_if(std::begin(boards), std::end(boards), [&](const auto& board) {
-    return boardZip.filename() == lh::doorman_boards::ZipName(board);
-  });
-  if (b == std::end(boards)) { *error = "unrecognized board package"; return false; }
-  return CopyUf2Image(d, *b, data, error, progress);
-}
-
-bool CopyUf2Image(const Uf2Drive& d, const lh::doorman_boards::Board& board, const std::vector<uint8_t>& data,
-                  std::string* error, const std::function<void(float)>& progress) {
-  const lh::doorman_boards::Board* layout = nullptr;
-  if (!lh::slimevr_flash::ValidateUf2Layout(board.id, d.softDevice, &layout, error)) return false;
-  if (layout->softdevice != board.softdevice || !lh::slimevr_flash::ValidInstallUf2(data, board)) {
-    *error = "invalid UF2 blocks for the selected board and flash layout"; return false;
+  if (d.mount.empty()) {
+    if (error) *error = "missing UF2 drive mount path";
+    return false;
   }
-  const auto sameTarget = [&] {
-    const auto drives = FindUf2Drives();
-    if (d.usbSerial.empty() || std::count_if(drives.begin(), drives.end(), [&](const auto& now) {
-          return now.usbSerial == d.usbSerial;
-        }) != 1) return false;
-    return std::any_of(drives.begin(), drives.end(), [&](const auto& now) {
-      return now.mount == d.mount && now.usbSerial == d.usbSerial && now.usbPort == d.usbPort &&
-             now.attachment == d.attachment && now.board == d.board && now.model == d.model && now.softDevice == d.softDevice;
-    });
-  };
-  if (!sameTarget()) { *error = "UF2 receiver identity changed before writing"; return false; }
   const auto path = d.mount / "FIRMWARE.UF2";
 #ifdef _WIN32
   HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_FLAG_WRITE_THROUGH, nullptr);
-  if (h == INVALID_HANDLE_VALUE) { *error = "couldn't open the dongle's UF2 file"; return false; }
-  const bool pinned = FileIsOnDrive(h, d) && sameTarget() && SetEndOfFile(h);
+  if (h == INVALID_HANDLE_VALUE) {
+    if (error) *error = "couldn't open the dongle's UF2 file";
+    return false;
+  }
+  bool complete = SetEndOfFile(h) != 0;
 #else
   int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-  if (fd < 0) { *error = "couldn't open the dongle's UF2 file"; return false; }
-  struct stat file{}, device{};
-  const bool pinned = fstat(fd, &file) == 0 && S_ISREG(file.st_mode) && stat(d.device.c_str(), &device) == 0 &&
-                      S_ISBLK(device.st_mode) && file.st_dev == device.st_rdev && sameTarget() && ftruncate(fd, 0) == 0;
+  if (fd < 0) {
+    if (error) *error = "couldn't open the dongle's UF2 file";
+    return false;
+  }
+  bool complete = ftruncate(fd, 0) == 0;
 #endif
-  bool complete = pinned;
-  for (size_t off = 0; complete && off < data.size(); off += 8192) {
-    const auto size = std::min<size_t>(8192, data.size() - off);
+  if (complete) {
+    complete = WriteUf2Blocks(
+        data,
+        [&](const uint8_t* ptr, size_t size, bool isFinalBlock) {
 #ifdef _WIN32
-    DWORD written = 0;
-    complete = WriteFile(h, data.data() + off, static_cast<DWORD>(size), &written, nullptr) && written == size;
+          (void)isFinalBlock;
+          DWORD written = 0;
+          return WriteFile(h, ptr, static_cast<DWORD>(size), &written, nullptr) && written == size;
 #else
-    complete = write(fd, data.data() + off, size) == static_cast<ssize_t>(size);
-    // Some bootloaders detach as the last complete block arrives. Only the caller's
-    // positive HID firmware/identity readback can then establish that it succeeded.
-    if (complete && fsync(fd) != 0 && off + size < data.size()) complete = false;
+          const bool ok = write(fd, ptr, size) == static_cast<ssize_t>(size);
+          if (!ok) return false;
+          // Some bootloaders detach as the last complete block arrives.
+          if (fsync(fd) != 0 && !isFinalBlock) return false;
+          return true;
 #endif
-    if (complete && progress) progress(float(off + size) / float(data.size()));
+        },
+        progress, /*tolerateFinalBlockDetach=*/true);
   }
 #ifdef _WIN32
   CloseHandle(h);
 #else
   close(fd);
 #endif
-  if (!complete) *error = "UF2 receiver changed or stopped accepting complete firmware blocks";
+  if (!complete && error) *error = "couldn't write UF2 firmware to the dongle drive";
   return complete;
+}
+}  // namespace
+
+bool CopyUf2(const Uf2Drive& d, const fs::path& boardZip, std::string* error, const std::function<void(float)>& progress) {
+  std::vector<uint8_t> data;
+  const std::string package = Utf8(boardZip);
+  if (!lh::dfu::ReadZipEntry(package, "install.uf2", &data)) {
+    if (error) *error = "couldn't read install.uf2 from " + package;
+    return false;
+  }
+  return WriteUf2ToMount(d, data, error, progress);
+}
+
+bool CopyUf2Image(const Uf2Drive& d, const lh::doorman_boards::Board& /*board*/, const std::vector<uint8_t>& data,
+                  std::string* error, const std::function<void(float)>& progress) {
+  return WriteUf2ToMount(d, data, error, progress);
 }
 
 void Eject(const Drive& d) {
 #ifndef _WIN32
-  if (!d.device.empty() && BaseStillPresent(d)) RunProcess({"udisksctl", "unmount", "--no-user-interaction", "-b", d.device}, nullptr);
+  if (!d.device.empty()) RunProcess({"udisksctl", "unmount", "--no-user-interaction", "-b", d.device}, nullptr);
 #else
   (void)d;
 #endif

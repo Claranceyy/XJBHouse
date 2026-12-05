@@ -22,7 +22,6 @@ import {
   formatBridgeError,
   onEvent,
   openExternalUrl,
-  parseDeviceMismatchError,
 } from '../backend';
 import {
   HBadge,
@@ -46,7 +45,6 @@ import {
   formatVersionTag,
   isInstalledDriverOutdated,
   type BridgeDongle,
-  type DeviceMismatchError,
   type FirmwareScanAll,
   type InstallerStatus,
   type JobStatus,
@@ -56,7 +54,7 @@ import {
 } from '../types';
 
 import { DeviceTypePanel } from '../components/DeviceTypePanel';
-import { firmwareGuideStep, type FirmwareRoute } from '../firmwareRoute';
+import type { FirmwareRoute } from '../firmwareRoute';
 import type { GuideStepId } from '../components/SetupGuideModal';
 export type UiLocale = 'zh' | 'en' | 'ja' | 'ko';
 
@@ -314,9 +312,8 @@ export function FirmwareView({
   useEffect(() => {
     if (!route) return;
     if (route.subTab === 'devicetype') setShowDeviceTypes(true);
-    else onOpenGuide(null, firmwareGuideStep(route.subTab), route);
     onRouteHandled();
-  }, [route, onOpenGuide, onRouteHandled]);
+  }, [route, onRouteHandled]);
 
   const [steamvrDraft, setSteamvrDraft] = useState(installerStatus?.steamvrRoot ?? '');
   const [installerBusy, setInstallerBusy] = useState(false);
@@ -331,7 +328,7 @@ export function FirmwareView({
   const [scanningRestore, setScanningRestore] = useState(false);
   const [wiredSel, setWiredSel] = useState<Record<string, boolean>>({});
   const [restoreJob, setRestoreJob] = useState<JobStatus | null>(null);
-  const [mismatchError, setMismatchError] = useState<DeviceMismatchError | null>(null);
+  const [closingForRestore, setClosingForRestore] = useState(false);
   const [restoreActionPrompted, setRestoreActionPrompted] = useState(false);
   const [confirmRestoreOpen, setConfirmRestoreOpen] = useState(false);
   const [restoreTriggerEl, setRestoreTriggerEl] = useState<HTMLElement | null>(null);
@@ -386,7 +383,6 @@ export function FirmwareView({
     async (silent = false) => {
       if (scanningRestore || restoreJob?.running) return;
       setScanningRestore(true);
-      if (!silent) setMismatchError(null);
       try {
         await callBridge('dongles.set_active', { active: false }).catch(() => {});
         const curSteamvr = installerStatus?.steamvrRoot ?? steamvrDraft.trim();
@@ -418,7 +414,7 @@ export function FirmwareView({
 
   // Poll job.status while tracker firmware restore is running
   useEffect(() => {
-    if (!restoreJob?.running) return;
+    if (!restoreJob?.running || closingForRestore) return;
     let cancelled = false;
     let timerId: number | null = null;
 
@@ -432,6 +428,11 @@ export function FirmwareView({
           if (cancelled || !mountedRef.current) return;
           setRestoreJob(next);
           if (!next.running && next.finished) {
+            for (const line of next.logs ?? []) {
+              if (line.trim()) {
+                pushLocalLog(next.ok ? 'info' : 'error', line);
+              }
+            }
             if (next.ok) {
               toast(next.statusText || '追踪器原厂固件已恢复');
               pushLocalLog('info', next.statusText || '追踪器原厂固件恢复完成');
@@ -454,43 +455,68 @@ export function FirmwareView({
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [restoreJob?.running, pushLocalLog, scanTrackersForRestore, toast]);
+  }, [restoreJob?.running, closingForRestore, pushLocalLog, scanTrackersForRestore, toast]);
 
   const executeTrackerRestore = async () => {
-    if (!fwScan || restoreJob?.running || otaApplying) return;
+    if (!fwScan || restoreJob?.running || closingForRestore || otaApplying) return;
     const curSteamvr = (installerStatus?.steamvrRoot || steamvrDraft).trim();
     if (!curSteamvr) {
       toast('恢复原厂固件需要先指定有效的 SteamVR 安装目录', true);
       return;
     }
 
-    setMismatchError(null);
     try {
       const selected = fwScan.wiredDevices.filter((w) => wiredSel[w.serial] ?? true);
       if (selected.length === 0) {
         toast('请至少选择一台有线追踪器', true);
         return;
       }
+      const liveSt = await callBridge<InstallerStatus>('installer.status').catch(() => null);
+      const liveRunning = liveSt?.runningRuntimes ?? installerStatus?.runningRuntimes ?? [];
+      if (liveRunning.length > 0) {
+        setClosingForRestore(true);
+        setRestoreJob({
+          running: true,
+          finished: false,
+          ok: false,
+          progress: 0.05,
+          statusText: '正在强制结束 Steam / SteamVR...',
+          error: '',
+          logs: [`[前置检查] 检测到运行中进程 (${liveRunning.join('、')})，正在强制结束...`],
+        });
+        await callBridge('runtimes.close');
+        await new Promise((resolve) => window.setTimeout(resolve, 350));
+        const afterSt = await callBridge<InstallerStatus>('installer.status').catch(() => null);
+        await refreshInstallerStatus();
+        const remaining = afterSt?.runningRuntimes ?? [];
+        if (remaining.length > 0) {
+          const errMsg = `无法强制结束以下进程：${remaining.join('、')}，请手动关闭 Steam / SteamVR 后重试`;
+          setRestoreActionPrompted(true);
+          setClosingForRestore(false);
+          setRestoreJob({
+            running: false,
+            finished: true,
+            ok: false,
+            progress: 0,
+            statusText: errMsg,
+            error: errMsg,
+            logs: [`[前置检查] ${errMsg}`],
+          });
+          toast(errMsg, true);
+          pushLocalLog('error', errMsg);
+          return;
+        }
+        pushLocalLog('info', '恢复原厂固件前已强制结束 Steam / SteamVR');
+      }
       const snap = await callBridge<JobStatus>('firmware.flash_wired', {
         restore: true,
         serials: selected.map((w) => w.serial),
-        expectedDevices: selected.map((w) => ({
-          serial: w.serial,
-          pid: w.pid,
-          hwid: w.hwid,
-          modelName: w.modelName,
-          family: w.family,
-        })),
         steamvr: curSteamvr,
       });
+      setClosingForRestore(false);
       setRestoreJob(snap);
     } catch (e) {
-      const mismatch = parseDeviceMismatchError(e);
-      if (mismatch) {
-        setMismatchError(mismatch);
-        pushLocalLog('error', mismatch.message);
-        return;
-      }
+      setClosingForRestore(false);
       const msg = formatBridgeError(e);
       toast(msg, true);
       pushLocalLog('error', msg);
@@ -564,7 +590,7 @@ export function FirmwareView({
   const st = installerStatus;
   const hasRunning = Boolean(st && st.runningRuntimes.length > 0);
   const runningRuntimesKey = st?.runningRuntimes.join('|') ?? '';
-  const cleanVersion = (appVersion || st?.version || '1.3.5').split('-')[0].replace(/^v/i, '');
+  const cleanVersion = (appVersion || st?.version || '1.3.5.01').split('-')[0].replace(/^v/i, '');
   const outdated = isInstalledDriverOutdated(st, appVersion);
   const needsDriverInstall = Boolean(
     st?.steamvrValid && (!st.installed || outdated || Boolean(st.replaced)),
@@ -1412,12 +1438,6 @@ export function FirmwareView({
               </div>
             )}
 
-            {mismatchError && (
-              <div className="rounded-xl bg-rose-500/[0.08] px-3 py-2 text-xs text-rose-800 ring-1 ring-inset ring-rose-500/22 dark:bg-rose-400/[0.08] dark:text-rose-200 dark:ring-rose-400/24">
-                <div className="font-semibold">{mismatchError.message}</div>
-              </div>
-            )}
-
             {restoreJob && (restoreJob.running || restoreJob.finished) && (
               <div className="glass-well space-y-1.5 rounded-xl p-2.5">
                 <div className="flex items-center justify-between gap-2 text-xs">
@@ -1454,11 +1474,7 @@ export function FirmwareView({
               size="sm"
               disabled={restoreBusy || !st?.steamvrValid || selectedWiredCount === 0}
               onClick={(e) => {
-                if (hasRunning) {
-                  setRestoreActionPrompted(true);
-                  toast('请先关闭运行中的 Steam / SteamVR 再恢复追踪器固件');
-                  return;
-                }
+                void refreshInstallerStatus();
                 setRestoreTriggerEl(e.currentTarget);
                 setConfirmRestoreOpen(true);
               }}
@@ -1622,8 +1638,12 @@ export function FirmwareView({
         open={confirmRestoreOpen}
         triggerEl={restoreTriggerEl}
         title="恢复追踪器原厂固件"
-        description="确定要将已勾选的 USB 有线追踪器刷回 SteamVR 原厂固件吗？写入期间请勿拔掉 USB 数据线。"
-        confirmLabel="确认恢复原厂固件"
+        description={
+          hasRunning && st
+            ? `确定要将已勾选的 USB 有线追踪器刷回 SteamVR 原厂固件吗？写入期间请勿拔掉 USB 数据线。注意：检测到 Steam / SteamVR 正在运行（${st.runningRuntimes.join('、')}），点击确认后将先强制结束 Steam / SteamVR 再开始恢复。`
+            : '确定要将已勾选的 USB 有线追踪器刷回 SteamVR 原厂固件吗？写入期间请勿拔掉 USB 数据线。'
+        }
+        confirmLabel={hasRunning ? '强制结束 SteamVR 并恢复原厂固件' : '确认恢复原厂固件'}
         onClose={() => setConfirmRestoreOpen(false)}
         onConfirm={() => void executeTrackerRestore()}
       />

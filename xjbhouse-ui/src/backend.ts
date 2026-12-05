@@ -6,42 +6,9 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 export type WindowResizeDirection = Parameters<
   ReturnType<typeof getCurrentWindow>['startResizeDragging']
 >[0];
-import type { AppInfo, DeviceMismatchError, FaceCustomRule, FacePluginBundleState, OtaChannelMode, OtaCheckResult, OtaProgressEvent, TelemetryLog, TelemetryState, VrInputEvent } from './types';
-
-export const DEVICE_MISMATCH_PREFIX = 'XJB_DEVICE_MISMATCH::';
-
-export function parseDeviceMismatchError(err: unknown): DeviceMismatchError | null {
-  const raw = err instanceof Error ? err.message : String(err ?? '');
-  const idx = raw.indexOf(DEVICE_MISMATCH_PREFIX);
-  if (idx === -1) return null;
-  try {
-    const parsed = JSON.parse(
-      raw.slice(idx + DEVICE_MISMATCH_PREFIX.length),
-    ) as Partial<DeviceMismatchError>;
-    if (!parsed || typeof parsed !== 'object') return null;
-    const reason =
-      typeof parsed.reason === 'string' && parsed.reason.trim()
-        ? parsed.reason.trim()
-        : '目标设备的实际型号与界面上次扫描记录不一致。';
-    const message =
-      typeof parsed.message === 'string' && parsed.message.trim()
-        ? parsed.message.trim()
-        : `设备型号校验未通过，已拒绝写入：${reason}`;
-    return {
-      message,
-      target: typeof parsed.target === 'string' ? parsed.target : '',
-      expectedModel: typeof parsed.expectedModel === 'string' ? parsed.expectedModel : '',
-      actualModel: typeof parsed.actualModel === 'string' ? parsed.actualModel : '',
-      reason,
-    };
-  } catch {
-    return null;
-  }
-}
+import type { AppInfo, FaceCustomRule, FacePluginBundleState, OtaChannelMode, OtaCheckResult, OtaProgressEvent, TelemetryLog, TelemetryState, VrInputEvent } from './types';
 
 export function formatBridgeError(err: unknown): string {
-  const mismatch = parseDeviceMismatchError(err);
-  if (mismatch) return mismatch.message;
   return err instanceof Error ? err.message : String(err);
 }
 
@@ -53,7 +20,7 @@ export async function getAppInfo(): Promise<AppInfo> {
       new URLSearchParams(window.location.search).get('overlay') === '1';
     return {
       product: 'XJBHouse',
-      version: '1.3.5-web',
+      version: '1.3.5.01-web',
       bridge_loaded: true,
       bridge_path: 'web-preview-mock',
       telemetry_port: 36840,
@@ -158,8 +125,8 @@ export async function checkAppUpdate(
       typeof window !== 'undefined' &&
       new URLSearchParams(window.location.search).get('outdated') === '1';
     return {
-      currentVersion: '1.3.5-web',
-      latestVersion: isOutdatedMock ? '1.4.0' : '1.3.5',
+      currentVersion: '1.3.5.01-web',
+      latestVersion: isOutdatedMock ? '1.4.0' : '1.3.5.01',
       hasUpdate: isOutdatedMock,
       releaseName: isOutdatedMock ? 'XJBHouse v1.4.0 稳定版' : '',
       notes: isOutdatedMock
@@ -478,6 +445,32 @@ export async function openFacePluginsDir(): Promise<string> {
     return (await import('./preview/state')).getWebPreviewState().facePlugins.pluginsDir;
   }
   return invoke<string>('xjb_face_plugins_open_dir');
+}
+
+export async function setVrOverlayHighFps(active: boolean): Promise<void> {
+  if (!hasTauri()) return;
+  try {
+    await invoke('xjb_vr_overlay_set_high_fps', { active });
+  } catch {
+    // ignore in desktop / older host
+  }
+}
+
+export interface PicoConnectConfigResult {
+  ok: boolean;
+  path: string;
+  message: string;
+}
+
+export async function configurePicoConnectFaceTracking(): Promise<PicoConnectConfigResult> {
+  if (!hasTauri()) {
+    return {
+      ok: true,
+      path: 'C:\\Users\\demo\\AppData\\Roaming\\PICO Connect\\setting.json',
+      message: '已写入 PICO Connect 面捕兼容模式 (faceTrackingTransferProtocol=2, UDP 29765)，请重启 PICO Connect 后生效',
+    };
+  }
+  return invoke<PicoConnectConfigResult>('xjb_configure_pico_connect_ft');
 }
 
 export type { OtaChannelMode, OtaCheckResult, OtaProgressEvent, VrInputEvent };
