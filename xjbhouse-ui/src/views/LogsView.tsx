@@ -22,8 +22,9 @@ export function LogsView({
   const [paused, setPaused] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
+  const safeLogs = Array.isArray(logs) ? logs : [];
   const visibleLogs = (
-    showDebug ? logs : logs.filter((l) => l.level.toLowerCase() !== 'debug')
+    showDebug ? safeLogs : safeLogs.filter((l) => (l?.level ?? '').toLowerCase() !== 'debug')
   ).slice(-350);
 
   useEffect(() => {
@@ -86,8 +87,10 @@ export function LogsView({
             <div className="pl-3 text-zinc-400 dark:text-zinc-500">暂无日志输出</div>
           ) : (
             visibleLogs.map((l, idx) => {
-              const dt = new Date(l.t * 1000).toLocaleTimeString('zh-CN', { hour12: false });
-              const lvl = l.level.toUpperCase();
+              const dt = Number.isFinite(l?.t)
+                ? new Date(l.t * 1000).toLocaleTimeString('zh-CN', { hour12: false })
+                : '--:--:--';
+              const lvl = (l?.level ?? 'INFO').toUpperCase();
               const lvlCls =
                 lvl === 'ERROR' || lvl === 'ERR'
                   ? 'text-rose-700/90 dark:text-rose-400'
@@ -110,8 +113,10 @@ export function LogsView({
                   <div className="min-w-0 break-words">
                     <span className="text-zinc-400 dark:text-zinc-500">[{dt}]</span>{' '}
                     <span className={`font-semibold ${lvlCls}`}>[{lvl}]</span>{' '}
-                    <span className="text-zinc-500 dark:text-violet-300/80">{l.serial}:</span>{' '}
-                    <span className="text-zinc-800 dark:text-zinc-200">{l.text}</span>
+                    <span className="text-zinc-500 dark:text-violet-300/80">
+                      {l?.serial ?? 'XJBHouse'}:
+                    </span>{' '}
+                    <span className="text-zinc-800 dark:text-zinc-200">{l?.text ?? ''}</span>
                   </div>
                 </div>
               );

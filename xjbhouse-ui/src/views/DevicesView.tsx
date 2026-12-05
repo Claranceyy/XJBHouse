@@ -156,9 +156,10 @@ function findReceiverForDevice(
 ): TelemetryReceiver | null {
   if (!liveState || !serial) return null;
   return (
-    liveState.receivers.find(
+    (liveState.receivers ?? []).find(
       (r) =>
-        (typeof r.connected === 'string' && r.connected === serial) || r.serial === serial,
+        r &&
+        ((typeof r.connected === 'string' && r.connected === serial) || r.serial === serial),
     ) ?? null
   );
 }
@@ -194,19 +195,20 @@ function resolveSlotTelemetry(
 ): ResolvedSlotTelemetry {
   if (!liveState) return { device: null, receiver: null, battery: null, charging: false };
   const rx =
-    liveState.receivers.find(
+    (liveState.receivers ?? []).find(
       (r) =>
+        r &&
         r.slot === sl.slot &&
         (r.serial === dongleSerial ||
-          r.serial.startsWith(`${dongleSerial}:`) ||
-          dongleSerial.includes(r.serial.split(':')[0] ?? '')),
+          r.serial?.startsWith(`${dongleSerial}:`) ||
+          (r.serial ? dongleSerial.includes(r.serial.split(':')[0] ?? '') : false)),
     ) ?? null;
-  let matchedSerial = sl.serial.trim();
+  let matchedSerial = (sl.serial ?? '').trim();
   if (!matchedSerial && rx && typeof rx.connected === 'string' && rx.connected.trim()) {
     matchedSerial = rx.connected.trim();
   }
   const dv = matchedSerial
-    ? (liveState.devices.find((d) => d.serial === matchedSerial) ?? null)
+    ? ((liveState.devices ?? []).find((d) => d?.serial === matchedSerial) ?? null)
     : null;
   const finalRx = rx ?? (matchedSerial ? findReceiverForDevice(matchedSerial, liveState) : null);
   return {
@@ -241,7 +243,9 @@ export function DevicesView({
   installerStatus,
   refreshInstallerStatus,
   steamvrRunning,
+  appVersion,
   pushLocalLog,
+  pushLocalLogsBatch,
   guideOpen,
   devicesAction,
   onDevicesActionHandled,
@@ -259,7 +263,9 @@ export function DevicesView({
   installerStatus: InstallerStatus | null;
   refreshInstallerStatus: () => Promise<InstallerStatus | null>;
   steamvrRunning: boolean;
+  appVersion?: string;
   pushLocalLog: (level: string, text: string) => void;
+  pushLocalLogsBatch?: (entries: Array<{ level: string; text: string }>) => void;
   guideOpen: boolean;
   devicesAction?: DevicesActionRequest | null;
   onDevicesActionHandled?: () => void;
@@ -287,6 +293,11 @@ export function DevicesView({
   // Universal flash modal + lightweight USB flashable device scan
   const [flashTarget, setFlashTarget] = useState<FlashTarget | null>(null);
   const [flashRunning, setFlashRunning] = useState(false);
+  const flashTargetRef = useRef<FlashTarget | null>(null);
+  flashTargetRef.current = flashTarget;
+  const flashRunningRef = useRef(false);
+  const onFlashModalStateChangeRef = useRef(onFlashModalStateChange);
+  onFlashModalStateChangeRef.current = onFlashModalStateChange;
   const [usbScan, setUsbScan] = useState<FirmwareScanUsb | null>(null);
   const [scanningUsb, setScanningUsb] = useState(false);
   const [usbCardHighlight, setUsbCardHighlight] = useState(false);
@@ -296,17 +307,50 @@ export function DevicesView({
   const handledActionIdRef = useRef<number>(0);
   const mountedRef = useRef(true);
 
+  const openFlashTarget = useCallback((nextTarget: FlashTarget) => {
+    if (flashRunningRef.current) return;
+    flashTargetRef.current = nextTarget;
+    setFlashTarget(nextTarget);
+    onFlashModalStateChangeRef.current?.({ open: true, running: flashRunningRef.current });
+  }, []);
+
+  const handleFlashBusyChange = useCallback((running: boolean) => {
+    flashRunningRef.current = running;
+    setFlashRunning(running);
+    onFlashModalStateChangeRef.current?.({
+      open: flashTargetRef.current !== null,
+      running,
+    });
+  }, []);
+
+  const handleCloseFlashModal = useCallback(() => {
+    if (flashRunningRef.current) return;
+    flashTargetRef.current = null;
+    setFlashTarget(null);
+    onFlashModalStateChangeRef.current?.({ open: false, running: false });
+    void refreshDongles();
+  }, [refreshDongles]);
+
+  const handleUsbScanUpdate = useCallback((scan: FirmwareScanUsb) => {
+    if (scan && !scan.busy) setUsbScan(scan);
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      onFlashModalStateChange?.({ open: false, running: false });
+      flashRunningRef.current = false;
+      flashTargetRef.current = null;
+      onFlashModalStateChangeRef.current?.({ open: false, running: false });
     };
-  }, [onFlashModalStateChange]);
+  }, []);
 
   useEffect(() => {
-    onFlashModalStateChange?.({ open: flashTarget !== null, running: flashRunning });
-  }, [flashTarget, flashRunning, onFlashModalStateChange]);
+    onFlashModalStateChangeRef.current?.({
+      open: flashTarget !== null,
+      running: flashRunningRef.current || flashRunning,
+    });
+  }, [flashTarget, flashRunning]);
 
   const scanUsb = useCallback(
     async (force = false): Promise<FirmwareScanUsb | null> => {
@@ -396,10 +440,29 @@ export function DevicesView({
   liveStateRef.current = liveState;
   const usbScanRef = useRef(usbScan);
   usbScanRef.current = usbScan;
+  const selectedSerialRef = useRef(selectedSerial);
+  selectedSerialRef.current = selectedSerial;
+  const scanUsbRef = useRef(scanUsb);
+  scanUsbRef.current = scanUsb;
+  const refreshDonglesRef = useRef(refreshDongles);
+  refreshDonglesRef.current = refreshDongles;
+  const onSelectSerialRef = useRef(onSelectSerial);
+  onSelectSerialRef.current = onSelectSerial;
+  const onDevicesActionHandledRef = useRef(onDevicesActionHandled);
+  onDevicesActionHandledRef.current = onDevicesActionHandled;
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
 
   useEffect(() => {
     if (!devicesAction || handledActionIdRef.current === devicesAction.id) return;
     handledActionIdRef.current = devicesAction.id;
+    if (flashRunningRef.current || flashTargetRef.current !== null) {
+      if (flashRunningRef.current) {
+        toastRef.current('正在刷写固件，请等待当前刷写完成后再执行操作', true);
+      }
+      onDevicesActionHandledRef.current?.();
+      return;
+    }
     let cancelled = false;
 
     const handleAction = async () => {
@@ -408,8 +471,10 @@ export function DevicesView({
       }
 
       if (devicesAction.kind === 'focus-usb') {
-        const latestUsb = await scanUsb(true);
-        if (cancelled || !mountedRef.current) return;
+        const latestUsb = await scanUsbRef.current(true);
+        if (cancelled || !mountedRef.current || flashRunningRef.current || flashTargetRef.current !== null) {
+          return;
+        }
         const scanData = latestUsb && !latestUsb.busy ? latestUsb : usbScanRef.current;
         const count =
           (scanData?.wiredDevices?.length ?? 0) +
@@ -428,13 +493,13 @@ export function DevicesView({
             }, 2200);
           }, 80);
         } else {
-          toast(
+          toastRef.current(
             devicesAction.prefer === 'basestation'
               ? '未检测到处于 CRP DISABLD 模式的 1.0 基站，接入后将自动显示在「USB 待刷写」区域'
               : '未检测到处于刷机模式的 USB 设备，连接设备或进入刷机模式后将自动显示在「USB 待刷写」区域',
           );
         }
-        onDevicesActionHandled?.();
+        onDevicesActionHandledRef.current?.();
         return;
       }
 
@@ -449,9 +514,11 @@ export function DevicesView({
         } catch {
           list = donglesRef.current;
         }
-        await refreshDongles();
+        await refreshDonglesRef.current();
       }
-      if (cancelled || !mountedRef.current) return;
+      if (cancelled || !mountedRef.current || flashRunningRef.current || flashTargetRef.current !== null) {
+        return;
+      }
 
       const curLive = liveStateRef.current;
       const targetDev = devicesAction.targetDevice?.trim().toLowerCase() || '';
@@ -459,8 +526,8 @@ export function DevicesView({
       const findSlotTarget = (requireMatch?: string): FlashTarget | null => {
         let fallback: FlashTarget | null = null;
         for (const d of list) {
-          for (const sl of d.slots) {
-            if (!sl.used) continue;
+          for (const sl of d.slots ?? []) {
+            if (!sl || !sl.used) continue;
             const tel = resolveSlotTelemetry(d.serial, sl, curLive);
             const rx = tel.receiver;
             const needs = Boolean(
@@ -469,8 +536,8 @@ export function DevicesView({
             if (!needs) continue;
             if (requireMatch) {
               const hit =
-                sl.serial.toLowerCase() === requireMatch ||
-                d.serial.toLowerCase() === requireMatch;
+                (sl.serial ?? '').toLowerCase() === requireMatch ||
+                (d.serial ?? '').toLowerCase() === requireMatch;
               if (!hit) continue;
             }
             const cand: FlashTarget = { kind: 'slotRadio', dongle: d, slot: sl, receiver: rx };
@@ -484,15 +551,16 @@ export function DevicesView({
       };
 
       const findDongleTarget = (requireMatch?: string): FlashTarget | null => {
-        const ordered = selectedSerial
+        const curSelected = selectedSerialRef.current;
+        const ordered = curSelected
           ? [
-              ...list.filter((d) => d.serial === selectedSerial),
-              ...list.filter((d) => d.serial !== selectedSerial),
+              ...list.filter((d) => d.serial === curSelected),
+              ...list.filter((d) => d.serial !== curSelected),
             ]
           : list;
         for (const d of ordered) {
           if (!d.update?.available) continue;
-          if (requireMatch && d.serial.toLowerCase() !== requireMatch) continue;
+          if (requireMatch && (d.serial ?? '').toLowerCase() !== requireMatch) continue;
           return { kind: 'dongle', dongle: d };
         }
         return null;
@@ -500,9 +568,10 @@ export function DevicesView({
 
       const findRepeaterTarget = (): FlashTarget | null => {
         for (const d of list) {
-          for (const rs of d.relaySats) {
+          for (const rs of d.relaySats ?? []) {
             const canUpd = Boolean(
-              rs.autoSerial &&
+              rs &&
+                rs.autoSerial &&
                 (rs.updateAvailable === true ||
                   (rs.updateAvailable === undefined &&
                     rs.autoFirmware >= 0x0035 &&
@@ -529,8 +598,10 @@ export function DevicesView({
       }
 
       if (!chosen) {
-        const latestUsb = await scanUsb(true);
-        if (cancelled || !mountedRef.current) return;
+        const latestUsb = await scanUsbRef.current(true);
+        if (cancelled || !mountedRef.current || flashRunningRef.current || flashTargetRef.current !== null) {
+          return;
+        }
         const scanData = latestUsb && !latestUsb.busy ? latestUsb : usbScanRef.current;
         const bootList = (scanData?.wiredDevices ?? []).filter((w) => w.bootloader);
         if (bootList.length > 0) {
@@ -542,31 +613,35 @@ export function DevicesView({
         }
       }
 
+      if (cancelled || !mountedRef.current || flashRunningRef.current || flashTargetRef.current !== null) {
+        return;
+      }
+
       if (chosen) {
         if (
           chosen.kind === 'dongle' ||
           chosen.kind === 'repeater' ||
           chosen.kind === 'slotRadio'
         ) {
-          onSelectSerial(chosen.dongle.serial);
+          onSelectSerialRef.current(chosen.dongle.serial);
         }
-        setFlashTarget(chosen);
+        openFlashTarget(chosen);
       } else {
         const blocked = list.find((d) => d.update?.blocked);
         if (blocked?.update?.blocked) {
-          toast(blocked.update.blocked, true);
+          toastRef.current(blocked.update.blocked, true);
         } else {
-          toast('当前已连接的接收器与设备固件均为最新');
+          toastRef.current('当前已连接的接收器与设备固件均为最新');
         }
       }
-      onDevicesActionHandled?.();
+      onDevicesActionHandledRef.current?.();
     };
 
     void handleAction();
     return () => {
       cancelled = true;
     };
-  }, [devicesAction, onDevicesActionHandled, onSelectSerial, refreshDongles, scanUsb, selectedSerial, toast]);
+  }, [devicesAction, openFlashTarget]);
 
   const [bodyMap, setBodyMap] = useState<Partial<Record<TarkovBodySlotId, string>>>(() =>
     loadBodyMap(),
@@ -655,7 +730,7 @@ export function DevicesView({
         const slot = Number(parts.pop());
         const dongleSerial = parts.slice(1).join(':');
         const device = dongles.find((d) => d.serial === dongleSerial);
-        const entry = device?.slots.find((s) => s.slot === slot);
+        const entry = (device?.slots ?? []).find((s) => s.slot === slot);
         const prev = writerRef.current?.confirmed[id];
         const serial = entry?.serial?.trim() ||
           (entry && resolveSlotTelemetry(dongleSerial, entry, liveState).device?.serial) ||
@@ -711,8 +786,8 @@ export function DevicesView({
     if (!liveState?.devices?.length) return [];
     const claimedSerials = new Set<string>();
     for (const d of dongles) {
-      for (const sl of d.slots) {
-        if (sl.used && sl.serial) claimedSerials.add(sl.serial);
+      for (const sl of d.slots ?? []) {
+        if (sl?.used && sl.serial) claimedSerials.add(sl.serial);
       }
     }
     return liveState.devices.filter(
@@ -775,7 +850,7 @@ export function DevicesView({
         const slotNum = Number(parts[parts.length - 1]);
         const dSerial = parts.slice(1, -1).join(':');
         const dFound = dongles.find((d) => d.serial === dSerial);
-        const slFound = dFound?.slots.find((s) => s.slot === slotNum);
+        const slFound = (dFound?.slots ?? []).find((s) => s.slot === slotNum);
         if (!slFound || !slFound.used) continue;
 
         const tel = resolveSlotTelemetry(dSerial, slFound, liveState);
@@ -814,7 +889,7 @@ export function DevicesView({
         };
       } else if (itemKey.startsWith('lh:')) {
         const devSer = itemKey.slice(3);
-        const dv = liveState?.devices.find((x) => x.serial === devSer);
+        const dv = (liveState?.devices ?? []).find((x) => x.serial === devSer);
         if (!dv) {
           out[meta.id] = {
             bound: true,
@@ -996,7 +1071,7 @@ export function DevicesView({
   };
 
   // 下方中继链路拓扑图 Canvas 渲染
-  const hasActiveSlots = Boolean(dongle && dongle.slots.some((s) => s.active));
+  const hasActiveSlots = Boolean(dongle && (dongle.slots ?? []).some((s) => s?.active));
   const drawRef = useRef({ dongle, isDark, itemToBodySlot });
   drawRef.current = { dongle, isDark, itemToBodySlot };
   const requestTopoDrawRef = useRef<(() => void) | null>(null);
@@ -1013,7 +1088,7 @@ export function DevicesView({
       const { dongle: d, isDark: dark, itemToBodySlot: revMap } = drawRef.current;
       const hasRep = Boolean(d && (d.role === 'repeater' || d.satMask !== 0));
       const slots = d
-        ? d.slots.map((s) => {
+        ? (d.slots ?? []).map((s) => {
             const mappedId = revMap[`slot:${d.serial}:${s.slot}`];
             const mappedName = mappedId ? TARKOV_SLOT_BY_ID[mappedId].shortName : '';
             return {
@@ -1166,7 +1241,10 @@ export function DevicesView({
               tone="amber"
               dot
               title="点击打开接收器固件升级弹窗"
-              onClick={() => setFlashTarget({ kind: 'dongle', dongle })}
+              onClick={() => {
+                if (flashRunning) return;
+                openFlashTarget({ kind: 'dongle', dongle });
+              }}
               className="font-mono font-semibold"
             >
               {fmtDongleUpdateBadge(dongle)}
@@ -1288,13 +1366,14 @@ export function DevicesView({
                     tone="rose"
                     dot
                     title="点击打开修复弹窗退出 Bootloader"
-                    onClick={() =>
-                      setFlashTarget({
+                    onClick={() => {
+                      if (flashRunning) return;
+                      openFlashTarget({
                         kind: 'wiredBootloader',
                         device: w,
                         bootloaderCount: wiredBootloaderDevices.length,
-                      })
-                    }
+                      });
+                    }}
                     className="shrink-0 font-semibold"
                   >
                     需修复
@@ -1325,12 +1404,13 @@ export function DevicesView({
                     tone="amber"
                     dot
                     title="点击打开有线无线电刷写弹窗"
-                    onClick={() =>
-                      setFlashTarget({
+                    onClick={() => {
+                      if (flashRunning) return;
+                      openFlashTarget({
                         kind: 'wired',
                         device: w,
-                      })
-                    }
+                      });
+                    }}
                     className="shrink-0 font-semibold"
                   >
                     可刷写
@@ -1362,14 +1442,15 @@ export function DevicesView({
                     tone="sky"
                     dot
                     title="点击选择板型并刷入 Doorman 接收器固件"
-                    onClick={() =>
-                      setFlashTarget({
+                    onClick={() => {
+                      if (flashRunning) return;
+                      openFlashTarget({
                         kind: 'uf2',
                         drive: u,
                         boards: usbBoards,
                         initialBoardId: preferredBoardIdRef.current,
-                      })
-                    }
+                      });
+                    }}
                     className="shrink-0 font-semibold"
                   >
                     待刷入接收器固件
@@ -1398,14 +1479,15 @@ export function DevicesView({
                     tone="indigo"
                     dot
                     title="点击选择板型并通过串口 DFU 刷入 Doorman 接收器固件"
-                    onClick={() =>
-                      setFlashTarget({
+                    onClick={() => {
+                      if (flashRunning) return;
+                      openFlashTarget({
                         kind: 'dfu',
                         device: d,
                         boards: usbBoards,
                         initialBoardId: preferredBoardIdRef.current,
-                      })
-                    }
+                      });
+                    }}
                     className="shrink-0 font-semibold"
                   >
                     待刷入接收器固件
@@ -1438,12 +1520,13 @@ export function DevicesView({
                       tone="sky"
                       dot
                       title="点击一键转为 Doorman 接收器"
-                      onClick={() =>
-                        setFlashTarget({
+                      onClick={() => {
+                        if (flashRunning) return;
+                        openFlashTarget({
                           kind: 'slimevr',
                           receiver: sv,
-                        })
-                      }
+                        });
+                      }}
                       className="shrink-0 font-semibold"
                     >
                       可转为 Doorman
@@ -1483,14 +1566,15 @@ export function DevicesView({
                     tone="amber"
                     dot
                     title="点击打开 1.0 基站四基站/原厂固件刷写弹窗"
-                    onClick={() =>
-                      setFlashTarget({
+                    onClick={() => {
+                      if (flashRunning) return;
+                      openFlashTarget({
                         kind: 'basestation',
                         drive: b,
                         hasLhbsImage: usbScan?.hasLhbsImage !== false,
                         hasStockBaseImage: usbScan?.hasStockBaseImage !== false,
-                      })
-                    }
+                      });
+                    }}
                     className="shrink-0 font-semibold"
                   >
                     1.0 基站刷机模式
@@ -1554,14 +1638,14 @@ export function DevicesView({
           <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
             {dongle ? (
               <>
-                {dongle.slots.map((sl) => {
+                {(dongle.slots ?? []).map((sl) => {
                   const itemKey = `slot:${dongle.serial}:${sl.slot}`;
                   const boundSlotId = itemToBodySlot[itemKey];
                   const partShort = boundSlotId
                     ? TARKOV_SLOT_BY_ID[boundSlotId].shortName
                     : matchSlotByNickname(sl.nickname)
                       ? TARKOV_SLOT_BY_ID[matchSlotByNickname(sl.nickname)!].shortName
-                      : sl.nickname.trim();
+                      : (sl.nickname ?? '').trim();
 
                   const tel = resolveSlotTelemetry(dongle.serial, sl, liveState);
                   const batPct = tel.battery;
@@ -1681,14 +1765,15 @@ export function DevicesView({
                                   ? '无线电固件与当前驱动不兼容，点击打开无线升级弹窗'
                                   : '检测到新版 Doorman 无线电固件，点击打开无线升级弹窗'
                               }
-                              onClick={() =>
-                                setFlashTarget({
+                              onClick={() => {
+                                if (flashRunning) return;
+                                openFlashTarget({
                                   kind: 'slotRadio',
                                   dongle,
                                   slot: sl,
                                   receiver: rx,
-                                })
-                              }
+                                });
+                              }}
                               className="px-2 py-0.5 text-[10.5px] font-semibold"
                             >
                               {rxIncompatible ? '需更新' : '可更新'}
@@ -1712,7 +1797,7 @@ export function DevicesView({
                             <span>·</span>
                             <span>{sl.rssiDongle} dBm</span>
                             <span>·</span>
-                            <span>{sl.framesPerSec.toFixed(0)} fps</span>
+                            <span>{Number.isFinite(sl.framesPerSec) ? sl.framesPerSec.toFixed(0) : '0'} fps</span>
                           </div>
                         )}
 
@@ -2144,7 +2229,8 @@ export function DevicesView({
                 <div className="grid grid-cols-2 gap-2.5">
                   {[0, 1].map((id) => {
                     const enabled = ((dongle.satMask >> id) & 1) !== 0;
-                    const rs = dongle.relaySats.find((r) => r.id === id) ?? dongle.relaySats[id];
+                    const relaySats = dongle.relaySats ?? [];
+                    const rs = relaySats.find((r) => r?.id === id) ?? relaySats[id];
                     const rssiVal =
                       rs && rs.hearsMainRssi < 0
                         ? rs.hearsMainRssi
@@ -2161,7 +2247,9 @@ export function DevicesView({
                             中继槽 #{id}
                           </div>
                           <div className="mt-0.5 font-mono text-[11px] tabular-nums text-zinc-500 dark:text-zinc-400">
-                            {rs ? `${rs.acceptedPerSec.toFixed(0)} pkt/s` : '0 pkt/s'}
+                            {rs && Number.isFinite(rs.acceptedPerSec)
+                              ? `${rs.acceptedPerSec.toFixed(0)} pkt/s`
+                              : '0 pkt/s'}
                             {rssiVal < 0 ? ` · ${rssiVal} dBm` : ''}
                           </div>
                           {rs?.autoSerial && (
@@ -2181,14 +2269,15 @@ export function DevicesView({
                                   tone="amber"
                                   dot
                                   title={`点击通过主接收器无线升级中继器 ${rs.autoSerial}`}
-                                  onClick={() =>
-                                    setFlashTarget({
+                                  onClick={() => {
+                                    if (flashRunning) return;
+                                    openFlashTarget({
                                       kind: 'repeater',
                                       dongle,
                                       satId: id,
                                       sat: rs,
-                                    })
-                                  }
+                                    });
+                                  }}
                                   className="px-2 py-0.5 text-[10.5px] font-semibold"
                                 >
                                   可更新
@@ -2374,19 +2463,16 @@ export function DevicesView({
         installerStatus={installerStatus}
         refreshInstallerStatus={refreshInstallerStatus}
         steamvrRunning={steamvrRunning}
+        appVersion={appVersion}
         telemetryConnected={telemetryConnected}
         liveState={liveState}
         refreshDongles={refreshDongles}
-        onUsbScanUpdate={(scan) => {
-          if (!scan.busy) setUsbScan(scan);
-        }}
+        onUsbScanUpdate={handleUsbScanUpdate}
         pushLocalLog={pushLocalLog}
+        pushLocalLogsBatch={pushLocalLogsBatch}
         toast={toast}
-        onBusyChange={setFlashRunning}
-        onClose={() => {
-          setFlashTarget(null);
-          void refreshDongles();
-        }}
+        onBusyChange={handleFlashBusyChange}
+        onClose={handleCloseFlashModal}
       />
 
       <HConfirmDialog

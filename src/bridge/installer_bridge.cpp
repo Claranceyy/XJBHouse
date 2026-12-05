@@ -115,6 +115,18 @@ json BuildInstallerStatusJson(const std::string& customRoot = {}) {
   };
 }
 
+std::string GetJsonString(const json& obj, const char* key) {
+  if (!obj.is_object()) return {};
+  const auto it = obj.find(key);
+  return it != obj.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
+bool GetJsonBool(const json& obj, const char* key, bool fallback = false) {
+  if (!obj.is_object()) return fallback;
+  const auto it = obj.find(key);
+  return it != obj.end() && it->is_boolean() ? it->get<bool>() : fallback;
+}
+
 }  // namespace
 
 char* InstallerCommand(const std::string& method, const json& params) {
@@ -126,14 +138,16 @@ char* InstallerCommand(const std::string& method, const json& params) {
     const bool closed = openhouse::installer::CloseRuntimes();
     const auto still = openhouse::installer::RunningRuntimes();
     if (!closed && !still.empty()) {
-      return Err("部分进程未能自动关闭，请手动退出 Steam 与 SteamVR");
+      std::string names;
+      for (const auto& r : still) names += (names.empty() ? "" : ", ") + r;
+      return Err("部分进程未能自动关闭 (" + names + ")，请手动退出 Steam 与 SteamVR");
     }
     return Ok({{"closed", true}, {"running", still}});
   }
 
   // ---- Installer & SteamVR Folder ----
   if (method == "installer.status") {
-    return Ok(BuildInstallerStatusJson(params.value("steamvr", std::string{})));
+    return Ok(BuildInstallerStatusJson(GetJsonString(params, "steamvr")));
   }
 
   if (method == "installer.pick_steamvr") {
@@ -154,7 +168,7 @@ char* InstallerCommand(const std::string& method, const json& params) {
   }
 
   if (method == "installer.set_steamvr") {
-    fs::path chosen = openhouse::installer::Path(params.value("steamvr", std::string{}));
+    fs::path chosen = openhouse::installer::Path(GetJsonString(params, "steamvr"));
     for (const fs::path& c : {chosen, chosen / "SteamVR", chosen / "common" / "SteamVR", chosen / "steamapps" / "common" / "SteamVR"}) {
       if (openhouse::installer::IsSteamVRFolder(c)) {
         chosen = c;
@@ -170,7 +184,7 @@ char* InstallerCommand(const std::string& method, const json& params) {
 
   if (method == "installer.install") {
     const auto running = openhouse::installer::RunningRuntimes();
-    if (!running.empty() && !params.value("force", false)) {
+    if (!running.empty() && !GetJsonBool(params, "force", false)) {
       std::string names;
       for (const auto& r : running) names += (names.empty() ? "" : ", ") + r;
       return Err("请先关闭正在运行的进程后再安装: " + names);
@@ -188,7 +202,7 @@ char* InstallerCommand(const std::string& method, const json& params) {
 
   if (method == "installer.uninstall") {
     const auto running = openhouse::installer::RunningRuntimes();
-    if (!running.empty() && !params.value("force", false)) {
+    if (!running.empty() && !GetJsonBool(params, "force", false)) {
       std::string names;
       for (const auto& r : running) names += (names.empty() ? "" : ", ") + r;
       return Err("请先关闭正在运行的进程后再卸载: " + names);

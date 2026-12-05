@@ -146,11 +146,15 @@ export function BasesView({
     const matchedBleIds = new Set<string>();
 
     for (const b of bases) {
+      if (!b) continue;
+      const bSerialUp = (b.serial ?? '').toUpperCase();
       const linked =
         bleStations.find(
           (st) =>
-            (st.serial && st.serial.toUpperCase() === b.serial.toUpperCase()) ||
-            (st.name && st.name.toUpperCase() === b.serial.toUpperCase()),
+            st &&
+            bSerialUp &&
+            ((st.serial && st.serial.toUpperCase() === bSerialUp) ||
+              (st.name && st.name.toUpperCase() === bSerialUp)),
         ) ?? null;
       if (linked) matchedBleIds.add(linked.id);
       out.push({
@@ -248,8 +252,9 @@ export function BasesView({
           toast('请先开启「启用蓝牙电源管理」以通过驱动蓝牙服务写入信道', true);
           return;
         }
-        const { moved: moves } = await callBridge<{ moved: Array<{ serial: string; from: number; to: number }> }>(
+        const planRes = await callBridge<{ moved?: Array<{ serial: string; from: number; to: number }> }>(
           'ble.plan_channels', { time: liveState.t, bases });
+        const moves = Array.isArray(planRes?.moved) ? planRes.moved : [];
         if (moves.length === 0) {
           toast('当前所有 2.0 基站信道均无冲突');
           return;
@@ -811,13 +816,15 @@ export function BasesView({
                       <div>
                         <div className="text-[11px] text-zinc-500 dark:text-zinc-400">空间位置</div>
                         <div className="mt-0.5 font-semibold text-zinc-800 dark:text-zinc-100">
-                          {b.p[0].toFixed(2)}, {b.p[1].toFixed(2)}, {b.p[2].toFixed(2)}
+                          {Array.isArray(b.p) && b.p.length >= 3 && b.p.every(Number.isFinite)
+                            ? `${b.p[0].toFixed(2)}, ${b.p[1].toFixed(2)}, ${b.p[2].toFixed(2)}`
+                            : '--'}
                         </div>
                       </div>
                       <div>
                         <div className="text-[11px] text-zinc-500 dark:text-zinc-400">收敛误差</div>
                         <div className="mt-0.5 font-semibold text-zinc-800 dark:text-zinc-100">
-                          {(b.sigma * 1000).toFixed(2)} mm
+                          {Number.isFinite(b.sigma) ? `${(b.sigma * 1000).toFixed(2)} mm` : '--'}
                         </div>
                       </div>
                       <div>

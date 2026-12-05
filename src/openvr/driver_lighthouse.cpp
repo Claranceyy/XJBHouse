@@ -1415,14 +1415,46 @@ class Provider : public IServerTrackedDeviceProvider {
   // it's logged and the driver doesn't load instead.
   EVRInitError Init(IVRDriverContext* context) override {
     try {
-      return InitImpl(context);
+      const EVRInitError err = InitImpl(context);
+      if (err != VRInitError_None) RollbackFailedInit();
+      return err;
     } catch (const std::exception& e) {
       Log(std::string("openhouse failed to start: ") + e.what());
     } catch (...) {
       Log("openhouse failed to start");
     }
-    session_.reset();
+    RollbackFailedInit();
     return VRInitError_Init_HmdNotFound;
+  }
+  // Stops every background subsystem that InitImpl may have started before returning an error,
+  // so ~Provider() never executes thread::join() or WSACleanup() under Windows DllMain Loader Lock.
+  void RollbackFailedInit() noexcept {
+    try {
+      stop_ = true;
+      if (thread_.joinable()) thread_.join();
+      if (baseStations_) {
+        baseStations_->Stop("");
+        baseStations_.reset();
+      }
+      if (reportThread_.joinable()) reportThread_.join();
+      g_telemetry.Stop();
+      faceTracking_.Stop();
+      {
+        std::lock_guard lock(radioMutex_);
+        radioSession_ = nullptr;
+      }
+      if (session_) {
+        session_->Stop();
+        session_.reset();
+      }
+      g_recorder.Close();
+      stock_.Cleanup();
+      context_ = nullptr;
+      triedStock_ = false;
+      wantStock_ = false;
+      VR_CLEANUP_SERVER_DRIVER_CONTEXT();
+    } catch (...) {
+    }
   }
   EVRInitError InitImpl(IVRDriverContext* context) {
     VR_INIT_SERVER_DRIVER_CONTEXT(context);
@@ -1462,16 +1494,13 @@ class Provider : public IServerTrackedDeviceProvider {
     if (const char* force = std::getenv("LH_STEAMVR_ROOMS"); force && *force && hostFrameMode.empty())
       steamRooms_ = std::string(force) == "1";  // any host (tests)
     replay_ = !options.replayPath.empty();
+    lh::face::FaceTrackingConfig ftCfg{};
     {
-      lh::face::FaceTrackingConfig ftCfg{};
       const nlohmann::json ftSettings = ReadSettings();
       if (ftSettings.contains("faceTracking") && ftSettings["faceTracking"].is_object()) {
         lh::face::ConfigFromJson(ftSettings["faceTracking"], ftCfg);
       }
       lastFaceTrackingSettingsJson_ = lh::face::ConfigToJson(ftCfg);
-      if (!replay_) {
-        faceTracking_.Start(ftCfg);
-      }
     }
     options.steamDatabasePath = steamRooms_ ? "" : "-";
     if (const char* db = std::getenv("LH_STEAM_DB"); db && *db)
@@ -1506,14 +1535,15 @@ class Provider : public IServerTrackedDeviceProvider {
     // time Record session is turned on. LH_NO_RECENT_CAPTURE=1: off.
     if (options.replayPath.empty() && !std::getenv("LH_NO_RECENT_CAPTURE"))
       options.recentCaptureDir = lh::platform::DataDirectory() + "/recordings/recent";
-    // Device radios: the installed package's images, and a radio too old to track with is updated
-    // on its own: under a VR runtime the device can't be used until it is. LH_NO_AUTO_RADIO_UPDATE=1: off.
+    // Device radios: the installed package's images. Silent background auto-OTA is opt-in only
+    // (LH_AUTO_RADIO_UPDATE=1) so SteamVR never silently flashes radios while running; XJBHouse
+    // desktop Devices view displays outdated badges and handles updates cleanly after closing SteamVR.
     if (options.replayPath.empty()) {
       std::error_code ec;
       const std::string pkgRadio = lh::platform::DataDirectory() + "/package/firmwares/radio";
       const std::string directRadio = lh::platform::DataDirectory() + "/firmwares/radio";
       options.radioImageDir = std::filesystem::is_directory(lh::platform::FsPath(pkgRadio), ec) ? pkgRadio : directRadio;
-      options.autoRadioUpdate = !std::getenv("LH_NO_AUTO_RADIO_UPDATE");
+      options.autoRadioUpdate = std::getenv("LH_AUTO_RADIO_UPDATE") != nullptr;
     }
     // Keep the host's chaperone frame separate from our optimizable room frame.
     std::string reference;
@@ -1624,6 +1654,9 @@ class Provider : public IServerTrackedDeviceProvider {
         Log("headset " + which + " on USB: loading the stock driver for its display");
         stock_.Load(path, context_, [](const std::string& text) { Log(text); });
       }
+    }
+    if (!replay_) {
+      faceTracking_.Start(ftCfg);
     }
     if (const int port = lh::telemetry::PortFromEnvironment(); port > 0) {
       std::string telemetryError;
@@ -2025,7 +2058,8 @@ class Provider : public IServerTrackedDeviceProvider {
             if (autoUpdating.empty()) autoUpdating = "repeater " + rep.serial;
           }
         }
-        if (!autoUpdating.empty() && !std::getenv("LH_NO_UPDATER_WINDOW")) {
+        if (!autoUpdating.empty() && std::getenv("LH_AUTO_UPDATER_WINDOW") != nullptr &&
+            !std::getenv("LH_NO_UPDATER_WINDOW")) {
           Log(StartUpdaterApp({"--auto"}) ? "started updater for " + autoUpdating
                                           : "updater app isn't installed: update runs without its window (" + autoUpdating + ")");
         }

@@ -2,8 +2,12 @@ use serde_json::{json, Value};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows::core::{Error, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+const ELEVATED_CHILD_TIMEOUT_MS: u32 = 300_000;
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
@@ -30,15 +34,22 @@ fn launch_error(error: Error) -> String {
     }
 }
 
-fn wait_for_child(handle: HANDLE) -> Result<u32, String> {
-    // Runs on a blocking thread. Access is released only when this child has actually exited.
-    let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+fn wait_for_child_with_timeout(handle: HANDLE, timeout_ms: u32) -> Result<u32, String> {
+    // Runs on a blocking thread. Bounded so driver-install.lock can never remain wedged forever.
+    let wait = unsafe { WaitForSingleObject(handle, timeout_ms) };
+    if wait == WAIT_TIMEOUT {
+        return Err("等待管理员子进程超时（超过 5 分钟），请检查是否有未响应的安装窗口后重试".into());
+    }
     if wait != WAIT_OBJECT_0 {
         return Err(format!("等待管理员子进程失败 ({})", wait.0));
     }
     let mut code = 0;
     unsafe { GetExitCodeProcess(handle, &mut code) }.map_err(|e| e.to_string())?;
     Ok(code)
+}
+
+fn wait_for_child(handle: HANDLE) -> Result<u32, String> {
+    wait_for_child_with_timeout(handle, ELEVATED_CHILD_TIMEOUT_MS)
 }
 
 fn receipt(code: u32, result: &Path) -> Result<Value, String> {
@@ -86,7 +97,14 @@ pub fn run_elevated_self(flag: &str, steamvr: &str) -> Result<Value, String> {
     }
     let status = wait_for_child(info.hProcess);
     unsafe { let _ = CloseHandle(info.hProcess); }
-    receipt(status?, &result)
+    let code = match status {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&result);
+            return Err(e);
+        }
+    };
+    receipt(code, &result)
 }
 
 #[cfg(test)]
@@ -107,6 +125,18 @@ mod tests {
         assert_eq!(child.wait().unwrap().code(), Some(7));
         let cancelled = Error::from(windows::core::HRESULT::from_win32(ERROR_CANCELLED.0));
         assert!(launch_error(cancelled).contains("取消"));
+    }
+
+    #[test]
+    fn wait_for_child_with_timeout_reports_timeout_cleanly() {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "elevated::tests::delayed_child"])
+            .env("XJB_INSTALL_WAIT_CHILD", "1")
+            .spawn()
+            .unwrap();
+        let err = wait_for_child_with_timeout(HANDLE(child.as_raw_handle()), 20).unwrap_err();
+        assert!(err.contains("超时"), "expected timeout error, got: {err}");
+        let _ = child.wait();
     }
 
     #[test]

@@ -156,6 +156,9 @@ class OscQueryServer {
   intptr_t tcpSock_ = -1;
   intptr_t udpSock_ = -1;
   intptr_t mdnsSock_ = -1;
+#ifdef _WIN32
+  bool wsaStarted_ = false;
+#endif
   std::thread thread_;
 };
 

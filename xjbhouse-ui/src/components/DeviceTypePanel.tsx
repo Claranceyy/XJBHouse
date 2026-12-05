@@ -6,22 +6,37 @@ import { HButton, HCard, HConfirmDialog } from './ui';
 type Target = { device: DeviceTypeEntry; kind: 'tracker' | 'controller' };
 const kindName = (kind: string) => kind === 'tracker' ? '追踪器' : '手柄';
 
-export function DeviceTypePanel({ steamvr }: { steamvr?: string }) {
+const MAX_JOB_POLL_ERRORS = 10;
+const MAX_JOB_POLL_IDLE = 12;
+
+export function DeviceTypePanel({
+  steamvr,
+  onFlashBusyChange,
+}: {
+  steamvr?: string;
+  onFlashBusyChange?: (busy: boolean) => void;
+}) {
   const [scan, setScan] = useState<DeviceTypeScan | null>(null);
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<Target | null>(null);
   const [message, setMessage] = useState('');
   const mounted = useRef(false);
   const inFlight = useRef(false);
+  const onFlashBusyChangeRef = useRef(onFlashBusyChange);
+  onFlashBusyChangeRef.current = onFlashBusyChange;
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+      onFlashBusyChangeRef.current?.(false);
+    };
   }, []);
 
   const run = async (target?: Target) => {
     if (inFlight.current) return;
     inFlight.current = true;
     setBusy(true);
+    onFlashBusyChangeRef.current?.(true);
     setPending(null);
     setMessage('');
     try {
@@ -31,11 +46,43 @@ export function DeviceTypePanel({ steamvr }: { steamvr?: string }) {
           steamvr, serial: device.serial, pid: device.pid,
           expectedHwid: device.hwid, expectedModelName: device.modelName, to: kind,
         });
-        while (job.running && mounted.current) {
-          setMessage(job.statusText);
+        if (!job || typeof job !== 'object') {
+          throw new Error('未收到设备类型转换任务状态');
+        }
+        let consecutiveErrors = 0;
+        let consecutiveIdle = 0;
+        while (mounted.current) {
+          if (!job.running && job.finished) break;
+          if (job.statusText) setMessage(job.statusText);
+          if (!job.running && !job.finished) {
+            consecutiveIdle += 1;
+            if (consecutiveIdle >= MAX_JOB_POLL_IDLE) {
+              throw new Error('转换状态异常：后台任务未在运行且未完成');
+            }
+          } else {
+            consecutiveIdle = 0;
+          }
           await new Promise((resolve) => setTimeout(resolve, 300));
           if (!mounted.current) return;
-          job = await callBridge<JobStatus>('job.status');
+          try {
+            const next = await callBridge<JobStatus>('job.status');
+            if (!mounted.current) return;
+            if (!next || typeof next !== 'object') {
+              consecutiveErrors += 1;
+              if (consecutiveErrors >= MAX_JOB_POLL_ERRORS) {
+                throw new Error('连续无法获取设备类型转换状态，请重试');
+              }
+              continue;
+            }
+            consecutiveErrors = 0;
+            job = next;
+          } catch (pollErr) {
+            if (!mounted.current) return;
+            consecutiveErrors += 1;
+            if (consecutiveErrors >= MAX_JOB_POLL_ERRORS) {
+              throw pollErr;
+            }
+          }
         }
         if (!mounted.current) return;
         if (!job.finished || !job.ok) throw new Error(job.error || '未收到转换成功回执');
@@ -51,6 +98,7 @@ export function DeviceTypePanel({ steamvr }: { steamvr?: string }) {
       }
     } finally {
       inFlight.current = false;
+      onFlashBusyChangeRef.current?.(false);
       if (mounted.current) setBusy(false);
     }
   };

@@ -215,8 +215,37 @@ class UsbTransport {
   // after 3 s, then backing off to once a minute, so one lying in a drawer costs nothing.
   void WakeDarkDevice(Open& o, double now);
   enum class OpenResult { Failed, Idle, Ready };
-  // Opens and sets up one enumerated HID interface (Start and hotplug).
-  OpenResult OpenEndpoint(const lh::usb::HidEntry& d, Open* out);
+  // Shared lifetime state for detached Enumerate() open workers so a wedged OS HID open
+  // that returns after Stop() / ~UsbTransport() never dereferences freed `UsbTransport*`.
+  struct OpenWorkerState {
+    std::mutex lifecycleMutex;
+    std::atomic<bool> stopped{false};
+    IInputSink* sink = nullptr;
+
+    std::string steamLighthouseConfigDir;
+    bool fetchConfigIfMissing = true;
+
+    std::mutex pathsMutex;
+    std::set<std::string> failedPaths;
+    std::set<std::string> busyPaths;
+
+    std::mutex pendingMutex;
+    std::vector<std::pair<Open, OpenResult>> lateOpens;
+
+    std::mutex configMutex;
+    std::map<std::string, std::string> sessionConfigs;
+
+    std::atomic<int> openWorkers{0};
+  };
+  // Opens and sets up one enumerated HID interface without touching `UsbTransport*`.
+  static OpenResult OpenEndpointWithState(OpenWorkerState& state, const lh::usb::HidEntry& d, Open* out);
+  static void CompleteSetupWithState(OpenWorkerState& state, Open& o, bool supportsVersioning);
+#if defined(__GNUC__) || defined(__clang__)
+  static void LogWithState(OpenWorkerState& state, LogLevel level, const char* format, ...)
+      __attribute__((format(printf, 3, 4)));
+#else
+  static void LogWithState(OpenWorkerState& state, LogLevel level, const char* format, ...);
+#endif
   // Opens interfaces not open yet. Each open has its own thread and Enumerate waits for them
   // up to kOpenDeadline: a device that doesn't answer (a wedged dongle blocks Windows HID calls
   // with no timeout) must never hold up SteamVR loading the driver, nor the other devices. One
@@ -283,13 +312,7 @@ class UsbTransport {
   // Paths of every interface open (or idle) now; the reader thread drops a path when
   // its interface goes away, so a replugged receiver is opened again.
   std::set<std::string> paths_;
-  std::set<std::string> failedPaths_;  // logged once (e.g. held open by SteamVR)
-  // Opens past their deadline, still waiting on the device: not opened again meanwhile.
-  std::set<std::string> busyPaths_;
-  // Opens that finished after their deadline (guarded by pendingMutex_), and the open threads
-  // still running (Stop waits for them a while).
-  std::vector<std::pair<Open, OpenResult>> lateOpens_;
-  std::atomic<int> openWorkers_{0};
+  std::shared_ptr<OpenWorkerState> openState_;
   std::mutex pathsMutex_;
   std::atomic<uint16_t> nextEp_{0};
   std::thread thread_;
@@ -330,9 +353,6 @@ class UsbTransport {
   std::string BluetoothReceiver() const;
   std::optional<RadioMode> RunRadioCommand(const std::string& receiver, std::optional<RadioMode> set);
   void TakeRadioCommands(Open& o);  // runs the ones for `o`'s receiver, on its owner's thread
-  // Configs read from the devices this session (serial -> JSON): a reconnect reuses it.
-  std::mutex configMutex_;
-  std::map<std::string, std::string> sessionConfigs_;
   mutable std::mutex receiversMutex_;
   std::map<std::string, Receiver> receivers_;
   void SetReceiver(const Open& o, const std::string& connected);

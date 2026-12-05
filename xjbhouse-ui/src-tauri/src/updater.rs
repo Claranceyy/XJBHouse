@@ -5,8 +5,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager};
 
 pub const REPO: &str = "Claranceyy/XJBHouse";
 pub const API_LATEST: &str = "https://api.github.com/repos/Claranceyy/XJBHouse/releases/latest";
@@ -1434,6 +1434,89 @@ fn lock_update_dir(dir: &Path) -> Result<File, String> {
         .map_err(|e| format!("暂时无法独占更新目录，若正在刷写固件请等待结束：{e}"))
 }
 
+fn try_acquire_maintenance_lock(dir: &Path) -> Result<File, String> {
+    #[cfg(target_os = "windows")]
+    {
+        lock_update_dir(dir)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("maintenance.lock"))
+            .map_err(|e| format!("无法打开维护锁文件：{e}"))?;
+        file.try_lock()
+            .map_err(|e| format!("暂时无法独占更新目录，若正在刷写固件请等待结束：{e}"))?;
+        Ok(file)
+    }
+}
+
+struct TimedCommandOutput {
+    status: std::process::ExitStatus,
+    stderr: Vec<u8>,
+}
+
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    spawn_err_prefix: &str,
+    timeout_err_msg: &str,
+    capture_stderr: bool,
+) -> Result<TimedCommandOutput, String> {
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("{spawn_err_prefix}：{e}"))?;
+
+    // Drain piped stderr on a helper thread so the child process can never deadlock on a full pipe.
+    let stderr_reader = if capture_stderr {
+        child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        })
+    } else {
+        None
+    };
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let reap_deadline = Instant::now() + Duration::from_secs(2);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) | Err(_) => break,
+                            Ok(None) if Instant::now() >= reap_deadline => break,
+                            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                        }
+                    }
+                    return Err(timeout_err_msg.to_string());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.try_wait();
+                return Err(format!("{spawn_err_prefix}：{e}"));
+            }
+        }
+    };
+
+    let stderr = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(TimedCommandOutput { status, stderr })
+}
+
 fn update_tag<'a>(url: &'a str, current: &str) -> Result<&'a str, String> {
     validate_download_url(url)?;
     let (tag, _) = url.strip_prefix(DOWNLOAD_PREFIX).and_then(|s| s.split_once('/'))
@@ -1448,13 +1531,32 @@ fn verify_release_zip(zip: &Path, bundle: &Path, tag: &str) -> Result<(), String
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let tools = exe.parent().ok_or("无法定位更新验证器")?.join("apps");
     let identity = format!("https://github.com/{REPO}/.github/workflows/build.yml@refs/tags/{tag}");
-    let status = new_hidden_command(&tools.join("cosign.exe"))
-        .arg("verify-blob").arg("--trusted-root").arg(tools.join("sigstore-trusted-root.json"))
-        .arg("--certificate-identity").arg(identity)
-        .args(["--certificate-oidc-issuer", "https://token.actions.githubusercontent.com", "--bundle"])
-        .arg(bundle).arg(zip).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .status().map_err(|e| format!("无法运行安装包自带的签名验证器：{e}"))?;
-    if !status.success() { return Err("更新包签名、版本身份或完整性验证失败".into()); }
+    let mut cmd = new_hidden_command(&tools.join("cosign.exe"));
+    cmd.arg("verify-blob")
+        .arg("--trusted-root")
+        .arg(tools.join("sigstore-trusted-root.json"))
+        .arg("--certificate-identity")
+        .arg(identity)
+        .args([
+            "--certificate-oidc-issuer",
+            "https://token.actions.githubusercontent.com",
+            "--bundle",
+        ])
+        .arg(bundle)
+        .arg(zip)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let output = run_command_with_timeout(
+        &mut cmd,
+        Duration::from_secs(60),
+        "无法运行安装包自带的签名验证器",
+        "更新包签名验证超时（超过 60 秒）",
+        false,
+    )?;
+    if !output.status.success() {
+        return Err("更新包签名、版本身份或完整性验证失败".into());
+    }
     Ok(())
 }
 
@@ -1543,14 +1645,22 @@ fn download_and_apply_inner(
         "正在解压更新包...",
     );
     fs::create_dir_all(&unpacked_dir).map_err(|e| format!("无法创建解压目录: {}", e))?;
-    let tar_out = new_hidden_command(&tar_executable())
+    let mut tar_cmd = new_hidden_command(&tar_executable());
+    tar_cmd
         .arg("-xf")
         .arg(&zip_path)
         .arg("-C")
         .arg(&unpacked_dir)
         .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("无法调用 tar 解压更新包: {}", e))?;
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let tar_out = run_command_with_timeout(
+        &mut tar_cmd,
+        Duration::from_secs(120),
+        "无法调用 tar 解压更新包",
+        "解压更新包超时（超过 120 秒）",
+        true,
+    )?;
     if !tar_out.status.success() {
         let stderr = String::from_utf8_lossy(&tar_out.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
@@ -1634,6 +1744,9 @@ fn download_and_apply_inner(
         std::thread::sleep(Duration::from_millis(300));
         cleanup.0.take(); // The helper owns this staging directory after a successful handoff.
         std::mem::forget(maintenance); // Windows closes the lock when this process actually exits.
+        if let Some(st) = app.try_state::<crate::AppState>() {
+            st.allow_exit.store(true, Ordering::SeqCst);
+        }
         app.exit(0);
         Ok(())
     }
@@ -1857,6 +1970,12 @@ fn sync_basestations_helper_to_data_root(src_root: &Path, data_dir: &Path, force
 
 pub fn sync_data_dir_if_stale(exe_dir: &Path, data_dir: &Path) -> bool {
     if normalize_dir_key(exe_dir) == normalize_dir_key(data_dir) {
+        if !data_dir.is_dir() {
+            return false;
+        }
+        let Ok(_maintenance_lock) = try_acquire_maintenance_lock(data_dir) else {
+            return false;
+        };
         let mut healed = sync_basestations_helper_to_data_root(data_dir, data_dir, false);
         let saved_pkg = data_dir.join("package");
         if saved_pkg.is_dir() && has_required_payload_files(data_dir) {
@@ -1884,6 +2003,10 @@ pub fn sync_data_dir_if_stale(exe_dir: &Path, data_dir: &Path) -> bool {
     if !needs_sync {
         return false;
     }
+
+    let Ok(_maintenance_lock) = try_acquire_maintenance_lock(data_dir) else {
+        return false;
+    };
 
     let ok = sync_payload_into_dir(exe_dir, data_dir);
     let _ = sync_basestations_helper_to_data_root(exe_dir, data_dir, true);
@@ -2473,6 +2596,44 @@ mod tests {
 
         // Second run is a no-op since versions now match
         assert!(!sync_data_dir_if_stale(&exe_dir, &data_dir));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn sync_data_dir_skips_when_maintenance_lock_is_held() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!("xjb-sync-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let exe_dir = root.join("portable");
+        let data_dir = root.join("localappdata");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        fs::write(exe_dir.join("xjbhouse.exe"), b"exe-v135").unwrap();
+        fs::write(exe_dir.join("xjbhouse_bridge.dll"), b"dll-v135").unwrap();
+        fs::write(exe_dir.join("driver_lighthouse.dll"), b"drv-v135").unwrap();
+        fs::write(exe_dir.join("VERSION.txt"), b"1.3.5\n").unwrap();
+
+        fs::write(data_dir.join("xjbhouse.exe"), b"exe-v100").unwrap();
+        fs::write(data_dir.join("VERSION.txt"), b"1.0.0\n").unwrap();
+
+        // Simulate an active firmware flash holding a shared read lock on maintenance.lock.
+        let lock_path = data_dir.join("maintenance.lock");
+        fs::write(&lock_path, b"").unwrap();
+        let active_flash = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&lock_path)
+            .unwrap();
+
+        assert!(!sync_data_dir_if_stale(&exe_dir, &data_dir));
+        assert_eq!(fs::read(data_dir.join("xjbhouse.exe")).unwrap(), b"exe-v100");
+
+        drop(active_flash);
+        assert!(sync_data_dir_if_stale(&exe_dir, &data_dir));
+        assert_eq!(fs::read(data_dir.join("xjbhouse.exe")).unwrap(), b"exe-v135");
 
         let _ = fs::remove_dir_all(&root);
     }

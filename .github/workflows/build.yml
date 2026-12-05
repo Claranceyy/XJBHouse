@@ -280,9 +280,10 @@ jobs:
           面向中文用户与国内网络环境深度优化的 SteamVR Lighthouse 光学定位与 Doorman 2.4GHz 无线控制工作台（由 **XJBstudio** 维护出品）。
 
           ### 本次更新亮点
-          - **「设备」页统一固件更新入口与通用刷机弹窗**：接收器、槽位无线电、中继器及全部 USB 待刷写设备（有线 TK/手柄、卡在 Watchman v3 Bootloader `28de:2301` 的设备、UF2/Nordic DFU 首刷接收器、SlimeVR 接收器一键转刷、1.0 基站 `CRP DISABLD`）均直接在「设备」页以徽章呈现，点击即弹出带实时进度与完整日志的刷机弹窗；刷写前醒目提示活动进程并自动强制结束 Steam / SteamVR 以防 USB 通道冲突。
-          - **修复有线指虎刷写假成功与 Radio 固件 `0x6A00002D` / `0x0A00001E`**：彻底解析 `lighthouse_watchman_update` 真实输出（拦截 `wrong mode` / `Error:` / `Skipping` 并全量写入诊断日志）、自动将中文路径固件拷贝至纯 ASCII 临时目录，并识别/支持一键退出 `28de:2301` Bootloader；Radio 固件升级至 `0x6A00002D` / `0x0A00001E`，放宽暂存提交长度校验并修正非 16 字节对齐尾部哈希，彻底解决旧版 `0x2C` 有线刷机及恢复原厂失败问题。
-          - **全面提升刷写稳定性并移除阻塞恢复的严格校验**：修复 Windows UF2 尾块断连误报失败、Watchman 无线 OTA 提交前干扰、中继器 OTA 假成功不轮询、`0xE0` 探测短超时、复位后 HID 句柄残留及 1.0 基站多镜像残留误选旧包；移除阻塞中途失败恢复的设备身份/型号与 20 秒刷后强阻塞校验，支持同版本直接重刷恢复。
+          - **「设备」页统一固件更新入口与通用刷机弹窗**：接收器、槽位无线电、中继器及全部 USB 待刷写设备（有线 TK/手柄、卡在 Watchman v3 Bootloader `28de:2301` 的设备、UF2/Nordic DFU 首刷接收器、SlimeVR 接收器一键转刷、1.0 基站 `CRP DISABLD`）均直接在「设备」页以徽章呈现，点击即弹出带实时进度与完整日志的刷机弹窗；刷写前自动强制结束 Steam / SteamVR，且在检测到已安装旧版/被覆盖 SteamVR 驱动时自动前置同步更新驱动后再刷机。
+          - **跨进程内核排他刷机锁 & 彻底杜绝后台静默 OTA 并发抢写**：新增跨进程/跨槽位严格不可重入的内核排他锁 `FirmwareFlashLock`（异常退出自动释放），全面覆盖桌面端、独立刷机工具与 SteamVR 驱动；默认关闭 SteamVR 后台静默自动无线电 OTA 与后台拉起更新器，多槽位/多接收器升级强制单设备串行排队，且无线刷机收尾主动确认目标设备彻底离线后再释放锁。
+          - **全栈防卡死、防无响应、防闪退与防误关加固**：刷机期间拦截窗口关闭（X / Alt+F4）、切页、深链及后台 USB 抢占；修复有线刷机子进程无超时挂死、多线程 `hidapi` 并发冲突、退出时序 UAF、`usb_rwlock` 读写饥饿、面捕外置插件主线程阻塞、中文路径启动 panic、以及前端轮询饥饿与白屏风险（新增全局 `ErrorBoundary`、日志截断与置顶 Toast 提示）；同步加固 SteamVR 驱动面捕引擎与 USB 传输生命周期安全。
+          - **修复有线指虎刷写假成功与 Radio 固件 `0x6A00002D` / `0x0A00001E`**：彻底解析 `lighthouse_watchman_update` 真实输出（拦截 `wrong mode` / `Error:` / `Skipping` 并全量写入诊断日志）、自动将中文路径固件拷贝至纯 ASCII 临时目录，并识别/支持一键退出 `28de:2301` Bootloader；Radio 固件升级至 `0x6A00002D` / `0x0A00001E`，放宽暂存提交长度校验并修正非 16 字节对齐尾部哈希，同时移除阻塞中途失败恢复的严格校验，支持同版本直接重刷恢复。
           - **面捕多源输入与 VR 面板体验增强**：面捕引擎新增 Virtual Desktop / Steam Link / PICO Connect（含一键配置）/ 手机面捕 / EyeTrackVR + Project Babble DIY 混搭及自定义 OSC 独立眼/面源选择，内置 ARKit 52 / SRanipal / VRCFT v1 / Babble 社区参数别名映射与暂停热切换；VR Dashboard 面板新增高帧率交互捕获模式与躯体绑定体验优化。
 
           ### 新手快速使用

@@ -37,18 +37,6 @@ constexpr float kPi = 3.14159265358979323846f;
 using NativeSocket = SOCKET;
 constexpr NativeSocket kInvalidSock = INVALID_SOCKET;
 
-struct WinsockEnsure {
-  WinsockEnsure() {
-    WSADATA wsa{};
-    ::WSAStartup(MAKEWORD(2, 2), &wsa);
-  }
-  ~WinsockEnsure() { ::WSACleanup(); }
-};
-
-void EnsureWinsockInit() {
-  static WinsockEnsure sInit;
-}
-
 void CloseNativeSock(intptr_t& s) {
   if (s != -1 && static_cast<NativeSocket>(s) != INVALID_SOCKET) {
     ::closesocket(static_cast<NativeSocket>(s));
@@ -64,8 +52,6 @@ void SetSocketNonBlocking(NativeSocket s) {
 using NativeSocket = int;
 constexpr NativeSocket kInvalidSock = -1;
 
-void EnsureWinsockInit() {}
-
 void CloseNativeSock(intptr_t& s) {
   if (s >= 0) {
     ::close(static_cast<int>(s));
@@ -79,8 +65,21 @@ void SetSocketNonBlocking(NativeSocket s) {
 }
 #endif
 
+std::string GetJsonString(const nlohmann::json& obj, const char* key, const std::string& fallback = {}) {
+  if (!obj.is_object()) return fallback;
+  const auto it = obj.find(key);
+  if (it != obj.end() && it->is_string()) return it->get<std::string>();
+  return fallback;
+}
+
+bool GetJsonBool(const nlohmann::json& obj, const char* key, bool fallback) {
+  if (!obj.is_object()) return fallback;
+  const auto it = obj.find(key);
+  if (it != obj.end() && it->is_boolean()) return it->get<bool>();
+  return fallback;
+}
+
 float Sanitize(float v, float lo = 0.0f, float hi = 1.0f) {
-  if (!std::isfinite(v)) return 0.0f;
   return ClampF(v, lo, hi);
 }
 
@@ -119,7 +118,6 @@ uint64_t HashBytes(const uint8_t* data, size_t len) {
 
 intptr_t BindUdpPort(int port, bool loopback = false) {
   if (port < 1024 || port > 65535) return -1;
-  EnsureWinsockInit();
   NativeSocket s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   if (s == kInvalidSock) return -1;
 
@@ -1288,66 +1286,73 @@ bool DecodeMeowFaceUdpPacket(
   if (outEye) *outEye = EyeGazePair{};
   outArkit.fill(0.0f);
 
-  const nlohmann::json j = nlohmann::json::parse(data, data + len, nullptr, false);
-  if (j.is_discarded() || !j.is_object()) return false;
+  try {
+    const nlohmann::json j = nlohmann::json::parse(data, data + len, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) return false;
 
-  int matched = 0;
-  auto applyShapes = [&](const nlohmann::json& node) {
-    if (node.is_array()) {
-      for (const auto& item : node) {
-        if (!item.is_object()) continue;
-        const std::string key = item.value("k", item.value("key", item.value("name", "")));
-        const int idx = FindArkit52IndexByName(key);
-        if (idx >= 0 && idx < 52) {
-          float v = 0.0f;
-          if (item.contains("v") && item["v"].is_number()) v = item["v"].get<float>();
-          else if (item.contains("value") && item["value"].is_number()) v = item["value"].get<float>();
-          outArkit[static_cast<size_t>(idx)] = Sanitize(v, 0.0f, 1.0f);
-          ++matched;
+    int matched = 0;
+    auto applyShapes = [&](const nlohmann::json& node) {
+      if (node.is_array()) {
+        for (const auto& item : node) {
+          if (!item.is_object()) continue;
+          std::string key = GetJsonString(item, "k");
+          if (key.empty()) key = GetJsonString(item, "key");
+          if (key.empty()) key = GetJsonString(item, "name");
+          if (key.empty()) continue;
+          const int idx = FindArkit52IndexByName(key);
+          if (idx >= 0 && idx < 52) {
+            float v = 0.0f;
+            if (item.contains("v") && item["v"].is_number()) v = item["v"].get<float>();
+            else if (item.contains("value") && item["value"].is_number()) v = item["value"].get<float>();
+            outArkit[static_cast<size_t>(idx)] = Sanitize(v, 0.0f, 1.0f);
+            ++matched;
+          }
         }
-      }
-    } else if (node.is_object()) {
-      for (auto it = node.begin(); it != node.end(); ++it) {
-        if (!it.value().is_number()) continue;
-        const int idx = FindArkit52IndexByName(it.key());
-        if (idx >= 0 && idx < 52) {
-          outArkit[static_cast<size_t>(idx)] = Sanitize(it.value().get<float>(), 0.0f, 1.0f);
-          ++matched;
-        }
-      }
-    }
-  };
-
-  if (j.contains("BlendShapes")) applyShapes(j["BlendShapes"]);
-  else if (j.contains("blendShapes")) applyShapes(j["blendShapes"]);
-  else if (j.contains("blendshapes")) applyShapes(j["blendshapes"]);
-
-  if (outEye) {
-    auto parseEye = [&](const char* k1, const char* k2, bool& valid, float& gx, float& gy) {
-      const nlohmann::json* eyeNode = nullptr;
-      if (j.contains(k1) && j[k1].is_object()) eyeNode = &j[k1];
-      else if (j.contains(k2) && j[k2].is_object()) eyeNode = &j[k2];
-      if (!eyeNode) return;
-      if (eyeNode->contains("x") && eyeNode->contains("y") &&
-          (*eyeNode)["x"].is_number() && (*eyeNode)["y"].is_number()) {
-        float x = (*eyeNode)["x"].get<float>();
-        float y = (*eyeNode)["y"].get<float>();
-        if (std::fabs(x) > 1.5f || std::fabs(y) > 1.5f) {
-          x /= 45.0f;
-          y /= 45.0f;
-        }
-        if (std::isfinite(x) && std::isfinite(y) && (std::fabs(x) + std::fabs(y) > 1e-4f)) {
-          valid = true;
-          gx = ClampF(x, -1.0f, 1.0f);
-          gy = ClampF(y, -1.0f, 1.0f);
+      } else if (node.is_object()) {
+        for (auto it = node.begin(); it != node.end(); ++it) {
+          if (!it.value().is_number()) continue;
+          const int idx = FindArkit52IndexByName(it.key());
+          if (idx >= 0 && idx < 52) {
+            outArkit[static_cast<size_t>(idx)] = Sanitize(it.value().get<float>(), 0.0f, 1.0f);
+            ++matched;
+          }
         }
       }
     };
-    parseEye("EyeLeft", "LeftEye", outEye->leftValid, outEye->leftX, outEye->leftY);
-    parseEye("EyeRight", "RightEye", outEye->rightValid, outEye->rightX, outEye->rightY);
-  }
 
-  return matched > 0;
+    if (j.contains("BlendShapes")) applyShapes(j["BlendShapes"]);
+    else if (j.contains("blendShapes")) applyShapes(j["blendShapes"]);
+    else if (j.contains("blendshapes")) applyShapes(j["blendshapes"]);
+
+    if (outEye) {
+      auto parseEye = [&](const char* k1, const char* k2, bool& valid, float& gx, float& gy) {
+        const nlohmann::json* eyeNode = nullptr;
+        if (j.contains(k1) && j[k1].is_object()) eyeNode = &j[k1];
+        else if (j.contains(k2) && j[k2].is_object()) eyeNode = &j[k2];
+        if (!eyeNode) return;
+        if (eyeNode->contains("x") && eyeNode->contains("y") &&
+            (*eyeNode)["x"].is_number() && (*eyeNode)["y"].is_number()) {
+          float x = (*eyeNode)["x"].get<float>();
+          float y = (*eyeNode)["y"].get<float>();
+          if (std::fabs(x) > 1.5f || std::fabs(y) > 1.5f) {
+            x /= 45.0f;
+            y /= 45.0f;
+          }
+          if (std::isfinite(x) && std::isfinite(y) && (std::fabs(x) + std::fabs(y) > 1e-4f)) {
+            valid = true;
+            gx = ClampF(x, -1.0f, 1.0f);
+            gy = ClampF(y, -1.0f, 1.0f);
+          }
+        }
+      };
+      parseEye("EyeLeft", "LeftEye", outEye->leftValid, outEye->leftX, outEye->leftY);
+      parseEye("EyeRight", "RightEye", outEye->rightValid, outEye->rightX, outEye->rightY);
+    }
+
+    return matched > 0;
+  } catch (...) {
+    return false;
+  }
 }
 
 void MixDualSourceUe(
@@ -1389,6 +1394,12 @@ FaceTrackingEngine::~FaceTrackingEngine() {
 
 void FaceTrackingEngine::Start(const FaceTrackingConfig& initialConfig) {
   Stop();
+#ifdef _WIN32
+  WSADATA wsa{};
+  if (::WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {
+    wsaStarted_ = true;
+  }
+#endif
   {
     std::lock_guard<std::mutex> lk(cfgMu_);
     cfg_ = initialConfig;
@@ -1414,14 +1425,25 @@ void FaceTrackingEngine::Start(const FaceTrackingConfig& initialConfig) {
 
 void FaceTrackingEngine::Stop() {
   stop_.store(true, std::memory_order_release);
-  oscQuery_.Stop();
   if (worker_.joinable()) {
     worker_.join();
   }
+  // Worker thread has exited; safe to stop oscQuery_ and close sockets without races.
+  oscQuery_.Stop();
   CloseInputSockets();
   CloseOutSocket();
   CloseVirtualDesktop();
+#ifdef _WIN32
+  if (wsaStarted_) {
+    ::WSACleanup();
+    wsaStarted_ = false;
+  }
+#endif
   running_.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lk(telMu_);
+    tel_.running = false;
+  }
 }
 
 void FaceTrackingEngine::UpdateConfig(const FaceTrackingConfig& cfg) {
@@ -1456,7 +1478,11 @@ bool FaceTrackingEngine::HandleCommand(
     std::string* errorOut,
     bool* configDirtyOut) {
   if (configDirtyOut) *configDirtyOut = false;
-  const std::string action = j.value("action", "");
+  if (!j.is_object()) {
+    if (errorOut) *errorOut = "invalid command payload";
+    return false;
+  }
+  const std::string action = GetJsonString(j, "action");
   if (action.empty()) {
     if (errorOut) *errorOut = "missing action";
     return false;
@@ -1478,10 +1504,10 @@ bool FaceTrackingEngine::HandleCommand(
     return true;
   }
   if (action == "set_tuning") {
-    const std::string scope = j.value("scope", "global");
+    const std::string scope = GetJsonString(j, "scope", "global");
     const nlohmann::json& patch = j.contains("tuning") && j["tuning"].is_object() ? j["tuning"] : j;
     if (scope == "avatar") {
-      const std::string avId = j.value("avatarId", currentAvatarId);
+      const std::string avId = GetJsonString(j, "avatarId", currentAvatarId);
       if (avId.empty()) {
         if (errorOut) *errorOut = "no active avatar for avatar-scoped tuning";
         return false;
@@ -1503,7 +1529,7 @@ bool FaceTrackingEngine::HandleCommand(
     return true;
   }
   if (action == "clear_avatar_override") {
-    const std::string avId = j.value("avatarId", currentAvatarId);
+    const std::string avId = GetJsonString(j, "avatarId", currentAvatarId);
     if (!avId.empty()) {
       cfg_.avatarOverrides.erase(avId);
       ++cfgVersion_;
@@ -1513,7 +1539,7 @@ bool FaceTrackingEngine::HandleCommand(
     return true;
   }
   if (action == "reset_tuning") {
-    const std::string scope = j.value("scope", "global");
+    const std::string scope = GetJsonString(j, "scope", "global");
     if (scope == "avatar" && !currentAvatarId.empty()) {
       cfg_.avatarOverrides[currentAvatarId] = FaceTuningParams{};
     } else {
@@ -1525,7 +1551,7 @@ bool FaceTrackingEngine::HandleCommand(
     return true;
   }
   if (action == "set_paused") {
-    cfg_.paused = j.value("paused", !cfg_.paused);
+    cfg_.paused = GetJsonBool(j, "paused", !cfg_.paused);
     ++cfgVersion_;
     if (configDirtyOut) *configDirtyOut = true;
     return true;
@@ -1570,17 +1596,23 @@ void FaceTrackingEngine::HandleAvatarChange(const std::string& avatarId) {
 void FaceTrackingEngine::CloseInputSockets() {
   CloseNativeSock(sockSteamLink_);
   boundSteamLinkPort_ = 0;
+  retrySteamLink_ = UdpRetryState{};
   CloseNativeSock(sockPico_);
   boundPicoPort_ = 0;
+  retryPico_ = UdpRetryState{};
   CloseNativeSock(sockCustomOsc_);
   boundCustomOscPort_ = 0;
   boundCustomOscLan_ = false;
+  retryCustomOsc_ = UdpRetryState{};
   CloseNativeSock(sockLiveLink_);
   boundLiveLinkPort_ = 0;
+  retryLiveLink_ = UdpRetryState{};
   CloseNativeSock(sockMeowFace_);
   boundMeowFacePort_ = 0;
+  retryMeowFace_ = UdpRetryState{};
   CloseNativeSock(sockBabble_);
   boundBabblePort_ = 0;
+  retryBabble_ = UdpRetryState{};
   lastBindError_.clear();
 }
 
@@ -1589,7 +1621,6 @@ void FaceTrackingEngine::CloseOutSocket() {
 }
 
 void FaceTrackingEngine::EnsureSockets(const FaceTrackingConfig& cfg) {
-  EnsureWinsockInit();
   if (sockOut_ == -1) {
     NativeSocket s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s != kInvalidSock) {
@@ -1599,38 +1630,61 @@ void FaceTrackingEngine::EnsureSockets(const FaceTrackingConfig& cfg) {
   }
 
   const SourcePlan plan = ResolveSourcePlan(cfg);
+  const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  constexpr int64_t kBindRetryBackoffMs = 3000;
+
   std::string bindErr;
   auto recordBindErr = [&](const char* label, int port) {
     if (!bindErr.empty()) bindErr += "; ";
     bindErr += std::string(label) + " UDP " + std::to_string(port) + " 端口被占用";
   };
 
-  auto manageUdp = [&](bool want, intptr_t& sock, int& boundPort, int targetPort,
-                       bool loopback, const char* label, bool forceRebind = false) {
+  auto manageUdp = [&](bool want, intptr_t& sock, int& boundPort, UdpRetryState& retry,
+                       int targetPort, bool loopback, const char* label, bool forceRebind = false) {
     if (!want) {
       CloseNativeSock(sock);
       boundPort = 0;
+      retry = UdpRetryState{};
       return;
     }
-    if (sock == -1 || boundPort != targetPort || forceRebind) {
+    if (sock != -1) {
+      if (boundPort == targetPort && !forceRebind) {
+        return;
+      }
       CloseNativeSock(sock);
-      sock = BindUdpPort(targetPort, loopback);
-      boundPort = (sock != -1) ? targetPort : 0;
+      boundPort = 0;
+      retry = UdpRetryState{};
+    } else {
+      const bool sameFailedTarget =
+          (retry.lastFailedPort == targetPort && retry.lastFailedLoopback == loopback);
+      if (sameFailedTarget && nowMs < retry.nextRetryMs) {
+        recordBindErr(label, targetPort);
+        return;
+      }
     }
-    if (sock == -1) {
+    sock = BindUdpPort(targetPort, loopback);
+    if (sock != -1) {
+      boundPort = targetPort;
+      retry = UdpRetryState{};
+    } else {
+      boundPort = 0;
+      retry.lastFailedPort = targetPort;
+      retry.lastFailedLoopback = loopback;
+      retry.nextRetryMs = nowMs + kBindRetryBackoffMs;
       recordBindErr(label, targetPort);
     }
   };
 
-  manageUdp(plan.wantSl, sockSteamLink_, boundSteamLinkPort_, cfg.steamLinkPort, false, "Steam Link");
-  manageUdp(plan.wantPico, sockPico_, boundPicoPort_, cfg.picoPort, false, "PICO");
-  const bool oscLanChanged = (boundCustomOscLan_ != cfg.customOscAllowLan);
-  manageUdp(plan.wantOsc, sockCustomOsc_, boundCustomOscPort_, cfg.customOscInPort,
+  manageUdp(plan.wantSl, sockSteamLink_, boundSteamLinkPort_, retrySteamLink_, cfg.steamLinkPort, false, "Steam Link");
+  manageUdp(plan.wantPico, sockPico_, boundPicoPort_, retryPico_, cfg.picoPort, false, "PICO");
+  const bool oscLanChanged = (sockCustomOsc_ != -1) && (boundCustomOscLan_ != cfg.customOscAllowLan);
+  manageUdp(plan.wantOsc, sockCustomOsc_, boundCustomOscPort_, retryCustomOsc_, cfg.customOscInPort,
             !cfg.customOscAllowLan, "OSC/ETVR", oscLanChanged);
   boundCustomOscLan_ = (sockCustomOsc_ != -1) ? cfg.customOscAllowLan : false;
-  manageUdp(plan.wantMobile, sockLiveLink_, boundLiveLinkPort_, cfg.liveLinkPort, false, "LiveLinkFace");
-  manageUdp(plan.wantMobile, sockMeowFace_, boundMeowFacePort_, cfg.meowFacePort, false, "MeowFace");
-  manageUdp(plan.wantBabble, sockBabble_, boundBabblePort_, cfg.babblePort, false, "Babble");
+  manageUdp(plan.wantMobile, sockLiveLink_, boundLiveLinkPort_, retryLiveLink_, cfg.liveLinkPort, false, "LiveLinkFace");
+  manageUdp(plan.wantMobile, sockMeowFace_, boundMeowFacePort_, retryMeowFace_, cfg.meowFacePort, false, "MeowFace");
+  manageUdp(plan.wantBabble, sockBabble_, boundBabblePort_, retryBabble_, cfg.babblePort, false, "Babble");
 
   lastBindError_ = std::move(bindErr);
 }
@@ -1649,6 +1703,7 @@ void FaceTrackingEngine::TryOpenVirtualDesktop() {
   vdView_ = static_cast<const VdFaceState*>(view);
   vdEventHandle_ = ::OpenEventW(SYNCHRONIZE, FALSE, L"VirtualDesktop.BodyStateEvent");
   vdLastHash_ = 0;
+  vdEventStuckSignaled_ = false;
 #endif
 }
 
@@ -1667,6 +1722,7 @@ void FaceTrackingEngine::CloseVirtualDesktop() {
     vdEventHandle_ = nullptr;
   }
   vdLastHash_ = 0;
+  vdEventStuckSignaled_ = false;
 #endif
 }
 
@@ -1727,38 +1783,45 @@ bool FaceTrackingEngine::DrainSteamLinkUdp(
         0);
     if (n <= 0) break;
 
-    ParseOscPacket(buf, static_cast<size_t>(n), [&](const OscMessageView& msg) {
-      if (msg.address == "/sl/eyeTrackedGazePoint" && msg.argCount >= 3) {
-        const float x = msg.args[0].f;
-        const float y = msg.args[1].f;
-        const float z = std::max(0.05f, std::fabs(msg.args[2].f));
-        const float gx = ClampF(std::atan2(x, z) / (kPi * 0.25f), -1.0f, 1.0f);
-        const float gy = ClampF(std::atan2(y, z) / (kPi * 0.25f), -1.0f, 1.0f);
-        steamLinkEye_.leftValid = true;
-        steamLinkEye_.rightValid = true;
-        steamLinkEye_.leftX = gx;
-        steamLinkEye_.leftY = gy;
-        steamLinkEye_.rightX = gx;
-        steamLinkEye_.rightY = gy;
-        steamLinkHasEye_ = true;
-        gotAny = true;
-      } else if (msg.address == "/sl/xrfb/facew" && msg.argCount >= 63) {
-        const size_t cnt = std::min<size_t>(msg.argCount, 70);
-        for (size_t k = 0; k < cnt; ++k) {
-          steamLinkFb_[k] = Sanitize(msg.args[k].f, 0.0f, 1.0f);
-        }
-        steamLinkHasFb_ = true;
-        gotAny = true;
-      } else if (msg.address.rfind("/sl/xrfb/facew/", 0) == 0 && msg.argCount >= 1) {
-        const std::string_view suffix = msg.address.substr(15);
-        const int idx = FindFb2IndexByName(suffix);
-        if (idx >= 0 && idx < 70) {
-          steamLinkFb_[static_cast<size_t>(idx)] = Sanitize(msg.args[0].f, 0.0f, 1.0f);
+    try {
+      ParseOscPacket(buf, static_cast<size_t>(n), [&](const OscMessageView& msg) {
+        if (msg.address == "/sl/eyeTrackedGazePoint" && msg.argCount >= 3) {
+          const float x = msg.args[0].f;
+          const float y = msg.args[1].f;
+          const float rawZ = msg.args[2].f;
+          if (std::isfinite(x) && std::isfinite(y) && std::isfinite(rawZ)) {
+            const float z = std::max(0.05f, std::fabs(rawZ));
+            const float gx = ClampF(std::atan2(x, z) / (kPi * 0.25f), -1.0f, 1.0f);
+            const float gy = ClampF(std::atan2(y, z) / (kPi * 0.25f), -1.0f, 1.0f);
+            steamLinkEye_.leftValid = true;
+            steamLinkEye_.rightValid = true;
+            steamLinkEye_.leftX = gx;
+            steamLinkEye_.leftY = gy;
+            steamLinkEye_.rightX = gx;
+            steamLinkEye_.rightY = gy;
+            steamLinkHasEye_ = true;
+            gotAny = true;
+          }
+        } else if (msg.address == "/sl/xrfb/facew" && msg.argCount >= 63) {
+          const size_t cnt = std::min<size_t>(msg.argCount, 70);
+          for (size_t k = 0; k < cnt; ++k) {
+            steamLinkFb_[k] = Sanitize(msg.args[k].f, 0.0f, 1.0f);
+          }
           steamLinkHasFb_ = true;
           gotAny = true;
+        } else if (msg.address.rfind("/sl/xrfb/facew/", 0) == 0 && msg.argCount >= 1) {
+          const std::string_view suffix = msg.address.substr(15);
+          const int idx = FindFb2IndexByName(suffix);
+          if (idx >= 0 && idx < 70) {
+            steamLinkFb_[static_cast<size_t>(idx)] = Sanitize(msg.args[0].f, 0.0f, 1.0f);
+            steamLinkHasFb_ = true;
+            gotAny = true;
+          }
         }
-      }
-    });
+      });
+    } catch (...) {
+      // Malformed packet ignored safely
+    }
   }
 
   if (!gotAny) return false;
@@ -1785,8 +1848,12 @@ bool FaceTrackingEngine::DrainPicoUdp(
         static_cast<int>(sizeof(buf)),
         0);
     if (n <= 0) break;
-    if (DecodePicoUdpPacket(buf, static_cast<size_t>(n), shapes)) {
-      gotAny = true;
+    try {
+      if (DecodePicoUdpPacket(buf, static_cast<size_t>(n), shapes)) {
+        gotAny = true;
+      }
+    } catch (...) {
+      // Malformed packet ignored safely
     }
   }
   if (!gotAny) return false;
@@ -1812,113 +1879,124 @@ bool FaceTrackingEngine::DrainCustomOscUdp(
         0);
     if (n <= 0) break;
 
-    ParseOscPacket(buf, static_cast<size_t>(n), [&](const OscMessageView& msg) {
-      if (msg.address == "/xjb/plugin/hello" && msg.argCount >= 1 && msg.args[0].tag == 's') {
-        customPluginName_ = std::string(msg.args[0].s.substr(0, 64));
-        return;
-      }
-      if (msg.address == "/xjb/fb70" && msg.argCount >= 63) {
-        float fb[70]{};
-        const size_t cnt = std::min<size_t>(msg.argCount, 70);
-        for (size_t k = 0; k < cnt; ++k) fb[k] = Sanitize(msg.args[k].f);
-        EyeGazePair eye{};
-        MapFbFace2ToUe(fb, 0, eye, customOscUe_);
-        customHasEye_ = true;
-        customHasFace_ = true;
-        gotAny = true;
-        return;
-      }
-      if (msg.address == "/xjb/pico52" && msg.argCount >= 52) {
-        float pico[52]{};
-        for (size_t k = 0; k < 52; ++k) pico[k] = Sanitize(msg.args[k].f);
-        MapPico52ToUe(pico, nullptr, customOscUe_);
-        customHasEye_ = true;
-        customHasFace_ = true;
-        gotAny = true;
-        return;
-      }
-      if (msg.address == "/xjb/arkit52" && msg.argCount >= 52) {
-        float arkit[52]{};
-        for (size_t k = 0; k < 52; ++k) arkit[k] = Sanitize(msg.args[k].f);
-        MapArkit52ToUe(arkit, nullptr, customOscUe_);
-        customHasEye_ = true;
-        customHasFace_ = true;
-        gotAny = true;
-        return;
-      }
-      if (msg.address == "/xjb/eye" && msg.argCount >= 4) {
-        At(customOscUe_, UeParam::EyeLeftX) = Sanitize(msg.args[0].f, -1.0f, 1.0f);
-        At(customOscUe_, UeParam::EyeLeftY) = Sanitize(msg.args[1].f, -1.0f, 1.0f);
-        At(customOscUe_, UeParam::EyeRightX) = Sanitize(msg.args[2].f, -1.0f, 1.0f);
-        At(customOscUe_, UeParam::EyeRightY) = Sanitize(msg.args[3].f, -1.0f, 1.0f);
-        if (msg.argCount >= 6) {
-          At(customOscUe_, UeParam::EyeOpennessLeft) = Sanitize(msg.args[4].f);
-          At(customOscUe_, UeParam::EyeOpennessRight) = Sanitize(msg.args[5].f);
+    try {
+      ParseOscPacket(buf, static_cast<size_t>(n), [&](const OscMessageView& msg) {
+        if (msg.address == "/xjb/plugin/hello" && msg.argCount >= 1 && msg.args[0].tag == 's') {
+          customPluginName_ = std::string(msg.args[0].s.substr(0, 64));
+          return;
         }
-        customHasEye_ = true;
-        gotAny = true;
-        return;
-      }
-      // EyeTrackVR / VRChat native OSC eye tracking intake
-      if (msg.address == "/tracking/eye/LeftRightPitchYaw" && msg.argCount >= 4) {
-        At(customOscUe_, UeParam::EyeLeftY) = ClampF(-msg.args[0].f / 45.0f, -1.0f, 1.0f);
-        At(customOscUe_, UeParam::EyeLeftX) = ClampF(msg.args[1].f / 45.0f, -1.0f, 1.0f);
-        At(customOscUe_, UeParam::EyeRightY) = ClampF(-msg.args[2].f / 45.0f, -1.0f, 1.0f);
-        At(customOscUe_, UeParam::EyeRightX) = ClampF(msg.args[3].f / 45.0f, -1.0f, 1.0f);
-        customHasEye_ = true;
-        gotAny = true;
-        return;
-      }
-      if (msg.address == "/tracking/eye/CenterPitchYaw" && msg.argCount >= 2) {
-        const float gy = ClampF(-msg.args[0].f / 45.0f, -1.0f, 1.0f);
-        const float gx = ClampF(msg.args[1].f / 45.0f, -1.0f, 1.0f);
-        At(customOscUe_, UeParam::EyeLeftX) = gx;
-        At(customOscUe_, UeParam::EyeRightX) = gx;
-        At(customOscUe_, UeParam::EyeLeftY) = gy;
-        At(customOscUe_, UeParam::EyeRightY) = gy;
-        customHasEye_ = true;
-        gotAny = true;
-        return;
-      }
-      if (msg.address == "/tracking/eye/EyesClosedAmount" && msg.argCount >= 1) {
-        const float open = 1.0f - Sanitize(msg.args[0].f);
-        At(customOscUe_, UeParam::EyeOpennessLeft) = open;
-        At(customOscUe_, UeParam::EyeOpennessRight) = open;
-        customHasEye_ = true;
-        gotAny = true;
-        return;
-      }
-      if (msg.argCount < 1) return;
-
-      std::string_view stem;
-      if (msg.address.rfind("/xjb/face/", 0) == 0) {
-        stem = msg.address.substr(10);
-      } else if (msg.address.rfind("/avatar/parameters/FT/v2/", 0) == 0) {
-        stem = msg.address.substr(25);
-      } else if (msg.address.rfind("/avatar/parameters/v2/", 0) == 0) {
-        stem = msg.address.substr(22);
-      } else if (msg.address.rfind("/avatar/parameters/", 0) == 0) {
-        stem = msg.address.substr(19);
-      } else if (msg.address.size() > 1 && msg.address[0] == '/') {
-        const size_t slash = msg.address.rfind('/');
-        stem = msg.address.substr(slash + 1);
-      } else {
-        return;
-      }
-
-      UeParam param{};
-      if (FindUeParamByName(std::string(stem), &param)) {
-        const auto& meta = kUeMeta[static_cast<size_t>(param)];
-        const float v = Sanitize(msg.args[0].f, meta.isSigned ? -1.0f : 0.0f, 1.0f);
-        SetUeParamFromInput(customOscUe_, param, v);
-        if (meta.region == UeRegion::EyeGaze || meta.region == UeRegion::EyeLid) {
+        if (msg.address == "/xjb/fb70" && msg.argCount >= 63) {
+          float fb[70]{};
+          const size_t cnt = std::min<size_t>(msg.argCount, 70);
+          for (size_t k = 0; k < cnt; ++k) fb[k] = Sanitize(msg.args[k].f);
+          EyeGazePair eye{};
+          MapFbFace2ToUe(fb, 0, eye, customOscUe_);
           customHasEye_ = true;
-        } else {
           customHasFace_ = true;
+          gotAny = true;
+          return;
         }
-        gotAny = true;
-      }
-    });
+        if (msg.address == "/xjb/pico52" && msg.argCount >= 52) {
+          float pico[52]{};
+          for (size_t k = 0; k < 52; ++k) pico[k] = Sanitize(msg.args[k].f);
+          MapPico52ToUe(pico, nullptr, customOscUe_);
+          customHasEye_ = true;
+          customHasFace_ = true;
+          gotAny = true;
+          return;
+        }
+        if (msg.address == "/xjb/arkit52" && msg.argCount >= 52) {
+          float arkit[52]{};
+          for (size_t k = 0; k < 52; ++k) arkit[k] = Sanitize(msg.args[k].f);
+          MapArkit52ToUe(arkit, nullptr, customOscUe_);
+          customHasEye_ = true;
+          customHasFace_ = true;
+          gotAny = true;
+          return;
+        }
+        if (msg.address == "/xjb/eye" && msg.argCount >= 4) {
+          At(customOscUe_, UeParam::EyeLeftX) = Sanitize(msg.args[0].f, -1.0f, 1.0f);
+          At(customOscUe_, UeParam::EyeLeftY) = Sanitize(msg.args[1].f, -1.0f, 1.0f);
+          At(customOscUe_, UeParam::EyeRightX) = Sanitize(msg.args[2].f, -1.0f, 1.0f);
+          At(customOscUe_, UeParam::EyeRightY) = Sanitize(msg.args[3].f, -1.0f, 1.0f);
+          if (msg.argCount >= 6) {
+            At(customOscUe_, UeParam::EyeOpennessLeft) = Sanitize(msg.args[4].f);
+            At(customOscUe_, UeParam::EyeOpennessRight) = Sanitize(msg.args[5].f);
+          }
+          customHasEye_ = true;
+          gotAny = true;
+          return;
+        }
+        // EyeTrackVR / VRChat native OSC eye tracking intake
+        if (msg.address == "/tracking/eye/LeftRightPitchYaw" && msg.argCount >= 4) {
+          if (std::isfinite(msg.args[0].f) && std::isfinite(msg.args[1].f) &&
+              std::isfinite(msg.args[2].f) && std::isfinite(msg.args[3].f)) {
+            At(customOscUe_, UeParam::EyeLeftY) = ClampF(-msg.args[0].f / 45.0f, -1.0f, 1.0f);
+            At(customOscUe_, UeParam::EyeLeftX) = ClampF(msg.args[1].f / 45.0f, -1.0f, 1.0f);
+            At(customOscUe_, UeParam::EyeRightY) = ClampF(-msg.args[2].f / 45.0f, -1.0f, 1.0f);
+            At(customOscUe_, UeParam::EyeRightX) = ClampF(msg.args[3].f / 45.0f, -1.0f, 1.0f);
+            customHasEye_ = true;
+            gotAny = true;
+          }
+          return;
+        }
+        if (msg.address == "/tracking/eye/CenterPitchYaw" && msg.argCount >= 2) {
+          if (std::isfinite(msg.args[0].f) && std::isfinite(msg.args[1].f)) {
+            const float gy = ClampF(-msg.args[0].f / 45.0f, -1.0f, 1.0f);
+            const float gx = ClampF(msg.args[1].f / 45.0f, -1.0f, 1.0f);
+            At(customOscUe_, UeParam::EyeLeftX) = gx;
+            At(customOscUe_, UeParam::EyeRightX) = gx;
+            At(customOscUe_, UeParam::EyeLeftY) = gy;
+            At(customOscUe_, UeParam::EyeRightY) = gy;
+            customHasEye_ = true;
+            gotAny = true;
+          }
+          return;
+        }
+        if (msg.address == "/tracking/eye/EyesClosedAmount" && msg.argCount >= 1) {
+          if (std::isfinite(msg.args[0].f)) {
+            const float open = 1.0f - Sanitize(msg.args[0].f);
+            At(customOscUe_, UeParam::EyeOpennessLeft) = open;
+            At(customOscUe_, UeParam::EyeOpennessRight) = open;
+            customHasEye_ = true;
+            gotAny = true;
+          }
+          return;
+        }
+        if (msg.argCount < 1) return;
+
+        std::string_view stem;
+        if (msg.address.rfind("/xjb/face/", 0) == 0) {
+          stem = msg.address.substr(10);
+        } else if (msg.address.rfind("/avatar/parameters/FT/v2/", 0) == 0) {
+          stem = msg.address.substr(25);
+        } else if (msg.address.rfind("/avatar/parameters/v2/", 0) == 0) {
+          stem = msg.address.substr(22);
+        } else if (msg.address.rfind("/avatar/parameters/", 0) == 0) {
+          stem = msg.address.substr(19);
+        } else if (msg.address.size() > 1 && msg.address[0] == '/') {
+          const size_t slash = msg.address.rfind('/');
+          stem = msg.address.substr(slash + 1);
+        } else {
+          return;
+        }
+
+        UeParam param{};
+        if (FindUeParamByName(std::string(stem), &param)) {
+          const auto& meta = kUeMeta[static_cast<size_t>(param)];
+          const float v = Sanitize(msg.args[0].f, meta.isSigned ? -1.0f : 0.0f, 1.0f);
+          SetUeParamFromInput(customOscUe_, param, v);
+          if (meta.region == UeRegion::EyeGaze || meta.region == UeRegion::EyeLid) {
+            customHasEye_ = true;
+          } else {
+            customHasFace_ = true;
+          }
+          gotAny = true;
+        }
+      });
+    } catch (...) {
+      // Malformed packet ignored safely
+    }
   }
 
   if (!gotAny) return false;
@@ -1946,8 +2024,12 @@ bool FaceTrackingEngine::DrainLiveLinkUdp(
         static_cast<int>(sizeof(buf)),
         0);
     if (n <= 0) break;
-    if (DecodeLiveLinkUdpPacket(buf, static_cast<size_t>(n), arkit, &eye)) {
-      gotAny = true;
+    try {
+      if (DecodeLiveLinkUdpPacket(buf, static_cast<size_t>(n), arkit, &eye)) {
+        gotAny = true;
+      }
+    } catch (...) {
+      // Malformed packet ignored safely
     }
   }
   if (!gotAny) return false;
@@ -1974,8 +2056,12 @@ bool FaceTrackingEngine::DrainMeowFaceUdp(
         static_cast<int>(sizeof(buf)),
         0);
     if (n <= 0) break;
-    if (DecodeMeowFaceUdpPacket(buf, static_cast<size_t>(n), arkit, &eye)) {
-      gotAny = true;
+    try {
+      if (DecodeMeowFaceUdpPacket(buf, static_cast<size_t>(n), arkit, &eye)) {
+        gotAny = true;
+      }
+    } catch (...) {
+      // Malformed packet ignored safely
     }
   }
   if (!gotAny) return false;
@@ -2001,61 +2087,65 @@ bool FaceTrackingEngine::DrainBabbleUdp(
         0);
     if (n <= 0) break;
 
-    ParseOscPacket(buf, static_cast<size_t>(n), [&](const OscMessageView& msg) {
-      if (msg.argCount < 1 || msg.address.size() <= 1 || msg.address[0] != '/') return;
-      const size_t slash = msg.address.rfind('/');
-      const std::string_view leaf = msg.address.substr(slash + 1);
-      const std::string norm = NormalizeParamKey(leaf);
+    try {
+      ParseOscPacket(buf, static_cast<size_t>(n), [&](const OscMessageView& msg) {
+        if (msg.argCount < 1 || msg.address.size() <= 1 || msg.address[0] != '/') return;
+        const size_t slash = msg.address.rfind('/');
+        const std::string_view leaf = msg.address.substr(slash + 1);
+        const std::string norm = NormalizeParamKey(leaf);
 
-      // Handle Project Babble directional tongue & mouth helpers
-      if (norm == "tongueleft") {
-        babbleTongueLeft_ = Sanitize(msg.args[0].f);
-        At(babbleUe_, UeParam::TongueX) = ClampF(babbleTongueRight_ - babbleTongueLeft_, -1.0f, 1.0f);
-        gotAny = true;
-        return;
-      }
-      if (norm == "tongueright") {
-        babbleTongueRight_ = Sanitize(msg.args[0].f);
-        At(babbleUe_, UeParam::TongueX) = ClampF(babbleTongueRight_ - babbleTongueLeft_, -1.0f, 1.0f);
-        gotAny = true;
-        return;
-      }
-      if (norm == "tongueup") {
-        babbleTongueUp_ = Sanitize(msg.args[0].f);
-        At(babbleUe_, UeParam::TongueY) = ClampF(babbleTongueUp_ - babbleTongueDown_, -1.0f, 1.0f);
-        gotAny = true;
-        return;
-      }
-      if (norm == "tonguedown") {
-        babbleTongueDown_ = Sanitize(msg.args[0].f);
-        At(babbleUe_, UeParam::TongueY) = ClampF(babbleTongueUp_ - babbleTongueDown_, -1.0f, 1.0f);
-        gotAny = true;
-        return;
-      }
-      if (norm == "mouthleft") {
-        const float v = Sanitize(msg.args[0].f);
-        At(babbleUe_, UeParam::MouthUpperLeft) = v;
-        At(babbleUe_, UeParam::MouthLowerLeft) = v;
-        gotAny = true;
-        return;
-      }
-      if (norm == "mouthright") {
-        const float v = Sanitize(msg.args[0].f);
-        At(babbleUe_, UeParam::MouthUpperRight) = v;
-        At(babbleUe_, UeParam::MouthLowerRight) = v;
-        gotAny = true;
-        return;
-      }
+        // Handle Project Babble directional tongue & mouth helpers
+        if (norm == "tongueleft") {
+          babbleTongueLeft_ = Sanitize(msg.args[0].f);
+          At(babbleUe_, UeParam::TongueX) = ClampF(babbleTongueRight_ - babbleTongueLeft_, -1.0f, 1.0f);
+          gotAny = true;
+          return;
+        }
+        if (norm == "tongueright") {
+          babbleTongueRight_ = Sanitize(msg.args[0].f);
+          At(babbleUe_, UeParam::TongueX) = ClampF(babbleTongueRight_ - babbleTongueLeft_, -1.0f, 1.0f);
+          gotAny = true;
+          return;
+        }
+        if (norm == "tongueup") {
+          babbleTongueUp_ = Sanitize(msg.args[0].f);
+          At(babbleUe_, UeParam::TongueY) = ClampF(babbleTongueUp_ - babbleTongueDown_, -1.0f, 1.0f);
+          gotAny = true;
+          return;
+        }
+        if (norm == "tonguedown") {
+          babbleTongueDown_ = Sanitize(msg.args[0].f);
+          At(babbleUe_, UeParam::TongueY) = ClampF(babbleTongueUp_ - babbleTongueDown_, -1.0f, 1.0f);
+          gotAny = true;
+          return;
+        }
+        if (norm == "mouthleft") {
+          const float v = Sanitize(msg.args[0].f);
+          At(babbleUe_, UeParam::MouthUpperLeft) = v;
+          At(babbleUe_, UeParam::MouthLowerLeft) = v;
+          gotAny = true;
+          return;
+        }
+        if (norm == "mouthright") {
+          const float v = Sanitize(msg.args[0].f);
+          At(babbleUe_, UeParam::MouthUpperRight) = v;
+          At(babbleUe_, UeParam::MouthLowerRight) = v;
+          gotAny = true;
+          return;
+        }
 
-      UeParam param{};
-      if (FindUeParamByName(std::string(leaf), &param)) {
-        const auto& meta = kUeMeta[static_cast<size_t>(param)];
-        if (meta.region == UeRegion::EyeGaze || meta.region == UeRegion::EyeLid) return;
-        const float v = Sanitize(msg.args[0].f, meta.isSigned ? -1.0f : 0.0f, 1.0f);
-        SetUeParamFromInput(babbleUe_, param, v);
-        gotAny = true;
-      }
-    });
+        UeParam param{};
+        if (FindUeParamByName(std::string(leaf), &param)) {
+          const auto& meta = kUeMeta[static_cast<size_t>(param)];
+          if (meta.region == UeRegion::EyeGaze || meta.region == UeRegion::EyeLid) return;
+          const float v = Sanitize(msg.args[0].f, meta.isSigned ? -1.0f : 0.0f, 1.0f);
+          SetUeParamFromInput(babbleUe_, param, v);
+          gotAny = true;
+        }
+      });
+    } catch (...) {
+      // Malformed packet ignored safely
+    }
   }
 
   if (!gotAny) return false;
@@ -2379,12 +2469,14 @@ void FaceTrackingEngine::WorkerLoop() {
         tel_.lastError.clear();
         tel_.config = cfg;
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(80));
+      for (int k = 0; k < 4 && !stop_.load(std::memory_order_acquire); ++k) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
       continue;
     }
 
-    // Start OSCQuery discovery server when enabled
-    if (!oscQueryRunning) {
+    // Start OSCQuery discovery server when enabled (worker thread exclusively owns oscQuery_)
+    if (!oscQueryRunning && !stop_.load(std::memory_order_acquire)) {
       oscQueryRunning = oscQuery_.Start([this](const std::string& avId) {
         HandleAvatarChange(avId);
       });
@@ -2441,20 +2533,42 @@ void FaceTrackingEngine::WorkerLoop() {
 
     // Wait briefly for either Virtual Desktop kernel event or UDP socket readability
     bool waited = false;
+    bool vdImmediateSignaled = false;
 #ifdef _WIN32
     if (vdEventHandle_) {
-      ::WaitForSingleObject(static_cast<HANDLE>(vdEventHandle_), 4);
-      waited = true;
+      if (vdEventStuckSignaled_) {
+        // Re-enable kernel event waiting only once the event actually becomes unsignaled.
+        if (::WaitForSingleObject(static_cast<HANDLE>(vdEventHandle_), 0) == WAIT_TIMEOUT) {
+          vdEventStuckSignaled_ = false;
+        }
+      }
+      if (!vdEventStuckSignaled_) {
+        const auto waitStart = Clock::now();
+        const DWORD wr = ::WaitForSingleObject(static_cast<HANDLE>(vdEventHandle_), 4);
+        const auto waitElapsedUs =
+            std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - waitStart).count();
+        if (wr == WAIT_OBJECT_0 && waitElapsedUs < 500) {
+          vdImmediateSignaled = true;
+        }
+        waited = true;
+      }
     }
 #endif
     if (!waited) {
       fd_set rfds;
       FD_ZERO(&rfds);
+#ifndef _WIN32
       intptr_t maxFd = -1;
+#endif
+      bool hasSock = false;
       auto addSock = [&](intptr_t s) {
         if (s != -1) {
-          FD_SET(static_cast<NativeSocket>(s), &rfds);
+#ifndef _WIN32
+          if (s < 0 || s >= FD_SETSIZE) return;
           if (s > maxFd) maxFd = s;
+#endif
+          FD_SET(static_cast<NativeSocket>(s), &rfds);
+          hasSock = true;
         }
       };
       addSock(sockSteamLink_);
@@ -2463,13 +2577,18 @@ void FaceTrackingEngine::WorkerLoop() {
       addSock(sockLiveLink_);
       addSock(sockMeowFace_);
       addSock(sockBabble_);
-      if (maxFd != -1) {
+      const int waitUs = (vdView_ != nullptr) ? 4000 : 8000;
+      if (hasSock) {
         timeval tv{};
         tv.tv_sec = 0;
-        tv.tv_usec = 8000;  // 8 ms max wait
+        tv.tv_usec = waitUs;
+#ifdef _WIN32
+        ::select(0, &rfds, nullptr, nullptr, &tv);
+#else
         ::select(static_cast<int>(maxFd + 1), &rfds, nullptr, nullptr, &tv);
+#endif
       } else {
-        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        std::this_thread::sleep_for(std::chrono::microseconds(waitUs));
       }
     }
 
@@ -2480,6 +2599,7 @@ void FaceTrackingEngine::WorkerLoop() {
     const double startUs = std::chrono::duration<double, std::micro>(frameNow.time_since_epoch()).count();
 
     bool anyNewFrame = false;
+    bool vdGotFrame = false;
     auto pollInto = [&](SrcId id, bool enabled, auto&& fn) {
       if (!enabled) return;
       bool ev = false;
@@ -2492,7 +2612,10 @@ void FaceTrackingEngine::WorkerLoop() {
         slots[id].everReceived = true;
         slots[id].lastUpdate = frameNow;
         anyNewFrame = true;
-        if (id == SRC_VD) lastVdFrame = frameNow;
+        if (id == SRC_VD) {
+          lastVdFrame = frameNow;
+          vdGotFrame = true;
+        }
       }
     };
 
@@ -2503,6 +2626,11 @@ void FaceTrackingEngine::WorkerLoop() {
     pollInto(SRC_LIVELINK, plan.wantMobile, [&](bool& e, bool& f, auto& u) { return DrainLiveLinkUdp(e, f, u); });
     pollInto(SRC_MEOWFACE, plan.wantMobile, [&](bool& e, bool& f, auto& u) { return DrainMeowFaceUdp(e, f, u); });
     pollInto(SRC_BABBLE, plan.wantBabble, [&](bool& e, bool& f, auto& u) { return DrainBabbleUdp(e, f, u); });
+    if (vdImmediateSignaled && !vdGotFrame) {
+      // Kernel event stayed signaled with unchanged MMF contents (e.g. manual-reset event):
+      // switch to bounded 4ms UDP select()/sleep pacing so CPU never spins at 0ms.
+      vdEventStuckSignaled_ = true;
+    }
 
     auto isFreshEye = [&](SrcId id) -> bool {
       return slots[id].everReceived && slots[id].eyeValid &&
@@ -2650,6 +2778,10 @@ void FaceTrackingEngine::WorkerLoop() {
   CloseOutSocket();
   CloseVirtualDesktop();
   running_.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lk(telMu_);
+    tel_.running = false;
+  }
 }
 
 }  // namespace lh::face

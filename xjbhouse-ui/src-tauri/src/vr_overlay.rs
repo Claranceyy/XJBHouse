@@ -279,8 +279,10 @@ pub fn prepare_overlay_window(app: &AppHandle) {
 #[derive(Clone)]
 pub struct VrOverlayController {
     running: Arc<AtomicBool>,
+    external_stop: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
     high_fps: Arc<AtomicBool>,
+    worker: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     headless_overlay_only: bool,
     ipc: Option<OverlayIpcGuard>,
 }
@@ -289,8 +291,10 @@ impl VrOverlayController {
     pub fn new(headless_overlay_only: bool, ipc: Option<OverlayIpcGuard>) -> Self {
         Self {
             running: Arc::new(AtomicBool::new(false)),
+            external_stop: Arc::new(AtomicBool::new(false)),
             visible: Arc::new(AtomicBool::new(false)),
             high_fps: Arc::new(AtomicBool::new(false)),
+            worker: Arc::new(Mutex::new(None)),
             headless_overlay_only,
             ipc,
         }
@@ -329,6 +333,19 @@ impl VrOverlayController {
         if self.running.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        self.external_stop.store(false, Ordering::SeqCst);
+
+        // Clean up any previously exited worker handle before spawning a new one.
+        let prev_handle = self
+            .worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(h) = prev_handle {
+            if h.thread().id() != std::thread::current().id() {
+                let _ = h.join();
+            }
+        }
 
         let started = bridge.vr_start(
             "xjbhouse.overlay",
@@ -343,12 +360,18 @@ impl VrOverlayController {
         }
 
         let running_flag = self.running.clone();
+        let external_stop_flag = self.external_stop.clone();
         let visible_flag = self.visible.clone();
         let high_fps_flag = self.high_fps.clone();
         let headless = self.headless_overlay_only;
         let ipc_guard = self.ipc.clone();
 
-        std::thread::Builder::new()
+        const MAX_CONSECUTIVE_POLL_INACTIVE: u32 = 15;
+        const MAX_CONSECUTIVE_SUBMIT_FAILURES: u32 = 20;
+
+        let mut worker_slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let bridge_for_thread = bridge.clone();
+        let spawned = std::thread::Builder::new()
             .name("xjbhouse-vr-overlay".to_string())
             .spawn(move || {
                 #[cfg(target_os = "windows")]
@@ -358,8 +381,10 @@ impl VrOverlayController {
                 let mut opened_at = Instant::now();
                 let mut last_interaction = Instant::now();
                 let mut last_capture: Option<Instant> = None;
+                let mut consecutive_poll_inactive: u32 = 0;
+                let mut consecutive_submit_failures: u32 = 0;
 
-                while running_flag.load(Ordering::Relaxed) {
+                while running_flag.load(Ordering::Acquire) {
                     if let Some(ipc) = &ipc_guard {
                         if ipc.should_stop() {
                             running_flag.store(false, Ordering::SeqCst);
@@ -367,12 +392,24 @@ impl VrOverlayController {
                         }
                     }
 
-                    let poll = bridge.vr_poll();
+                    let poll = bridge_for_thread.vr_poll();
                     let quit = poll.get("quit").and_then(Value::as_bool).unwrap_or(false);
                     if quit {
                         running_flag.store(false, Ordering::SeqCst);
                         break;
                     }
+
+                    let active = poll.get("active").and_then(Value::as_bool).unwrap_or(false);
+                    if !active {
+                        consecutive_poll_inactive = consecutive_poll_inactive.saturating_add(1);
+                        if consecutive_poll_inactive >= MAX_CONSECUTIVE_POLL_INACTIVE {
+                            running_flag.store(false, Ordering::SeqCst);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(80));
+                        continue;
+                    }
+                    consecutive_poll_inactive = 0;
 
                     let is_vis = poll.get("visible").and_then(Value::as_bool).unwrap_or(false);
                     visible_flag.store(is_vis, Ordering::Relaxed);
@@ -384,6 +421,7 @@ impl VrOverlayController {
                             opened_at = now;
                             last_interaction = now;
                             last_capture = None;
+                            consecutive_submit_failures = 0;
                         }
                         let _ = app.emit(
                             "xjb://vr-visibility",
@@ -408,6 +446,7 @@ impl VrOverlayController {
 
                     // 0 FPS idle sleep when SteamVR Dashboard is closed: zero GDI/D3D11 work.
                     if !is_vis {
+                        consecutive_submit_failures = 0;
                         std::thread::sleep(Duration::from_millis(110));
                         continue;
                     }
@@ -426,12 +465,26 @@ impl VrOverlayController {
                     };
 
                     if last_capture.map_or(true, |prev| now.duration_since(prev) >= target_gap) {
+                        if !running_flag.load(Ordering::Acquire) {
+                            break;
+                        }
                         last_capture = Some(now);
                         #[cfg(target_os = "windows")]
                         {
                             if let Some(cap) = win_capturer.as_mut() {
-                                if let Some(tex_ptr) = cap.capture_to_d3d11_texture() {
-                                    let _ = bridge.vr_submit_d3d11(tex_ptr);
+                                if let Some(tex_ptr) = cap.capture_to_d3d11_texture(&running_flag) {
+                                    if bridge_for_thread.vr_submit_d3d11(tex_ptr) {
+                                        consecutive_submit_failures = 0;
+                                    } else {
+                                        consecutive_submit_failures =
+                                            consecutive_submit_failures.saturating_add(1);
+                                        if consecutive_submit_failures
+                                            >= MAX_CONSECUTIVE_SUBMIT_FAILURES
+                                        {
+                                            running_flag.store(false, Ordering::SeqCst);
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -443,23 +496,50 @@ impl VrOverlayController {
                 #[cfg(target_os = "windows")]
                 drop(win_capturer);
 
-                bridge.vr_stop();
+                bridge_for_thread.vr_stop();
                 if let Some(ipc) = &ipc_guard {
                     ipc.release();
                 }
                 visible_flag.store(false, Ordering::Relaxed);
                 let _ = app.emit("xjb://vr-visibility", json!({ "visible": false }));
-                if headless {
+                if headless && !external_stop_flag.load(Ordering::Acquire) {
+                    if let Some(st) = app.try_state::<crate::AppState>() {
+                        st.allow_exit.store(true, Ordering::SeqCst);
+                    }
                     app.exit(0);
                 }
-            })
-            .map_err(|e| e.to_string())?;
+            });
 
-        Ok(())
+        match spawned {
+            Ok(handle) => {
+                *worker_slot = Some(handle);
+                Ok(())
+            }
+            Err(e) => {
+                self.running.store(false, Ordering::SeqCst);
+                bridge.vr_stop();
+                Err(e.to_string())
+            }
+        }
+    }
+
+    pub fn request_stop(&self) {
+        self.external_stop.store(true, Ordering::SeqCst);
+        self.running.store(false, Ordering::SeqCst);
     }
 
     pub fn stop(&self) {
-        self.running.store(false, Ordering::SeqCst);
+        self.request_stop();
+        let handle = self
+            .worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(h) = handle {
+            if h.thread().id() != std::thread::current().id() {
+                let _ = h.join();
+            }
+        }
     }
 }
 
@@ -469,9 +549,11 @@ struct WinD3d11WindowCapturer {
     width: u32,
     height: u32,
     mem_dc: windows::Win32::Graphics::Gdi::HDC,
+    mem_old_obj: windows::Win32::Graphics::Gdi::HGDIOBJ,
     dib: windows::Win32::Graphics::Gdi::HBITMAP,
     dib_bits: *mut u8,
     raw_dc: windows::Win32::Graphics::Gdi::HDC,
+    raw_old_obj: windows::Win32::Graphics::Gdi::HGDIOBJ,
     raw_dib: windows::Win32::Graphics::Gdi::HBITMAP,
     raw_w: i32,
     raw_h: i32,
@@ -501,7 +583,7 @@ impl WinD3d11WindowCapturer {
         };
         use windows::Win32::Graphics::Gdi::{
             CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
-            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
+            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
             GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
@@ -564,7 +646,23 @@ impl WinD3d11WindowCapturer {
                 let _ = DeleteDC(mem_dc);
                 return None;
             }
-            let _ = SelectObject(mem_dc, dib);
+            let mem_old_obj = SelectObject(mem_dc, dib);
+            if mem_old_obj.is_invalid() {
+                let _ = DeleteObject(dib);
+                let _ = DeleteDC(mem_dc);
+                return None;
+            }
+            let cleanup_mem = |dc: HDC, old: HGDIOBJ, bmp: HBITMAP| {
+                if !dc.is_invalid() && !old.is_invalid() {
+                    let _ = SelectObject(dc, old);
+                }
+                if !bmp.is_invalid() {
+                    let _ = DeleteObject(bmp);
+                }
+                if !dc.is_invalid() {
+                    let _ = DeleteDC(dc);
+                }
+            };
 
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
@@ -583,19 +681,16 @@ impl WinD3d11WindowCapturer {
             )
             .is_err()
             {
-                let _ = DeleteObject(dib);
-                let _ = DeleteDC(mem_dc);
+                cleanup_mem(mem_dc, mem_old_obj, dib);
                 return None;
             }
 
             let Some(device) = device else {
-                let _ = DeleteObject(dib);
-                let _ = DeleteDC(mem_dc);
+                cleanup_mem(mem_dc, mem_old_obj, dib);
                 return None;
             };
             let Some(d3d_context) = context else {
-                let _ = DeleteObject(dib);
-                let _ = DeleteDC(mem_dc);
+                cleanup_mem(mem_dc, mem_old_obj, dib);
                 return None;
             };
 
@@ -617,13 +712,11 @@ impl WinD3d11WindowCapturer {
 
             let mut tex: Option<ID3D11Texture2D> = None;
             if device.CreateTexture2D(&desc, None, Some(&mut tex)).is_err() {
-                let _ = DeleteObject(dib);
-                let _ = DeleteDC(mem_dc);
+                cleanup_mem(mem_dc, mem_old_obj, dib);
                 return None;
             }
             let Some(d3d_texture) = tex else {
-                let _ = DeleteObject(dib);
-                let _ = DeleteDC(mem_dc);
+                cleanup_mem(mem_dc, mem_old_obj, dib);
                 return None;
             };
             let _ = &device.as_raw();
@@ -633,9 +726,11 @@ impl WinD3d11WindowCapturer {
                 width,
                 height,
                 mem_dc,
+                mem_old_obj,
                 dib,
                 dib_bits: bits as *mut u8,
                 raw_dc: HDC::default(),
+                raw_old_obj: HGDIOBJ::default(),
                 raw_dib: HBITMAP::default(),
                 raw_w: 0,
                 raw_h: 0,
@@ -646,7 +741,13 @@ impl WinD3d11WindowCapturer {
     }
 
     unsafe fn release_raw_surface(&mut self) {
-        use windows::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, HBITMAP, HDC};
+        use windows::Win32::Graphics::Gdi::{
+            DeleteDC, DeleteObject, SelectObject, HBITMAP, HDC, HGDIOBJ,
+        };
+        if !self.raw_dc.is_invalid() && !self.raw_old_obj.is_invalid() {
+            let _ = SelectObject(self.raw_dc, self.raw_old_obj);
+            self.raw_old_obj = HGDIOBJ::default();
+        }
         if !self.raw_dib.is_invalid() {
             let _ = DeleteObject(self.raw_dib);
             self.raw_dib = HBITMAP::default();
@@ -704,16 +805,22 @@ impl WinD3d11WindowCapturer {
             let _ = DeleteDC(raw_dc);
             return false;
         }
-        let _ = SelectObject(raw_dc, raw_dib);
+        let raw_old_obj = SelectObject(raw_dc, raw_dib);
+        if raw_old_obj.is_invalid() {
+            let _ = DeleteObject(raw_dib);
+            let _ = DeleteDC(raw_dc);
+            return false;
+        }
 
         self.raw_dc = raw_dc;
+        self.raw_old_obj = raw_old_obj;
         self.raw_dib = raw_dib;
         self.raw_w = src_w;
         self.raw_h = src_h;
         true
     }
 
-    fn capture_to_d3d11_texture(&mut self) -> Option<*mut core::ffi::c_void> {
+    fn capture_to_d3d11_texture(&mut self, running: &AtomicBool) -> Option<*mut core::ffi::c_void> {
         use windows::core::Interface;
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D11::ID3D11Resource;
@@ -721,17 +828,28 @@ impl WinD3d11WindowCapturer {
             SetBrushOrgEx, SetStretchBltMode, StretchBlt, HALFTONE, SRCCOPY,
         };
         use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
-        use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
+        use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, IsWindow};
 
         const PW_RENDERFULLCONTENT: u32 = 0x00000002;
 
+        if !running.load(Ordering::Acquire) {
+            return None;
+        }
+
         unsafe {
+            if !IsWindow(self.hwnd).as_bool() {
+                return None;
+            }
             let mut rc = RECT::default();
             if GetWindowRect(self.hwnd, &mut rc).is_err() || rc.right <= rc.left || rc.bottom <= rc.top {
                 let _ = GetClientRect(self.hwnd, &mut rc);
             }
             let src_w = (rc.right - rc.left).max(1);
             let src_h = (rc.bottom - rc.top).max(1);
+
+            if !running.load(Ordering::Acquire) {
+                return None;
+            }
 
             let ok = if src_w == self.width as i32 && src_h == self.height as i32 {
                 PrintWindow(
@@ -742,6 +860,9 @@ impl WinD3d11WindowCapturer {
                 .as_bool()
             } else {
                 if !self.ensure_raw_surface(src_w, src_h) {
+                    return None;
+                }
+                if !running.load(Ordering::Acquire) {
                     return None;
                 }
                 if !PrintWindow(
@@ -800,11 +921,19 @@ impl WinD3d11WindowCapturer {
 #[cfg(target_os = "windows")]
 impl Drop for WinD3d11WindowCapturer {
     fn drop(&mut self) {
-        use windows::Win32::Graphics::Gdi::{DeleteDC, DeleteObject};
+        use windows::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, SelectObject, HGDIOBJ};
         unsafe {
             self.release_raw_surface();
-            let _ = DeleteObject(self.dib);
-            let _ = DeleteDC(self.mem_dc);
+            if !self.mem_dc.is_invalid() && !self.mem_old_obj.is_invalid() {
+                let _ = SelectObject(self.mem_dc, self.mem_old_obj);
+                self.mem_old_obj = HGDIOBJ::default();
+            }
+            if !self.dib.is_invalid() {
+                let _ = DeleteObject(self.dib);
+            }
+            if !self.mem_dc.is_invalid() {
+                let _ = DeleteDC(self.mem_dc);
+            }
         }
     }
 }

@@ -11,20 +11,22 @@ import {
   XMarkIcon,
 } from '@heroicons/react/20/solid';
 import { callBridge, formatBridgeError } from '../backend';
-import type {
-  BridgeDongle,
-  BridgeDongleSlot,
-  FirmwareBaseStationDrive,
-  FirmwareBoardInfo,
-  FirmwareDfuDevice,
-  FirmwareScanUsb,
-  FirmwareSlimevrReceiver,
-  FirmwareUf2Drive,
-  FirmwareWiredDevice,
-  InstallerStatus,
-  JobStatus,
-  TelemetryReceiver,
-  TelemetryState,
+import {
+  formatVersionTag,
+  isInstalledDriverOutdated,
+  type BridgeDongle,
+  type BridgeDongleSlot,
+  type FirmwareBaseStationDrive,
+  type FirmwareBoardInfo,
+  type FirmwareDfuDevice,
+  type FirmwareScanUsb,
+  type FirmwareSlimevrReceiver,
+  type FirmwareUf2Drive,
+  type FirmwareWiredDevice,
+  type InstallerStatus,
+  type JobStatus,
+  type TelemetryReceiver,
+  type TelemetryState,
 } from '../types';
 import {
   BaseStationCrpGuide,
@@ -88,17 +90,23 @@ export interface FlashUpdateModalProps {
   installerStatus: InstallerStatus | null;
   refreshInstallerStatus: () => Promise<InstallerStatus | null>;
   steamvrRunning: boolean;
+  appVersion?: string;
   telemetryConnected: boolean;
   liveState: TelemetryState | null;
   refreshDongles: () => Promise<void>;
   onUsbScanUpdate?: (scan: FirmwareScanUsb) => void;
   pushLocalLog: (level: string, text: string) => void;
+  pushLocalLogsBatch?: (entries: Array<{ level: string; text: string }>) => void;
   toast: (msg: string, err?: boolean) => void;
   onBusyChange?: (busy: boolean) => void;
   onClose: () => void;
 }
 
 type ModalPhase = 'preflight' | 'running' | 'success' | 'error';
+
+const MAX_RENDERED_LOG_LINES = 300;
+const MAX_POLL_CONSECUTIVE_ERRORS = 15;
+const MAX_POLL_CONSECUTIVE_IDLE = 12;
 
 const FALLBACK_UF2_BOARDS: readonly FirmwareBoardInfo[] = [
   {
@@ -164,7 +172,7 @@ function fmtPidHex(v: number | undefined): string {
 function resolveDefaultBoardId(target: FlashTarget | null): number {
   if (!target) return 1;
   if (target.kind === 'uf2') {
-    const candidates = target.boards.filter((b) => !b.indexRadio && b.bootloader === 'uf2');
+    const candidates = (target.boards ?? []).filter((b) => b && !b.indexRadio && b.bootloader === 'uf2');
     const list = candidates.length > 0 ? candidates : FALLBACK_UF2_BOARDS;
     if (
       target.initialBoardId !== undefined &&
@@ -172,17 +180,17 @@ function resolveDefaultBoardId(target: FlashTarget | null): number {
     ) {
       return target.initialBoardId;
     }
-    const hint = `${target.drive.board} ${target.drive.model}`.toLowerCase();
+    const hint = `${target.drive.board ?? ''} ${target.drive.model ?? ''}`.toLowerCase();
     const matched = list.find(
       (b) =>
-        hint.includes(b.name.toLowerCase()) ||
-        hint.includes(b.display.toLowerCase()) ||
-        (target.drive.is52833 && b.soc.toLowerCase().includes('52833')),
+        hint.includes((b.name ?? '').toLowerCase()) ||
+        hint.includes((b.display ?? '').toLowerCase()) ||
+        (target.drive.is52833 && (b.soc ?? '').toLowerCase().includes('52833')),
     );
     return matched?.id ?? list[0].id;
   }
   if (target.kind === 'dfu') {
-    const candidates = target.boards.filter((b) => !b.indexRadio && b.bootloader === 'nordic_dfu');
+    const candidates = (target.boards ?? []).filter((b) => b && !b.indexRadio && b.bootloader === 'nordic_dfu');
     const list = candidates.length > 0 ? candidates : FALLBACK_DFU_BOARDS;
     if (
       target.initialBoardId !== undefined &&
@@ -205,9 +213,9 @@ function buildSuccessSummary(
   jobStatusText: string,
 ): string {
   if (target.kind === 'basestation') {
-    const imgLog = jobLogs.find((l) => /\.bin\b/i.test(l));
+    const imgLog = jobLogs.find((l) => typeof l === 'string' && /\.bin\b/i.test(l));
     return imgLog
-      ? `1.0 基站固件写入完成（${imgLog.trim()}）。请断开 USB 并重新插拔 12V 电源使新固件生效。`
+      ? `1.0 基站固件写入完成（${(imgLog ?? '').trim()}）。请断开 USB 并重新插拔 12V 电源使新固件生效。`
       : `${jobStatusText || '1.0 基站固件写入完成'}。请断开 USB 并重新插拔 12V 电源使新固件生效。`;
   }
   if (jobStatusText) return jobStatusText;
@@ -235,10 +243,12 @@ export function FlashUpdateModal({
   installerStatus,
   refreshInstallerStatus,
   steamvrRunning,
+  appVersion,
   telemetryConnected,
   refreshDongles,
   onUsbScanUpdate,
   pushLocalLog,
+  pushLocalLogsBatch,
   toast,
   onBusyChange,
   onClose,
@@ -269,6 +279,37 @@ export function FlashUpdateModal({
   const prevTargetKeyRef = useRef<string>('');
   const activeRunIdRef = useRef(0);
   const preflightLogsRef = useRef<string[]>([]);
+  const startInFlightRef = useRef(false);
+
+  // Store dynamic props/callbacks in refs so job.status polling NEVER restarts on parent re-renders
+  const targetRef = useRef(target);
+  targetRef.current = target;
+  const refreshInstallerStatusRef = useRef(refreshInstallerStatus);
+  refreshInstallerStatusRef.current = refreshInstallerStatus;
+  const refreshDonglesRef = useRef(refreshDongles);
+  refreshDonglesRef.current = refreshDongles;
+  const onUsbScanUpdateRef = useRef(onUsbScanUpdate);
+  onUsbScanUpdateRef.current = onUsbScanUpdate;
+  const pushLocalLogRef = useRef(pushLocalLog);
+  pushLocalLogRef.current = pushLocalLog;
+  const pushLocalLogsBatchRef = useRef(pushLocalLogsBatch);
+  pushLocalLogsBatchRef.current = pushLocalLogsBatch;
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const effectiveStatus = liveInstallerStatus ?? installerStatus;
+  const effectiveStatusRef = useRef(effectiveStatus);
+  effectiveStatusRef.current = effectiveStatus;
+  const effectiveSteamvrRoot = effectiveStatus?.steamvrRoot ?? '';
+  const effectiveSteamvrRootRef = useRef(effectiveSteamvrRoot);
+  effectiveSteamvrRootRef.current = effectiveSteamvrRoot;
+  const effectiveAppVersion = appVersion || effectiveStatus?.version || '1.3.5.01';
+  const effectiveAppVersionRef = useRef(effectiveAppVersion);
+  effectiveAppVersionRef.current = effectiveAppVersion;
 
   const targetKey = useMemo(() => {
     if (!target) return '';
@@ -298,6 +339,8 @@ export function FlashUpdateModal({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      startInFlightRef.current = false;
+      onBusyChangeRef.current?.(false);
     };
   }, []);
 
@@ -309,38 +352,37 @@ export function FlashUpdateModal({
 
   const fetchLiveInstallerStatus = useCallback(async (): Promise<InstallerStatus | null> => {
     try {
-      const live = await callBridge<InstallerStatus>('installer.status');
+      const live = await refreshInstallerStatusRef.current();
       if (mountedRef.current && live) {
         setLiveInstallerStatus(live);
       }
-      void refreshInstallerStatus();
       return live ?? null;
     } catch {
-      const fallback = await refreshInstallerStatus().catch(() => null);
-      if (mountedRef.current && fallback) {
-        setLiveInstallerStatus(fallback);
-      }
-      return fallback;
+      return null;
     }
-  }, [refreshInstallerStatus]);
+  }, []);
 
   const canClose = phase !== 'running';
   const busy = !canClose;
 
   useEffect(() => {
-    onBusyChange?.(busy);
-  }, [busy, onBusyChange]);
+    if (!busy && startInFlightRef.current) return;
+    onBusyChangeRef.current?.(busy);
+  }, [busy]);
 
   // Reset modal state and fetch live `installer.status` whenever modal opens/switches
   useEffect(() => {
     if (!target) {
       prevTargetKeyRef.current = '';
+      startInFlightRef.current = false;
       setPollingJob(false);
+      onBusyChangeRef.current?.(false);
       return;
     }
     if (prevTargetKeyRef.current === targetKey) return;
     prevTargetKeyRef.current = targetKey;
     activeRunIdRef.current += 1;
+    startInFlightRef.current = false;
     preflightLogsRef.current = [];
     setPhase('preflight');
     setProgress(0);
@@ -353,6 +395,7 @@ export function FlashUpdateModal({
     setWiredMode(target.kind === 'wired' && target.defaultRestore ? 'restore' : 'flash');
     setSelectedBoardId(resolveDefaultBoardId(target));
     setBsConfirm(false);
+    onBusyChangeRef.current?.(false);
     void fetchLiveInstallerStatus();
   }, [target, targetKey, fetchLiveInstallerStatus]);
 
@@ -366,84 +409,107 @@ export function FlashUpdateModal({
 
   const appendLocalLogs = useCallback(
     (level: 'info' | 'warn' | 'error', lines: string[]) => {
-      for (const raw of lines) {
-        const line = raw.trim();
+      const entries: Array<{ level: string; text: string }> = [];
+      for (const raw of lines ?? []) {
+        const line = (raw ?? '').trim();
         if (line) {
-          pushLocalLog(level, line);
+          entries.push({ level, text: line });
+        }
+      }
+      if (entries.length === 0) return;
+      if (pushLocalLogsBatchRef.current) {
+        pushLocalLogsBatchRef.current(entries);
+      } else {
+        for (const entry of entries) {
+          pushLocalLogRef.current(entry.level, entry.text);
         }
       }
     },
-    [pushLocalLog],
+    [],
   );
-
-  const effectiveStatus = liveInstallerStatus ?? installerStatus;
-  const effectiveSteamvrRoot = effectiveStatus?.steamvrRoot ?? '';
 
   // Non-blocking background refresh so badges update without ever failing or hanging a completed flash
-  const refreshBadgesInBackground = useCallback(
-    (currentTarget: FlashTarget) => {
-      const steamvr = effectiveSteamvrRoot;
-      const needsDongles =
-        currentTarget.kind === 'dongle' ||
-        currentTarget.kind === 'repeater' ||
-        currentTarget.kind === 'slotRadio' ||
-        currentTarget.kind === 'uf2' ||
-        currentTarget.kind === 'dfu' ||
-        currentTarget.kind === 'slimevr' ||
-        currentTarget.kind === 'wired';
-      const needsUsb =
-        currentTarget.kind === 'wired' ||
-        currentTarget.kind === 'wiredBootloader' ||
-        currentTarget.kind === 'uf2' ||
-        currentTarget.kind === 'dfu' ||
-        currentTarget.kind === 'slimevr' ||
-        currentTarget.kind === 'basestation';
+  const refreshBadgesInBackground = useCallback((currentTarget: FlashTarget) => {
+    const steamvr = effectiveSteamvrRootRef.current;
+    const needsDongles =
+      currentTarget.kind === 'dongle' ||
+      currentTarget.kind === 'repeater' ||
+      currentTarget.kind === 'slotRadio' ||
+      currentTarget.kind === 'uf2' ||
+      currentTarget.kind === 'dfu' ||
+      currentTarget.kind === 'slimevr' ||
+      currentTarget.kind === 'wired';
+    const needsUsb =
+      currentTarget.kind === 'wired' ||
+      currentTarget.kind === 'wiredBootloader' ||
+      currentTarget.kind === 'uf2' ||
+      currentTarget.kind === 'dfu' ||
+      currentTarget.kind === 'slimevr' ||
+      currentTarget.kind === 'basestation';
 
-      if (needsDongles) {
-        void refreshDongles().catch(() => {});
-        // Follow-up refresh after brief reboot settle window
-        window.setTimeout(() => {
-          if (mountedRef.current) {
-            void refreshDongles().catch(() => {});
+    if (needsDongles) {
+      void refreshDonglesRef.current().catch(() => {});
+      // Follow-up refresh after brief reboot settle window
+      window.setTimeout(() => {
+        if (mountedRef.current) {
+          void refreshDonglesRef.current().catch(() => {});
+        }
+      }, 1200);
+    }
+    if (needsUsb) {
+      void callBridge<FirmwareScanUsb>('firmware.scan_usb', {
+        ...(steamvr ? { steamvr } : {}),
+      })
+        .then((usb) => {
+          if (mountedRef.current && usb && !usb.busy) {
+            onUsbScanUpdateRef.current?.(usb);
           }
-        }, 1200);
-      }
-      if (needsUsb) {
-        void callBridge<FirmwareScanUsb>('firmware.scan_usb', {
-          ...(steamvr ? { steamvr } : {}),
         })
-          .then((usb) => {
-            if (mountedRef.current && usb && !usb.busy) {
-              onUsbScanUpdate?.(usb);
-            }
-          })
-          .catch(() => {});
-      }
-    },
-    [effectiveSteamvrRoot, onUsbScanUpdate, refreshDongles],
-  );
+        .catch(() => {});
+    }
+  }, []);
 
   const finishJobSuccess = useCallback(
     (currentTarget: FlashTarget, jobLogs: string[], jobStatusText: string) => {
+      startInFlightRef.current = false;
+      onBusyChangeRef.current?.(false);
       const summary = buildSuccessSummary(currentTarget, jobLogs, jobStatusText);
       if (jobStatusText) {
-        pushLocalLog('info', jobStatusText);
+        pushLocalLogRef.current('info', jobStatusText);
       }
       setSuccessSummary(summary);
       setProgress(1);
       setPhase('success');
-      toast(summary);
+      toastRef.current(summary);
       refreshBadgesInBackground(currentTarget);
     },
-    [pushLocalLog, refreshBadgesInBackground, toast],
+    [refreshBadgesInBackground],
   );
 
-  // Poll bridge `job.status` every 300ms while a backend job is active
+  const finishJobError = useCallback(
+    (currentTarget: FlashTarget | null, errMsg: string, refreshBadges = true) => {
+      startInFlightRef.current = false;
+      onBusyChangeRef.current?.(false);
+      pushLocalLogRef.current('error', errMsg);
+      setErrorText(errMsg);
+      setPhase('error');
+      toastRef.current(errMsg, true);
+      if (refreshBadges && currentTarget) {
+        refreshBadgesInBackground(currentTarget);
+      }
+    },
+    [refreshBadgesInBackground],
+  );
+
+  // Poll bridge `job.status` every 300ms while a backend job is active.
+  // Depends ONLY on [open, pollingJob] so parent re-renders NEVER cancel or reset polling!
   useEffect(() => {
-    if (!pollingJob || !target) return;
+    if (!open || !pollingJob) return;
     let cancelled = false;
     let timerId: number | null = null;
     const runId = activeRunIdRef.current;
+    let consecutiveErrors = 0;
+    let consecutiveIdle = 0;
 
     const pollOnce = () => {
       if (cancelled) return;
@@ -454,6 +520,21 @@ export function FlashUpdateModal({
           const next = await callBridge<JobStatus>('job.status');
           if (cancelled || !mountedRef.current || activeRunIdRef.current !== runId) return;
 
+          if (!next || typeof next !== 'object') {
+            consecutiveErrors += 1;
+            if (consecutiveErrors >= MAX_POLL_CONSECUTIVE_ERRORS) {
+              setPollingJob(false);
+              finishJobError(
+                targetRef.current,
+                '无法读取刷写任务状态（返回数据无效），请检查设备连接与诊断日志后重试',
+              );
+              return;
+            }
+            pollOnce();
+            return;
+          }
+
+          consecutiveErrors = 0;
           setProgress(
             Math.max(0.1, Math.min(1, Number.isFinite(next.progress) ? next.progress : 0.1)),
           );
@@ -467,20 +548,40 @@ export function FlashUpdateModal({
             const jobLogs = Array.isArray(next.logs) ? next.logs : [];
             appendLocalLogs(next.ok ? 'info' : 'error', jobLogs);
 
-            if (next.ok) {
-              finishJobSuccess(target, jobLogs, next.statusText);
+            const curTarget = targetRef.current;
+            if (next.ok && curTarget) {
+              finishJobSuccess(curTarget, jobLogs, next.statusText ?? '');
             } else {
               const errMsg = next.error || next.statusText || '刷写任务失败，请查看下方详细日志';
-              pushLocalLog('error', errMsg);
-              setErrorText(errMsg);
-              setPhase('error');
-              toast(errMsg, true);
-              refreshBadgesInBackground(target);
+              finishJobError(curTarget, errMsg);
             }
             return;
           }
-        } catch {
-          // ignore transient poll error and keep polling
+
+          if (!next.running && !next.finished) {
+            consecutiveIdle += 1;
+            if (consecutiveIdle >= MAX_POLL_CONSECUTIVE_IDLE) {
+              setPollingJob(false);
+              finishJobError(
+                targetRef.current,
+                '刷写任务状态异常：后台任务未在运行且未返回完成结果，请检查设备连接后重试',
+              );
+              return;
+            }
+          } else {
+            consecutiveIdle = 0;
+          }
+        } catch (err) {
+          if (cancelled || !mountedRef.current || activeRunIdRef.current !== runId) return;
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= MAX_POLL_CONSECUTIVE_ERRORS) {
+            setPollingJob(false);
+            finishJobError(
+              targetRef.current,
+              `轮询刷写进度连续失败：${formatBridgeError(err)}`,
+            );
+            return;
+          }
         }
         pollOnce();
       }, 300);
@@ -491,37 +592,30 @@ export function FlashUpdateModal({
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [
-    pollingJob,
-    target,
-    appendLocalLogs,
-    finishJobSuccess,
-    pushLocalLog,
-    refreshBadgesInBackground,
-    toast,
-  ]);
+  }, [open, pollingJob]);
 
   const forceCloseSteamvrBeforeFlash = async (
     runId: number,
-  ): Promise<{ ok: boolean; steamvrRoot: string }> => {
+  ): Promise<{ ok: boolean; steamvrRoot: string; installerStatus: InstallerStatus | null }> => {
     const pushPreLog = (line: string, level: 'info' | 'error' = 'info') => {
       preflightLogsRef.current = [...preflightLogsRef.current, line];
       setLogs([...preflightLogsRef.current]);
-      pushLocalLog(level, line);
+      pushLocalLogRef.current(level, line);
     };
 
     setStageText('正在检查 Steam / SteamVR 运行状态...');
     setProgress(0.04);
 
-    let liveSt: InstallerStatus | null = null;
-    try {
-      liveSt = await callBridge<InstallerStatus>('installer.status');
-      if (mountedRef.current && liveSt) setLiveInstallerStatus(liveSt);
-    } catch {
-      liveSt = effectiveStatus;
+    let liveSt = await fetchLiveInstallerStatus();
+    if (!liveSt) {
+      liveSt = effectiveStatusRef.current;
     }
     if (!mountedRef.current || activeRunIdRef.current !== runId) {
-      return { ok: false, steamvrRoot: effectiveSteamvrRoot };
+      return {
+        ok: false,
+        steamvrRoot: effectiveSteamvrRootRef.current,
+        installerStatus: liveSt,
+      };
     }
 
     const activeRuntimes = liveSt?.runningRuntimes ?? [];
@@ -530,52 +624,184 @@ export function FlashUpdateModal({
     if (needsClose) {
       const procSummary = activeRuntimes.length > 0 ? activeRuntimes.join('、') : 'SteamVR';
       setStageText('正在强制结束 Steam / SteamVR...');
-      setProgress(0.08);
+      setProgress(0.07);
       pushPreLog(`[前置检查] 检测到 Steam / SteamVR 正在运行 (${procSummary})，正在强制结束...`);
 
       try {
         await callBridge('runtimes.close');
       } catch (e) {
         if (!mountedRef.current || activeRunIdRef.current !== runId) {
-          return { ok: false, steamvrRoot: liveSt?.steamvrRoot ?? effectiveSteamvrRoot };
+          return {
+            ok: false,
+            steamvrRoot: liveSt?.steamvrRoot ?? effectiveSteamvrRootRef.current,
+            installerStatus: liveSt,
+          };
         }
         const errMsg = `强制结束 Steam / SteamVR 失败：${formatBridgeError(e)}`;
-        pushPreLog(`[前置检查] ${errMsg}`, 'error');
-        setErrorText(errMsg);
-        setPhase('error');
-        toast(errMsg, true);
-        return { ok: false, steamvrRoot: liveSt?.steamvrRoot ?? effectiveSteamvrRoot };
+        preflightLogsRef.current = [...preflightLogsRef.current, `[前置检查] ${errMsg}`];
+        setLogs([...preflightLogsRef.current]);
+        finishJobError(null, errMsg, false);
+        return {
+          ok: false,
+          steamvrRoot: liveSt?.steamvrRoot ?? effectiveSteamvrRootRef.current,
+          installerStatus: liveSt,
+        };
       }
 
       // Brief settle window for Windows process teardown & USB HID handle release
       await delayMs(350);
       if (!mountedRef.current || activeRunIdRef.current !== runId) {
-        return { ok: false, steamvrRoot: liveSt?.steamvrRoot ?? effectiveSteamvrRoot };
+        return {
+          ok: false,
+          steamvrRoot: liveSt?.steamvrRoot ?? effectiveSteamvrRootRef.current,
+          installerStatus: liveSt,
+        };
       }
 
       const stAfter = await fetchLiveInstallerStatus();
       if (!mountedRef.current || activeRunIdRef.current !== runId) {
-        return { ok: false, steamvrRoot: stAfter?.steamvrRoot ?? effectiveSteamvrRoot };
+        return {
+          ok: false,
+          steamvrRoot: stAfter?.steamvrRoot ?? effectiveSteamvrRootRef.current,
+          installerStatus: stAfter ?? liveSt,
+        };
       }
 
       const remaining = stAfter?.runningRuntimes ?? [];
       if (remaining.length > 0) {
         const errMsg = `以下进程未能强制结束：${remaining.join('、')}。请手动完全退出 Steam / SteamVR（或以管理员身份运行 XJBHouse）后重试。`;
-        pushPreLog(`[前置检查] ${errMsg}`, 'error');
-        setErrorText(errMsg);
-        setPhase('error');
-        toast(errMsg, true);
-        return { ok: false, steamvrRoot: stAfter?.steamvrRoot ?? effectiveSteamvrRoot };
+        preflightLogsRef.current = [...preflightLogsRef.current, `[前置检查] ${errMsg}`];
+        setLogs([...preflightLogsRef.current]);
+        finishJobError(null, errMsg, false);
+        return {
+          ok: false,
+          steamvrRoot: stAfter?.steamvrRoot ?? effectiveSteamvrRootRef.current,
+          installerStatus: stAfter ?? liveSt,
+        };
       }
 
-      pushPreLog('[前置检查] Steam / SteamVR 已强制结束，开始执行刷写任务');
+      pushPreLog('[前置检查] Steam / SteamVR 已强制结束');
       return {
         ok: true,
-        steamvrRoot: stAfter?.steamvrRoot ?? liveSt?.steamvrRoot ?? effectiveSteamvrRoot,
+        steamvrRoot: stAfter?.steamvrRoot ?? liveSt?.steamvrRoot ?? effectiveSteamvrRootRef.current,
+        installerStatus: stAfter ?? liveSt,
       };
     }
 
-    return { ok: true, steamvrRoot: liveSt?.steamvrRoot ?? effectiveSteamvrRoot };
+    return {
+      ok: true,
+      steamvrRoot: liveSt?.steamvrRoot ?? effectiveSteamvrRootRef.current,
+      installerStatus: liveSt,
+    };
+  };
+
+  const syncSteamvrDriverBeforeFlash = async (
+    runId: number,
+    liveSt: InstallerStatus | null,
+    fallbackSteamvrRoot: string,
+  ): Promise<{ ok: boolean; steamvrRoot: string }> => {
+    const pushPreLog = (line: string, level: 'info' | 'error' = 'info') => {
+      preflightLogsRef.current = [...preflightLogsRef.current, line];
+      setLogs([...preflightLogsRef.current]);
+      pushLocalLogRef.current(level, line);
+    };
+
+    const st = liveSt ?? effectiveStatusRef.current;
+    const baseRoot = st?.steamvrRoot || fallbackSteamvrRoot || effectiveSteamvrRootRef.current;
+    // Never block flashing when SteamVR is not installed or XJBHouse driver has never been injected
+    if (!st || (!st.installed && !st.replaced)) {
+      return { ok: true, steamvrRoot: baseRoot };
+    }
+
+    const curAppVer = effectiveAppVersionRef.current || st.version || '1.3.5.01';
+    const replaced = Boolean(st.replaced);
+    const outdated = !replaced && isInstalledDriverOutdated(st, curAppVer);
+    if (!replaced && !outdated) {
+      return { ok: true, steamvrRoot: baseRoot };
+    }
+
+    if (!st.steamvrValid || !st.steamvrRoot?.trim()) {
+      const errMsg =
+        '检测到 SteamVR 定位驱动需要同步更新，但未找到有效的 SteamVR 安装目录。已中止设备固件刷写，请先修复 SteamVR 目录后重试。';
+      preflightLogsRef.current = [...preflightLogsRef.current, `[前置检查] ${errMsg}`];
+      setLogs([...preflightLogsRef.current]);
+      finishJobError(null, errMsg, false);
+      return { ok: false, steamvrRoot: baseRoot };
+    }
+
+    if (!st.packageHasDriver) {
+      const errMsg =
+        '检测到 SteamVR 定位驱动为旧版或已被覆盖，但当前安装包未包含驱动文件，无法自动同步更新。已中止设备固件刷写。';
+      preflightLogsRef.current = [...preflightLogsRef.current, `[前置检查] ${errMsg}`];
+      setLogs([...preflightLogsRef.current]);
+      finishJobError(null, errMsg, false);
+      return { ok: false, steamvrRoot: st.steamvrRoot };
+    }
+
+    const targetVerTag = formatVersionTag(curAppVer);
+    const fromTag = st.installedVersion?.trim() ? formatVersionTag(st.installedVersion) : '旧版';
+    const reasonText = replaced
+      ? `驱动已被覆盖 → ${targetVerTag}`
+      : `${fromTag} → ${targetVerTag}`;
+
+    setStageText('正在同步更新 SteamVR 定位驱动...');
+    setProgress(0.09);
+    pushPreLog(`[前置检查] 检测到 SteamVR 定位驱动需更新（${reasonText}），正在同步更新 SteamVR 定位驱动...`);
+
+    try {
+      const res = await callBridge<{ logs?: string[]; status?: InstallerStatus }>(
+        'installer.install',
+        { steamvr: st.steamvrRoot },
+      );
+      if (!mountedRef.current || activeRunIdRef.current !== runId) {
+        return { ok: false, steamvrRoot: st.steamvrRoot };
+      }
+
+      const installLogs = Array.isArray(res?.logs)
+        ? res.logs.map((line) => (line ?? '').trim()).filter(Boolean)
+        : [];
+      if (installLogs.length > 0) {
+        preflightLogsRef.current = [...preflightLogsRef.current, ...installLogs];
+        setLogs([...preflightLogsRef.current]);
+        appendLocalLogs('info', installLogs);
+      }
+
+      const after = (await fetchLiveInstallerStatus()) ?? res?.status ?? null;
+      if (!mountedRef.current || activeRunIdRef.current !== runId) {
+        return { ok: false, steamvrRoot: st.steamvrRoot };
+      }
+
+      if (
+        after &&
+        (after.replaced || !after.installed || isInstalledDriverOutdated(after, curAppVer))
+      ) {
+        const currentDesc = after.replaced
+          ? '仍被覆盖'
+          : !after.installed
+            ? '未安装'
+            : after.installedVersion?.trim()
+              ? formatVersionTag(after.installedVersion)
+              : '旧版';
+        const verifyErr = `SteamVR 定位驱动同步更新后校验未通过（当前：${currentDesc}，期望：${targetVerTag}）。已中止设备固件刷写，请手动更新驱动后重试。`;
+        preflightLogsRef.current = [...preflightLogsRef.current, `[前置检查] ${verifyErr}`];
+        setLogs([...preflightLogsRef.current]);
+        finishJobError(null, verifyErr, false);
+        return { ok: false, steamvrRoot: after.steamvrRoot || st.steamvrRoot };
+      }
+
+      pushPreLog(`[前置检查] SteamVR 定位驱动已更新至 ${targetVerTag}`);
+      return { ok: true, steamvrRoot: after?.steamvrRoot || st.steamvrRoot };
+    } catch (e) {
+      if (!mountedRef.current || activeRunIdRef.current !== runId) {
+        return { ok: false, steamvrRoot: st.steamvrRoot };
+      }
+      const errMsg = `同步更新 SteamVR 定位驱动失败：${formatBridgeError(e)}。已中止设备固件刷写，请确认管理员授权或手动更新驱动后重试。`;
+      preflightLogsRef.current = [...preflightLogsRef.current, `[前置检查] ${errMsg}`];
+      setLogs([...preflightLogsRef.current]);
+      finishJobError(null, errMsg, false);
+      void fetchLiveInstallerStatus();
+      return { ok: false, steamvrRoot: st.steamvrRoot };
+    }
   };
 
   const startBridgeJobAfterPreflight = async (
@@ -593,6 +819,10 @@ export function FlashUpdateModal({
     try {
       const snap = await callBridge<JobStatus>(method, params);
       if (!mountedRef.current || activeRunIdRef.current !== runId) return;
+      if (!snap || typeof snap !== 'object') {
+        finishJobError(targetRef.current, '刷写任务启动失败：后台未返回有效状态');
+        return;
+      }
       setProgress(
         Math.max(0.1, Math.min(1, Number.isFinite(snap.progress) ? snap.progress : 0.1)),
       );
@@ -603,14 +833,12 @@ export function FlashUpdateModal({
       if (!snap.running && snap.finished) {
         const jobLogs = Array.isArray(snap.logs) ? snap.logs : [];
         appendLocalLogs(snap.ok ? 'info' : 'error', jobLogs);
-        if (snap.ok && target) {
-          finishJobSuccess(target, jobLogs, snap.statusText);
+        const curTarget = targetRef.current;
+        if (snap.ok && curTarget) {
+          finishJobSuccess(curTarget, jobLogs, snap.statusText ?? '');
         } else {
           const errMsg = snap.error || snap.statusText || '刷写任务未能启动';
-          pushLocalLog('error', errMsg);
-          setErrorText(errMsg);
-          setPhase('error');
-          toast(errMsg, true);
+          finishJobError(curTarget, errMsg, false);
         }
         return;
       }
@@ -618,16 +846,15 @@ export function FlashUpdateModal({
     } catch (e) {
       if (!mountedRef.current || activeRunIdRef.current !== runId) return;
       const msg = formatBridgeError(e);
-      setErrorText(msg);
       setLogs((prev) => [...prev, `错误: ${msg}`]);
-      pushLocalLog('error', msg);
-      setPhase('error');
-      toast(msg, true);
+      finishJobError(targetRef.current, msg, false);
     }
   };
 
   const handleStartFlash = async (basestationRestore?: boolean) => {
-    if (!target || !canClose) return;
+    if (startInFlightRef.current || !target || !canClose) return;
+    startInFlightRef.current = true;
+    onBusyChangeRef.current?.(true);
     const runId = activeRunIdRef.current + 1;
     activeRunIdRef.current = runId;
     preflightLogsRef.current = [];
@@ -637,8 +864,23 @@ export function FlashUpdateModal({
     setPhase('running');
 
     const pre = await forceCloseSteamvrBeforeFlash(runId);
-    if (!pre.ok) return;
-    const steamvr = pre.steamvrRoot;
+    if (!pre.ok) {
+      if (activeRunIdRef.current === runId) {
+        startInFlightRef.current = false;
+        onBusyChangeRef.current?.(false);
+      }
+      return;
+    }
+
+    const synced = await syncSteamvrDriverBeforeFlash(runId, pre.installerStatus, pre.steamvrRoot);
+    if (!synced.ok) {
+      if (activeRunIdRef.current === runId) {
+        startInFlightRef.current = false;
+        onBusyChangeRef.current?.(false);
+      }
+      return;
+    }
+    const steamvr = synced.steamvrRoot;
 
     switch (target.kind) {
       case 'dongle': {
@@ -774,15 +1016,21 @@ export function FlashUpdateModal({
   const boardOptions = useMemo(() => {
     if (!target) return [] as FirmwareBoardInfo[];
     if (target.kind === 'uf2') {
-      const list = target.boards.filter((b) => !b.indexRadio && b.bootloader === 'uf2');
+      const list = (target.boards ?? []).filter((b) => b && !b.indexRadio && b.bootloader === 'uf2');
       return list.length > 0 ? list : [...FALLBACK_UF2_BOARDS];
     }
     if (target.kind === 'dfu') {
-      const list = target.boards.filter((b) => !b.indexRadio && b.bootloader === 'nordic_dfu');
+      const list = (target.boards ?? []).filter((b) => b && !b.indexRadio && b.bootloader === 'nordic_dfu');
       return list.length > 0 ? list : [...FALLBACK_DFU_BOARDS];
     }
     return [];
   }, [target]);
+
+  const displayedLogs = useMemo(
+    () => (logs.length > MAX_RENDERED_LOG_LINES ? logs.slice(-MAX_RENDERED_LOG_LINES) : logs),
+    [logs],
+  );
+  const logsTruncated = logs.length > MAX_RENDERED_LOG_LINES;
 
   const selectedBoardInfo = useMemo<BoardGuideInfo | null>(() => {
     const found = boardOptions.find((b) => b.id === selectedBoardId) ?? boardOptions[0];
@@ -798,6 +1046,27 @@ export function FlashUpdateModal({
 
   const runningRuntimes = effectiveStatus?.runningRuntimes ?? [];
   const steamvrActive = runningRuntimes.length > 0 || telemetryConnected || steamvrRunning;
+  const driverReplaced = Boolean(effectiveStatus?.replaced);
+  const driverOutdated = Boolean(
+    effectiveStatus &&
+      !effectiveStatus.replaced &&
+      isInstalledDriverOutdated(effectiveStatus, effectiveAppVersion),
+  );
+  const needsDriverSync = Boolean(
+    effectiveStatus &&
+      (effectiveStatus.installed || effectiveStatus.replaced) &&
+      (driverReplaced || driverOutdated),
+  );
+  const canAutoSyncDriver = Boolean(
+    needsDriverSync &&
+      effectiveStatus?.steamvrValid &&
+      Boolean(effectiveStatus?.steamvrRoot?.trim()) &&
+      effectiveStatus?.packageHasDriver,
+  );
+  const targetDriverVerTag = formatVersionTag(effectiveAppVersion);
+  const installedDriverVerTag = effectiveStatus?.installedVersion?.trim()
+    ? formatVersionTag(effectiveStatus.installedVersion)
+    : '';
 
   const headerMeta = useMemo(() => {
     if (!target) {
@@ -994,14 +1263,41 @@ export function FlashUpdateModal({
                   : target.kind === 'dfu'
                     ? '串口 DFU 刷入'
                     : '转为 Doorman';
-    return steamvrActive ? `强制结束 SteamVR 并${baseVerb}` : baseVerb;
-  }, [target, wiredMode, steamvrActive]);
+    const shortVerb =
+      target.kind === 'dongle'
+        ? '升级接收器'
+        : target.kind === 'repeater'
+          ? '无线升级'
+          : target.kind === 'slotRadio'
+            ? '升级无线电'
+            : target.kind === 'wired'
+              ? wiredMode === 'restore'
+                ? '恢复原厂'
+                : '刷入无线电'
+              : target.kind === 'wiredBootloader'
+                ? '退出 BL'
+                : target.kind === 'uf2'
+                  ? '写 UF2'
+                  : target.kind === 'dfu'
+                    ? 'DFU 刷入'
+                    : '转为 Doorman';
+    if (steamvrActive && canAutoSyncDriver) {
+      return `结束 VR、更新驱动并${shortVerb}`;
+    }
+    if (steamvrActive) {
+      return `强制结束 SteamVR 并${baseVerb}`;
+    }
+    if (canAutoSyncDriver) {
+      return `同步驱动并${shortVerb}`;
+    }
+    return baseVerb;
+  }, [target, wiredMode, steamvrActive, canAutoSyncDriver]);
 
   return (
     <Dialog
       open={open}
       onClose={() => {
-        if (canClose) onClose();
+        if (canClose) onCloseRef.current();
       }}
       className={`fixed inset-0 z-50 ${open ? '' : 'pointer-events-none'}`}
     >
@@ -1136,13 +1432,61 @@ export function FlashUpdateModal({
                   </div>
                 )}
 
+                {/* Pre-flash SteamVR Driver Auto-Sync Warning Banner */}
+                {canAutoSyncDriver && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2.5 rounded-xl bg-amber-500/[0.12] px-3.5 py-3 text-xs leading-relaxed ring-1 ring-inset ring-amber-600/28 dark:bg-amber-400/[0.11] dark:ring-amber-300/28"
+                  >
+                    <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-amber-700 dark:text-amber-300" />
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5 font-bold text-amber-950 dark:text-amber-100">
+                        <span>
+                          {driverReplaced
+                            ? '驱动同步提示：开始刷写前将自动修复 SteamVR 定位驱动'
+                            : '驱动同步提示：开始刷写前将自动同步更新 SteamVR 定位驱动'}
+                        </span>
+                        <span className="rounded-md bg-amber-600/15 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-amber-950 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-300/15 dark:text-amber-100 dark:ring-amber-300/25">
+                          {driverReplaced
+                            ? `已被覆盖 → ${targetDriverVerTag}`
+                            : `${installedDriverVerTag || '旧版'} → ${targetDriverVerTag}`}
+                        </span>
+                      </div>
+                      <p className="text-[11.5px] text-amber-900/90 dark:text-amber-200/90">
+                        {installedDriverVerTag
+                          ? `检测到 SteamVR 内定位驱动为旧版（${installedDriverVerTag} → ${targetDriverVerTag}）或已被覆盖。旧版驱动可能仍在后台触发自动 OTA 或与新固件不兼容；开始刷写后将先强制关闭 SteamVR 并自动同步更新驱动，再继续刷写设备固件。`
+                          : `检测到 SteamVR 内定位驱动为旧版（待更新至 ${targetDriverVerTag}）或已被覆盖。旧版驱动可能仍在后台触发自动 OTA 或与新固件不兼容；开始刷写后将先强制关闭 SteamVR 并自动同步更新驱动，再继续刷写设备固件。`}
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {needsDriverSync && !canAutoSyncDriver && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2.5 rounded-xl bg-rose-500/[0.10] px-3.5 py-3 text-xs leading-relaxed ring-1 ring-inset ring-rose-500/25 dark:bg-rose-400/[0.10] dark:ring-rose-400/25"
+                  >
+                    <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-rose-600 dark:text-rose-300" />
+                    <div className="min-w-0 space-y-1">
+                      <div className="font-bold text-rose-950 dark:text-rose-100">
+                        SteamVR 定位驱动为旧版或已被覆盖，但当前环境无法自动同步
+                      </div>
+                      <p className="text-[11.5px] text-rose-900/90 dark:text-rose-200/90">
+                        {!effectiveStatus?.packageHasDriver
+                          ? '当前安装包未包含 SteamVR 驱动文件，无法在刷写前自动同步更新驱动。'
+                          : '未检测到有效的 SteamVR 安装目录，无法在刷写前自动同步更新驱动。'}
+                      </p>
+                    </div>
+                  </div>
+                )}
+
                 {/* Kind-Specific Preflight Controls */}
                 {target.kind === 'dongle' && (
                   <div className="glass-well space-y-2.5 rounded-xl p-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <span className="text-zinc-500 dark:text-zinc-400">引导方式 / 分区</span>
                       <span className="font-mono font-semibold text-zinc-800 dark:text-zinc-100">
-                        {target.dongle.bootloader.toUpperCase()} · Bank {target.dongle.bank}
+                        {(target.dongle.bootloader ?? '').toUpperCase() || '--'} · Bank {target.dongle.bank}
                       </span>
                     </div>
                     <HSwitchRow
@@ -1247,7 +1591,7 @@ export function FlashUpdateModal({
                         options={boardOptions.map((b) => ({
                           value: b.id,
                           label: b.display,
-                          sublabel: `${b.soc.toUpperCase()} · ${b.bootloader === 'nordic_dfu' ? 'Nordic DFU' : 'UF2'}`,
+                          sublabel: `${(b.soc ?? '').toUpperCase()} · ${b.bootloader === 'nordic_dfu' ? 'Nordic DFU' : 'UF2'}`,
                         }))}
                         onChange={setSelectedBoardId}
                         className="w-full"
@@ -1340,16 +1684,20 @@ export function FlashUpdateModal({
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
                     <span>实时刷写日志</span>
-                    <span className="font-mono tabular-nums">{logs.length} 行</span>
+                    <span className="font-mono tabular-nums">
+                      {logsTruncated
+                        ? `仅显示最新 ${MAX_RENDERED_LOG_LINES} 条日志（共 ${logs.length} 条）`
+                        : `${logs.length} 行`}
+                    </span>
                   </div>
                   <div
                     ref={logContainerRef}
                     className="h-44 overflow-y-auto rounded-xl bg-zinc-950/[0.045] p-3 font-mono text-[11.5px] leading-relaxed text-zinc-700 ring-1 ring-inset ring-zinc-900/[0.09] dark:bg-black/45 dark:text-zinc-300 dark:ring-white/10"
                   >
-                    {logs.length === 0 ? (
+                    {displayedLogs.length === 0 ? (
                       <div className="text-zinc-400 dark:text-zinc-500">等待输出...</div>
                     ) : (
-                      logs.map((line, idx) => (
+                      displayedLogs.map((line, idx) => (
                         <div key={idx} className="break-all">
                           {line}
                         </div>
@@ -1379,13 +1727,17 @@ export function FlashUpdateModal({
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
                       <span>完整刷写日志（已同步写入诊断日志）</span>
-                      <span className="font-mono tabular-nums">{logs.length} 行</span>
+                      <span className="font-mono tabular-nums">
+                        {logsTruncated
+                          ? `仅显示最新 ${MAX_RENDERED_LOG_LINES} 条日志（共 ${logs.length} 条）`
+                          : `${logs.length} 行`}
+                      </span>
                     </div>
                     <div
                       ref={logContainerRef}
                       className="max-h-44 overflow-y-auto rounded-xl bg-zinc-950/[0.045] p-3 font-mono text-[11.5px] leading-relaxed text-zinc-700 ring-1 ring-inset ring-zinc-900/[0.09] dark:bg-black/45 dark:text-zinc-300 dark:ring-white/10"
                     >
-                      {logs.map((line, idx) => (
+                      {displayedLogs.map((line, idx) => (
                         <div key={idx} className="break-all">
                           {line}
                         </div>
@@ -1427,16 +1779,20 @@ export function FlashUpdateModal({
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
                     <span>完整错误日志（已同步写入诊断日志）</span>
-                    <span className="font-mono tabular-nums">{logs.length} 行</span>
+                    <span className="font-mono tabular-nums">
+                      {logsTruncated
+                        ? `仅显示最新 ${MAX_RENDERED_LOG_LINES} 条日志（共 ${logs.length} 条）`
+                        : `${logs.length} 行`}
+                    </span>
                   </div>
                   <div
                     ref={logContainerRef}
                     className="max-h-48 overflow-y-auto rounded-xl bg-zinc-950/[0.045] p-3 font-mono text-[11.5px] leading-relaxed text-zinc-700 ring-1 ring-inset ring-zinc-900/[0.09] dark:bg-black/45 dark:text-zinc-300 dark:ring-white/10"
                   >
-                    {logs.length === 0 ? (
+                    {displayedLogs.length === 0 ? (
                       <div className="text-zinc-400 dark:text-zinc-500">无额外输出日志</div>
                     ) : (
-                      logs.map((line, idx) => (
+                      displayedLogs.map((line, idx) => (
                         <div key={idx} className="break-all">
                           {line}
                         </div>
@@ -1453,12 +1809,16 @@ export function FlashUpdateModal({
             <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
               {phase === 'running'
                 ? '刷写任务进行中...'
-                : phase === 'preflight' && steamvrActive
-                  ? '点击后将强制结束 SteamVR 并开始刷写'
-                  : ''}
+                : phase === 'preflight' && steamvrActive && canAutoSyncDriver
+                  ? '将先结束 SteamVR、同步驱动再刷写'
+                  : phase === 'preflight' && canAutoSyncDriver
+                    ? '将先同步更新 SteamVR 驱动再刷写'
+                    : phase === 'preflight' && steamvrActive
+                      ? '点击后将强制结束 SteamVR 并开始刷写'
+                      : ''}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
               {phase === 'preflight' && target && (
                 <>
                   <HButton variant="secondary" size="sm" onClick={onClose}>
@@ -1473,7 +1833,13 @@ export function FlashUpdateModal({
                         disabled={!bsConfirm || !target.hasStockBaseImage}
                         onClick={() => void handleStartFlash(true)}
                       >
-                        {steamvrActive ? '结束 SteamVR 并还原原厂' : '还原原厂 1.0 固件'}
+                        {steamvrActive && canAutoSyncDriver
+                          ? '关闭 VR、更新驱动并还原原厂'
+                          : steamvrActive
+                            ? '结束 SteamVR 并还原原厂'
+                            : canAutoSyncDriver
+                              ? '同步驱动并还原原厂'
+                              : '还原原厂 1.0 固件'}
                       </HButton>
                       <HButton
                         variant="primary"
@@ -1482,13 +1848,21 @@ export function FlashUpdateModal({
                         onClick={() => void handleStartFlash(false)}
                       >
                         <BoltIcon className="size-3.5" />
-                        {steamvrActive ? '结束 SteamVR 并刷四基站' : '刷入四基站固件'}
+                        {steamvrActive && canAutoSyncDriver
+                          ? '关闭 VR、更新驱动并刷四基站'
+                          : steamvrActive
+                            ? '结束 SteamVR 并刷四基站'
+                            : canAutoSyncDriver
+                              ? '同步驱动并刷四基站'
+                              : '刷入四基站固件'}
                       </HButton>
                     </>
                   ) : (
                     <HButton
                       variant={
-                        steamvrActive || target.kind === 'wiredBootloader' ? 'amber' : 'primary'
+                        steamvrActive || canAutoSyncDriver || target.kind === 'wiredBootloader'
+                          ? 'amber'
+                          : 'primary'
                       }
                       size="sm"
                       disabled={Boolean(startDisabledReason)}

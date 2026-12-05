@@ -284,21 +284,28 @@ function GithubMarkIcon({ className = 'size-4' }: { className?: string }) {
   );
 }
 
+const MAX_RESTORE_POLL_ERRORS = 15;
+const MAX_RESTORE_POLL_IDLE = 12;
+
 export function FirmwareView({
   installerStatus,
   refreshInstallerStatus,
   pushLocalLog,
+  pushLocalLogsBatch,
   toast,
   otaInfo,
   onOtaInfoChange,
   appVersion,
   onOpenGuide,
+  onFlashBusyChange,
+  onDeviceTypeBusyChange,
   route,
   onRouteHandled,
 }: {
   installerStatus: InstallerStatus | null;
   refreshInstallerStatus: (customPath?: string) => Promise<void>;
   pushLocalLog: (level: string, text: string) => void;
+  pushLocalLogsBatch?: (entries: Array<{ level: string; text: string }>) => void;
   toast: (msg: string, err?: boolean) => void;
   dongles?: BridgeDongle[];
   route?: FirmwareRoute;
@@ -307,6 +314,8 @@ export function FirmwareView({
   onOtaInfoChange?: (info: OtaCheckResult | null) => void;
   appVersion?: string;
   onOpenGuide: (triggerEl?: HTMLElement | null, step?: GuideStepId, route?: FirmwareRoute) => void;
+  onFlashBusyChange?: (busy: boolean) => void;
+  onDeviceTypeBusyChange?: (busy: boolean) => void;
 }) {
   const [showDeviceTypes, setShowDeviceTypes] = useState(false);
   useEffect(() => {
@@ -333,6 +342,31 @@ export function FirmwareView({
   const [confirmRestoreOpen, setConfirmRestoreOpen] = useState(false);
   const [restoreTriggerEl, setRestoreTriggerEl] = useState<HTMLElement | null>(null);
   const mountedRef = useRef(true);
+  const restoreInFlightRef = useRef(false);
+  const pushLocalLogRef = useRef(pushLocalLog);
+  pushLocalLogRef.current = pushLocalLog;
+  const pushLocalLogsBatchRef = useRef(pushLocalLogsBatch);
+  pushLocalLogsBatchRef.current = pushLocalLogsBatch;
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
+  const onFlashBusyChangeRef = useRef(onFlashBusyChange);
+  onFlashBusyChangeRef.current = onFlashBusyChange;
+
+  const appendLocalLogs = useCallback((level: 'info' | 'warn' | 'error', lines: string[]) => {
+    const entries: Array<{ level: string; text: string }> = [];
+    for (const raw of lines ?? []) {
+      const line = (raw ?? '').trim();
+      if (line) entries.push({ level, text: line });
+    }
+    if (entries.length === 0) return;
+    if (pushLocalLogsBatchRef.current) {
+      pushLocalLogsBatchRef.current(entries);
+    } else {
+      for (const entry of entries) {
+        pushLocalLogRef.current(entry.level, entry.text);
+      }
+    }
+  }, []);
 
   const [locale, setLocale] = useState<UiLocale>(() => loadStoredLocale());
   const [localOtaInfo, setLocalOtaInfo] = useState<OtaCheckResult | null>(null);
@@ -354,10 +388,18 @@ export function FirmwareView({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      restoreInFlightRef.current = false;
+      onFlashBusyChangeRef.current?.(false);
       otaUnlistenRef.current?.();
       otaUnlistenRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    const active = Boolean(restoreJob?.running) || closingForRestore;
+    if (!active && restoreInFlightRef.current) return;
+    onFlashBusyChangeRef.current?.(active);
+  }, [restoreJob?.running, closingForRestore]);
 
   useEffect(() => {
     if (autoCheckedOtaRef.current || effectiveOtaInfo) return;
@@ -412,11 +454,32 @@ export function FirmwareView({
     void scanTrackersForRestore(true);
   }, [scanTrackersForRestore]);
 
+  const scanTrackersForRestoreRef = useRef(scanTrackersForRestore);
+  scanTrackersForRestoreRef.current = scanTrackersForRestore;
+
   // Poll job.status while tracker firmware restore is running
   useEffect(() => {
     if (!restoreJob?.running || closingForRestore) return;
     let cancelled = false;
     let timerId: number | null = null;
+    let consecutiveErrors = 0;
+    let consecutiveIdle = 0;
+
+    const failRestorePolling = (errMsg: string) => {
+      restoreInFlightRef.current = false;
+      onFlashBusyChangeRef.current?.(false);
+      setRestoreJob({
+        running: false,
+        finished: true,
+        ok: false,
+        progress: 0,
+        statusText: errMsg,
+        error: errMsg,
+        logs: [],
+      });
+      toastRef.current(errMsg, true);
+      pushLocalLogRef.current('error', errMsg);
+    };
 
     const pollOnce = () => {
       if (cancelled) return;
@@ -426,25 +489,47 @@ export function FirmwareView({
         try {
           const next = await callBridge<JobStatus>('job.status');
           if (cancelled || !mountedRef.current) return;
-          setRestoreJob(next);
-          if (!next.running && next.finished) {
-            for (const line of next.logs ?? []) {
-              if (line.trim()) {
-                pushLocalLog(next.ok ? 'info' : 'error', line);
-              }
+          if (!next || typeof next !== 'object') {
+            consecutiveErrors += 1;
+            if (consecutiveErrors >= MAX_RESTORE_POLL_ERRORS) {
+              failRestorePolling('无法获取恢复固件进度（返回数据无效），请检查连接后重试');
+              return;
             }
-            if (next.ok) {
-              toast(next.statusText || '追踪器原厂固件已恢复');
-              pushLocalLog('info', next.statusText || '追踪器原厂固件恢复完成');
-            } else if (next.error) {
-              toast(next.error, true);
-              pushLocalLog('error', next.error);
-            }
-            void scanTrackersForRestore(true);
+            pollOnce();
             return;
           }
-        } catch {
-          // ignore transient poll errors
+          consecutiveErrors = 0;
+          setRestoreJob(next);
+          if (!next.running && next.finished) {
+            restoreInFlightRef.current = false;
+            onFlashBusyChangeRef.current?.(false);
+            appendLocalLogs(next.ok ? 'info' : 'error', next.logs ?? []);
+            if (next.ok) {
+              toastRef.current(next.statusText || '追踪器原厂固件已恢复');
+              pushLocalLogRef.current('info', next.statusText || '追踪器原厂固件恢复完成');
+            } else if (next.error) {
+              toastRef.current(next.error, true);
+              pushLocalLogRef.current('error', next.error);
+            }
+            void scanTrackersForRestoreRef.current(true);
+            return;
+          }
+          if (!next.running && !next.finished) {
+            consecutiveIdle += 1;
+            if (consecutiveIdle >= MAX_RESTORE_POLL_IDLE) {
+              failRestorePolling('恢复状态异常：后台任务未在运行且未返回完成结果，请检查连接后重试');
+              return;
+            }
+          } else {
+            consecutiveIdle = 0;
+          }
+        } catch (err) {
+          if (cancelled || !mountedRef.current) return;
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= MAX_RESTORE_POLL_ERRORS) {
+            failRestorePolling(`轮询恢复固件状态连续失败：${formatBridgeError(err)}`);
+            return;
+          }
         }
         pollOnce();
       }, 280);
@@ -455,23 +540,36 @@ export function FirmwareView({
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [restoreJob?.running, closingForRestore, pushLocalLog, scanTrackersForRestore, toast]);
+  }, [restoreJob?.running, closingForRestore, appendLocalLogs]);
 
   const executeTrackerRestore = async () => {
-    if (!fwScan || restoreJob?.running || closingForRestore || otaApplying) return;
+    if (
+      restoreInFlightRef.current ||
+      !fwScan ||
+      restoreJob?.running ||
+      closingForRestore ||
+      otaApplying
+    ) {
+      return;
+    }
     const curSteamvr = (installerStatus?.steamvrRoot || steamvrDraft).trim();
     if (!curSteamvr) {
       toast('恢复原厂固件需要先指定有效的 SteamVR 安装目录', true);
       return;
     }
 
+    const selected = (fwScan.wiredDevices ?? []).filter((w) => wiredSel[w.serial] ?? true);
+    if (selected.length === 0) {
+      toast('请至少选择一台有线追踪器', true);
+      return;
+    }
+
+    restoreInFlightRef.current = true;
+    onFlashBusyChangeRef.current?.(true);
+
     try {
-      const selected = fwScan.wiredDevices.filter((w) => wiredSel[w.serial] ?? true);
-      if (selected.length === 0) {
-        toast('请至少选择一台有线追踪器', true);
-        return;
-      }
       const liveSt = await callBridge<InstallerStatus>('installer.status').catch(() => null);
+      if (!mountedRef.current) return;
       const liveRunning = liveSt?.runningRuntimes ?? installerStatus?.runningRuntimes ?? [];
       if (liveRunning.length > 0) {
         setClosingForRestore(true);
@@ -488,9 +586,12 @@ export function FirmwareView({
         await new Promise((resolve) => window.setTimeout(resolve, 350));
         const afterSt = await callBridge<InstallerStatus>('installer.status').catch(() => null);
         await refreshInstallerStatus();
+        if (!mountedRef.current) return;
         const remaining = afterSt?.runningRuntimes ?? [];
         if (remaining.length > 0) {
           const errMsg = `无法强制结束以下进程：${remaining.join('、')}，请手动关闭 Steam / SteamVR 后重试`;
+          restoreInFlightRef.current = false;
+          onFlashBusyChangeRef.current?.(false);
           setRestoreActionPrompted(true);
           setClosingForRestore(false);
           setRestoreJob({
@@ -513,11 +614,44 @@ export function FirmwareView({
         serials: selected.map((w) => w.serial),
         steamvr: curSteamvr,
       });
+      if (!mountedRef.current) return;
+      if (!snap || typeof snap !== 'object') {
+        throw new Error('恢复原厂固件启动失败：后台未返回有效状态');
+      }
       setClosingForRestore(false);
       setRestoreJob(snap);
+      if (!snap.running) {
+        restoreInFlightRef.current = false;
+        onFlashBusyChangeRef.current?.(false);
+        if (snap.finished) {
+          appendLocalLogs(snap.ok ? 'info' : 'error', snap.logs ?? []);
+          if (snap.ok) {
+            toast(snap.statusText || '追踪器原厂固件已恢复');
+            pushLocalLog('info', snap.statusText || '追踪器原厂固件恢复完成');
+          } else {
+            const errMsg = snap.error || snap.statusText || '恢复原厂固件失败';
+            toast(errMsg, true);
+            pushLocalLog('error', errMsg);
+          }
+          void scanTrackersForRestoreRef.current(true);
+        }
+      }
     } catch (e) {
-      setClosingForRestore(false);
+      restoreInFlightRef.current = false;
+      onFlashBusyChangeRef.current?.(false);
       const msg = formatBridgeError(e);
+      if (mountedRef.current) {
+        setClosingForRestore(false);
+        setRestoreJob({
+          running: false,
+          finished: true,
+          ok: false,
+          progress: 0,
+          statusText: msg,
+          error: msg,
+          logs: [],
+        });
+      }
       toast(msg, true);
       pushLocalLog('error', msg);
     }
@@ -588,8 +722,9 @@ export function FirmwareView({
   };
 
   const st = installerStatus;
-  const hasRunning = Boolean(st && st.runningRuntimes.length > 0);
-  const runningRuntimesKey = st?.runningRuntimes.join('|') ?? '';
+  const stRunningRuntimes = st?.runningRuntimes ?? [];
+  const hasRunning = stRunningRuntimes.length > 0;
+  const runningRuntimesKey = stRunningRuntimes.join('|');
   const cleanVersion = (appVersion || st?.version || '1.3.5.01').split('-')[0].replace(/^v/i, '');
   const outdated = isInstalledDriverOutdated(st, appVersion);
   const needsDriverInstall = Boolean(
@@ -670,32 +805,39 @@ export function FirmwareView({
     try {
       otaUnlistenRef.current?.();
       const unlisten = await onEvent<OtaProgressEvent>('xjb://ota-progress', (ev) => {
+        if (!mountedRef.current || !ev) return;
         if (ev.stage === 'applying') applyingStarted = true;
         setOtaProgress(ev);
         if (ev.stage === 'error') {
           setOtaApplying(false);
         }
       });
+      if (!mountedRef.current) {
+        unlisten();
+        return;
+      }
       otaUnlistenRef.current = unlisten;
 
       const mirrorArg = otaChannel === 'mirror' ? customMirror.trim() : '';
       await downloadAndApplyUpdate(effectiveOtaInfo.downloadUrl, otaChannel, mirrorArg);
-      if (!applyingStarted) {
+      if (mountedRef.current && !applyingStarted) {
         setOtaApplying(false);
         otaUnlistenRef.current?.();
         otaUnlistenRef.current = null;
       }
     } catch (e) {
       const msg = String(e);
-      setOtaProgress((prev) => ({
-        stage: 'error',
-        percent: prev?.percent ?? 0,
-        downloadedBytes: prev?.downloadedBytes ?? 0,
-        totalBytes: prev?.totalBytes ?? 0,
-        message: msg,
-      }));
-      toast(`自动更新失败: ${msg}`, true);
-      setOtaApplying(false);
+      if (mountedRef.current) {
+        setOtaProgress((prev) => ({
+          stage: 'error',
+          percent: prev?.percent ?? 0,
+          downloadedBytes: prev?.downloadedBytes ?? 0,
+          totalBytes: prev?.totalBytes ?? 0,
+          message: msg,
+        }));
+        toast(`自动更新失败: ${msg}`, true);
+        setOtaApplying(false);
+      }
       otaUnlistenRef.current?.();
       otaUnlistenRef.current = null;
     }
@@ -814,13 +956,18 @@ export function FirmwareView({
 
   const wiredList = fwScan?.wiredDevices ?? [];
   const selectedWiredCount = wiredList.filter((w) => wiredSel[w.serial] ?? true).length;
-  const restoreBusy = Boolean(restoreJob?.running) || otaApplying;
+  const restoreBusy = Boolean(restoreJob?.running) || closingForRestore || otaApplying;
 
   return (
     <div className="grid h-full grid-cols-12 gap-4 overflow-y-auto pr-0.5">
       {/* LEFT COLUMN: SteamVR Driver Status + Software Update + Tracker Stock Firmware Restore */}
       <div className="col-span-12 flex min-h-0 flex-col gap-3.5 lg:col-span-6">
-        {showDeviceTypes && <DeviceTypePanel steamvr={installerStatus?.steamvrRoot} />}
+        {showDeviceTypes && (
+          <DeviceTypePanel
+            steamvr={installerStatus?.steamvrRoot}
+            onFlashBusyChange={onDeviceTypeBusyChange}
+          />
+        )}
         {/* Card 1: SteamVR Driver Status */}
         <HCard className="flex flex-col gap-3 p-4">
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
@@ -901,7 +1048,7 @@ export function FirmwareView({
                     <div className="flex items-center gap-1.5 font-mono text-sm font-bold text-amber-900 dark:text-amber-100">
                       <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-300" />
                       <span>
-                        {st.installedVersion.trim()
+                        {(st.installedVersion ?? '').trim()
                           ? `${formatVersionTag(st.installedVersion)} → v${cleanVersion}`
                           : `待升级 → v${cleanVersion}`}
                       </span>
@@ -1038,7 +1185,7 @@ export function FirmwareView({
                   </HButton>
                 </div>
                 <div className="font-mono text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
-                  {st.runningRuntimes.join(' · ')}
+                  {stRunningRuntimes.join(' · ')}
                 </div>
               </div>
             )}
@@ -1453,14 +1600,14 @@ export function FirmwareView({
                     {restoreJob.error || restoreJob.statusText || '正在恢复原厂固件...'}
                   </span>
                   <span className="shrink-0 font-mono text-[11px] tabular-nums text-zinc-500 dark:text-zinc-400">
-                    {Math.round(Math.max(0, Math.min(1, restoreJob.progress || 0)) * 100)}%
+                    {Math.round(Math.max(0, Math.min(1, Number.isFinite(restoreJob.progress) ? restoreJob.progress : 0)) * 100)}%
                   </span>
                 </div>
                 <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-zinc-900/12 dark:bg-white/10">
                   <div
                     className="xjb-slider-fill h-full w-full origin-left transition-transform duration-150"
                     style={{
-                      transform: `scaleX(${Math.max(0, Math.min(1, restoreJob.progress || 0))})`,
+                      transform: `scaleX(${Math.max(0, Math.min(1, Number.isFinite(restoreJob.progress) ? restoreJob.progress : 0))})`,
                     }}
                   />
                 </div>
@@ -1640,7 +1787,7 @@ export function FirmwareView({
         title="恢复追踪器原厂固件"
         description={
           hasRunning && st
-            ? `确定要将已勾选的 USB 有线追踪器刷回 SteamVR 原厂固件吗？写入期间请勿拔掉 USB 数据线。注意：检测到 Steam / SteamVR 正在运行（${st.runningRuntimes.join('、')}），点击确认后将先强制结束 Steam / SteamVR 再开始恢复。`
+            ? `确定要将已勾选的 USB 有线追踪器刷回 SteamVR 原厂固件吗？写入期间请勿拔掉 USB 数据线。注意：检测到 Steam / SteamVR 正在运行（${stRunningRuntimes.join('、')}），点击确认后将先强制结束 Steam / SteamVR 再开始恢复。`
             : '确定要将已勾选的 USB 有线追踪器刷回 SteamVR 原厂固件吗？写入期间请勿拔掉 USB 数据线。'
         }
         confirmLabel={hasRunning ? '强制结束 SteamVR 并恢复原厂固件' : '确认恢复原厂固件'}

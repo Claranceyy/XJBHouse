@@ -456,6 +456,15 @@ export async function setVrOverlayHighFps(active: boolean): Promise<void> {
   }
 }
 
+export async function setFlashGuard(active: boolean): Promise<void> {
+  if (!hasTauri()) return;
+  try {
+    await invoke('xjb_set_flash_guard', { active });
+  } catch {
+    // ignore in preview / older host
+  }
+}
+
 export interface PicoConnectConfigResult {
   ok: boolean;
   path: string;

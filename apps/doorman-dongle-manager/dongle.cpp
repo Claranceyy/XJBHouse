@@ -13,6 +13,7 @@
 #include <cstring>
 
 #include "common/dongle_bank.hpp"
+#include "common/hidapi_lock.hpp"
 #include "platform/platform.hpp"
 #include "common/doorman_channel_settings.hpp"
 #include "device_config.hpp"
@@ -44,14 +45,19 @@ void Push(std::deque<float>& h, float v) {
   while (h.size() > size_t(kHistory)) h.pop_front();
 }
 
+std::string JsonString(const nlohmann::json& j, const char* key) {
+  const auto it = j.find(key);
+  return it != j.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
 // A model name for the UI, from the device's config.
 std::string ModelName(const nlohmann::json& j) {
-  const std::string model = j.value("model_number", std::string());
+  const std::string model = JsonString(j, "model_number");
   if (!model.empty()) return model;
-  const std::string render = j.value("render_model", std::string());
+  const std::string render = JsonString(j, "render_model");
   if (render.find("tracker_vive_1_0") != std::string::npos) return "Vive Tracker 1.0";
   if (render.find("tracker") != std::string::npos) return "Tracker";
-  const std::string cls = j.value("device_class", std::string());
+  const std::string cls = JsonString(j, "device_class");
   return cls.empty() ? "Lighthouse device" : cls;
 }
 
@@ -172,6 +178,10 @@ void Dongle::SetNickname(int slot, const std::string& name) {
 }
 
 void Dongle::SetName(int slot, std::string name, Done done) {
+  if (slot < 0 || slot >= kSlots) {
+    if (done) done(false, "invalid slot index");
+    return;
+  }
   // Cut to what the dongle keeps, on a character boundary (UTF-8).
   if (name.size() > kNameMax) {
     size_t n = kNameMax;
@@ -183,7 +193,7 @@ void Dongle::SetName(int slot, std::string name, Done done) {
     std::memcpy(a + 2, name.data(), name.size());
     Reply r;
     const bool ok = Command(kSetName, a, 2 + name.size(), &r) && r.status == 0;
-    if (ok) { std::lock_guard lock(mutex_); state_.slots[slot].nickname = name; }
+    if (ok) { std::lock_guard lock(mutex_); state_.slots[size_t(slot)].nickname = name; }
     if (done) done(ok, ok ? "Name saved on the dongle" : "the dongle didn't take the name");
   }, done);
 }
@@ -197,7 +207,7 @@ void Dongle::SetKnown(const std::string& pairId, const Identity& id) {
 
 bool Dongle::OpenControl() {
   if (paths_[0].empty()) return false;
-  devs_[0] = hid_open_path(paths_[0].c_str());
+  devs_[0] = lh::HidOpenPathLocked(paths_[0].c_str());
   if (!devs_[0]) return false;
   hid_set_nonblocking(H(devs_[0]), 1);
   dev0_ = devs_[0];
@@ -208,7 +218,7 @@ void Dongle::OpenNextStream() {
   while (nextStreamToOpen_ < kInterfaces && paths_[size_t(nextStreamToOpen_)].empty()) ++nextStreamToOpen_;
   if (nextStreamToOpen_ >= kInterfaces || stop_) return;
   const int i = nextStreamToOpen_++;
-  devs_[i] = hid_open_path(paths_[size_t(i)].c_str());
+  devs_[i] = lh::HidOpenPathLocked(paths_[size_t(i)].c_str());
   if (devs_[i]) hid_set_nonblocking(H(devs_[i]), 1);
 }
 
@@ -965,11 +975,22 @@ std::vector<uint8_t> Dongle::RepeaterCommand(int satId, const std::vector<uint8_
 }
 
 void Dongle::RepeaterBankUpdate(int satId, std::function<std::vector<uint8_t>(int, bool, int)> image,
-                                std::function<void(float)> progress, Done done) {
+                                std::function<void(float)> progress, Done done, bool callerHoldsFlashLock) {
   Queue([=, this] {
+    // Canonical lock acquisition order: FirmwareFlashLock FIRST, then FirmwareActivity.
+    lh::platform::FirmwareFlashLock flashLock;
+    if (!callerHoldsFlashLock && !flashLock.TryAcquire()) {
+      if (done) done(false, "检测到其他进程或任务（如 SteamVR 后台驱动或其他刷机窗口）正在刷写固件，已拦截并发写入，请等待完成或关闭 SteamVR 后再试");
+      return;
+    }
     lh::platform::FirmwareActivity activity;
-    if (!activity.Acquire()) { if (done) done(false, "desktop update in progress"); return; }
-    auto fail = [&](const std::string& why) { if (done) done(false, why); };
+    auto finish = [&](bool ok, const std::string& msg) {
+      activity.Release();
+      flashLock.Release();
+      if (done) done(ok, msg);
+    };
+    if (!activity.Acquire()) return finish(false, "desktop update in progress");
+    auto fail = [&](const std::string& why) { finish(false, why); };
     // its info: board [3+57], softdevice build [3+6], running bank [3+59]
     auto info = RepeaterCommand(satId, {0x01, 0x80}, 3);
     if (info.size() < 3 + 60 || info[2] != 0 || std::memcmp(info.data() + 3, "OHDG", 4) != 0) return fail("the repeater didn't answer (update its firmware by cable once)");
@@ -1000,7 +1021,7 @@ void Dongle::RepeaterBankUpdate(int satId, std::function<std::vector<uint8_t>(in
     }
     r = RepeaterCommand(satId, {lh::dongle_bank::kCommit, 0x82}, 5);
     if (r.size() < 3 || r[2] != 0) return fail("the new firmware didn't check out; it keeps its firmware");
-    if (done) done(true, "Done: the repeater restarts with the new firmware");
+    finish(true, "Done: the repeater restarts with the new firmware");
   }, done);
 }
 
@@ -1030,34 +1051,56 @@ void Dongle::SetRepeaters(uint8_t mask, bool save, Done done) {
 }
 
 void Dongle::Run() {
-  if (!OpenControl()) {
-    {
-      std::lock_guard lock(mutex_);
-      state_.error = "can't open it (in use, or no permission: see the udev rule in the README)";
-    }
-    alive_ = false;
-    DrainActions("接收器后台会话已停止");
-    return;
-  }
-  { std::lock_guard lock(mutex_); state_.open = true; }
-  while (!stop_ && alive_) {
-    QueuedAction action;
-    {
-      std::lock_guard lock(actionMutex_);
-      if (!actions_.empty()) {
-        action = std::move(actions_.front());
-        actions_.pop_front();
+  try {
+    if (!OpenControl()) {
+      {
+        std::lock_guard lock(mutex_);
+        state_.error = "can't open it (in use, or no permission: see the udev rule in the README)";
       }
+      alive_ = false;
+      DrainActions("接收器后台会话已停止");
+      return;
     }
-    if (action.run) action.run();
-    if (stop_ || !alive_) break;
-    const double now = Now();
-    Poll(now);
-    PollDiag(now);
-    if (nextStreamToOpen_ < kInterfaces && !stop_) OpenNextStream();
-    ReadPending(5);
+    { std::lock_guard lock(mutex_); state_.open = true; }
+    while (!stop_ && alive_) {
+      QueuedAction action;
+      {
+        std::lock_guard lock(actionMutex_);
+        if (!actions_.empty()) {
+          action = std::move(actions_.front());
+          actions_.pop_front();
+        }
+      }
+      if (action.run) {
+        try {
+          action.run();
+        } catch (const std::exception& e) {
+          if (action.done) {
+            try { action.done(false, e.what()); } catch (...) {}
+          }
+        } catch (...) {
+          if (action.done) {
+            try { action.done(false, "接收器指令异常中止"); } catch (...) {}
+          }
+        }
+      }
+      if (stop_ || !alive_) break;
+      const double now = Now();
+      Poll(now);
+      PollDiag(now);
+      if (nextStreamToOpen_ < kInterfaces && !stop_) OpenNextStream();
+      ReadPending(5);
+    }
+    if (diagActive_) FinishDiag(Now());
+  } catch (const std::exception& e) {
+    alive_ = false;
+    try {
+      std::lock_guard lock(mutex_);
+      state_.error = e.what();
+    } catch (...) {}
+  } catch (...) {
+    alive_ = false;
   }
-  if (diagActive_) FinishDiag(Now());
   Close();
   {
     std::lock_guard lock(mutex_);
@@ -1105,6 +1148,10 @@ void Dongle::Forget(int slot, Done done) {
 }
 
 void Dongle::PowerOff(int slot, Done done) {
+  if (slot < 0 || slot >= kSlots) {
+    if (done) done(false, "invalid slot index");
+    return;
+  }
   Queue([=, this] {
     const uint8_t a[2 + 7] = {uint8_t(slot), 7, 'P', 0x9f, 4, 'o', 'f', 'f', '!'};
     const bool ok = Command(kDown, a, sizeof a, nullptr);
@@ -1113,6 +1160,10 @@ void Dongle::PowerOff(int slot, Done done) {
 }
 
 void Dongle::Identify(int slot, Done done) {
+  if (slot < 0 || slot >= kSlots) {
+    if (done) done(false, "invalid slot index");
+    return;
+  }
   Queue([=, this] {
     std::string json, error;
     const auto read = [&](uint8_t* data, size_t size) -> int {
@@ -1122,12 +1173,12 @@ void Dongle::Identify(int slot, Done done) {
     if (!ok) { if (done) done(false, "no config from the device (" + error + ")"); return; }
     const auto j = nlohmann::json::parse(json, nullptr, false);
     Identity id;
-    id.serial = j.is_object() ? j.value("device_serial_number", std::string()) : std::string();
+    id.serial = j.is_object() ? JsonString(j, "device_serial_number") : std::string();
     id.model = j.is_object() ? ModelName(j) : std::string();
     id.source = "config";
     {
       std::lock_guard lock(mutex_);
-      auto& s = state_.slots[slot];
+      auto& s = state_.slots[size_t(slot)];
       if (!id.serial.empty()) s.id = id;
     }
     if (done) done(!id.serial.empty(), id.serial.empty() ? "the config has no serial" : "Slot " + std::to_string(slot) + ": " + id.serial + " (" + id.model + ")");
@@ -1564,25 +1615,37 @@ void Dongle::EnterBootloader(Done done) {
   }, done);
 }
 
-void Dongle::BankUpdate(std::vector<uint8_t> image, std::function<void(float)> progress, Done done) {
+void Dongle::BankUpdate(std::vector<uint8_t> image, std::function<void(float)> progress, Done done,
+                        bool callerHoldsFlashLock) {
   Queue([=, this, image = std::move(image)]() mutable {
+    // Canonical lock acquisition order: FirmwareFlashLock FIRST, then FirmwareActivity.
+    lh::platform::FirmwareFlashLock flashLock;
+    if (!callerHoldsFlashLock && !flashLock.TryAcquire()) {
+      if (done) done(false, "检测到其他进程或任务（如 SteamVR 后台驱动或其他刷机窗口）正在刷写固件，已拦截并发写入，请等待完成或关闭 SteamVR 后再试");
+      return;
+    }
     lh::platform::FirmwareActivity activity;
-    if (!activity.Acquire()) { if (done) done(false, "desktop update in progress"); return; }
+    auto finish = [&](bool ok, const std::string& msg) {
+      activity.Release();
+      flashLock.Release();
+      if (done) done(ok, msg);
+    };
+    if (!activity.Acquire()) return finish(false, "desktop update in progress");
     image.resize((image.size() + 3) & ~size_t(3), 0xFF);
     const uint32_t crc = lh::dongle_bank::Crc32(image);
     uint8_t args[61];
     const uint32_t size = uint32_t(image.size());
     std::memcpy(args, &size, 4); std::memcpy(args + 4, &crc, 4);
     Reply r;
-    if (!Command(lh::dongle_bank::kBegin, args, 8, &r, 15000) || r.status) { if (done) done(false, "the dongle didn't start the update"); return; }  // erases first
+    if (!Command(lh::dongle_bank::kBegin, args, 8, &r, 15000) || r.status) return finish(false, "the dongle didn't start the update");  // erases first
     for (uint32_t off = 0; off < size; off += lh::dongle_bank::kChunk) {
       const uint8_t n = uint8_t(std::min<uint32_t>(lh::dongle_bank::kChunk, size - off));
       std::memcpy(args, &off, 4); args[4] = n; std::memcpy(args + 5, image.data() + off, n);
-      if (!Command(lh::dongle_bank::kWrite, args, 5u + n, &r, 1000) || r.status) { if (done) done(false, "writing failed"); return; }
+      if (!Command(lh::dongle_bank::kWrite, args, 5u + n, &r, 1000) || r.status) return finish(false, "writing failed");
       if (progress) progress(float(off + n) / float(size));
     }
-    if (!Command(lh::dongle_bank::kCommit, nullptr, 0, &r, 2000) || r.status) { if (done) done(false, "the new firmware didn't check out"); return; }
-    if (done) done(true, "Done: the dongle restarts with the new firmware");
+    if (!Command(lh::dongle_bank::kCommit, nullptr, 0, &r, 2000) || r.status) return finish(false, "the new firmware didn't check out");
+    finish(true, "Done: the dongle restarts with the new firmware");
   }, done);
 }
 
@@ -1603,7 +1666,8 @@ std::vector<uint8_t> Dongle::AirRequest(int slot, char sub, const std::string& p
   return airDone_ ? airReply_ : std::vector<uint8_t>();
 }
 
-void Dongle::UpdateRadio(int slot, std::string image, uint32_t version, std::function<void(float)> progress, Done done) {
+void Dongle::UpdateRadio(int slot, std::string image, uint32_t version, std::function<void(float)> progress, Done done,
+                         bool callerHoldsFlashLock) {
   std::string pair;
   {
     std::lock_guard lock(mutex_);
@@ -1611,8 +1675,19 @@ void Dongle::UpdateRadio(int slot, std::string image, uint32_t version, std::fun
   }
   if (pair.empty() || pair == "0000000000000000") { if (done) done(false, "no identified paired device"); return; }
   Queue([=, this, image = std::move(image)]() mutable {
+    // Canonical lock acquisition order: FirmwareFlashLock FIRST, then FirmwareActivity.
+    lh::platform::FirmwareFlashLock flashLock;
+    if (!callerHoldsFlashLock && !flashLock.TryAcquire()) {
+      if (done) done(false, "检测到其他进程或任务（如 SteamVR 后台驱动或其他刷机窗口）正在刷写固件，已拦截并发写入，请等待完成或关闭 SteamVR 后再试");
+      return;
+    }
     lh::platform::FirmwareActivity activity;
-    if (!activity.Acquire()) { if (done) done(false, "desktop update in progress"); return; }
+    auto finish = [&](bool ok, const std::string& msg) {
+      activity.Release();
+      flashLock.Release();
+      if (done) done(ok, msg);
+    };
+    if (!activity.Acquire()) return finish(false, "desktop update in progress");
     const auto samePair = [&] {
       const uint8_t first = uint8_t(slot / 6 * 6);
       Reply page;
@@ -1620,19 +1695,19 @@ void Dongle::UpdateRadio(int slot, std::string image, uint32_t version, std::fun
       const uint8_t* entry = page.data.data() + (slot - first) * 10;
       return entry[0] && entry[1] && Hex(entry + 2, 8) == pair;
     };
-    if (!samePair()) { if (done) done(false, "the selected slot's pairing changed"); return; }
+    if (!samePair()) return finish(false, "the selected slot's pairing changed");
     lh::radio::Image parsed;
     if (!lh::radio::Parse(image, &parsed, nullptr) || parsed.data.size() != image.size() || parsed.version != version) {
-      if (done) done(false, "invalid radio firmware image"); return;
+      return finish(false, "invalid radio firmware image");
     }
     const auto current = AirRequest(slot, 'X', "", nullptr, 1);
     if (current.size() < 6 || lh::radio::FamilyOf(Rd32(current.data() + 2)) != parsed.family) {
-      if (done) done(false, "the live radio family did not match"); return;
+      return finish(false, "the live radio family did not match");
     }
     const std::string sig = lh::radio::Signature(image);
     image.resize((image.size() + 3) & ~size_t(3), '\xFF');
     auto r = AirRequest(slot, 'Y', "");
-    if (r.size() < 3 || r[2]) { if (done) done(false, "the device didn't answer (is it on?)"); return; }
+    if (r.size() < 3 || r[2]) return finish(false, "the device didn't answer (is it on?)");
     constexpr size_t kBlock = 48;
     for (size_t off = 0; off < image.size(); off += kBlock) {
       const std::string block = image.substr(off, kBlock);
@@ -1642,15 +1717,15 @@ void Dongle::UpdateRadio(int slot, std::string image, uint32_t version, std::fun
       r = AirRequest(slot, 'Z', payload + block, [&](const std::vector<uint8_t>& fr) {
         return fr.size() >= 7 && (fr[2] != 0 || Rd32(fr.data() + 3) == end);
       });
-      if (r.size() < 3 || r[2]) { if (done) done(false, "sending failed at byte " + std::to_string(off) + " (weak signal?); its radio is unchanged"); return; }
+      if (r.size() < 3 || r[2]) return finish(false, "sending failed at byte " + std::to_string(off) + " (weak signal?); its radio is unchanged");
       if (progress) progress(float(end) / float(image.size()));
     }
-    if (!samePair()) { if (done) done(false, "the paired device changed before commit"); return; }
+    if (!samePair()) return finish(false, "the paired device changed before commit");
     r = AirRequest(slot, '[', sig);
-    if (r.size() < 3 || r[2]) { if (done) done(false, "the radio's check of the firmware failed; its radio is unchanged"); return; }
+    if (r.size() < 3 || r[2]) return finish(false, "the radio's check of the firmware failed; its radio is unchanged");
     // The dongle remembers it (firmware 0x002D+) only once the radio runs it: a staged image that never got
     // installed read as updated, and the device, still on its old radio, couldn't be used.
-    if (!samePair()) { if (done) done(false, "firmware staged; the selected device disconnected"); return; }
+    if (!samePair()) return finish(false, "firmware staged; the selected device disconnected");
     const auto remember = [&] {
       uint8_t set[5] = {uint8_t(slot)};
       std::memcpy(set + 1, &version, 4);
@@ -1667,23 +1742,21 @@ void Dongle::UpdateRadio(int slot, std::string image, uint32_t version, std::fun
       const double until = Now() + 20;
       while (Now() < until && alive_ && !stop_) {
         if (Now() > again) {
-          if (!samePair()) { if (done) done(false, "the selected device disconnected"); return; }
+          if (!samePair()) return finish(false, "the selected device disconnected");
           Command(kDown, reboot, sizeof reboot, nullptr); again = Now() + 5;
         }
         r = AirRequest(slot, 'X', "", nullptr, 1);
         if (r.size() >= 6 && Rd32(r.data() + 2) == version && samePair()) {
           remember();
           radioTries_[size_t(slot)] = 0;
-          if (done) done(true, "restarting");
-          return;
+          return finish(true, "restarting");
         }
       }
-      if (done) done(false, "it didn't restart into the new radio; turn it off and on");
-      return;
+      return finish(false, "it didn't restart into the new radio; turn it off and on");
     }
     const uint8_t off[] = {uint8_t(slot), 7, 'P', 0x9f, 4, 'o', 'f', 'f', '!'};
     Command(kDown, off, sizeof off, nullptr);
-    if (done) done(true, "turnOn");
+    finish(true, "turnOn");
   }, done);
 }
 
@@ -1718,24 +1791,61 @@ static std::atomic<int> g_dropping{0};
 static void DropLater(std::shared_ptr<Dongle> d) {
   if (!d) return;
   ++g_dropping;
-  std::thread([d = std::move(d)]() mutable { d.reset(); --g_dropping; }).detach();
+  try {
+    std::thread([d = std::move(d)]() mutable {
+      try {
+        d.reset();
+      } catch (const std::exception&) {
+      } catch (...) {
+      }
+      --g_dropping;
+    }).detach();
+  } catch (...) {
+    try {
+      d.reset();
+    } catch (...) {
+    }
+    --g_dropping;
+  }
 }
 
 DongleManager::DongleManager() {
-  hid_init();
+  {
+    std::lock_guard<std::mutex> lock(lh::HidApiMutex());
+    hid_init();
+  }
   scanner_ = std::thread([this] { Scan(); });
 }
 DongleManager::~DongleManager() {
   stop_ = true;
   // Every dongle told to stop first, then dropped on threads of their own: one after another, each
   // waited for its thread to finish the request it was in (over the air, up to seconds).
-  for (auto& d : dongles_) d->RequestStop();
+  for (auto& d : dongles_) if (d) d->RequestStop();
   for (auto& d : dongles_) DropLater(std::move(d));
   dongles_.clear();
   if (scanner_.joinable()) scanner_.join();
   // Dongles still closing on their own threads: hidapi must outlive them (bounded: we're exiting).
-  for (int i = 0; i < 30 && g_dropping > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  if (g_dropping == 0) hid_exit();
+  if (WaitUntilDropped(3000)) {
+    std::lock_guard<std::mutex> lock(lh::HidApiMutex());
+    hid_exit();
+  }
+}
+
+void DongleManager::RequestStopAll() {
+  stop_ = true;
+  paused_ = true;
+  for (auto& d : dongles_) {
+    if (d) d->RequestStop();
+  }
+}
+
+bool DongleManager::WaitUntilDropped(int timeoutMs) {
+  if (g_dropping.load() <= 0) return true;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeoutMs));
+  while (g_dropping.load() > 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return g_dropping.load() <= 0;
 }
 
 void DongleManager::SetPaused(bool paused) {
@@ -1744,24 +1854,32 @@ void DongleManager::SetPaused(bool paused) {
 }
 
 void DongleManager::Scan() {
-  while (!stop_) {
-    if (paused_) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      continue;
+  try {
+    while (!stop_) {
+      if (paused_) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        continue;
+      }
+      rescanNow_ = false;
+      try {
+        std::vector<Found> found;
+        // Zero USB I/O on Windows (SetupAPI + CfgMgr32 via ListHid); sysfs on Linux.
+        for (const auto& d : lh::usb::ScanDoormanDongles()) {
+          if (!d.paths[0].empty()) found.push_back({d.paths, d.serial});
+        }
+        {
+          std::lock_guard lock(foundMutex_);
+          found_ = std::move(found);
+          foundFresh_ = true;
+        }
+      } catch (const std::exception&) {
+      } catch (...) {
+      }
+      for (int i = 0; i < 20 && !stop_ && !rescanNow_ && !paused_; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    rescanNow_ = false;
-    std::vector<Found> found;
-    // Zero USB I/O on Windows (SetupAPI + CfgMgr32 via ListHid); sysfs on Linux.
-    for (const auto& d : lh::usb::ScanDoormanDongles()) {
-      if (!d.paths[0].empty()) found.push_back({d.paths, d.serial});
-    }
-    {
-      std::lock_guard lock(foundMutex_);
-      found_ = std::move(found);
-      foundFresh_ = true;
-    }
-    for (int i = 0; i < 20 && !stop_ && !rescanNow_ && !paused_; ++i)
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  } catch (const std::exception&) {
+  } catch (...) {
   }
 }
 

@@ -9,12 +9,14 @@ namespace openhouse::installer {
 using ReceiverBootloader = std::variant<Uf2Drive, lh::dfu::BootloaderPort>;
 
 bool EnterReceiverBootloader(bool nordic, const std::string& soc, const std::string& serial,
-                            const std::string& location, const std::function<bool(std::string*)>& enter,
-                            ReceiverBootloader* target, std::string* error);
+                             const std::string& location, const std::function<bool(std::string*)>& enter,
+                             ReceiverBootloader* target, std::string* error,
+                             bool callerHoldsFlashLock = false);
 bool DfuPortStillConnected(const lh::dfu::BootloaderPort& selected);
 
 // The standalone manager permits developer-supplied files. On return, report the firmware
 // version read from the selected receiver (the input file may have no package version).
 bool UpdateLegacyReceiver(const std::string& serial, int boardId, bool softDevice, const fs::path& image,
-                          const std::function<void(float)>& progress, uint16_t* runningVersion, std::string* error);
+                          const std::function<void(float)>& progress, uint16_t* runningVersion, std::string* error,
+                          bool callerHoldsFlashLock = false);
 }  // namespace openhouse::installer

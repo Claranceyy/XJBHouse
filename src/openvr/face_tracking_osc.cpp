@@ -717,6 +717,7 @@ void AvatarOscTable::EmitFrame(
     const size_t idx = static_cast<size_t>(fp.param);
     if (emittedAsBinary[idx]) continue;
     const float v = values[idx];
+    if (!std::isfinite(v)) continue;
     if (!fp.hasSent || std::fabs(v - fp.lastSent) >= deadband) {
       if (writer.WriteFloat(fp.address, v)) {
         fp.lastSent = v;
@@ -810,12 +811,18 @@ bool OscQueryServer::Start(AvatarChangeCallback onAvatarChange) {
 
 #ifdef _WIN32
   WSADATA wsa{};
-  ::WSAStartup(MAKEWORD(2, 2), &wsa);
+  if (::WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+    return false;
+  }
+  wsaStarted_ = true;
 #endif
 
   // 1) Ephemeral TCP HTTP socket on 127.0.0.1:0
   NativeSocket tcp = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (tcp == kInvalidSock) return false;
+  if (tcp == kInvalidSock) {
+    Stop();
+    return false;
+  }
   SetNonBlocking(tcp);
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
@@ -824,6 +831,7 @@ bool OscQueryServer::Start(AvatarChangeCallback onAvatarChange) {
   if (::bind(tcp, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
       ::listen(tcp, 8) != 0) {
     CloseNativeSock(tcp);
+    Stop();
     return false;
   }
   socklen_t len = sizeof(addr);
@@ -876,6 +884,9 @@ bool OscQueryServer::Start(AvatarChangeCallback onAvatarChange) {
 
 void OscQueryServer::Stop() {
   stop_.store(true, std::memory_order_release);
+  if (thread_.joinable()) {
+    thread_.join();
+  }
   if (tcpSock_ != -1) {
     CloseNativeSock(static_cast<NativeSocket>(tcpSock_));
     tcpSock_ = -1;
@@ -888,11 +899,14 @@ void OscQueryServer::Stop() {
     CloseNativeSock(static_cast<NativeSocket>(mdnsSock_));
     mdnsSock_ = -1;
   }
-  if (thread_.joinable()) {
-    thread_.join();
-  }
   httpPort_.store(0, std::memory_order_relaxed);
   udpPort_.store(0, std::memory_order_relaxed);
+#ifdef _WIN32
+  if (wsaStarted_) {
+    ::WSACleanup();
+    wsaStarted_ = false;
+  }
+#endif
 }
 
 void OscQueryServer::SendMdnsAnnouncement() {
@@ -954,16 +968,23 @@ void OscQueryServer::SendMdnsAnnouncement() {
 
 void OscQueryServer::HandleHttpClient(intptr_t clientSock) {
   NativeSocket c = static_cast<NativeSocket>(clientSock);
+#ifndef _WIN32
+  if (c < 0 || c >= FD_SETSIZE) {
+    CloseNativeSock(c);
+    return;
+  }
+#endif
   // Windows Winsock2 inherits FIONBIO=1 from the listening socket on accept().
   // Wait briefly with select() and read until the full HTTP request header arrives
   // instead of closing immediately on WSAEWOULDBLOCK.
   char req[2048] = {};
   size_t total = 0;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
-  while (total + 1 < sizeof(req)) {
+  while (total + 1 < sizeof(req) && !stop_.load(std::memory_order_acquire)) {
     const auto now = std::chrono::steady_clock::now();
     if (now >= deadline) break;
-    const auto remainMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    const auto remainMs = std::min<long long>(
+        50, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
     fd_set rfds;
     FD_ZERO(&rfds);
     FD_SET(c, &rfds);
@@ -975,7 +996,8 @@ void OscQueryServer::HandleHttpClient(intptr_t clientSock) {
 #else
     const int ready = ::select(c + 1, &rfds, nullptr, nullptr, &tv);
 #endif
-    if (ready <= 0) break;
+    if (ready < 0) break;
+    if (ready == 0) continue;
     const int n = ::recv(c, req + total, static_cast<int>(sizeof(req) - 1 - total), 0);
     if (n <= 0) break;
     total += static_cast<size_t>(n);
@@ -983,7 +1005,7 @@ void OscQueryServer::HandleHttpClient(intptr_t clientSock) {
     if (std::strstr(req, "\r\n\r\n") != nullptr || std::strstr(req, "\n\n") != nullptr) break;
   }
 
-  if (total > 0) {
+  if (total > 0 && !stop_.load(std::memory_order_acquire)) {
     std::string_view sv(req, total);
     const bool isHostInfo = sv.find("HOST_INFO") != std::string_view::npos;
     const std::string body = isHostInfo
@@ -998,7 +1020,8 @@ void OscQueryServer::HandleHttpClient(intptr_t clientSock) {
     const std::string resp = oss.str();
     size_t sent = 0;
     const auto sendDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
-    while (sent < resp.size() && std::chrono::steady_clock::now() < sendDeadline) {
+    while (sent < resp.size() && !stop_.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < sendDeadline) {
       fd_set wfds;
       FD_ZERO(&wfds);
       FD_SET(c, &wfds);
@@ -1032,46 +1055,75 @@ void OscQueryServer::Run() {
 
     fd_set rfds;
     FD_ZERO(&rfds);
-    int maxFd = 0;
+#ifndef _WIN32
+    int maxFd = -1;
+#endif
+    bool tcpAdded = false;
+    bool udpAdded = false;
     const NativeSocket tcp = static_cast<NativeSocket>(tcpSock_);
     const NativeSocket udp = static_cast<NativeSocket>(udpSock_);
     if (tcp != kInvalidSock) {
-      FD_SET(tcp, &rfds);
 #ifndef _WIN32
-      if (tcp > maxFd) maxFd = tcp;
+      if (tcp >= 0 && tcp < FD_SETSIZE) {
+        FD_SET(tcp, &rfds);
+        if (tcp > maxFd) maxFd = tcp;
+        tcpAdded = true;
+      }
+#else
+      FD_SET(tcp, &rfds);
+      tcpAdded = true;
 #endif
     }
     if (udp != kInvalidSock) {
-      FD_SET(udp, &rfds);
 #ifndef _WIN32
-      if (udp > maxFd) maxFd = udp;
+      if (udp >= 0 && udp < FD_SETSIZE) {
+        FD_SET(udp, &rfds);
+        if (udp > maxFd) maxFd = udp;
+        udpAdded = true;
+      }
+#else
+      FD_SET(udp, &rfds);
+      udpAdded = true;
 #endif
+    }
+
+    if (!tcpAdded && !udpAdded) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      continue;
     }
 
     timeval tv{};
     tv.tv_sec = 0;
     tv.tv_usec = 50000;  // 50ms wakeup so Stop() exits cleanly in <50ms
+#ifdef _WIN32
+    const int ready = ::select(0, &rfds, nullptr, nullptr, &tv);
+#else
     const int ready = ::select(maxFd + 1, &rfds, nullptr, nullptr, &tv);
+#endif
     if (ready <= 0) continue;
 
-    if (tcp != kInvalidSock && FD_ISSET(tcp, &rfds)) {
+    if (tcpAdded && FD_ISSET(tcp, &rfds)) {
       NativeSocket client = ::accept(tcp, nullptr, nullptr);
       if (client != kInvalidSock) {
         HandleHttpClient(static_cast<intptr_t>(client));
       }
     }
 
-    if (udp != kInvalidSock && FD_ISSET(udp, &rfds)) {
+    if (udpAdded && FD_ISSET(udp, &rfds)) {
       for (int burst = 0; burst < 16; ++burst) {
         const int n = ::recv(udp, reinterpret_cast<char*>(udpBuf.data()), static_cast<int>(udpBuf.size()), 0);
         if (n <= 0) break;
-        ParseOscPacket(udpBuf.data(), static_cast<size_t>(n), [this](const OscMessageView& m) {
-          if (m.address == "/avatar/change" && m.argCount >= 1 && m.args[0].tag == 's') {
-            if (onAvatarChange_) {
-              onAvatarChange_(std::string(m.args[0].s));
+        try {
+          ParseOscPacket(udpBuf.data(), static_cast<size_t>(n), [this](const OscMessageView& m) {
+            if (m.address == "/avatar/change" && m.argCount >= 1 && m.args[0].tag == 's') {
+              if (onAvatarChange_) {
+                onAvatarChange_(std::string(m.args[0].s));
+              }
             }
-          }
-        });
+          });
+        } catch (...) {
+          // Malformed packet must never terminate OSCQuery thread
+        }
       }
     }
   }

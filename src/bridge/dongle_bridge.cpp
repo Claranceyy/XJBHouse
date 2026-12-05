@@ -27,19 +27,22 @@ openhouse::dongle::DongleManager& EnsureDongleManager() {
 }
 
 void PauseAllUsbForJob() {
-  bool hadDongles = false;
   {
     std::lock_guard lock(g_dongleMutex);
     if (g_dongleManager) {
-      hadDongles = !g_dongleManager->Dongles().empty();
       g_dongleManager->SetPaused(true);
       g_dongleManager->Poll(openhouse::dongle::Now());
     }
   }
-  if (hadDongles) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(160));
-  }
+  openhouse::dongle::DongleManager::WaitUntilDropped(2500);
   openhouse::installer::ReleaseAllDeviceHandles();
+}
+
+void RequestStopAllDongles() {
+  std::lock_guard lock(g_dongleMutex);
+  if (g_dongleManager) {
+    g_dongleManager->RequestStopAll();
+  }
 }
 
 std::shared_ptr<openhouse::dongle::Dongle> FindDongleBySerial(const std::string& serial) {
@@ -53,15 +56,33 @@ std::shared_ptr<openhouse::dongle::Dongle> FindDongleBySerial(const std::string&
   return nullptr;
 }
 
+std::shared_ptr<openhouse::dongle::Dongle> FindDongleAfterResume(const std::string& serial, int timeoutMs = 1500) {
+  {
+    std::lock_guard lock(g_dongleMutex);
+    auto& mgr = EnsureDongleManager();
+    if (mgr.Paused()) {
+      openhouse::installer::ReleaseAllDeviceHandles();
+      mgr.SetPaused(false);
+    }
+    if (auto d = FindDongleBySerial(serial)) return d;
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+  while (std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::lock_guard lock(g_dongleMutex);
+    if (auto d = FindDongleBySerial(serial)) return d;
+  }
+  return nullptr;
+}
+
 // ---- Background Async Job Runner (Firmware Flashing / Device Conversion) ----
 BackgroundJob g_job;
 
 void ShutdownDongles() {
-  {
-    std::lock_guard lock(g_dongleMutex);
-    g_dongleManager.reset();
-  }
+  // Always close all installer HidPool handles BEFORE DongleManager::~DongleManager() calls hid_exit().
   openhouse::installer::ReleaseAllDeviceHandles();
+  std::lock_guard lock(g_dongleMutex);
+  g_dongleManager.reset();
 }
 
 namespace {
@@ -329,7 +350,11 @@ char* RunDongleAction(const std::string& serial, Fn&& queueFn, int timeoutSec = 
   std::shared_ptr<openhouse::dongle::Dongle> dongle;
   {
     std::lock_guard lock(g_dongleMutex);
-    EnsureDongleManager().SetPaused(false);
+    auto& mgr = EnsureDongleManager();
+    if (mgr.Paused()) {
+      openhouse::installer::ReleaseAllDeviceHandles();
+      mgr.SetPaused(false);
+    }
     dongle = FindDongleBySerial(serial);
   }
   if (!dongle) return Err("未检测到目标 Doorman 接收器");
@@ -375,6 +400,9 @@ char* DongleCommand(const std::string& method, const json& params) {
     const bool active = params.value("active", true);
     std::lock_guard lock(g_dongleMutex);
     auto& mgr = EnsureDongleManager();
+    if (active && !g_job.Running()) {
+      openhouse::installer::ReleaseAllDeviceHandles();
+    }
     mgr.SetPaused(!active);
     if (!active) {
       mgr.Poll(openhouse::dongle::Now());
@@ -386,6 +414,9 @@ char* DongleCommand(const std::string& method, const json& params) {
     std::lock_guard lock(g_dongleMutex);
     auto& mgr = EnsureDongleManager();
     if (!g_job.Running() && params.value("ensureActive", true)) {
+      if (mgr.Paused()) {
+        openhouse::installer::ReleaseAllDeviceHandles();
+      }
       mgr.SetPaused(false);
     }
     mgr.Poll(openhouse::dongle::Now());
@@ -528,7 +559,11 @@ char* DongleCommand(const std::string& method, const json& params) {
     std::shared_ptr<openhouse::dongle::Dongle> d;
     {
       std::lock_guard lock(g_dongleMutex);
-      EnsureDongleManager().SetPaused(false);
+      auto& mgr = EnsureDongleManager();
+      if (mgr.Paused()) {
+        openhouse::installer::ReleaseAllDeviceHandles();
+        mgr.SetPaused(false);
+      }
       d = FindDongleBySerial(serial);
     }
     if (!d) return Err("未检测到目标 Doorman 接收器");
@@ -580,7 +615,11 @@ char* DongleCommand(const std::string& method, const json& params) {
     std::shared_ptr<openhouse::dongle::Dongle> d;
     {
       std::lock_guard lock(g_dongleMutex);
-      EnsureDongleManager().SetPaused(false);
+      auto& mgr = EnsureDongleManager();
+      if (mgr.Paused()) {
+        openhouse::installer::ReleaseAllDeviceHandles();
+        mgr.SetPaused(false);
+      }
       d = FindDongleBySerial(serial);
     }
     if (!d) return Err("未检测到目标 Doorman 接收器");
@@ -646,13 +685,15 @@ char* DongleCommand(const std::string& method, const json& params) {
     const std::string serial = params.value("serial", std::string{});
     const int satId = params.value("satId", -1);
     if (serial.empty() || satId < 0 || satId >= 2) return Err("请选择目标主接收器和中继器");
-    std::shared_ptr<openhouse::dongle::Dongle> dongle;
-    {
-      std::lock_guard lock(g_dongleMutex);
-      EnsureDongleManager().SetPaused(false);
-      dongle = FindDongleBySerial(serial);
-    }
+    std::shared_ptr<openhouse::dongle::Dongle> dongle = FindDongleAfterResume(serial, 1500);
     if (!dongle) return Err("未检测到目标主接收器");
+    // Wait briefly after resume for the dongle worker to finish opening and initial handshake.
+    const auto readyDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+    while (dongle->Alive() && std::chrono::steady_clock::now() < readyDeadline) {
+      const auto snap = dongle->Snapshot();
+      if (snap.open && snap.firmware > 0) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
     if (!g_job.Start([dongle, satId, serial](BackgroundJob& job) {
       job.Log("开始通过主接收器 " + serial + " 无线升级中继器 Sat #" + std::to_string(satId) + "...");
       job.Status(0.05f, "正在通过主接收器连接无线中继器...");
@@ -678,7 +719,8 @@ char* DongleCommand(const std::string& method, const json& params) {
           },
           [prom](bool ok, const std::string& msg) {
             try { prom->set_value({ok, msg}); } catch (...) {}
-          });
+          },
+          /*callerHoldsFlashLock=*/true);
       // The dongle completes the promise on success, disconnect or shutdown.
       // Hold the maintenance lock until the transfer actually finishes.
       const auto [ok, msg] = fut.get();
@@ -701,14 +743,21 @@ char* DongleCommand(const std::string& method, const json& params) {
     if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
     const std::string serial = params.value("serial", std::string{});
     const int slot = params.value("slot", -1);
-    std::shared_ptr<openhouse::dongle::Dongle> dongle;
-    {
-      std::lock_guard lock(g_dongleMutex);
-      EnsureDongleManager().SetPaused(false);
-      dongle = FindDongleBySerial(serial);
-    }
+    std::shared_ptr<openhouse::dongle::Dongle> dongle = FindDongleAfterResume(serial, 1500);
     if (!dongle) return Err("未检测到目标 Doorman 接收器");
-    const auto snap = dongle->Snapshot();
+    auto snap = dongle->Snapshot();
+    if (slot >= 0 && slot < openhouse::dongle::kSlots) {
+      const auto slotDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+      while (dongle->Alive() && std::chrono::steady_clock::now() < slotDeadline) {
+        const auto& cand = snap.slots[size_t(slot)];
+        if (snap.open && snap.firmware > 0 && slot < snap.slotCount && cand.used && cand.active &&
+            (cand.radio != 0 || cand.storedRadio != 0)) {
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        snap = dongle->Snapshot();
+      }
+    }
     if (slot < 0 || slot >= snap.slotCount || slot >= openhouse::dongle::kSlots) {
       return Err("无效的接收器槽位编号");
     }
@@ -764,7 +813,8 @@ char* DongleCommand(const std::string& method, const json& params) {
           },
           [prom](bool ok, const std::string& msg) {
             try { prom->set_value({ok, msg}); } catch (...) {}
-          });
+          },
+          /*callerHoldsFlashLock=*/true);
       const auto [ok, msg] = fut.get();
       if (!ok) {
         const std::string errText = msg.empty() ? "槽位无线电 OTA 升级失败" : msg;

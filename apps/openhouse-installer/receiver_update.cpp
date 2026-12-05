@@ -36,8 +36,15 @@ bool ReadReceiver(const std::string& serial, DoormanDongleInfo* target) {
 }  // namespace
 
 bool EnterReceiverBootloader(bool nordic, const std::string& soc, const std::string& serial,
-                            const std::string& location, const std::function<bool(std::string*)>& enter,
-                            ReceiverBootloader* target, std::string* error) {
+                             const std::string& location, const std::function<bool(std::string*)>& enter,
+                             ReceiverBootloader* target, std::string* error, bool callerHoldsFlashLock) {
+  lh::platform::FirmwareFlashLock flashLock;
+  if (!callerHoldsFlashLock && !flashLock.TryAcquire()) {
+    if (error) {
+      *error = "检测到其他进程或任务（如 SteamVR 后台驱动或其他刷机窗口）正在刷写固件，已拦截并发写入，请等待完成或关闭 SteamVR 后再试";
+    }
+    return false;
+  }
   std::vector<Uf2Candidate> drivesBefore;
   std::vector<SerialCandidate> portsBefore;
   if (nordic) portsBefore = Identities(lh::dfu::FindBootloaderPortsWithIdentity());
@@ -79,10 +86,19 @@ bool DfuPortStillConnected(const lh::dfu::BootloaderPort& selected) {
 }
 
 bool UpdateLegacyReceiver(const std::string& serial, int boardId, bool softDevice, const fs::path& file,
-                          const std::function<void(float)>& progress, uint16_t* runningVersion, std::string* error) {
+                          const std::function<void(float)>& progress, uint16_t* runningVersion, std::string* error,
+                          bool callerHoldsFlashLock) {
   const auto* board = lh::doorman_boards::FindExact(boardId, softDevice);
   if (!board) board = lh::doorman_boards::Find(boardId, false);
   if (!board || serial.empty() || board->indexRadio) { *error = "unknown receiver or unsupported board"; return false; }
+  // Canonical lock acquisition order: FirmwareFlashLock FIRST, then FirmwareActivity.
+  lh::platform::FirmwareFlashLock flashLock;
+  if (!callerHoldsFlashLock && !flashLock.TryAcquire()) {
+    if (error) {
+      *error = "检测到其他进程或任务（如 SteamVR 后台驱动或其他刷机窗口）正在刷写固件，已拦截并发写入，请等待完成或关闭 SteamVR 后再试";
+    }
+    return false;
+  }
   lh::platform::FirmwareActivity activity;
   if (!activity.Acquire()) { *error = "a desktop update is in progress"; return false; }
   const bool nordic = std::string(board->bootloader) == "nordic_dfu";
@@ -108,7 +124,8 @@ bool UpdateLegacyReceiver(const std::string& serial, int boardId, bool softDevic
     }
     return true;
   };
-  if (!EnterReceiverBootloader(nordic, board->soc, serial, location, enter, &target, error)) return false;
+  if (!EnterReceiverBootloader(nordic, board->soc, serial, location, enter, &target, error,
+                               /*callerHoldsFlashLock=*/true)) return false;
   if (const auto* port = std::get_if<lh::dfu::BootloaderPort>(&target)) {
     if (!lh::dfu::Flash(port->port, hex, progress, error)) return false;
   } else if (!CopyUf2Image(std::get<Uf2Drive>(target), *board, uf2, error, progress)) return false;

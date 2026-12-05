@@ -30,6 +30,11 @@ std::string Lower(std::string s) {
   return s;
 }
 
+std::string GetString(const json& j, const char* key) {
+  const auto it = j.find(key);
+  return it != j.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
 bool Contains(const json& j, const char* key, const char* what) {
   return j.contains(key) && j.at(key).is_string() && Lower(j.at(key).get<std::string>()).find(what) != std::string::npos;
 }
@@ -57,7 +62,14 @@ class Console {
 #ifdef _WIN32
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     HANDLE inRead = nullptr, outWrite = nullptr;
-    if (!CreatePipe(&inRead, &in_, &sa, 0) || !CreatePipe(&out_, &outWrite, &sa, 0)) {
+    if (!CreatePipe(&inRead, &in_, &sa, 0)) {
+      *error = "couldn't create pipes for lighthouse_console";
+      return false;
+    }
+    if (!CreatePipe(&out_, &outWrite, &sa, 0)) {
+      CloseHandle(inRead);
+      CloseHandle(in_);
+      in_ = nullptr;
       *error = "couldn't create pipes for lighthouse_console";
       return false;
     }
@@ -75,14 +87,23 @@ class Console {
     CloseHandle(inRead);
     CloseHandle(outWrite);
     if (!ok) {
+      CloseHandle(in_);
+      CloseHandle(out_);
+      in_ = out_ = nullptr;
       *error = "couldn't start SteamVR's lighthouse_console";
       return false;
     }
     CloseHandle(pi.hThread);
     process_ = pi.hProcess;
 #else
-    int in[2], out[2];
-    if (pipe(in) || pipe(out)) { *error = "couldn't create pipes for lighthouse_console"; return false; }
+    int in[2] = {-1, -1}, out[2] = {-1, -1};
+    if (pipe(in) != 0) { *error = "couldn't create pipes for lighthouse_console"; return false; }
+    if (pipe(out) != 0) {
+      close(in[0]);
+      close(in[1]);
+      *error = "couldn't create pipes for lighthouse_console";
+      return false;
+    }
     pid_ = fork();
     if (pid_ == 0) {
       dup2(in[0], 0);
@@ -91,13 +112,18 @@ class Console {
       close(in[1]);
       close(out[0]);
       if (chdir(workDir.c_str()) != 0) _exit(127);
-      const std::string path = exe.string();
+      const std::string path = Utf8(exe);
       execl(path.c_str(), path.c_str(), "/serial", serial.c_str(), static_cast<char*>(nullptr));
       _exit(127);
     }
     close(in[0]);
     close(out[1]);
-    if (pid_ < 0) { *error = "couldn't start SteamVR's lighthouse_console"; return false; }
+    if (pid_ < 0) {
+      close(in[1]);
+      close(out[0]);
+      *error = "couldn't start SteamVR's lighthouse_console";
+      return false;
+    }
     in_ = in[1];
     out_ = out[0];
     fcntl(out_, F_SETFL, fcntl(out_, F_GETFL) | O_NONBLOCK);
@@ -124,24 +150,26 @@ class Console {
 
   void Stop() {
 #ifdef _WIN32
+    // Close stdin write pipe first so a wedged child never blocks Stop() inside WriteFile;
+    // EOF signals a responsive lighthouse_console to exit cleanly.
+    if (in_) { CloseHandle(in_); in_ = nullptr; }
+    if (out_) { CloseHandle(out_); out_ = nullptr; }
     if (process_) {
-      DWORD written = 0;
-      ::WriteFile(in_, "exit\n", 5, &written, nullptr);
-      if (WaitForSingleObject(process_, 3000) != WAIT_OBJECT_0) TerminateProcess(process_, 1);
+      if (WaitForSingleObject(process_, 1500) != WAIT_OBJECT_0) {
+        TerminateProcess(process_, 1);
+        WaitForSingleObject(process_, 1000);
+      }
       CloseHandle(process_);
       process_ = nullptr;
     }
-    if (in_) { CloseHandle(in_); in_ = nullptr; }
-    if (out_) { CloseHandle(out_); out_ = nullptr; }
 #else
+    if (in_ >= 0) { close(in_); in_ = -1; }
+    if (out_ >= 0) { close(out_); out_ = -1; }
     if (pid_ > 0) {
-      if (write(in_, "exit\n", 5) < 0) {}
-      for (int i = 0; i < 30 && waitpid(pid_, nullptr, WNOHANG) == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      for (int i = 0; i < 15 && waitpid(pid_, nullptr, WNOHANG) == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
       if (waitpid(pid_, nullptr, WNOHANG) == 0) { kill(pid_, SIGKILL); waitpid(pid_, nullptr, 0); }
       pid_ = -1;
     }
-    if (in_ >= 0) { close(in_); in_ = -1; }
-    if (out_ >= 0) { close(out_); out_ = -1; }
 #endif
   }
 
@@ -245,9 +273,9 @@ std::string SafeName(const std::string& serial) {
 
 DeviceKind KindOf(const json& config) {
   if (!config.is_object()) return DeviceKind::Unknown;
-  const std::string cls = Lower(config.value("device_class", ""));
+  const std::string cls = Lower(GetString(config, "device_class"));
   if (cls == "hmd") return DeviceKind::Headset;
-  if (Lower(config.value("tracked_controller_role", "")) == "generic_tracker") return DeviceKind::Tracker;
+  if (Lower(GetString(config, "tracked_controller_role")) == "generic_tracker") return DeviceKind::Tracker;
   if (cls == "generic_tracker") return DeviceKind::Tracker;
   if (cls == "controller") return DeviceKind::Controller;
   return DeviceKind::Unknown;
@@ -279,7 +307,7 @@ bool ConvertKind(const json& config, DeviceKind to, uint16_t pid, const json* or
     return true;
   }
   j["device_class"] = "controller";
-  if (Lower(j.value("tracked_controller_role", "")) == "generic_tracker") j.erase("tracked_controller_role");
+  if (Lower(GetString(j, "tracked_controller_role")) == "generic_tracker") j.erase("tracked_controller_role");
   // A wand that was made a tracker by hand usually got a tracker's model and name too: the
   // wand's own, so SteamVR draws and binds it as a Vive controller again.
   if (pid == kWandPid) {

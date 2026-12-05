@@ -85,6 +85,7 @@ function getDeviceSeeingBases(d: TelemetryDevice): Set<string> {
 }
 
 function shortSerial(serial: string): string {
+  if (!serial) return '';
   return serial.length > 4 ? serial.slice(-4) : serial;
 }
 
@@ -193,6 +194,8 @@ export function VrOverlayView({
   const [sharedBodyMap, setSharedBodyMap] = useState<SharedBodyMapPayload | null>(null);
   const bodyWriterRef = useRef<BodyBindingsWriter | null>(null);
   const bodyWritingRef = useRef(false);
+  const sharedBodyMapInFlightRef = useRef<Promise<void> | null>(null);
+  const mountedRef = useRef(true);
   const [selectedSlot, setSelectedSlot] = useState<TarkovHudSlotKey | null>(null);
   const [selectedUnassignedKey, setSelectedUnassignedKey] = useState<string | null>(null);
   const [hudNotice, setHudNotice] = useState<{ text: string; err: boolean } | null>(null);
@@ -244,7 +247,7 @@ export function VrOverlayView({
   const refreshSavedConfig = useCallback(async () => {
     try {
       const cfg = await callBridge<SavedSpaceCalibConfig>('spacecalib.get_saved_config');
-      if (cfg && typeof cfg.enabled === 'boolean') {
+      if (mountedRef.current && cfg && typeof cfg.enabled === 'boolean') {
         setSavedConfig(cfg);
       }
     } catch {
@@ -254,22 +257,35 @@ export function VrOverlayView({
 
   const refreshSharedBodyMap = useCallback(async () => {
     if (bodyWritingRef.current) return;
-    try {
-      const map = await loadSharedBodyMap();
-      setSharedBodyMap(map);
-      bodyWriterRef.current = new BodyBindingsWriter(map?.slots ?? {});
-      if (map?.skin === 'tarkov' || map?.skin === 'girl' || map?.skin === 'cat') {
-        applyTarkovHudSkinLocal(map.skin);
+    if (sharedBodyMapInFlightRef.current) return sharedBodyMapInFlightRef.current;
+    let task: Promise<void> | null = null;
+    task = (async () => {
+      try {
+        const map = await loadSharedBodyMap();
+        if (!mountedRef.current || bodyWritingRef.current) return;
+        setSharedBodyMap(map);
+        bodyWriterRef.current = new BodyBindingsWriter(map?.slots ?? {});
+        if (map?.skin === 'tarkov' || map?.skin === 'girl' || map?.skin === 'cat') {
+          applyTarkovHudSkinLocal(map.skin);
+        }
+      } catch {
+        // Ignore if unavailable
+      } finally {
+        if (sharedBodyMapInFlightRef.current === task) {
+          sharedBodyMapInFlightRef.current = null;
+        }
       }
-    } catch {
-      // Ignore if unavailable
-    }
+    })();
+    sharedBodyMapInFlightRef.current = task;
+    return task;
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     void refreshSavedConfig();
     void refreshSharedBodyMap();
     return () => {
+      mountedRef.current = false;
       if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
       if (renderTimerRef.current !== null) window.clearTimeout(renderTimerRef.current);
       if (doneBannerTimerRef.current !== null) window.clearTimeout(doneBannerTimerRef.current);
@@ -323,7 +339,7 @@ export function VrOverlayView({
         const discreteChanged =
           !prev ||
           !next ||
-          prev.devices.length !== next.devices.length ||
+          (prev.devices?.length ?? 0) !== (next.devices?.length ?? 0) ||
           prev.spaceCalib?.state !== next.spaceCalib?.state ||
           prev.spaceCalib?.samplesCollected !== next.spaceCalib?.samplesCollected ||
           prev.spaceCalib?.enabled !== next.spaceCalib?.enabled ||
@@ -609,7 +625,7 @@ export function VrOverlayView({
   const resolvedHmd = useMemo<TelemetryHmd | null>(() => {
     if (!state) return null;
     if (state.hmd && state.hmd.connected) return state.hmd;
-    const native = state.devices.find((d) => d.role === 'hmd' && d.connected);
+    const native = (state.devices ?? []).find((d) => d?.role === 'hmd' && d.connected);
     if (!native) return null;
     return {
       connected: true,
@@ -646,8 +662,9 @@ export function VrOverlayView({
 
   const lhDevices = useMemo<TelemetryDevice[]>(() => {
     if (!state) return [];
-    return state.devices.filter(
+    return (state.devices ?? []).filter(
       (d) =>
+        d &&
         d.role !== 'base' &&
         !(resolvedHmd && resolvedHmd.nativeLighthouse && d.serial === resolvedHmd.serial),
     );
@@ -1012,37 +1029,54 @@ export function VrOverlayView({
     };
   }, [isFullscreenCalib, activeDrag]);
 
-  // Smooth 3-second countdown loop (integer step + smooth rAF arc progress)
+  // Smooth 3-second countdown loop (~10 Hz state updates; pauses rAF visual ticks when hidden/minimized)
   useEffect(() => {
     if (vrPrepCountdown <= 0) {
       setVrCountdownFrac(1);
       return;
     }
+
+    const triggerPendingCalibration = () => {
+      setVrPrepCountdown(0);
+      setVrCountdownFrac(0);
+      const pending = pendingVrCalibRef.current;
+      pendingVrCalibRef.current = null;
+      if (!pending) return;
+      setCalibMinimized(false);
+      setCalibDoneBanner(null);
+      if (pending.kind === 'continuous_reset') {
+        void calibrationCommand('resetMount').catch((e) => showNotice(String(e), true));
+      } else {
+        const { kind: _k, ...params } = pending;
+        void calibrationCommand('startStatic', params)
+          .then(() => {
+            setSavedConfig((prev) => ({ ...prev, ...params, enabled: true, continuous: false }));
+          })
+          .catch((e) => showNotice(String(e), true));
+      }
+    };
+
+    if (!effectiveVisible || calibMinimized) {
+      const remainMs = Math.max(0, 3000 - (performance.now() - countdownStartRef.current));
+      const timerId = window.setTimeout(triggerPendingCalibration, remainMs);
+      return () => window.clearTimeout(timerId);
+    }
+
     let rafId = 0;
+    let lastTenths = -1;
     const tick = () => {
       const elapsedMs = performance.now() - countdownStartRef.current;
       const remainMs = Math.max(0, 3000 - elapsedMs);
-      setVrCountdownFrac(remainMs / 3000);
-      const nextDigit = Math.ceil(remainMs / 1000);
       if (remainMs <= 0) {
-        setVrPrepCountdown(0);
-        const pending = pendingVrCalibRef.current;
-        pendingVrCalibRef.current = null;
-        if (!pending) return;
-        setCalibMinimized(false);
-        setCalibDoneBanner(null);
-        if (pending.kind === 'continuous_reset') {
-          void calibrationCommand('resetMount').catch((e) => showNotice(String(e), true));
-        } else {
-          const { kind: _k, ...params } = pending;
-          void calibrationCommand('startStatic', params)
-            .then(() => {
-              setSavedConfig((prev) => ({ ...prev, ...params, enabled: true, continuous: false }));
-            })
-            .catch((e) => showNotice(String(e), true));
-        }
+        triggerPendingCalibration();
         return;
       }
+      const tenths = Math.ceil(remainMs / 100);
+      if (tenths !== lastTenths) {
+        lastTenths = tenths;
+        setVrCountdownFrac(Math.max(0, Math.min(1, (tenths * 100) / 3000)));
+      }
+      const nextDigit = Math.ceil(remainMs / 1000);
       if (nextDigit !== vrPrepCountdown && nextDigit >= 1 && nextDigit <= 3) {
         setVrPrepCountdown(nextDigit);
       }
@@ -1050,7 +1084,7 @@ export function VrOverlayView({
     };
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [vrPrepCountdown, showNotice]);
+  }, [vrPrepCountdown, effectiveVisible, calibMinimized, showNotice]);
 
   // Track calibration elapsed stopwatch + transition to completion card
   useEffect(() => {
@@ -1085,18 +1119,23 @@ export function VrOverlayView({
   }, [isCalibActiveState, sc, isContinuousOn]);
 
   useEffect(() => {
-    if (!isCalibActiveState) return;
+    if (!isCalibActiveState || calibMinimized || !effectiveVisible) return;
     if (calibStartRef.current === null) calibStartRef.current = performance.now();
     let rafId = 0;
+    let lastTenths = -1;
     const tick = () => {
       if (calibStartRef.current !== null) {
-        setCalibElapsedSec((performance.now() - calibStartRef.current) / 1000);
+        const tenths = Math.floor(Math.max(0, (performance.now() - calibStartRef.current) / 100));
+        if (tenths !== lastTenths) {
+          lastTenths = tenths;
+          setCalibElapsedSec(tenths / 10);
+        }
       }
       rafId = window.requestAnimationFrame(tick);
     };
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [isCalibActiveState]);
+  }, [isCalibActiveState, calibMinimized, effectiveVisible]);
 
   const handleRecalibrate = async () => {
     if (!telemetryConnected || !spaceEnabled) return;
@@ -1507,7 +1546,7 @@ export function VrOverlayView({
   }, [spaceEnabled, telemetryConnected, sc]);
 
   const seenBasesCount = knownBases.filter((b) => b.seen).length;
-  const connectedDevicesCount = state ? state.devices.filter((d) => d.connected).length : 0;
+  const connectedDevicesCount = state ? (state.devices ?? []).filter((d) => d?.connected).length : 0;
   const equippedCount = Object.values(slotStatuses).filter((s) => s?.bound).length;
   const batterySamples = [
     ...(hmdHudStatus.online && hmdHudStatus.battery !== null ? [hmdHudStatus.battery] : []),
@@ -1695,8 +1734,12 @@ export function VrOverlayView({
             setVrPrepCountdown(0);
             pendingVrCalibRef.current = null;
           }}
-          onCancelStatic={() => void calibrationCommand('cancel')}
-          onResetMount={() => void calibrationCommand('resetMount')}
+          onCancelStatic={() =>
+            void calibrationCommand('cancel').catch((e) => showNotice(String(e), true))
+          }
+          onResetMount={() =>
+            void calibrationCommand('resetMount').catch((e) => showNotice(String(e), true))
+          }
           onStopContinuous={() => void handleStopContinuousLearning()}
           onMinimize={() => setCalibMinimized(true)}
           onCloseDone={() => {
@@ -1979,7 +2022,7 @@ export function VrOverlayView({
                     </span>
                   </div>
                   <span className="font-mono text-sm font-bold tabular-nums text-zinc-200">
-                    {sc && (sc.active || sc.rmsErrorMm > 0)
+                    {sc && (sc.active || sc.rmsErrorMm > 0) && Number.isFinite(sc.rmsErrorMm)
                       ? `残差 ${sc.rmsErrorMm.toFixed(2)} mm`
                       : '未校准'}
                   </span>
@@ -2392,7 +2435,9 @@ function BodySlotInspectorCard({
                   : 'text-zinc-500'
               }`}
             >
-              {typeof st.lossPercent === 'number' ? `${st.lossPercent.toFixed(1)}%` : '--'}
+              {typeof st.lossPercent === 'number' && Number.isFinite(st.lossPercent)
+                ? `${st.lossPercent.toFixed(1)}%`
+                : '--'}
             </div>
           </div>
 
@@ -2400,7 +2445,7 @@ function BodySlotInspectorCard({
             <div className="text-xs font-medium text-zinc-400">信号 dBm</div>
             <div
               className={`mt-1 font-mono text-lg font-bold tabular-nums ${
-                typeof st.rssiDbm === 'number'
+                typeof st.rssiDbm === 'number' && Number.isFinite(st.rssiDbm)
                   ? st.rssiDbm <= -78
                     ? 'text-rose-400'
                     : st.rssiDbm <= -70
@@ -2409,14 +2454,16 @@ function BodySlotInspectorCard({
                   : 'text-zinc-500'
               }`}
             >
-              {typeof st.rssiDbm === 'number' ? Math.round(st.rssiDbm) : '--'}
+              {typeof st.rssiDbm === 'number' && Number.isFinite(st.rssiDbm)
+                ? Math.round(st.rssiDbm)
+                : '--'}
             </div>
           </div>
 
           <div className="glass-well rounded-xl px-3 py-2.5">
             <div className="text-xs font-medium text-zinc-400">帧率 Hz</div>
             <div className="mt-1 font-mono text-lg font-bold tabular-nums text-white">
-              {typeof st.fps === 'number' ? Math.round(st.fps) : '--'}
+              {typeof st.fps === 'number' && Number.isFinite(st.fps) ? Math.round(st.fps) : '--'}
             </div>
           </div>
         </div>
@@ -2742,20 +2789,22 @@ function FullWindowCalibrationStage({
           <div className="glass-card flex flex-col items-center rounded-2xl px-5 py-5">
             <span className="text-sm font-semibold text-zinc-400">拟合残差 RMS</span>
             <span className="mt-2 font-mono text-[38px] font-black tabular-nums text-emerald-300">
-              {doneBanner.rmsErrorMm.toFixed(2)}
+              {Number.isFinite(doneBanner.rmsErrorMm) ? doneBanner.rmsErrorMm.toFixed(2) : '0.00'}
               <span className="ml-1 text-lg font-bold text-zinc-400">mm</span>
             </span>
           </div>
           <div className="glass-card flex flex-col items-center rounded-2xl px-5 py-5">
             <span className="text-sm font-semibold text-zinc-400">多轴覆盖 · 质量</span>
             <span className="mt-2 font-mono text-[38px] font-black tabular-nums text-white">
-              {doneBanner.axisCoveragePct >= 0 ? `${Math.round(doneBanner.axisCoveragePct)}%` : gradeLabel}
+              {doneBanner.axisCoveragePct >= 0 && Number.isFinite(doneBanner.axisCoveragePct)
+                ? `${Math.round(doneBanner.axisCoveragePct)}%`
+                : gradeLabel}
             </span>
           </div>
           <div className="glass-card flex flex-col items-center rounded-2xl px-5 py-5">
             <span className="text-sm font-semibold text-zinc-400">本次校准用时</span>
             <span className="mt-2 font-mono text-[38px] font-black tabular-nums text-cyan-300">
-              {doneBanner.elapsedSec.toFixed(1)}
+              {Number.isFinite(doneBanner.elapsedSec) ? doneBanner.elapsedSec.toFixed(1) : '0.0'}
               <span className="ml-1 text-lg font-bold text-zinc-400">s</span>
             </span>
           </div>

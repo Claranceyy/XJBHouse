@@ -59,9 +59,33 @@ fs::path StockBaseStationImage(const fs::path& steamvr) {
   return best;
 }
 
+struct ScopedReleaseAllHandles {
+  ~ScopedReleaseAllHandles() { openhouse::installer::ReleaseAllDeviceHandles(); }
+};
+
+struct ScopedTempFile {
+  fs::path path;
+  ~ScopedTempFile() {
+    if (!path.empty()) {
+      std::error_code ec;
+      fs::remove(path, ec);
+    }
+  }
+};
+
 fs::path ExtractedBoardFile(const lh::doorman_boards::Board& b, const std::string& entry) {
   std::error_code ec;
-  const fs::path to = fs::temp_directory_path(ec) / ("xjbhouse-" + std::string(b.name) + "-" + entry);
+  fs::path base = fs::temp_directory_path(ec);
+  if (ec || base.empty()) {
+    ec.clear();
+    base = openhouse::installer::DataDirectory() / "tmp";
+    fs::create_directories(base, ec);
+    if (ec) return {};
+  }
+  static std::atomic<uint64_t> counter{0};
+  const std::string unique = "xjbhouse-" + std::to_string(lh::platform::ProcessId()) + "-" +
+                             std::to_string(++counter) + "-" + std::string(b.name) + "-" + entry;
+  const fs::path to = base / unique;
   return lh::dongle_firmware::Extract(DongleFwFolder(), b, entry, to) ? to : fs::path{};
 }
 
@@ -92,6 +116,7 @@ std::string DongleLabel(const openhouse::installer::DoormanDongleInfo& d) {
 }
 
 void WaitBrieflyAfterDoormanFlash(BackgroundJob& job, const std::string& expectedSerial, int board) {
+  ScopedReleaseAllHandles releaseAllGuard;
   job.Status(0.92f, "固件已写入，等待接收器重启...");
   std::this_thread::sleep_for(std::chrono::milliseconds(400));
   const auto start = std::chrono::steady_clock::now();
@@ -116,6 +141,7 @@ void WaitBrieflyAfterDoormanFlash(BackgroundJob& job, const std::string& expecte
 
 bool DoFlashUf2(BackgroundJob& job, const openhouse::installer::Uf2Drive& drive, int board,
                 const std::string& expectedSerial = {}) {
+  ScopedReleaseAllHandles releaseAllGuard;
   const lh::doorman_boards::Board* b = ResolveUf2Board(board, drive);
   if (!b) {
     job.Fail("未找到对应板型的固件配置 (ID " + std::to_string(board) + ")");
@@ -139,8 +165,10 @@ bool DoFlashUf2(BackgroundJob& job, const openhouse::installer::Uf2Drive& drive,
 
 bool DoFlashNordicDfu(BackgroundJob& job, const lh::dfu::BootloaderPort& boot, int board,
                       const std::string& expectedSerial = {}) {
+  ScopedReleaseAllHandles releaseAllGuard;
   const auto* b = lh::doorman_boards::Find(board, false);
-  const fs::path file = InstallImageForBoard(board, false);
+  const ScopedTempFile tempFile{InstallImageForBoard(board, false)};
+  const fs::path& file = tempFile.path;
   if (!b || file.empty()) {
     job.Fail("未找到对应板型的 HEX 固件镜像 (firmwares/dongle)");
     return false;
@@ -171,7 +199,8 @@ bool TransitionAndFlash(BackgroundJob& job, int boardId, const std::string& expe
   openhouse::installer::ReceiverBootloader target;
   std::string error;
   job.Status(0.08f, "正在等待所选接收器进入刷机模式...");
-  if (!openhouse::installer::EnterReceiverBootloader(isNordicDfu, expectedSoc, serial, location, enter, &target, &error)) {
+  if (!openhouse::installer::EnterReceiverBootloader(isNordicDfu, expectedSoc, serial, location, enter, &target, &error,
+                                                     /*callerHoldsFlashLock=*/true)) {
     job.Fail(error);
     return false;
   }
@@ -325,6 +354,7 @@ char* ScanAll(const json& params) {
   }
   std::lock_guard scanLock(g_scanMutex);
   PauseAllUsbForJob();
+  ScopedReleaseAllHandles releaseAllGuard;
   const bool includeRadios = params.value("includeRadios", true);
   const fs::path steamvr = ResolveSteamVR(params);
   const uint16_t pkgDongleFw = lh::dongle_firmware::PackageVersion(DongleFwFolder());
@@ -634,6 +664,7 @@ char* FlashDongleExisting(const json& params) {
   {
     std::lock_guard scanLock(g_scanMutex);
     PauseAllUsbForJob();
+    ScopedReleaseAllHandles releaseAllGuard;
     const auto dongles = openhouse::installer::FindDoormanDongles();
     if (dongles.empty()) {
       return Err("未检测到 Doorman 接收器");
@@ -654,6 +685,7 @@ char* FlashDongleExisting(const json& params) {
   }
 
   if (!g_job.Start([targetDongle, updateRadios](BackgroundJob& job) {
+    ScopedReleaseAllHandles releaseAllGuard;
     const auto* board = targetDongle.Board();
     if (!board || !targetDongle.firmware) { job.Fail("接收器板型或固件未应答"); return false; }
     if (targetDongle.IndexRadio()) {
@@ -778,13 +810,15 @@ char* FlashIndexRadio(const json& params) {
   const fs::path steamvr = ResolveSteamVR(params);
   if (steamvr.empty()) return Err("未找到有效的 SteamVR 目录");
   const std::string pkg = openhouse::installer::IndexRadioPackage(openhouse::installer::Utf8(steamvr));
-  const fs::path img = IndexImageFile();
   if (pkg.empty()) return Err("未找到 SteamVR Index 无线电基准固件包");
   if (!restore) return Err("当前内置 Index 镜像没有与之匹配的厂商签名包");
+  auto tempImg = std::make_shared<ScopedTempFile>();
+  if (!restore) tempImg->path = IndexImageFile();
 
   {
     std::lock_guard scanLock(g_scanMutex);
     PauseAllUsbForJob();
+    ScopedReleaseAllHandles releaseAllGuard;
     if (serial.empty()) {
       if (fromBootloader) {
         const auto boots = lh::dfu::FindValveBootloaders();
@@ -798,13 +832,14 @@ char* FlashIndexRadio(const json& params) {
   }
   if (serial.empty()) return Err("未检测到目标 Valve Index 无线电");
 
-  if (!g_job.Start([serial, restore, fromBootloader, pkg, img](BackgroundJob& job) {
+  if (!g_job.Start([serial, restore, fromBootloader, pkg, tempImg](BackgroundJob& job) {
+    ScopedReleaseAllHandles releaseAllGuard;
     std::string err, chip;
     auto enterFn = [serial, fromBootloader]() -> bool {
       if (fromBootloader) return true;
       return openhouse::installer::TriggerIndexRadioDfu(serial);
     };
-    if (!openhouse::installer::FlashIndexRadio(serial, enterFn, restore ? std::string{} : openhouse::installer::Utf8(img), pkg,
+    if (!openhouse::installer::FlashIndexRadio(serial, enterFn, restore ? std::string{} : openhouse::installer::Utf8(tempImg->path), pkg,
                                                [&](float f, const std::string& st) { job.Status(f * 0.9f, st); }, &err, &chip)) {
       job.Fail(err);
       return false;
@@ -857,6 +892,7 @@ char* FlashWired(const json& params) {
   {
     std::lock_guard scanLock(g_scanMutex);
     PauseAllUsbForJob();
+    ScopedReleaseAllHandles releaseAllGuard;
     const auto liveDevices = openhouse::installer::FindWiredDevices();
     for (const auto& ser : requestedSerials) {
       auto it = std::find_if(liveDevices.begin(), liveDevices.end(), [&](const auto& d) { return d.serial == ser; });
@@ -872,6 +908,7 @@ char* FlashWired(const json& params) {
   if (chosen.empty()) return Err("未检测到可刷写的有线连接设备");
 
   if (!g_job.Start([chosen, steamvr, restore](BackgroundJob& job) {
+    ScopedReleaseAllHandles releaseAllGuard;
     bool allOk = true;
     for (size_t i = 0; i < chosen.size(); ++i) {
       const auto& d = chosen[i];
@@ -939,6 +976,9 @@ char* ExitWiredBootloader(const json& params) {
 
 char* FlashWireless(const json& params) {
   if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
+  if (lh::platform::VrserverRunning()) {
+    return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行无线固件刷写");
+  }
   const bool restore = params.value("restore", false);
   const fs::path steamvr = ResolveSteamVR(params);
   if (restore && steamvr.empty()) return Err("还原原厂无线电固件需要指定 SteamVR 目录");
@@ -966,6 +1006,7 @@ char* FlashWireless(const json& params) {
   {
     std::lock_guard scanLock(g_scanMutex);
     PauseAllUsbForJob();
+    ScopedReleaseAllHandles releaseAllGuard;
     const auto allWireless = openhouse::installer::FindWirelessDevices();
     const auto stockModels = steamvr.empty() ? std::vector<openhouse::installer::StockModel>{} : openhouse::installer::StockModels(steamvr);
 
@@ -999,6 +1040,11 @@ char* FlashWireless(const json& params) {
   if (chosen.empty()) return Err("未找到匹配的在线无线设备或对应原厂固件");
 
   if (!g_job.Start([chosen](BackgroundJob& job) {
+    ScopedReleaseAllHandles releaseAllGuard;
+    if (lh::platform::VrserverRunning()) {
+      job.Fail("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行无线固件刷写");
+      return false;
+    }
     bool allOk = true;
     for (size_t i = 0; i < chosen.size(); ++i) {
       const auto& [dev, file] = chosen[i];

@@ -274,8 +274,38 @@ const PLUGIN_TEMPLATE_JSON = JSON.stringify(
   2,
 );
 
+function safeNum(v: unknown, fallback = 0): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
 function clamp(v: number, lo: number, hi: number): number {
-  return v < lo ? lo : v > hi ? hi : v;
+  const n = safeNum(v, lo <= 0 && hi >= 0 ? 0 : lo);
+  return n < lo ? lo : n > hi ? hi : n;
+}
+
+function mergeFaceConfig(cfg: Partial<FaceTrackingConfig> | null | undefined): FaceTrackingConfig {
+  if (!cfg || typeof cfg !== 'object') return DEFAULT_CONFIG;
+  const rawOverrides =
+    cfg.avatarOverrides && typeof cfg.avatarOverrides === 'object' ? cfg.avatarOverrides : {};
+  const mergedOverrides: Record<string, FaceTuningParams> = {};
+  for (const [k, v] of Object.entries(rawOverrides)) {
+    if (v && typeof v === 'object') {
+      mergedOverrides[k] = { ...DEFAULT_TUNING, ...v };
+    }
+  }
+  return {
+    ...DEFAULT_CONFIG,
+    ...cfg,
+    globalTuning: {
+      ...DEFAULT_TUNING,
+      ...(cfg.globalTuning && typeof cfg.globalTuning === 'object' ? cfg.globalTuning : {}),
+    },
+    avatarOverrides: {
+      ...DEFAULT_CONFIG.avatarOverrides,
+      ...mergedOverrides,
+    },
+    customRules: Array.isArray(cfg.customRules) ? cfg.customRules : [],
+  };
 }
 
 function drawFaceHud(
@@ -330,10 +360,19 @@ function drawFaceHud(
   const eyeSep = Math.min(68, splitX * 0.23);
   const eyeR = Math.min(35, splitX * 0.12, h * 0.175);
 
+  const pBrowUp = clamp(preview.browUp, 0, 1);
+  const pBrowDown = clamp(preview.browDown, 0, 1);
+  const pCheekPuff = clamp(preview.cheekPuff, 0, 1);
+  const pMouthSmile = clamp(preview.mouthSmile, 0, 1);
+  const pMouthFrown = clamp(preview.mouthFrown, 0, 1);
+  const pMouthPucker = clamp(preview.mouthPucker, 0, 1);
+  const pJawOpen = clamp(preview.jawOpen, 0, 1);
+  const pTongueOut = clamp(preview.tongueOut, 0, 1);
+
   // Draw brow arcs above left & right eyes
   const drawBrow = (cx: number, sign: number) => {
-    const lift = preview.browUp * 10 - preview.browDown * 8;
-    const tilt = preview.browDown * 6 * sign;
+    const lift = pBrowUp * 10 - pBrowDown * 8;
+    const tilt = pBrowDown * 6 * sign;
     ctx.strokeStyle = active ? accent : mutedCol;
     ctx.lineWidth = 2.4;
     ctx.lineCap = 'round';
@@ -353,11 +392,14 @@ function drawFaceHud(
     open: number,
     wide: number,
   ) => {
+    const safeWide = clamp(wide, 0, 1);
+    const safeGx = clamp(gx, -1, 1);
+    const safeGy = clamp(gy, -1, 1);
     // Outer optical reticle ring
     ctx.strokeStyle = lineCol;
     ctx.lineWidth = 1.2;
     ctx.beginPath();
-    ctx.arc(cx, eyeY, eyeR + 4 + wide * 3, 0, Math.PI * 2);
+    ctx.arc(cx, eyeY, Math.max(1, eyeR + 4 + safeWide * 3), 0, Math.PI * 2);
     ctx.stroke();
 
     // Crosshairs
@@ -371,46 +413,48 @@ function drawFaceHud(
 
     // Clipped eye aperture based on openness
     const effOpen = offHead ? 0.04 : clamp(open, 0.04, 1.0);
-    const apertureH = eyeR * (0.12 + effOpen * 0.88 + wide * 0.12);
+    const apertureH = Math.max(1, eyeR * (0.12 + effOpen * 0.88 + safeWide * 0.12));
 
     ctx.save();
     ctx.beginPath();
-    ctx.ellipse(cx, eyeY, eyeR, apertureH, 0, 0, Math.PI * 2);
+    ctx.ellipse(cx, eyeY, Math.max(1, eyeR), apertureH, 0, 0, Math.PI * 2);
     ctx.fillStyle = isDark ? 'rgba(15,23,42,0.92)' : 'rgba(255,255,255,0.95)';
     ctx.fill();
     ctx.clip();
 
     // Iris & pupil shifted by gaze
-    const ix = cx + clamp(gx, -1, 1) * (eyeR * 0.56);
-    const iy = eyeY - clamp(gy, -1, 1) * (eyeR * 0.48);
-    const irisR = eyeR * 0.46;
+    const ix = cx + safeGx * (eyeR * 0.56);
+    const iy = eyeY - safeGy * (eyeR * 0.48);
+    const irisR = Math.max(2.5, eyeR * 0.46);
 
-    const grad = ctx.createRadialGradient(ix, iy, 2, ix, iy, irisR);
-    grad.addColorStop(0, active ? accent : mutedCol);
-    grad.addColorStop(0.65, active ? accentSoft : 'rgba(148,163,184,0.18)');
-    grad.addColorStop(1, 'transparent');
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.arc(ix, iy, irisR, 0, Math.PI * 2);
-    ctx.fill();
+    if (Number.isFinite(ix) && Number.isFinite(iy) && Number.isFinite(irisR)) {
+      const grad = ctx.createRadialGradient(ix, iy, 2, ix, iy, irisR);
+      grad.addColorStop(0, active ? accent : mutedCol);
+      grad.addColorStop(0.65, active ? accentSoft : 'rgba(148,163,184,0.18)');
+      grad.addColorStop(1, 'transparent');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(ix, iy, irisR, 0, Math.PI * 2);
+      ctx.fill();
 
-    ctx.strokeStyle = active ? accent : mutedCol;
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.arc(ix, iy, irisR * 0.72, 0, Math.PI * 2);
-    ctx.stroke();
+      ctx.strokeStyle = active ? accent : mutedCol;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(ix, iy, irisR * 0.72, 0, Math.PI * 2);
+      ctx.stroke();
 
-    ctx.fillStyle = isDark ? '#F8FAFC' : '#0F172A';
-    ctx.beginPath();
-    ctx.arc(ix, iy, irisR * 0.28, 0, Math.PI * 2);
-    ctx.fill();
+      ctx.fillStyle = isDark ? '#F8FAFC' : '#0F172A';
+      ctx.beginPath();
+      ctx.arc(ix, iy, irisR * 0.28, 0, Math.PI * 2);
+      ctx.fill();
+    }
     ctx.restore();
 
     // Eyelid outline
     ctx.strokeStyle = active ? (effOpen < 0.18 ? '#F59E0B' : accent) : mutedCol;
     ctx.lineWidth = 1.8;
     ctx.beginPath();
-    ctx.ellipse(cx, eyeY, eyeR, apertureH, 0, 0, Math.PI * 2);
+    ctx.ellipse(cx, eyeY, Math.max(1, eyeR), apertureH, 0, 0, Math.PI * 2);
     ctx.stroke();
   };
 
@@ -418,9 +462,9 @@ function drawFaceHud(
   drawEye(faceCx + eyeSep, preview.rightEyeX, preview.rightEyeY, preview.rightEyeOpen, preview.rightEyeWide);
 
   // Stylized Cheek Puff indicators
-  if (preview.cheekPuff > 0.05) {
-    ctx.fillStyle = `rgba(${accentRgb}, ${clamp(preview.cheekPuff * 0.35, 0.05, 0.38)})`;
-    const r = 10 + preview.cheekPuff * 12;
+  if (pCheekPuff > 0.05) {
+    ctx.fillStyle = `rgba(${accentRgb}, ${clamp(pCheekPuff * 0.35, 0.05, 0.38)})`;
+    const r = 10 + pCheekPuff * 12;
     ctx.beginPath();
     ctx.arc(faceCx - eyeSep - 10, h * 0.72, r, 0, Math.PI * 2);
     ctx.arc(faceCx + eyeSep + 10, h * 0.72, r, 0, Math.PI * 2);
@@ -429,9 +473,9 @@ function drawFaceHud(
 
   // Stylized Mouth + Tongue contour at lower center
   const mouthY = h * 0.77;
-  const mouthW = (44 + preview.mouthSmile * 14 - preview.mouthPucker * 18) * (splitX / 340);
-  const mouthOpenH = 3 + preview.jawOpen * 26;
-  const cornerLift = (preview.mouthSmile - preview.mouthFrown) * 10;
+  const mouthW = (44 + pMouthSmile * 14 - pMouthPucker * 18) * (splitX / 340);
+  const mouthOpenH = 3 + pJawOpen * 26;
+  const cornerLift = (pMouthSmile - pMouthFrown) * 10;
 
   ctx.save();
   ctx.beginPath();
@@ -445,8 +489,8 @@ function drawFaceHud(
   ctx.lineWidth = 2;
   ctx.stroke();
 
-  if (preview.tongueOut > 0.08) {
-    const tLen = preview.tongueOut * 20;
+  if (pTongueOut > 0.08) {
+    const tLen = pTongueOut * 20;
     ctx.fillStyle = isDark ? 'rgba(251,113,133,0.75)' : 'rgba(244,63,94,0.68)';
     ctx.beginPath();
     ctx.ellipse(faceCx, mouthY + mouthOpenH * 0.35 + tLen * 0.35, 9, 5 + tLen * 0.45, 0, 0, Math.PI * 2);
@@ -456,14 +500,14 @@ function drawFaceHud(
 
   // Right side: 8 real-time expression level meters
   const bars: Array<{ label: string; val: number }> = [
-    { label: '左眼开合', val: offHead ? 0 : preview.leftEyeOpen },
-    { label: '右眼开合', val: offHead ? 0 : preview.rightEyeOpen },
-    { label: '张嘴下巴', val: offHead ? 0 : preview.jawOpen },
-    { label: '嘴角微笑', val: offHead ? 0 : preview.mouthSmile },
-    { label: '嘴唇嘟嘴', val: offHead ? 0 : preview.mouthPucker },
-    { label: '眉毛上挑', val: offHead ? 0 : preview.browUp },
-    { label: '鼓腮充气', val: offHead ? 0 : preview.cheekPuff },
-    { label: '吐舌伸出', val: offHead ? 0 : preview.tongueOut },
+    { label: '左眼开合', val: offHead ? 0 : clamp(preview.leftEyeOpen, 0, 1) },
+    { label: '右眼开合', val: offHead ? 0 : clamp(preview.rightEyeOpen, 0, 1) },
+    { label: '张嘴下巴', val: offHead ? 0 : pJawOpen },
+    { label: '嘴角微笑', val: offHead ? 0 : pMouthSmile },
+    { label: '嘴唇嘟嘴', val: offHead ? 0 : pMouthPucker },
+    { label: '眉毛上挑', val: offHead ? 0 : pBrowUp },
+    { label: '鼓腮充气', val: offHead ? 0 : pCheekPuff },
+    { label: '吐舌伸出', val: offHead ? 0 : pTongueOut },
   ];
 
   const barLeft = splitX + 14;
@@ -569,10 +613,13 @@ export function FaceView({
     title: string; description: string; label: string; run: () => void;
   } | null>(null);
   const liveFt: FaceTrackingState | null = telemetryConnected ? liveState?.faceTracking ?? null : null;
-  const activeConfig: FaceTrackingConfig = liveFt?.config ?? savedConfig;
+  const activeConfig: FaceTrackingConfig = useMemo(
+    () => mergeFaceConfig(liveFt?.config ?? savedConfig),
+    [liveFt?.config, savedConfig],
+  );
   const currentAvatarId = liveFt?.avatarId ?? '';
   const hasAvatarOverride = Boolean(
-    currentAvatarId && activeConfig.avatarOverrides[currentAvatarId],
+    currentAvatarId && activeConfig.avatarOverrides?.[currentAvatarId],
   );
 
   // If user switches away from an avatar or avatar clears, fall back to global scope cleanly
@@ -618,7 +665,7 @@ export function FaceView({
     let mounted = true;
     const epoch = configEpoch.current;
     void callBridge<FaceTrackingConfig>('facetracking.get_saved_config').then((cfg) => {
-      if (mounted && epoch === configEpoch.current && cfg) setSavedConfig({ ...DEFAULT_CONFIG, ...cfg });
+      if (mounted && epoch === configEpoch.current && cfg) setSavedConfig(mergeFaceConfig(cfg));
     }).catch((err) => { if (mounted) toast(String(err), true); });
     return () => { mounted = false; };
   }, [telemetryConnected, toast]);
@@ -643,7 +690,7 @@ export function FaceView({
           );
           if (updated && typeof updated === 'object') {
             ++configEpoch.current;
-            setSavedConfig({ ...DEFAULT_CONFIG, ...updated });
+            setSavedConfig(mergeFaceConfig(updated));
           }
         }
         if (successMsg) toast(successMsg);
@@ -692,7 +739,7 @@ export function FaceView({
   useEffect(() => {
     if (!telemetryConnected || !liveFt) return;
     if (autoSyncedRulesRef.current) return;
-    if (pluginsState.activeRules.length > 0 && (liveFt.config.customRules?.length ?? 0) === 0) {
+    if ((pluginsState.activeRules?.length ?? 0) > 0 && (liveFt.config?.customRules?.length ?? 0) === 0) {
       autoSyncedRulesRef.current = true;
       void pushActiveRulesToDriver(pluginsState.activeRules);
     }
@@ -1006,7 +1053,11 @@ export function FaceView({
               <div className="flex items-center gap-2">
                 {isStreamingLive && liveFt && (
                   <span className="xjb-val-pill rounded-md px-2 py-0.5 font-mono text-[11.5px] font-semibold tabular-nums">
-                    {liveFt.oscOutHz.toFixed(0)} Hz · {liveFt.processLatencyMs.toFixed(2)} ms
+                    {Number.isFinite(liveFt.oscOutHz) ? liveFt.oscOutHz.toFixed(0) : '0'} Hz ·{' '}
+                    {Number.isFinite(liveFt.processLatencyMs)
+                      ? liveFt.processLatencyMs.toFixed(2)
+                      : '0.00'}{' '}
+                    ms
                   </span>
                 )}
                 <HButton
@@ -1368,7 +1419,11 @@ export function FaceView({
                 <HButton
                   variant="ghost"
                   size="sm"
-                  onClick={() => void openFacePluginsDir().then(() => toast('已打开面捕插件目录'))}
+                  onClick={() =>
+                    void openFacePluginsDir()
+                      .then(() => toast('已打开面捕插件目录'))
+                      .catch((err) => toast(`打开目录失败：${String(err)}`, true))
+                  }
                 >
                   <FolderOpenIcon className="size-3.5" />
                   目录
@@ -1491,7 +1546,7 @@ export function FaceView({
                         onChange={(v) => {
                           if (!v || p.kind !== 'process_plugin') { void handleTogglePlugin(p.id, v); return; }
                           const port = String(activeConfig.customOscInPort || 9025);
-                          const args = p.args.map((a) => a.split('{host}').join('127.0.0.1').split('{port}').join(port));
+                          const args = (p.args ?? []).map((a) => String(a).split('{host}').join('127.0.0.1').split('{port}').join(port));
                           setDecision({ title: '运行外部面捕插件', description: `${p.executable}　参数 ${JSON.stringify(args)}。程序将以当前用户权限运行。`,
                             label: '运行本次', run: () => void handleTogglePlugin(p.id, true, p.revision) });
                         }}

@@ -5,11 +5,14 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -454,6 +457,97 @@ TEST(FaceTrackingEngineTest, LiveLinkMeowFaceAndDualSourceMixing) {
   EXPECT_EQ(cfg.faceSource, "babble");
   EXPECT_EQ(cfg.babblePort, 8889);
   EXPECT_TRUE(cfg.customOscAllowLan);
+}
+
+TEST(FaceTrackingEngineTest, MalformedMeowFaceJsonNeverThrowsOrCrashes) {
+  std::array<float, 52> arkit{};
+  EyeGazePair eye{};
+
+  // Regression: numeric "k" previously threw nlohmann::json::type_error out of WorkerLoop().
+  const std::string badOnly = R"({"BlendShapes":[{"k":123}]})";
+  EXPECT_NO_THROW({
+    EXPECT_FALSE(DecodeMeowFaceUdpPacket(
+        reinterpret_cast<const uint8_t*>(badOnly.data()), badOnly.size(), arkit, &eye));
+  });
+
+  // Mixed malformed + valid blendshapes: malformed entries skipped safely, valid ones kept.
+  const std::string mixed =
+      R"({"BlendShapes":[{"k":123},{"k":null,"v":"oops"},{"key":true,"name":["x"]},{"k":"jawOpen","v":0.75}],"EyeLeft":{"x":null,"y":"bad"}})";
+  EXPECT_NO_THROW({
+    ASSERT_TRUE(DecodeMeowFaceUdpPacket(
+        reinterpret_cast<const uint8_t*>(mixed.data()), mixed.size(), arkit, &eye));
+  });
+  EXPECT_NEAR(arkit[17], 0.75f, 1e-4f);  // ARKIT_JawOpen
+  EXPECT_FALSE(eye.leftValid);
+
+  // Non-string/non-bool command fields in HandleCommand must never throw.
+  FaceTrackingEngine engine;
+  std::string err;
+  bool dirty = false;
+  EXPECT_NO_THROW({
+    EXPECT_FALSE(engine.HandleCommand(nlohmann::json{{"action", 123}}, &err, &dirty));
+    EXPECT_TRUE(engine.HandleCommand(nlohmann::json{{"action", "set_paused"}, {"paused", "not_bool"}}, &err, &dirty));
+    EXPECT_TRUE(engine.HandleCommand(
+        nlohmann::json{{"action", "set_tuning"}, {"scope", 42}, {"tuning", {{"jawGain", 1.2}}}}, &err, &dirty));
+  });
+}
+
+TEST(FaceTrackingTypesTest, ClampFSanitizesNaNAndInfinity) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+
+  EXPECT_TRUE(std::isfinite(ClampF(nan, 0.0f, 1.0f)));
+  EXPECT_FLOAT_EQ(ClampF(nan, 0.0f, 1.0f), 0.0f);
+  EXPECT_FLOAT_EQ(ClampF(nan, -1.0f, 1.0f), 0.0f);
+  EXPECT_FLOAT_EQ(ClampF(nan, 0.5f, 2.0f), 0.5f);
+  EXPECT_FLOAT_EQ(ClampF(nan, -5.0f, -1.0f), -1.0f);
+
+  EXPECT_TRUE(std::isfinite(ClampF(inf, 0.0f, 1.0f)));
+  EXPECT_FLOAT_EQ(ClampF(inf, 0.0f, 1.0f), 0.0f);
+  EXPECT_FLOAT_EQ(ClampF(-inf, -1.0f, 1.0f), 0.0f);
+
+  // Normal finite clamping remains unchanged.
+  EXPECT_FLOAT_EQ(ClampF(-0.5f, 0.0f, 1.0f), 0.0f);
+  EXPECT_FLOAT_EQ(ClampF(1.5f, 0.0f, 1.0f), 1.0f);
+  EXPECT_FLOAT_EQ(ClampF(0.4f, 0.0f, 1.0f), 0.4f);
+}
+
+TEST(FaceTrackingEngineTest, StartStopCycleSafetyAndOscQueryRestart) {
+  // Repeated OscQueryServer start/stop cycles must join cleanly before closing sockets.
+  OscQueryServer oscQuery;
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_TRUE(oscQuery.Start([](const std::string&) {}));
+    EXPECT_GT(oscQuery.HttpPort(), 0);
+    EXPECT_GT(oscQuery.UdpPort(), 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    oscQuery.Stop();
+    EXPECT_EQ(oscQuery.HttpPort(), 0);
+    EXPECT_EQ(oscQuery.UdpPort(), 0);
+  }
+
+  // Repeated FaceTrackingEngine Start/Stop cycles (both disabled and enabled) must not race or hang.
+  FaceTrackingEngine engine;
+  FaceTrackingConfig cfg{};
+  cfg.sourceMode = "osc";
+  cfg.eyeSource = "osc";
+  cfg.faceSource = "osc";
+  cfg.oscOutPort = 54322;
+  cfg.customOscInPort = 54321;
+  cfg.steamLinkPort = 54323;
+  cfg.picoPort = 54324;
+  cfg.liveLinkPort = 54325;
+  cfg.meowFacePort = 54326;
+  cfg.babblePort = 54327;
+
+  for (int i = 0; i < 3; ++i) {
+    cfg.enabled = (i % 2 == 1);
+    engine.Start(cfg);
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    engine.Stop();
+    EXPECT_FALSE(engine.SnapshotTelemetry().running);
+  }
+  // Idempotent extra Stop()
+  engine.Stop();
 }
 
 }  // namespace

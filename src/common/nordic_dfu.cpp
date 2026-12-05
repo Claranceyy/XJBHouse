@@ -432,7 +432,7 @@ std::string DoormanUsbLocation(const std::string& serial) {
     if (std::ifstream(e.path() / "idVendor") >> vid && vid == "6767" &&
         std::ifstream(e.path() / "idProduct") >> pid && pid == "0727" &&
         std::ifstream(e.path() / "serial") >> value && lh::slimevr_flash::SerialMatches(value, serial))
-      return std::filesystem::canonical(e.path(), ec).string();
+      return lh::platform::PathUtf8(std::filesystem::canonical(e.path(), ec));
   }
 #endif
   return {};
@@ -500,7 +500,7 @@ std::vector<BootloaderPort> FindSerialPortsWithIdentity(uint16_t vid, uint16_t p
       if (readHex(usb + "idVendor") == vid && readHex(usb + "idProduct") == pid) {
         std::error_code ec;
         const auto location = std::filesystem::canonical(usb, ec);
-        out.push_back({"/dev/" + name, lh::slimevr_flash::Upper(readLine(usb + "serial")), location.string()});
+        out.push_back({"/dev/" + name, lh::slimevr_flash::Upper(readLine(usb + "serial")), lh::platform::PathUtf8(location)});
       }
     }
     closedir(dir);

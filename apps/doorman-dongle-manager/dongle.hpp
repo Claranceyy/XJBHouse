@@ -264,12 +264,14 @@ class Dongle {
   void EnterBootloader(Done done);              // UF2 drive (firmware update)
   // Writes `image` (built for the bank not running) and restarts into it (lh/dongle_bank.hpp).
   // progress gets 0..1 while it writes; done ends it.
-  void BankUpdate(std::vector<uint8_t> image, std::function<void(float)> progress, Done done);
+  void BankUpdate(std::vector<uint8_t> image, std::function<void(float)> progress, Done done,
+                  bool callerHoldsFlashLock = false);
   void ClearCrash(Done done);
   // Updates a slot's device radio over the air (radio-fw air_update): sends `image`, has the radio check
   // it and restart into it. done(true, "restarting"): it rejoins on the new radio; done(true, "turnOn"):
   // its radio has no restart, so the device was turned off and installs when turned on.
-  void UpdateRadio(int slot, std::string image, uint32_t version, std::function<void(float)> progress, Done done);
+  void UpdateRadio(int slot, std::string image, uint32_t version, std::function<void(float)> progress, Done done,
+                   bool callerHoldsFlashLock = false);
   void SetNickname(int slot, const std::string& name);
   // Stores the name on the dongle (firmware with names): it goes wherever the dongle goes.
   void SetName(int slot, std::string name, Done done);
@@ -292,7 +294,7 @@ class Dongle {
   // A repeater of this main, over the air (cmd 0x43, firmware 0x0035+ on both): its board and running bank, then
   // the firmware for its other bank, and it restarts into it. image(board, softdevice, bank) gives that firmware.
   void RepeaterBankUpdate(int satId, std::function<std::vector<uint8_t>(int board, bool softdevice, int bank)> image,
-                          std::function<void(float)> progress, Done done);
+                          std::function<void(float)> progress, Done done, bool callerHoldsFlashLock = false);
 
  private:
   struct Reply { int status = -1; std::array<uint8_t, 61> data{}; };
@@ -428,6 +430,8 @@ class DongleManager {
   void Poll(double now);
   void SetPaused(bool paused);
   bool Paused() const { return paused_; }
+  void RequestStopAll();
+  static bool WaitUntilDropped(int timeoutMs = 2500);
   const std::vector<std::shared_ptr<Dongle>>& Dongles() const { return dongles_; }
 
  private:

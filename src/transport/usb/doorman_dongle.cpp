@@ -650,6 +650,11 @@ void DoormanCarriers::Release(const DeviceId& device, const std::string& dongle,
   if (it != carriers_.end() && it->second.dongle == dongle && it->second.slot == slot) carriers_.erase(it);
 }
 
+DoormanDongle::Slot::RadioJob::RadioJob() = default;
+DoormanDongle::Slot::RadioJob::~RadioJob() = default;
+DoormanDongle::Slot::RadioJob::RadioJob(RadioJob&&) noexcept = default;
+DoormanDongle::Slot::RadioJob& DoormanDongle::Slot::RadioJob::operator=(RadioJob&&) noexcept = default;
+
 DoormanDongle::DoormanDongle(std::string serial, IInputSink* sink, ReportDecoder* decoder, RawCaptureWriter* capture,
                              std::atomic<uint16_t>* nextEp, std::string steamConfigDir, LogFn log, DoormanCarriers* carriers)
     : serial_(std::move(serial)), sink_(sink), decoder_(decoder), capture_(capture), nextEp_(nextEp),
@@ -853,6 +858,8 @@ void DoormanDongle::Drop() {
     s.attachedConfig.clear();
     s.havePairId = false;
     s.pairId = {};
+    s.job.activity.reset();
+    s.job.flashLock.reset();
     s.job = {};
     s.disambiguatedLogged = false;
     s.noIdent = false;
@@ -870,15 +877,19 @@ void DoormanDongle::Drop() {
   {
     std::lock_guard lock(mutex_);
     opened_ = false;
+    for (auto& w : featureWaits_) w->done = true;
+    featureWaits_.clear();
     wantRadioUpdate_.fill({});
     statsCache_.clear();
   }
+  cv_.notify_all();
   log_(LogLevel::Info, "Doorman Dongle " + serial_ + " closed");
 }
 
 void DoormanDongle::Close() {
   Drop();
   if (opener_.joinable()) opener_.join();   // still opening: waits for it, and closes what it opened
+  openedSlow_.clear();
   for (auto& d : openedDevs_) if (d) { hid_close(d); d = nullptr; }
   if (openedWriteDev_) hid_close(openedWriteDev_);
   openedWriteDev_ = nullptr;
@@ -888,7 +899,11 @@ void DoormanDongle::Close() {
     featureWaits_.clear();
   }
   cv_.notify_all();
-  for (auto& s : slots_) if (s.worker.joinable()) s.worker.join();
+  for (auto& s : slots_) {
+    if (s.worker.joinable()) s.worker.join();
+    s.job.activity.reset();
+    s.job.flashLock.reset();
+  }
 }
 
 void DoormanDongle::Send(uint8_t cmd, const uint8_t* args, size_t n) {
@@ -1917,9 +1932,10 @@ void DoormanDongle::StartConfigFetch(int slot) {
   s.workerDone = false;
   s.fetchedSerial.clear();
   const std::string rawSerial = s.rawSerial;
+  const int initialSensorType = s.sensorType;
   const std::string who = s.serial.empty() ? serial_ + " slot " + std::to_string(slot) : s.serial;
   log_(LogLevel::Info, who + ": reading device config over the radio");
-  s.worker = std::thread([this, slot, rawSerial, who] {
+  s.worker = std::thread([this, slot, rawSerial, initialSensorType, who] {
     Slot& w = slots_[slot];
     std::string json, error;
     const auto t0 = std::chrono::steady_clock::now();
@@ -1939,7 +1955,7 @@ void DoormanDongle::StartConfigFetch(int slot) {
       }
     }
     w.fetchedSensorType = -1;
-    if (w.sensorType < 0) {        // sensor type: hardware id low byte in feature 0x05 at [41] (as wired:
+    if (initialSensorType < 0) {   // sensor type: hardware id low byte in feature 0x05 at [41] (as wired:
       for (int a = 0; a < 5 && w.fetchedSensorType < 0; ++a) {   // without it, OOTX decoding guesses)
         if (a) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         uint8_t r[64] = {0x05};
@@ -2340,12 +2356,28 @@ void DoormanDongle::AirSend(int slot, double now, const std::string& request) {
   Downlink(slot, reinterpret_cast<const uint8_t*>(request.data()), request.size());
 }
 
+bool DoormanDongle::AnyOtherSlotUpdating(int exceptSlot) const {
+  for (int i = 0; i < kSlots; ++i) {
+    if (i == exceptSlot) continue;
+    const RadioUpdateState st = slots_[i].job.state;
+    if (st == RadioUpdateState::Sending || st == RadioUpdateState::Checking ||
+        st == RadioUpdateState::Restarting || st == RadioUpdateState::TurnOn) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void DoormanDongle::EndRadioUpdate(int slot, double now, RadioUpdateState state, const std::string& error) {
   Slot& s = slots_[slot];
+  // Canonical release order (reverse of acquisition): FirmwareActivity first, then FirmwareFlashLock.
   s.job.activity.reset();
+  s.job.flashLock.reset();
   s.job.state = state;
   s.job.error = error;
   s.job.endT = now;
+  s.job.nextLockTryT = -1e9;
+  s.job.lockWaitLogged = false;
   s.job.request.clear();
   const std::string who = s.serial.empty() ? "Doorman Dongle " + serial_ + " slot " + std::to_string(slot) : std::string(s.serial);
   if (state == RadioUpdateState::Done) {
@@ -2367,22 +2399,60 @@ void DoormanDongle::EndRadioUpdate(int slot, double now, RadioUpdateState state,
 
 void DoormanDongle::BeginRadioUpdate(int slot, double now) {
   Slot& s = slots_[slot];
-  std::string error;
+  auto& job = s.job;
+  const std::string who = s.serial.empty() ? "Doorman Dongle " + serial_ + " slot " + std::to_string(slot) : std::string(s.serial);
+  if (now < job.nextLockTryT) {
+    job.state = RadioUpdateState::WaitingForDevice;
+    return;
+  }
+  if (AnyOtherSlotUpdating(slot)) {
+    job.state = RadioUpdateState::WaitingForDevice;
+    job.nextLockTryT = now + 1.0;
+    if (!job.lockWaitLogged) {
+      job.lockWaitLogged = true;
+      log_(LogLevel::Info, who + ": radio update queued (waiting for active slot update to finish)");
+    }
+    return;
+  }
+  // Canonical lock acquisition order: cross-process exclusive FirmwareFlashLock FIRST, then FirmwareActivity.
+  auto flashLock = std::make_unique<lh::platform::FirmwareFlashLock>();
+  if (!flashLock->TryAcquire()) {
+    job.state = RadioUpdateState::WaitingForDevice;
+    job.nextLockTryT = now + 1.0;
+    if (!job.lockWaitLogged) {
+      job.lockWaitLogged = true;
+      log_(LogLevel::Info, who + ": radio update queued (another firmware update is in progress)");
+    }
+    return;
+  }
   auto activity = std::make_shared<lh::platform::FirmwareActivity>();
-  if (!activity->Acquire()) { EndRadioUpdate(slot, now, RadioUpdateState::Failed, "desktop update in progress"); return; }
-  s.job.activity = std::move(activity);
+  if (!activity->Acquire()) {
+    flashLock.reset();
+    EndRadioUpdate(slot, now, RadioUpdateState::Failed, "desktop update in progress");
+    return;
+  }
+  std::string error;
   auto image = RadioImageFor(s.radio, &error);
-  if (!image) { EndRadioUpdate(slot, now, RadioUpdateState::Failed, error); return; }
-  s.job.image = image;
-  s.job.padded = image->data;
-  s.job.padded.resize((s.job.padded.size() + 3) & ~size_t(3), '\xFF');
-  s.job.offset = 0;
-  s.job.tries = 0;
-  s.job.error.clear();
-  s.job.state = RadioUpdateState::Sending;
+  if (!image) {
+    activity.reset();
+    flashLock.reset();
+    EndRadioUpdate(slot, now, RadioUpdateState::Failed, error);
+    return;
+  }
+  job.flashLock = std::move(flashLock);
+  job.activity = std::move(activity);
+  job.image = image;
+  job.padded = image->data;
+  job.padded.resize((job.padded.size() + 3) & ~size_t(3), '\xFF');
+  job.offset = 0;
+  job.tries = 0;
+  job.nextLockTryT = -1e9;
+  job.lockWaitLogged = false;
+  job.error.clear();
+  job.state = RadioUpdateState::Sending;
   char b[120];
   std::snprintf(b, sizeof b, ": updating its radio 0x%08X to 0x%08X", unsigned(s.radio), unsigned(image->version));
-  log_(LogLevel::Info, (s.serial.empty() ? "Doorman Dongle " + serial_ + " slot " + std::to_string(slot) : std::string(s.serial)) + b);
+  log_(LogLevel::Info, who + b);
   AirSend(slot, now, std::string("\xF0Y", 2));
 }
 
@@ -2417,9 +2487,15 @@ void DoormanDongle::RunRadioUpdate(int slot, double now) {
     log_(LogLevel::Error, (s.serial.empty() ? "Doorman Dongle " + serial_ + " slot " + std::to_string(slot) : std::string(s.serial)) + b);
   }
   if (want && (idle || job.state == RadioUpdateState::TurnOn || job.state == RadioUpdateState::WaitingForDevice)) {
+    // Release any previous lock held by this same slot (e.g. retrying from TurnOn) before re-acquiring.
+    job.activity.reset();
+    job.flashLock.reset();
     job.pairId = s.pairId;
+    job.state = RadioUpdateState::WaitingForDevice;
+    job.error.clear();
+    job.nextLockTryT = -1e9;
+    job.lockWaitLogged = false;
     if (s.active && s.radio) BeginRadioUpdate(slot, now);
-    else job.state = RadioUpdateState::WaitingForDevice, job.error.clear();
     return;
   }
   switch (job.state) {

@@ -706,7 +706,14 @@ fs::path DongleFolder() { return FirmwareFolder() / "dongle"; }
 // One file of a board's zip, written to the temp folder for the steps that take a file; empty if it's missing.
 fs::path Extracted(const lh::doorman_boards::Board& b, const std::string& entry) {
   std::error_code ec;
-  const fs::path to = fs::temp_directory_path(ec) / ("openhouse-" + std::string(b.name) + "-" + entry);
+  fs::path base = fs::temp_directory_path(ec);
+  if (ec || base.empty()) {
+    ec.clear();
+    base = DataDirectory() / "tmp";
+    fs::create_directories(base, ec);
+    if (ec) return {};
+  }
+  const fs::path to = base / ("openhouse-" + std::string(b.name) + "-" + entry);
   return lh::dongle_firmware::Extract(DongleFolder(), b, entry, to) ? to : fs::path{};
 }
 
@@ -792,11 +799,20 @@ void Job::Start(std::function<bool(Job&)> work, bool devices) {
     std::unique_lock lock(g_deviceMutex, std::defer_lock);
     if (devices) lock.lock();  // a stopped scan may still be finishing
     try {
+      // Canonical lock order: FirmwareFlashLock FIRST, then FirmwareActivity.
+      lh::platform::FirmwareFlashLock flashLock;
       lh::platform::FirmwareActivity activity;
-      if (devices && !activity.Acquire()) Fail("desktop update in progress");
-      else ok = work(*this);
+      if (devices && !flashLock.TryAcquire()) {
+        Fail("another process or window is already flashing firmware; wait for it to finish or close SteamVR first");
+      } else if (devices && !activity.Acquire()) {
+        Fail("desktop update in progress");
+      } else {
+        ok = work(*this);
+      }
     } catch (const std::exception& e) {
       Fail(e.what());
+    } catch (...) {
+      Fail("unexpected error");
     }
     ok_ = ok;
     finished_ = true;
@@ -2182,7 +2198,8 @@ void Ui::DonglePage() {
             if (RebootToBootloader(dongle)) return true;
             *reason = "couldn't reboot the selected dongle"; return false;
           };
-          if (!EnterReceiverBootloader(dongle.NordicDfu(), board->soc, dongle.serial, location, enter, &target, &error)) {
+          if (!EnterReceiverBootloader(dongle.NordicDfu(), board->soc, dongle.serial, location, enter, &target, &error,
+                                       /*callerHoldsFlashLock=*/true)) {
             j.Fail(error); return false;
           }
           if (const auto* port = std::get_if<lh::dfu::BootloaderPort>(&target)) return flashDfu(j, *port, dongle.board, dongle.serial);

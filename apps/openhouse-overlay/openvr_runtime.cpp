@@ -37,6 +37,8 @@ struct Api {
   uint32_t (*getInitToken)() = nullptr;
 };
 Api g_api;
+std::mutex g_apiMutex;
+bool g_loaded = false;
 std::string g_error;
 
 fs::path VrPathFile() {
@@ -60,47 +62,80 @@ void* Symbol(const char* name) {
 }  // namespace
 
 std::string SteamVRRuntime() {
-  std::ifstream in(VrPathFile());
-  const auto j = nlohmann::json::parse(in, nullptr, false);
-  if (!j.is_object() || !j.contains("runtime") || !j.at("runtime").is_array()) return {};
-  for (const auto& r : j.at("runtime"))
-    if (r.is_string()) return r.get<std::string>();
+  try {
+    std::ifstream in(VrPathFile());
+    const auto j = nlohmann::json::parse(in, nullptr, false);
+    if (!j.is_object() || !j.contains("runtime") || !j.at("runtime").is_array()) return {};
+    for (const auto& r : j.at("runtime"))
+      if (r.is_string()) return r.get<std::string>();
+  } catch (...) {}
   return {};
 }
 
 std::string SteamVRLogDirectory() {
-  std::ifstream in(VrPathFile());
-  const auto j = nlohmann::json::parse(in, nullptr, false);
-  if (!j.is_object() || !j.contains("log") || !j.at("log").is_array()) return {};
-  for (const auto& r : j.at("log"))
-    if (r.is_string()) return r.get<std::string>();
+  try {
+    std::ifstream in(VrPathFile());
+    const auto j = nlohmann::json::parse(in, nullptr, false);
+    if (!j.is_object() || !j.contains("log") || !j.at("log").is_array()) return {};
+    for (const auto& r : j.at("log"))
+      if (r.is_string()) return r.get<std::string>();
+  } catch (...) {}
   return {};
 }
 
 bool LoadOpenVR() {
-  static std::once_flag once;
-  static bool ok = false;
-  std::call_once(once, [] {
+  std::lock_guard<std::mutex> lock(g_apiMutex);
+  if (g_loaded) return true;
+  g_error.clear();
+  try {
     const std::string runtime = SteamVRRuntime();
-    if (runtime.empty()) { g_error = "SteamVR isn't installed (no runtime in " + lh::platform::PathUtf8(VrPathFile()) + ")"; return; }
+    if (runtime.empty()) {
+      g_error = "SteamVR isn't installed (no runtime in " + lh::platform::PathUtf8(VrPathFile()) + ")";
+      return false;
+    }
 #ifdef _WIN32
-    const fs::path lib = fs::u8path(runtime) / "bin" / "win64" / "openvr_api.dll";
+    const fs::path lib = lh::platform::FsPath(runtime) / "bin" / "win64" / "openvr_api.dll";
     g_api.library = LoadLibraryW(lib.wstring().c_str());
 #else
     const fs::path lib = lh::platform::FsPath(runtime) / "bin" / "linux64" / "libopenvr_api.so";
     g_api.library = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL);
 #endif
-    if (!g_api.library) { g_error = "can't load " + lh::platform::PathUtf8(lib); return; }
-    auto get = [](auto*& fn, const char* name) { fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(Symbol(name)); return fn != nullptr; };
-    ok = get(g_api.initInternal2, "VR_InitInternal2") && get(g_api.shutdownInternal, "VR_ShutdownInternal") &&
-         get(g_api.isHmdPresent, "VR_IsHmdPresent") && get(g_api.isRuntimeInstalled, "VR_IsRuntimeInstalled") &&
-         get(g_api.getRuntimePath, "VR_GetRuntimePath") && get(g_api.errorSymbol, "VR_GetVRInitErrorAsSymbol") &&
-         get(g_api.errorDescription, "VR_GetVRInitErrorAsEnglishDescription") &&
-         get(g_api.getGenericInterface, "VR_GetGenericInterface") &&
-         get(g_api.isInterfaceVersionValid, "VR_IsInterfaceVersionValid") && get(g_api.getInitToken, "VR_GetInitToken");
-    if (!ok) g_error = lh::platform::PathUtf8(lib) + " lacks an OpenVR function";
-  });
-  return ok;
+    if (!g_api.library) {
+      g_error = "can't load " + lh::platform::PathUtf8(lib);
+      return false;
+    }
+    auto get = [](auto*& fn, const char* name) {
+      fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(Symbol(name));
+      return fn != nullptr;
+    };
+    const bool ok =
+        get(g_api.initInternal2, "VR_InitInternal2") && get(g_api.shutdownInternal, "VR_ShutdownInternal") &&
+        get(g_api.isHmdPresent, "VR_IsHmdPresent") && get(g_api.isRuntimeInstalled, "VR_IsRuntimeInstalled") &&
+        get(g_api.getRuntimePath, "VR_GetRuntimePath") && get(g_api.errorSymbol, "VR_GetVRInitErrorAsSymbol") &&
+        get(g_api.errorDescription, "VR_GetVRInitErrorAsEnglishDescription") &&
+        get(g_api.getGenericInterface, "VR_GetGenericInterface") &&
+        get(g_api.isInterfaceVersionValid, "VR_IsInterfaceVersionValid") && get(g_api.getInitToken, "VR_GetInitToken");
+    if (!ok) {
+#ifdef _WIN32
+      FreeLibrary(static_cast<HMODULE>(g_api.library));
+#else
+      dlclose(g_api.library);
+#endif
+      g_api = Api{};
+      g_error = lh::platform::PathUtf8(lib) + " lacks an OpenVR function";
+      return false;
+    }
+    g_loaded = true;
+    return true;
+  } catch (const std::exception& e) {
+    g_api = Api{};
+    g_error = std::string("failed to load OpenVR runtime: ") + e.what();
+    return false;
+  } catch (...) {
+    g_api = Api{};
+    g_error = "failed to load OpenVR runtime";
+    return false;
+  }
 }
 
 const std::string& OpenVRError() { return g_error; }

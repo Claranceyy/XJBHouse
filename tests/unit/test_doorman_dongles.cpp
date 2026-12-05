@@ -22,8 +22,10 @@
 #include <vector>
 #include <hidapi/hidapi.h>
 
+#include "lh/session.hpp"
 #include "usb_transport.hpp"
 #include "doorman_dongle.hpp"
+#include "../../src/platform/platform.hpp"
 #include "../../doorman/common/doorman_versions.h"
 
 namespace fake {
@@ -1946,24 +1948,22 @@ std::string TestRadioImage(uint32_t version) {
 }
 std::vector<uint8_t> SlotsReply(uint8_t seq, int first, const std::map<int, uint64_t>& paired, uint16_t activeMask);
 
-// The radio's updater (radio-fw air_update) and its 'X' version, for one slot of dongle "A".
+// The radio's updater (radio-fw air_update) and its 'X' version, for one slot of `dongle`.
 struct FakeRadio {
+  std::string dongle = "A";
   int slot = 1;
+  uint64_t pairId = 0x101;
   uint32_t version = 0;
   bool reportsPair = true;
   bool answersRestart = true;   // 'R' (radios without it are turned off instead)
   std::string staged, committedSig;
   bool open = false, committed = false, restartAsked = false, poweredOff = false;
   void Reply(const std::vector<uint8_t>& frame) {
-    fake::Handle* h = fake::Open("A" + std::to_string(slot % 4));
+    fake::Handle* h = fake::Open(dongle + std::to_string(slot % 4));
     if (h) h->input.push_back(Stream(slot, frame));
   }
-  void operator()(fake::Handle& h, const std::vector<uint8_t>& w) {
-    if (reportsPair && h.path == "A0" && w.size() >= 4 && w[1] == 0x25) {
-      h.input.push_back(SlotsReply(w[2], w[3], {{slot, 0x101}}, uint16_t(1u << slot)));
-      return;
-    }
-    if (h.path != "A0" || w.size() < 6 || w[1] != 0x21 || w[3] != slot) return;
+  void HandleDownlink(fake::Handle& h, const std::vector<uint8_t>& w) {
+    if (h.path != dongle + "0" || w.size() < 6 || w[1] != 0x21 || w[3] != slot) return;
     const std::vector<uint8_t> f(w.begin() + 5, w.begin() + 5 + w[4]);
     if (f.size() >= 3 && f[0] == 'P' && f[1] == 0x9f) { poweredOff = true; return; }
     if (f.size() < 2 || f[0] != 0xF0) return;
@@ -1985,6 +1985,13 @@ struct FakeRadio {
       default: return;
     }
     Reply(r);
+  }
+  void operator()(fake::Handle& h, const std::vector<uint8_t>& w) {
+    if (reportsPair && h.path == dongle + "0" && w.size() >= 4 && w[1] == 0x25) {
+      h.input.push_back(SlotsReply(w[2], w[3], {{slot, pairId}}, uint16_t(1u << slot)));
+      return;
+    }
+    HandleDownlink(h, w);
   }
 };
 }  // namespace
@@ -2102,6 +2109,228 @@ TEST_F(DoormanRadioUpdate, WithoutAnImageItFailsAndSaysWhy) {
   EXPECT_EQ(Slot1().update, "failed");
   EXPECT_NE(Slot1().updateError.find("missing"), std::string::npos) << Slot1().updateError;
   EXPECT_FALSE(radio.open);
+}
+
+TEST_F(DoormanRadioUpdate, AutoRadioUpdateDefaultsToDisabledForSessionAndTransport) {
+  EXPECT_FALSE(lh::SessionOptions{}.autoRadioUpdate);
+  EXPECT_FALSE(lh::usb::UsbTransportOptions{}.autoRadioUpdate);
+
+  radio.version = DML_RADIO_MIN_HTC - 1;  // incompatible radio
+  Restart(lh::usb::UsbTransportOptions{}.autoRadioUpdate);
+  Plug("A", L"TESTA");
+  Step();
+  Connect("A", 1, kA1, 0b10);
+  StepUntil([&] { return Slot1().radio != 0; });
+  EXPECT_TRUE(Slot1().radioIncompatible);
+  for (int i = 0; i < 20; ++i) Step();
+  EXPECT_FALSE(radio.open);
+  EXPECT_EQ(Slot1().update, "none");
+}
+
+TEST_F(DoormanRadioUpdate, ExternalFirmwareFlashLockBlocksAndQueuesOtaUntilReleased) {
+  radio.version = DML_RADIO_MIN_HTC;
+  Restart(false);
+  Plug("A", L"TESTA");
+  Step();
+  Connect("A", 1, kA1, 0b10);
+  StepUntil([&] { return Slot1().radio != 0; });
+
+  lh::platform::FirmwareFlashLock externalLock;
+  ASSERT_TRUE(externalLock.TryAcquire());
+  EXPECT_TRUE(externalLock.Held());
+  {
+    lh::platform::FirmwareFlashLock secondLock;
+    EXPECT_FALSE(secondLock.TryAcquire());
+    EXPECT_FALSE(secondLock.Held());
+  }
+
+  ASSERT_TRUE(transport->StartRadioUpdate("OHDG-TESTA/1"));
+  for (int i = 0; i < 12; ++i) Step();
+  EXPECT_FALSE(radio.open);
+  EXPECT_EQ(Slot1().update, "waiting");
+
+  externalLock.Release();
+  EXPECT_FALSE(externalLock.Held());
+  StepUntil([&] { return radio.restartAsked; }, 400);
+  ASSERT_TRUE(radio.committed);
+  StepUntil([&] { return Slot1().update == "turnOn"; }, 10);
+  EXPECT_EQ(Slot1().update, "turnOn");
+
+  // FirmwareFlashLock remains held across Sending -> Checking -> Restarting -> TurnOn.
+  {
+    lh::platform::FirmwareFlashLock midTurnOnLock;
+    EXPECT_FALSE(midTurnOnLock.TryAcquire());
+  }
+
+  radio.version = DML_VERSION_HTC;
+  Queue("A0", Live(0));
+  Step();
+  Step();
+  Connect("A", 1, kA1, 0b10);
+  StepUntil([&] { return Slot1().update == "done"; }, 60);
+  EXPECT_EQ(Slot1().update, "done");
+
+  lh::platform::FirmwareFlashLock afterLock;
+  EXPECT_TRUE(afterLock.TryAcquire());
+}
+
+TEST_F(DoormanRadioUpdate, MultiSlotOtaOnSameDongleRunsStrictlySerially) {
+  Restart(false);
+  FakeRadio r1;
+  r1.dongle = "A";
+  r1.slot = 1;
+  r1.version = DML_RADIO_MIN_HTC;
+  FakeRadio r2;
+  r2.dongle = "A";
+  r2.slot = 2;
+  r2.version = DML_RADIO_MIN_HTC;
+  uint16_t activeMask = 0b110;
+  struct ClearOnWrite {
+    ~ClearOnWrite() {
+      std::lock_guard lock(fake::m);
+      fake::onWrite = {};
+    }
+  } clearOnWrite;
+  fake::onWrite = [&](fake::Handle& h, const std::vector<uint8_t>& w) {
+    if (h.path == "A0" && w.size() >= 4 && w[1] == 0x25) {
+      h.input.push_back(SlotsReply(w[2], w[3], {{1, 0x101}, {2, 0x202}}, activeMask));
+      return;
+    }
+    r1.HandleDownlink(h, w);
+    r2.HandleDownlink(h, w);
+  };
+  auto slotRec = [&](const std::string& name) {
+    for (const auto& r : transport->Receivers())
+      if (r.serial == name) return r;
+    return lh::usb::UsbTransport::Receiver{};
+  };
+
+  Plug("A", L"TESTA");
+  Step();
+  Connect("A", 1, kA1, 0b110);
+  Connect("A", 2, kA2, 0b110);
+  StepUntil([&] { return slotRec("OHDG-TESTA/1").radio != 0 && slotRec("OHDG-TESTA/2").radio != 0; });
+
+  ASSERT_TRUE(transport->StartRadioUpdate("OHDG-TESTA/1"));
+  ASSERT_TRUE(transport->StartRadioUpdate("OHDG-TESTA/2"));
+
+  for (int i = 0; i < 400 && !r1.restartAsked; ++i) {
+    Step();
+    ASSERT_FALSE(r2.open) << "slot 2 opened concurrently while slot 1 was updating (step " << i << ")";
+  }
+  ASSERT_TRUE(r1.committed);
+  ASSERT_TRUE(r1.restartAsked);
+  StepUntil([&] { return slotRec("OHDG-TESTA/1").update == "turnOn"; }, 10);
+  EXPECT_EQ(slotRec("OHDG-TESTA/1").update, "turnOn");
+  EXPECT_EQ(slotRec("OHDG-TESTA/2").update, "waiting");
+  EXPECT_FALSE(r2.open);
+
+  r1.version = DML_VERSION_HTC;
+  activeMask = 0b100;
+  Queue("A0", Live(0b100));
+  Step();
+  Step();
+  EXPECT_FALSE(r2.open);
+
+  activeMask = 0b110;
+  Connect("A", 1, kA1, 0b110);
+  StepUntil([&] { return slotRec("OHDG-TESTA/1").update == "done"; }, 60);
+  EXPECT_EQ(slotRec("OHDG-TESTA/1").update, "done");
+
+  StepUntil([&] { return r2.restartAsked; }, 400);
+  ASSERT_TRUE(r2.open);
+  ASSERT_TRUE(r2.committed);
+  StepUntil([&] { return slotRec("OHDG-TESTA/2").update == "turnOn"; }, 10);
+  EXPECT_EQ(slotRec("OHDG-TESTA/2").update, "turnOn");
+
+  r2.version = DML_VERSION_HTC;
+  activeMask = 0b010;
+  Queue("A0", Live(0b010));
+  Step();
+  Step();
+  activeMask = 0b110;
+  Connect("A", 2, kA2, 0b110);
+  StepUntil([&] { return slotRec("OHDG-TESTA/2").update == "done"; }, 60);
+  EXPECT_EQ(slotRec("OHDG-TESTA/2").update, "done");
+
+  lh::platform::FirmwareFlashLock finalLock;
+  EXPECT_TRUE(finalLock.TryAcquire());
+}
+
+TEST_F(DoormanRadioUpdate, MultiDongleOtaRunsStrictlySeriallyViaFlashLock) {
+  Restart(false);
+  FakeRadio rA;
+  rA.dongle = "A";
+  rA.slot = 1;
+  rA.pairId = 0x101;
+  rA.version = DML_RADIO_MIN_HTC;
+  FakeRadio rB;
+  rB.dongle = "B";
+  rB.slot = 1;
+  rB.pairId = 0x202;
+  rB.version = DML_RADIO_MIN_HTC;
+  struct ClearOnWrite {
+    ~ClearOnWrite() {
+      std::lock_guard lock(fake::m);
+      fake::onWrite = {};
+    }
+  } clearOnWrite;
+  fake::onWrite = [&](fake::Handle& h, const std::vector<uint8_t>& w) {
+    rA(h, w);
+    rB(h, w);
+  };
+  auto slotRec = [&](const std::string& name) {
+    for (const auto& r : transport->Receivers())
+      if (r.serial == name) return r;
+    return lh::usb::UsbTransport::Receiver{};
+  };
+
+  Plug("A", L"TESTA");
+  Plug("B", L"TESTB");
+  Step();
+  Connect("A", 1, kA1, 0b10);
+  Connect("B", 1, kB1, 0b10);
+  StepUntil([&] { return slotRec("OHDG-TESTA/1").radio != 0 && slotRec("OHDG-TESTB/1").radio != 0; });
+
+  ASSERT_TRUE(transport->StartRadioUpdate("OHDG-TESTA/1"));
+  ASSERT_TRUE(transport->StartRadioUpdate("OHDG-TESTB/1"));
+
+  for (int i = 0; i < 400 && !rA.restartAsked; ++i) {
+    Step();
+    ASSERT_FALSE(rB.open) << "dongle B opened concurrently while dongle A held FirmwareFlashLock (step " << i << ")";
+  }
+  ASSERT_TRUE(rA.committed);
+  ASSERT_TRUE(rA.restartAsked);
+  StepUntil([&] { return slotRec("OHDG-TESTA/1").update == "turnOn"; }, 10);
+  EXPECT_EQ(slotRec("OHDG-TESTA/1").update, "turnOn");
+  EXPECT_EQ(slotRec("OHDG-TESTB/1").update, "waiting");
+  EXPECT_FALSE(rB.open);
+
+  rA.version = DML_VERSION_HTC;
+  Queue("A0", Live(0));
+  Step();
+  Step();
+  EXPECT_FALSE(rB.open);
+  Connect("A", 1, kA1, 0b10);
+  StepUntil([&] { return slotRec("OHDG-TESTA/1").update == "done"; }, 60);
+  EXPECT_EQ(slotRec("OHDG-TESTA/1").update, "done");
+
+  StepUntil([&] { return rB.restartAsked; }, 400);
+  ASSERT_TRUE(rB.open);
+  ASSERT_TRUE(rB.committed);
+  StepUntil([&] { return slotRec("OHDG-TESTB/1").update == "turnOn"; }, 10);
+  EXPECT_EQ(slotRec("OHDG-TESTB/1").update, "turnOn");
+
+  rB.version = DML_VERSION_HTC;
+  Queue("B0", Live(0));
+  Step();
+  Step();
+  Connect("B", 1, kB1, 0b10);
+  StepUntil([&] { return slotRec("OHDG-TESTB/1").update == "done"; }, 60);
+  EXPECT_EQ(slotRec("OHDG-TESTB/1").update, "done");
+
+  lh::platform::FirmwareFlashLock finalLock;
+  EXPECT_TRUE(finalLock.TryAcquire());
 }
 
 // openhouse-updater writing a dongle's firmware: the transport lets go of it until it's given back.

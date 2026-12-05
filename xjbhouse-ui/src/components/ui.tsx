@@ -1269,6 +1269,13 @@ export function HConfirmDialog({
   const originRectRef = useRef<DOMRect | null>(null);
   const restoreOnCloseRef = useRef<boolean>(false);
   const phaseRef = useRef<'closed' | 'open' | 'closing'>('closed');
+  const confirmedRef = useRef<boolean>(false);
+
+  useLayoutEffect(() => {
+    if (open) {
+      confirmedRef.current = false;
+    }
+  }, [open]);
 
   const backdropRef = useRef<HTMLElement | null>(null);
 
@@ -1623,7 +1630,8 @@ export function HConfirmDialog({
                 variant={danger ? 'danger' : 'primary'}
                 size="sm"
                 onClick={() => {
-                  if (!open) return;
+                  if (!open || confirmedRef.current) return;
+                  confirmedRef.current = true;
                   onConfirm();
                   onClose();
                 }}

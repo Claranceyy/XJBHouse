@@ -11,10 +11,17 @@
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <thread>
 
 #ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#elif _WIN32_WINNT < 0x0601
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -24,6 +31,8 @@
 #include <tlhelp32.h>
 #else
 #include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -265,6 +274,53 @@ std::vector<std::pair<DWORD, std::string>> Hosts() {
   CloseHandle(snap);
   return found;
 }
+bool ProcessCommandLineContainsFlag(DWORD pid, const wchar_t* flagLower) {
+  struct UnicodeString {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR Buffer;
+  };
+  using NtQueryInfoFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+  static const auto ntQuery = reinterpret_cast<NtQueryInfoFn>(
+      reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess")));
+  if (!ntQuery) return false;
+  HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!h) return false;
+  constexpr ULONG kProcessCommandLineInformation = 60;
+  ULONG needed = 0;
+  (void)ntQuery(h, kProcessCommandLineInformation, nullptr, 0, &needed);
+  if (needed < sizeof(UnicodeString) || needed > 65536) {
+    CloseHandle(h);
+    return false;
+  }
+  std::vector<BYTE> buf(needed + 256);
+  ULONG got = 0;
+  const LONG status = ntQuery(h, kProcessCommandLineInformation, buf.data(), ULONG(buf.size()), &got);
+  CloseHandle(h);
+  if (status < 0 || got < sizeof(UnicodeString)) return false;
+  const auto* us = reinterpret_cast<const UnicodeString*>(buf.data());
+  if (!us->Buffer || us->Length == 0) return false;
+  const auto* bufStart = buf.data();
+  const auto* bufEnd = buf.data() + buf.size();
+  const auto* strStart = reinterpret_cast<const BYTE*>(us->Buffer);
+  if (strStart < bufStart || strStart > bufEnd || size_t(bufEnd - strStart) < us->Length) return false;
+  std::wstring cmd(us->Buffer, us->Length / sizeof(wchar_t));
+  for (wchar_t& ch : cmd) {
+    if (ch >= L'A' && ch <= L'Z') ch = wchar_t(ch - L'A' + L'a');
+  }
+  const std::wstring needle(flagLower);
+  size_t pos = 0;
+  while ((pos = cmd.find(needle, pos)) != std::wstring::npos) {
+    const bool leftOk = (pos == 0 || cmd[pos - 1] == L' ' || cmd[pos - 1] == L'\t' || cmd[pos - 1] == L'"');
+    const size_t after = pos + needle.size();
+    const bool rightOk = (after == cmd.size() || cmd[after] == L' ' || cmd[after] == L'\t' ||
+                          cmd[after] == L'"' || cmd[after] == L'=');
+    if (leftOk && rightOk) return true;
+    pos = after;
+  }
+  return false;
+}
+
 std::vector<DWORD> ExternalXjbProcesses() {
   std::vector<DWORD> pids;
   const DWORD selfPid = GetCurrentProcessId();
@@ -273,12 +329,42 @@ std::vector<DWORD> ExternalXjbProcesses() {
   PROCESSENTRY32W e{};
   e.dwSize = sizeof e;
   for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e)) {
-    if (e.th32ProcessID != selfPid && _wcsicmp(e.szExeFile, L"xjbhouse.exe") == 0) {
+    if (e.th32ProcessID != selfPid && _wcsicmp(e.szExeFile, L"xjbhouse.exe") == 0 &&
+        ProcessCommandLineContainsFlag(e.th32ProcessID, L"--overlay")) {
       pids.push_back(e.th32ProcessID);
     }
   }
   CloseHandle(snap);
   return pids;
+}
+
+std::wstring QuoteWindowsArg(const std::wstring& w) {
+  if (!w.empty() && w.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+    return w;
+  }
+  std::wstring out;
+  out.push_back(L'"');
+  size_t backslashes = 0;
+  for (wchar_t c : w) {
+    if (c == L'\\') {
+      ++backslashes;
+    } else if (c == L'"') {
+      out.append(backslashes * 2 + 1, L'\\');
+      out.push_back(L'"');
+      backslashes = 0;
+    } else {
+      if (backslashes) {
+        out.append(backslashes, L'\\');
+        backslashes = 0;
+      }
+      out.push_back(c);
+    }
+  }
+  if (backslashes) {
+    out.append(backslashes * 2, L'\\');
+  }
+  out.push_back(L'"');
+  return out;
 }
 #else
 const char* kHosts[] = {"vrserver", "vrmonitor", "vrcompositor", "vrdashboard", "vrwebhelper", "vrstartup", "monado-service", "wivrn-server"};
@@ -308,7 +394,7 @@ void StopExternalOverlayProcess() {
     CloseHandle(ev);
   }
   if (ExternalXjbProcesses().empty()) return;
-  for (int i = 0; i < 12; ++i) {
+  for (int i = 0; i < 40; ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     if (ExternalXjbProcesses().empty()) return;
   }
@@ -324,33 +410,108 @@ std::vector<std::string> RunningRuntimes() {
 
 bool CloseRuntimes() {
   StopExternalOverlayProcess();
-  for (const auto& [pid, name] : Hosts()) {
 #ifdef _WIN32
-    if (HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid)) {
-      TerminateProcess(h, 0);
-      CloseHandle(h);
+  std::set<DWORD> terminatedPids;
+  auto terminatePass = [&](bool* allUnkillable) -> bool {
+    const auto hosts = Hosts();
+    if (hosts.empty()) {
+      if (allUnkillable) *allUnkillable = false;
+      return true;
     }
-#else
-    kill(pid, SIGTERM);
-#endif
+    bool anyProgressOrPending = false;
+    bool anyDenied = false;
+    for (const auto& host : hosts) {
+      const DWORD pid = host.first;
+      if (terminatedPids.count(pid) > 0) {
+        // Already sent TerminateProcess to this PID; wait for kernel teardown.
+        anyProgressOrPending = true;
+        continue;
+      }
+      HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+      if (h) {
+        TerminateProcess(h, 0);
+        CloseHandle(h);
+        terminatedPids.insert(pid);
+        anyProgressOrPending = true;
+      } else {
+        const DWORD err = GetLastError();
+        if (err == ERROR_ACCESS_DENIED) {
+          anyDenied = true;
+        } else {
+          // Process likely exited between snapshot and OpenProcess.
+          anyProgressOrPending = true;
+        }
+      }
+    }
+    if (allUnkillable) *allUnkillable = (anyDenied && !anyProgressOrPending);
+    return false;
+  };
+
+  bool allUnkillable = false;
+  if (!terminatePass(&allUnkillable) && !allUnkillable) {
+    for (int i = 0; i < 50; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      if (terminatePass(&allUnkillable)) break;
+      if (allUnkillable) break;
+    }
   }
-  for (int i = 0; i < 50 && !Hosts().empty(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(200));
-#ifdef _WIN32
   for (DWORD pid : ExternalXjbProcesses()) {
     if (HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid)) {
       TerminateProcess(h, 0);
       CloseHandle(h);
     }
   }
-#else
-  for (const auto& [pid, name] : Hosts()) kill(pid, SIGKILL);
-  for (int i = 0; i < 10 && !Hosts().empty(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(200));
-#endif
+  if (!Hosts().empty()) return false;
   std::this_thread::sleep_for(std::chrono::milliseconds(500));  // file handles go a moment after the process
   return Hosts().empty();
+#else
+  std::set<int> signaledPids;
+  auto signalPass = [&](int sig, bool* allDenied) -> bool {
+    const auto hosts = Hosts();
+    if (hosts.empty()) {
+      if (allDenied) *allDenied = false;
+      return true;
+    }
+    bool anyProgressOrPending = false;
+    bool anyPermDenied = false;
+    for (const auto& host : hosts) {
+      const int pid = host.first;
+      if (sig == SIGTERM && signaledPids.count(pid) > 0) {
+        anyProgressOrPending = true;
+        continue;
+      }
+      if (kill(pid, sig) == 0) {
+        if (sig == SIGTERM) signaledPids.insert(pid);
+        anyProgressOrPending = true;
+      } else if (errno == EPERM) {
+        anyPermDenied = true;
+      } else {
+        anyProgressOrPending = true;
+      }
+    }
+    if (allDenied) *allDenied = (anyPermDenied && !anyProgressOrPending);
+    return false;
+  };
+
+  bool allDenied = false;
+  if (!signalPass(SIGTERM, &allDenied) && !allDenied) {
+    for (int i = 0; i < 50; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      if (signalPass(SIGTERM, &allDenied)) break;
+      if (allDenied) break;
+    }
+  }
+  if (!allDenied && !Hosts().empty()) {
+    signalPass(SIGKILL, &allDenied);
+    for (int i = 0; i < 10 && !Hosts().empty(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  }
+  if (!Hosts().empty()) return false;
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));  // file handles go a moment after the process
+  return Hosts().empty();
+#endif
 }
 
-int RunProcess(const std::vector<std::string>& argv, const std::function<void(const std::string&)>& line) {
+int RunProcess(const std::vector<std::string>& argv, const std::function<void(const std::string&)>& line, int timeoutMs) {
   if (argv.empty()) return -1;
   std::string pending;
   auto feed = [&](const char* data, size_t n) {
@@ -367,48 +528,154 @@ int RunProcess(const std::vector<std::string>& argv, const std::function<void(co
 #ifdef _WIN32
   std::wstring command;
   for (const auto& a : argv) {
-    std::wstring w = Wide(a);
     command += (command.empty() ? L"" : L" ");
-    command += L"\"";
-    for (wchar_t c : w) { if (c == L'"') command += L'\\'; command += c; }
-    command += L"\"";
+    command += QuoteWindowsArg(Wide(a));
   }
   SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+  HANDLE nulIn = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   HANDLE readEnd = nullptr, writeEnd = nullptr;
-  if (!CreatePipe(&readEnd, &writeEnd, &sa, 0)) return -1;
-  SetHandleInformation(readEnd, HANDLE_FLAG_INHERIT, 0);
-  STARTUPINFOW si{};
-  si.cb = sizeof si;
-  si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-  si.wShowWindow = SW_HIDE;
-  si.hStdOutput = si.hStdError = writeEnd;
-  si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-  PROCESS_INFORMATION pi{};
-  const std::wstring dir = Wide(Utf8(Path(argv[0]).parent_path()));
-  if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
-                      dir.empty() ? nullptr : dir.c_str(), &si, &pi)) {
-    CloseHandle(readEnd);
-    CloseHandle(writeEnd);
+  if (!CreatePipe(&readEnd, &writeEnd, &sa, 0)) {
+    if (nulIn != INVALID_HANDLE_VALUE) CloseHandle(nulIn);
     return -1;
   }
+  SetHandleInformation(readEnd, HANDLE_FLAG_INHERIT, 0);
+
+  STARTUPINFOEXW siex{};
+  siex.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+  siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+  siex.StartupInfo.wShowWindow = SW_HIDE;
+  siex.StartupInfo.hStdOutput = writeEnd;
+  siex.StartupInfo.hStdError = writeEnd;
+  siex.StartupInfo.hStdInput = (nulIn != INVALID_HANDLE_VALUE) ? nulIn : nullptr;
+
+  HANDLE inheritHandles[2]{};
+  DWORD inheritCount = 0;
+  inheritHandles[inheritCount++] = writeEnd;
+  if (nulIn != INVALID_HANDLE_VALUE) inheritHandles[inheritCount++] = nulIn;
+
+  SIZE_T attrSize = 0;
+  InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+  std::vector<BYTE> attrBuf;
+  bool haveAttrList = false;
+  if (attrSize > 0) {
+    attrBuf.resize(attrSize);
+    siex.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
+    if (InitializeProcThreadAttributeList(siex.lpAttributeList, 1, 0, &attrSize)) {
+      if (UpdateProcThreadAttribute(siex.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                    inheritHandles, inheritCount * sizeof(HANDLE), nullptr, nullptr)) {
+        haveAttrList = true;
+      } else {
+        DeleteProcThreadAttributeList(siex.lpAttributeList);
+        siex.lpAttributeList = nullptr;
+      }
+    } else {
+      siex.lpAttributeList = nullptr;
+    }
+  }
+
+  PROCESS_INFORMATION pi{};
+  const std::wstring dir = Wide(Utf8(Path(argv[0]).parent_path()));
+  DWORD creationFlags = CREATE_NO_WINDOW;
+  if (haveAttrList) {
+    creationFlags |= EXTENDED_STARTUPINFO_PRESENT;
+  } else {
+    siex.StartupInfo.cb = sizeof(STARTUPINFOW);
+  }
+  std::wstring cmdCopy = command;
+  BOOL created = CreateProcessW(nullptr, cmdCopy.data(), nullptr, nullptr, TRUE, creationFlags, nullptr,
+                                dir.empty() ? nullptr : dir.c_str(), &siex.StartupInfo, &pi);
+  if (!created && haveAttrList) {
+    // Fallback without EXTENDED_STARTUPINFO_PRESENT if a security hook rejects handle-list init.
+    DeleteProcThreadAttributeList(siex.lpAttributeList);
+    siex.lpAttributeList = nullptr;
+    haveAttrList = false;
+    siex.StartupInfo.cb = sizeof(STARTUPINFOW);
+    cmdCopy = command;
+    created = CreateProcessW(nullptr, cmdCopy.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                             dir.empty() ? nullptr : dir.c_str(), &siex.StartupInfo, &pi);
+  }
+  if (haveAttrList) {
+    DeleteProcThreadAttributeList(siex.lpAttributeList);
+    siex.lpAttributeList = nullptr;
+  }
   CloseHandle(writeEnd);
-  char buffer[512];
-  DWORD n = 0;
-  while (::ReadFile(readEnd, buffer, sizeof buffer, &n, nullptr) && n) feed(buffer, n);
+  if (nulIn != INVALID_HANDLE_VALUE) CloseHandle(nulIn);
+  if (!created) {
+    CloseHandle(readEnd);
+    return -1;
+  }
+
+  auto drainPipe = [&](bool* gotAny) -> bool {
+    if (gotAny) *gotAny = false;
+    char buffer[512];
+    for (int round = 0; round < 64; ++round) {
+      DWORD avail = 0;
+      if (!PeekNamedPipe(readEnd, nullptr, 0, nullptr, &avail, nullptr)) {
+        return false;
+      }
+      if (avail == 0) break;
+      DWORD n = 0;
+      if (!::ReadFile(readEnd, buffer, std::min<DWORD>(avail, DWORD(sizeof buffer)), &n, nullptr) || n == 0) {
+        return false;
+      }
+      feed(buffer, n);
+      if (gotAny) *gotAny = true;
+    }
+    return true;
+  };
+
+  const auto deadline = timeoutMs > 0
+      ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs)
+      : std::chrono::steady_clock::time_point::max();
+  bool timedOut = false;
+  for (;;) {
+    bool gotAny = false;
+    drainPipe(&gotAny);
+    const DWORD waitRes = WaitForSingleObject(pi.hProcess, gotAny ? 0 : 25);
+    if (waitRes == WAIT_OBJECT_0) {
+      // Drain any remaining buffered output without blocking on lingering grandchildren.
+      const auto postExitEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+      while (std::chrono::steady_clock::now() < postExitEnd) {
+        bool more = false;
+        if (!drainPipe(&more) || !more) break;
+      }
+      break;
+    }
+    if (timeoutMs > 0 && std::chrono::steady_clock::now() >= deadline) {
+      timedOut = true;
+      TerminateProcess(pi.hProcess, 1);
+      WaitForSingleObject(pi.hProcess, 2000);
+      drainPipe(nullptr);
+      break;
+    }
+  }
   CloseHandle(readEnd);
-  WaitForSingleObject(pi.hProcess, INFINITE);
   DWORD code = 1;
-  GetExitCodeProcess(pi.hProcess, &code);
+  if (timedOut) {
+    if (!pending.empty() && line) {
+      line(pending);
+      pending.clear();
+    }
+    if (line) line("Error: process timed out after " + std::to_string(timeoutMs) + " ms");
+    code = 124;
+  } else {
+    GetExitCodeProcess(pi.hProcess, &code);
+  }
   CloseHandle(pi.hProcess);
   CloseHandle(pi.hThread);
 #else
   int fds[2];
   if (pipe(fds) != 0) return -1;
+  fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+  fcntl(fds[1], F_SETFD, FD_CLOEXEC);
   posix_spawn_file_actions_t actions;
   posix_spawn_file_actions_init(&actions);
+  posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
   posix_spawn_file_actions_adddup2(&actions, fds[1], 1);
   posix_spawn_file_actions_adddup2(&actions, fds[1], 2);
   posix_spawn_file_actions_addclose(&actions, fds[0]);
+  posix_spawn_file_actions_addclose(&actions, fds[1]);
   std::vector<char*> args;
   for (const auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
   args.push_back(nullptr);
@@ -417,17 +684,79 @@ int RunProcess(const std::vector<std::string>& argv, const std::function<void(co
   posix_spawn_file_actions_destroy(&actions);
   close(fds[1]);
   if (rc != 0) { close(fds[0]); return -1; }
-  char buffer[512];
+  const int fl = fcntl(fds[0], F_GETFL, 0);
+  if (fl >= 0) fcntl(fds[0], F_SETFL, fl | O_NONBLOCK);
+
+  auto drainFd = [&](bool* eofOut) {
+    char buffer[512];
+    for (int round = 0; round < 64; ++round) {
+      const ssize_t n = read(fds[0], buffer, sizeof buffer);
+      if (n > 0) {
+        feed(buffer, size_t(n));
+      } else if (n == 0) {
+        if (eofOut) *eofOut = true;
+        break;
+      } else {
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK && eofOut) *eofOut = true;
+        break;
+      }
+    }
+  };
+
+  const auto deadline = timeoutMs > 0
+      ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs)
+      : std::chrono::steady_clock::time_point::max();
+  bool timedOut = false;
+  bool eof = false;
+  int status = 0;
+  pid_t waited = 0;
   for (;;) {
-    const ssize_t n = read(fds[0], buffer, sizeof buffer);
-    if (n > 0) feed(buffer, size_t(n));
-    else if (n == 0 || errno != EINTR) break;
+    int waitMs = 25;
+    if (timeoutMs > 0) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        timedOut = true;
+        break;
+      }
+      const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+      if (rem < waitMs) waitMs = std::max<int>(1, int(rem));
+    }
+    if (!eof) {
+      pollfd p{fds[0], POLLIN, 0};
+      const int pr = poll(&p, 1, waitMs);
+      if (pr > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+        drainFd(&eof);
+      }
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(std::min(waitMs, 10)));
+    }
+    waited = waitpid(pid, &status, WNOHANG);
+    if (waited == pid) {
+      drainFd(&eof);
+      break;
+    }
+    if (waited < 0 && errno != EINTR) {
+      break;
+    }
+  }
+  if (timedOut) {
+    kill(pid, SIGKILL);
+    do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    drainFd(&eof);
   }
   close(fds[0]);
-  int status = 0;
-  pid_t waited;
-  do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
-  const int code = waited == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+  int code = -1;
+  if (timedOut) {
+    if (!pending.empty() && line) {
+      line(pending);
+      pending.clear();
+    }
+    if (line) line("Error: process timed out after " + std::to_string(timeoutMs) + " ms");
+    code = 124;
+  } else {
+    code = waited == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+  }
 #endif
   if (!pending.empty() && line) line(pending);
   return int(code);
@@ -455,31 +784,47 @@ bool HaveProgram(const char* name) {
 
 std::string PickFolder(const std::string& title) {
 #ifdef _WIN32
+  auto browseOnSta = [&]() -> std::string {
+    const std::wstring wtitle = Wide(title);
+    BROWSEINFOW bi{};
+    bi.hwndOwner = nullptr;
+    bi.lpszTitle = wtitle.c_str();
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE item = SHBrowseForFolderW(&bi);
+    if (!item) return {};
+    wchar_t path[MAX_PATH * 2]{};
+    const bool ok = SHGetPathFromIDListW(item, path);
+    CoTaskMemFree(item);
+    return ok ? Utf8(fs::path(path)) : std::string();
+  };
   const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-  const std::wstring wtitle = Wide(title);
-  BROWSEINFOW bi{};
-  bi.hwndOwner = GetForegroundWindow();
-  bi.lpszTitle = wtitle.c_str();
-  bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-  PIDLIST_ABSOLUTE item = SHBrowseForFolderW(&bi);
-  if (!item) {
-    if (SUCCEEDED(co)) CoUninitialize();
-    return {};
+  if (SUCCEEDED(co)) {
+    std::string result = browseOnSta();
+    CoUninitialize();
+    return result;
   }
-  wchar_t path[MAX_PATH * 2]{};
-  const bool ok = SHGetPathFromIDListW(item, path);
-  CoTaskMemFree(item);
-  if (SUCCEEDED(co)) CoUninitialize();
-  return ok ? Utf8(fs::path(path)) : std::string();
+  if (co == RPC_E_CHANGED_MODE) {
+    // Current thread (e.g. Tokio worker) is MTA: run STA folder picker on a dedicated STA thread.
+    std::string result;
+    std::thread([&] {
+      const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+      if (SUCCEEDED(hr)) {
+        result = browseOnSta();
+        CoUninitialize();
+      }
+    }).join();
+    return result;
+  }
+  return {};
 #else
   std::string chosen;
   auto run = [&](std::vector<std::string> argv) {
     chosen.clear();
-    const int rc = RunProcess(argv, [&](const std::string& l) { if (chosen.empty() && !l.empty() && l[0] == '/') chosen = l; });
+    const int rc = RunProcess(argv, [&](const std::string& l) { if (chosen.empty() && !l.empty() && l[0] == '/') chosen = l; }, 0);
     return rc == 0 && !chosen.empty();
   };
   if (HaveProgram("zenity") && run({"zenity", "--file-selection", "--directory", "--title=" + title})) return chosen;
-  if (HaveProgram("kdialog") && run({"kdialog", "--getexistingdirectory", HomeDirectory().string(), "--title", title})) return chosen;
+  if (HaveProgram("kdialog") && run({"kdialog", "--getexistingdirectory", Utf8(HomeDirectory()), "--title", title})) return chosen;
   return {};
 #endif
 }
@@ -500,24 +845,24 @@ void StartApp(const fs::path& exe) {
       CloseHandle(pi.hProcess);
       return;
     }
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, dir.empty() ? nullptr : dir.c_str(), SW_SHOWNORMAL);
-    CoUninitialize();
+    if (SUCCEEDED(hr)) CoUninitialize();
   }).detach();
 #else
-  std::thread([exe] { RunProcess({exe.string()}, nullptr); }).detach();
+  std::thread([exe] { RunProcess({Utf8(exe)}, nullptr, 0); }).detach();
 #endif
 }
 
 void OpenInFileManager(const fs::path& p) {
 #ifdef _WIN32
   std::thread([p] {
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     ShellExecuteW(nullptr, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    CoUninitialize();
+    if (SUCCEEDED(hr)) CoUninitialize();
   }).detach();
 #else
-  std::thread([p] { RunProcess({"xdg-open", p.string()}, nullptr); }).detach();
+  std::thread([p] { RunProcess({"xdg-open", Utf8(p)}, nullptr, 0); }).detach();
 #endif
 }
 

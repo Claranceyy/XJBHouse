@@ -258,6 +258,86 @@ inline bool VrserverRunning() {
   return false;
 #endif
 }
+// Cross-process, non-reentrant exclusive lock held during any firmware flash / radio OTA.
+// Auto-released by the OS kernel if the holding process exits or crashes.
+// Canonical lock order: acquire FirmwareFlashLock::TryAcquire() BEFORE FirmwareActivity::Acquire().
+class FirmwareFlashLock {
+ public:
+  FirmwareFlashLock() = default;
+  FirmwareFlashLock(const FirmwareFlashLock&) = delete;
+  FirmwareFlashLock& operator=(const FirmwareFlashLock&) = delete;
+  ~FirmwareFlashLock() { Release(); }
+
+  bool TryAcquire() {
+#ifdef _WIN32
+    if (file_ != INVALID_HANDLE_VALUE) return true;
+    const wchar_t* local = _wgetenv(L"LOCALAPPDATA");
+    std::error_code ec;
+    const auto base = local && *local ? std::filesystem::path(local) : std::filesystem::temp_directory_path(ec);
+    if (ec) return false;
+    const auto dir = base / L"xjbhouse";
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return false;
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, FALSE};
+    HANDLE h = CreateFileW((dir / L"firmware_flash.lock").c_str(), GENERIC_READ | GENERIC_WRITE, 0, &sa,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    file_ = h;
+    return true;
+#else
+    if (fd_ >= 0) return true;
+    std::error_code ec;
+    std::filesystem::path dir = FsPath(DataDirectory());
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+      ec.clear();
+      dir = std::filesystem::temp_directory_path(ec) / "xjbhouse";
+      if (ec) return false;
+      std::filesystem::create_directories(dir, ec);
+      if (ec) return false;
+    }
+    const std::filesystem::path lockPath = dir / "firmware_flash.lock";
+    const int fd = ::open(lockPath.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+      ::close(fd);
+      return false;
+    }
+    fd_ = fd;
+    return true;
+#endif
+  }
+
+  void Release() {
+#ifdef _WIN32
+    if (file_ != INVALID_HANDLE_VALUE) {
+      CloseHandle(file_);
+      file_ = INVALID_HANDLE_VALUE;
+    }
+#else
+    if (fd_ >= 0) {
+      ::close(fd_);
+      fd_ = -1;
+    }
+#endif
+  }
+
+  bool Held() const {
+#ifdef _WIN32
+    return file_ != INVALID_HANDLE_VALUE;
+#else
+    return fd_ >= 0;
+#endif
+  }
+
+ private:
+#ifdef _WIN32
+  HANDLE file_ = INVALID_HANDLE_VALUE;
+#else
+  int fd_ = -1;
+#endif
+};
+
 // Firmware writers share this file. The Windows desktop updater opens the same
 // file with share mode zero until the replacement process has finished.
 class FirmwareActivity {
@@ -276,8 +356,9 @@ class FirmwareActivity {
     const auto dir = base / L"xjbhouse";
     std::filesystem::create_directories(dir, ec);
     if (ec) return false;
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, FALSE};
     file_ = CreateFileW((dir / L"maintenance.lock").c_str(), GENERIC_READ, FILE_SHARE_READ,
-                        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                        &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     return file_ != INVALID_HANDLE_VALUE;
 #else
     return true;  // Automatic desktop replacement is Windows-only.

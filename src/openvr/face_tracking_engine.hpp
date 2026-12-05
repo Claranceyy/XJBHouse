@@ -261,11 +261,29 @@ class FaceTrackingEngine {
   intptr_t sockOut_ = -1;
   std::string lastBindError_;
 
+  // Per-port bind retry backoff (prevents 125-250/s bind() thrash when occupied)
+  struct UdpRetryState {
+    int lastFailedPort = 0;
+    bool lastFailedLoopback = false;
+    int64_t nextRetryMs = 0;
+  };
+  UdpRetryState retrySteamLink_{};
+  UdpRetryState retryPico_{};
+  UdpRetryState retryCustomOsc_{};
+  UdpRetryState retryLiveLink_{};
+  UdpRetryState retryMeowFace_{};
+  UdpRetryState retryBabble_{};
+
+#ifdef _WIN32
+  bool wsaStarted_ = false;
+#endif
+
   // Virtual Desktop MMF handles (Windows HANDLE stored as void* for cross-platform header)
   void* vdMapHandle_ = nullptr;
   const VdFaceState* vdView_ = nullptr;
   void* vdEventHandle_ = nullptr;
   uint64_t vdLastHash_ = 0;
+  bool vdEventStuckSignaled_ = false;
 
   // VRChat native eye delta state
   float lastNativePitchL_ = -999.0f;

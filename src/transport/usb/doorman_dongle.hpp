@@ -42,7 +42,10 @@
 struct hid_device_;
 struct hid_device_info;
 
-namespace lh::platform { class FirmwareActivity; }
+namespace lh::platform {
+class FirmwareActivity;
+class FirmwareFlashLock;
+}
 
 namespace lh::usb {
 
@@ -286,7 +289,12 @@ class DoormanDongle {
     bool incompatibleLogged = false;
     // Its radio's update over the air (RunRadioUpdate)
     struct RadioJob {
+      RadioJob();
+      ~RadioJob();
+      RadioJob(RadioJob&&) noexcept;
+      RadioJob& operator=(RadioJob&&) noexcept;
       DoormanCarriers::PairId pairId{};
+      std::unique_ptr<lh::platform::FirmwareFlashLock> flashLock;
       std::shared_ptr<lh::platform::FirmwareActivity> activity;
       RadioUpdateState state = RadioUpdateState::None;
       std::shared_ptr<const radio::Image> image;
@@ -295,6 +303,8 @@ class DoormanDongle {
       std::string request;         // the last air request, resent until it's answered
       int tries = 0;
       double sentT = 0, endT = -1e9, rebootT = 0;   // (rebootT: the device reboot last sent, after a radio update)
+      double nextLockTryT = -1e9;  // rate-limit lock re-checks while queued in WaitingForDevice
+      bool lockWaitLogged = false;
       bool automatic = false;
       bool left = false;           // the device went away since the restart (so its next radio version is new)
       double backT = -1;           // when it came back after going away (-1: not back yet)
@@ -319,6 +329,7 @@ class DoormanDongle {
   void WatchSilent(int slot, double now);
   void OnRadioStatus(int slot, const uint8_t* f, int n);
   void OnAirReply(int slot, double now, const uint8_t* f, int n);
+  bool AnyOtherSlotUpdating(int exceptSlot) const;
   void RunRadioUpdate(int slot, double now);
   void BeginRadioUpdate(int slot, double now);
   void AirSend(int slot, double now, const std::string& request);
@@ -398,7 +409,7 @@ class DoormanDongle {
   int chLogSamples_ = 0;
   std::array<uint32_t, kDoormanChannels> chLogLossSum_{};
   std::array<uint16_t, kDoormanChannels> chLogOnCount_{};
-  int slotCount_ = 8;                   // the slots this dongle has (info byte 60, firmware 0x002A+); 8 until it says                 // packed reports (0x82): the next seq expected, -1 = not in step
+  std::atomic<int> slotCount_{8};       // the slots this dongle has (info byte 60, firmware 0x002A+); 8 until it says
 
   mutable std::mutex mutex_;          // featureWaits_, downlinks_, pairMs_, opened_, slot serials
   bool opened_ = false;

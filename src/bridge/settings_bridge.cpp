@@ -51,14 +51,26 @@ lh::face::FaceTrackingConfig FaceConfig(const json& section) {
   return cfg;
 }
 
+json GetJsonObject(const json& root, const char* key) {
+  if (!root.is_object()) return json::object();
+  const auto it = root.find(key);
+  return it != root.end() && it->is_object() ? *it : json::object();
+}
+
+std::string GetJsonString(const json& obj, const char* key, const std::string& fallback = {}) {
+  if (!obj.is_object()) return fallback;
+  const auto it = obj.find(key);
+  return it != obj.end() && it->is_string() ? it->get<std::string>() : fallback;
+}
+
 json PatchFaceConfig(const json& section, const json& params) {
   auto cfg = FaceConfig(section);
-  const std::string action = params.value("action", "");
+  const std::string action = GetJsonString(params, "action");
   if (action == "set_tuning") {
-    const std::string scope = params.value("scope", "global");
+    const std::string scope = GetJsonString(params, "scope", "global");
     const json& patch = params.contains("tuning") && params["tuning"].is_object() ? params["tuning"] : params;
     if (scope == "avatar") {
-      const std::string avId = params.value("avatarId", "");
+      const std::string avId = GetJsonString(params, "avatarId");
       if (!avId.empty()) {
         auto it = cfg.avatarOverrides.find(avId);
         if (it == cfg.avatarOverrides.end()) {
@@ -73,18 +85,19 @@ json PatchFaceConfig(const json& section, const json& params) {
       lh::face::TuningFromJson(patch, cfg.globalTuning);
     }
   } else if (action == "clear_avatar_override") {
-    const std::string avId = params.value("avatarId", "");
+    const std::string avId = GetJsonString(params, "avatarId");
     if (!avId.empty()) cfg.avatarOverrides.erase(avId);
   } else if (action == "reset_tuning") {
-    const std::string scope = params.value("scope", "global");
-    const std::string avId = params.value("avatarId", "");
+    const std::string scope = GetJsonString(params, "scope", "global");
+    const std::string avId = GetJsonString(params, "avatarId");
     if (scope == "avatar" && !avId.empty()) {
       cfg.avatarOverrides[avId] = lh::face::FaceTuningParams{};
     } else {
       cfg.globalTuning = lh::face::FaceTuningParams{};
     }
   } else if (action == "set_paused") {
-    cfg.paused = params.value("paused", !cfg.paused);
+    const auto pIt = params.find("paused");
+    cfg.paused = (pIt != params.end() && pIt->is_boolean()) ? pIt->get<bool>() : !cfg.paused;
   } else if (action == "set_custom_rules" && params.contains("customRules") && params["customRules"].is_array()) {
     cfg.customRules.clear();
     for (const auto& item : params["customRules"]) {
@@ -107,12 +120,12 @@ char* SettingsCommand(const std::string& method, const json& params) {
   const char* key = face ? "faceTracking" : "spaceCalibration";
   if (method.ends_with(".get_saved_config")) {
     const auto root = lh::settings::Read(path);
-    const json section = root.value(key, json::object());
+    const json section = GetJsonObject(root, key);
     return Ok(face ? lh::face::ConfigToJson(FaceConfig(section)) : NormalizeSpaceCalibSavedJson(section));
   }
   json result;
   lh::settings::Update(path, [&](json& root) {
-    const json section = root.value(key, json::object());
+    const json section = GetJsonObject(root, key);
     result = face ? PatchFaceConfig(section, params) : PatchSpaceCalib(section, params);
     root[key] = result;
     return true;

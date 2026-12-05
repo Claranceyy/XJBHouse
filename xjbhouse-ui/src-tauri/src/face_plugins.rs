@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -378,10 +379,23 @@ impl FacePluginManager {
     }
 
     pub fn stop_all(&self) {
-        let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, mut child) in children.drain() {
+        let mut drained: Vec<Child> = {
+            let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+            children.drain().map(|(_, c)| c).collect()
+        };
+        if drained.is_empty() {
+            return;
+        }
+        for child in &mut drained {
             let _ = child.kill();
-            let _ = child.wait();
+        }
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        while !drained.is_empty() {
+            drained.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+            if drained.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
 
@@ -428,10 +442,12 @@ impl FacePluginManager {
     }
 
     fn stop_process_plugin(&self, id: &str) {
-        let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut child) = children.remove(id) {
-            let _ = child.kill();
-            let _ = child.wait();
+        let child = {
+            let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+            children.remove(id)
+        };
+        if let Some(mut child) = child {
+            kill_and_wait_bounded(&mut child, Duration::from_millis(2000));
         }
     }
 
@@ -458,6 +474,22 @@ impl FacePluginManager {
             }
         }
         Ok(out)
+    }
+}
+
+fn kill_and_wait_bounded(child: &mut Child, timeout: Duration) {
+    let _ = child.kill();
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
     }
 }
 

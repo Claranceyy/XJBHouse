@@ -33,6 +33,7 @@ std::string FormatHex32(uint32_t value);
 fs::path ResolveSteamVR(const json& params);
 fs::path DongleFwFolder();
 void PauseAllUsbForJob();
+void RequestStopAllDongles();
 
 class BackgroundJob {
  public:
@@ -62,6 +63,12 @@ class BackgroundJob {
     std::lock_guard lifecycle(lifecycle_);
     if (running_.load()) return false;
     if (thread_.joinable()) thread_.join();
+    // Canonical lock acquisition order: FirmwareFlashLock FIRST, then FirmwareActivity.
+    auto flashLock = std::make_unique<lh::platform::FirmwareFlashLock>();
+    if (!flashLock->TryAcquire()) {
+      throw std::runtime_error(
+          "检测到其他进程或任务（如 SteamVR 后台驱动或其他刷机窗口）正在刷写固件，已拦截并发写入，请等待完成或关闭 SteamVR 后再试");
+    }
     auto activity = std::make_unique<lh::platform::FirmwareActivity>();
     if (!activity->Acquire()) throw std::runtime_error("桌面更新占用维护通道，无法开始硬件任务");
     running_.store(true);
@@ -75,20 +82,26 @@ class BackgroundJob {
       logs_.clear();
     }
     try {
-      thread_ = std::thread([this, fn = std::move(fn), hold = std::move(activity), pauseUsb]() {
-        bool res = false;
-        try {
-          if (pauseUsb) PauseAllUsbForJob();
-          res = fn(*this);
-        } catch (const std::exception& e) {
-          Fail(e.what());
-        }
-        std::lock_guard lock(mu_);
-        ok_ = res;
-        if (res && progress_ < 1.0f) progress_ = 1.0f;
-        finished_ = true;
-        running_.store(false);
-      });
+      thread_ = std::thread(
+          [this, fn = std::move(fn), flashHold = std::move(flashLock), hold = std::move(activity), pauseUsb]() mutable {
+            bool res = false;
+            try {
+              if (pauseUsb) PauseAllUsbForJob();
+              res = fn(*this);
+            } catch (const std::exception& e) {
+              Fail(e.what());
+            } catch (...) {
+              Fail("硬件任务发生未知异常");
+            }
+            // Release cross-process locks in reverse acquisition order before advertising completion.
+            hold.reset();
+            flashHold.reset();
+            std::lock_guard lock(mu_);
+            ok_ = res;
+            if (res && progress_ < 1.0f) progress_ = 1.0f;
+            finished_ = true;
+            running_.store(false);
+          });
     } catch (...) {
       running_.store(false);
       throw;

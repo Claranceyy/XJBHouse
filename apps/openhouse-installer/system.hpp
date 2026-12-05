@@ -35,8 +35,9 @@ std::vector<std::string> RunningRuntimes();
 bool CloseRuntimes();  // asks them to close, then kills; true when none are left
 
 // Runs a program, giving each line of its output (stdout and stderr) to `line`. Returns its
-// exit code, -1 if it couldn't start.
-int RunProcess(const std::vector<std::string>& argv, const std::function<void(const std::string&)>& line);
+// exit code, -1 if it couldn't start, or 124 if it exceeded `timeoutMs` (<= 0 disables timeout).
+int RunProcess(const std::vector<std::string>& argv, const std::function<void(const std::string&)>& line,
+               int timeoutMs = 180000);
 bool HaveProgram(const char* name);  // on PATH (Linux)
 
 // A folder picker; "" when cancelled or none is available.

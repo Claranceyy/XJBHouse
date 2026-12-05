@@ -82,7 +82,9 @@ inline DoormanChannelPolicy ParsePolicy(const nlohmann::json& settings) {
     for (const auto& [serial, entry] : ds->items()) {
       if (!entry.is_object() || serial.empty()) continue;
       DoormanChannelPolicy::DongleRule rule;
-      const std::string mode = entry.value("mode", std::string("auto"));
+      const auto modeIt = entry.find("mode");
+      const std::string mode =
+          (modeIt != entry.end() && modeIt->is_string()) ? modeIt->get<std::string>() : std::string("auto");
       if (mode == "whitelist") {
         rule.mode = DoormanChannelPolicy::Mode::Whitelist;
         if (const auto ch = entry.find("channels"); ch != entry.end()) rule.mask = MaskFromMHzArray(*ch);

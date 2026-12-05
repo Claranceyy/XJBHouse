@@ -45,6 +45,7 @@ function fmtFwHex(v: number): string {
 }
 
 function fmtUptime(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '0m 00s';
   const s = Math.floor(ms / 1000);
   if (s >= 3600) return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}m`;
   return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`;
@@ -116,15 +117,15 @@ export function RfView({
   };
 
   useEffect(() => {
-    if (!dongle || !dongle.open) return;
+    if (!dongle || !dongle.open || !dongle.hopTuning) return;
     const key = `${dongle.serial}:${dongle.firmware}:${dongle.haveHopTuning ? 1 : 0}`;
     if (key !== syncedKey) {
       setSyncedKey(key);
-      setBadPct(dongle.hopTuning.badPct);
-      setEverywherePct(dongle.hopTuning.everywherePct);
-      setMinOn(dongle.hopTuning.minOn);
-      setLowerQuartile(dongle.hopTuning.lowerQuartile);
-      setLockManual(dongle.hopTuning.lockManual);
+      setBadPct(dongle.hopTuning.badPct ?? 8);
+      setEverywherePct(dongle.hopTuning.everywherePct ?? 20);
+      setMinOn(dongle.hopTuning.minOn ?? 0);
+      setLowerQuartile(Boolean(dongle.hopTuning.lowerQuartile));
+      setLockManual(Boolean(dongle.hopTuning.lockManual));
     }
   }, [dongle, syncedKey]);
 
@@ -401,6 +402,7 @@ export function RfView({
   const tuningUiDirty = Boolean(
     dongle &&
       dongle.haveHopTuning &&
+      dongle.hopTuning &&
       (badPct !== dongle.hopTuning.badPct ||
         everywherePct !== dongle.hopTuning.everywherePct ||
         minOn !== dongle.hopTuning.minOn ||
@@ -461,11 +463,13 @@ export function RfView({
       const fallbackTuning = dongle.savedHopTuning ?? dongle.hopTuning;
       await callBridge('dongles.revert_rf_flash', { serial: dongle.serial });
       markLegacyDirty(dongle.serial, false);
-      setBadPct(fallbackTuning.badPct);
-      setEverywherePct(fallbackTuning.everywherePct);
-      setMinOn(fallbackTuning.minOn);
-      setLowerQuartile(fallbackTuning.lowerQuartile);
-      setLockManual(fallbackTuning.lockManual);
+      if (fallbackTuning) {
+        setBadPct(fallbackTuning.badPct ?? 8);
+        setEverywherePct(fallbackTuning.everywherePct ?? 20);
+        setMinOn(fallbackTuning.minOn ?? 0);
+        setLowerQuartile(Boolean(fallbackTuning.lowerQuartile));
+        setLockManual(Boolean(fallbackTuning.lockManual));
+      }
       setSyncedKey('');
       await refreshDongles();
       toast('已还原至已保存配置');
@@ -484,10 +488,11 @@ export function RfView({
     return idx >= 0 && idx < 16 ? idx : null;
   };
 
+  const hopChannels = dongle?.hopChannels ?? [];
   const hoveredInfo =
-    dongle && hoveredHop !== null ? dongle.hopChannels[hoveredHop] ?? null : null;
+    dongle && hoveredHop !== null ? hopChannels[hoveredHop] ?? null : null;
   const hoveredDisabled = Boolean(
-    dongle && hoveredInfo && ((dongle.homeMask >> hoveredInfo.index) & 1) === 0,
+    dongle && hoveredInfo && (((dongle.homeMask ?? 0xffff) >> hoveredInfo.index) & 1) === 0,
   );
 
   // Compute firmware RF sweep summary directly from dongle cmd 0x22 + cmd 0x27 telemetry
@@ -498,21 +503,21 @@ export function RfView({
     let avgSum = 0;
     let avgCnt = 0;
     let worstPeak = -120;
-    for (const hc of dongle.hopChannels) {
-      if (hc.rfValid) {
+    for (const hc of hopChannels) {
+      if (hc?.rfValid) {
         hasRf = true;
-        grades[Math.max(0, Math.min(3, hc.rfGrade))] += 1;
-        avgSum += hc.rfAvgDbm;
+        grades[Math.max(0, Math.min(3, hc.rfGrade ?? 0))] += 1;
+        avgSum += hc.rfAvgDbm ?? -95;
         avgCnt += 1;
-        if (hc.rfPeakDbm > worstPeak) worstPeak = hc.rfPeakDbm;
+        if ((hc.rfPeakDbm ?? -120) > worstPeak) worstPeak = hc.rfPeakDbm;
       }
     }
-    const activeCount = popcount16(dongle.channelMask);
-    const homeCount = popcount16(dongle.homeMask);
+    const activeCount = popcount16(dongle.channelMask ?? 0);
+    const homeCount = popcount16(dongle.homeMask ?? 0xffff);
     const curFreqMHz =
       dongle.currentChannel && dongle.currentChannel > 0 ? 2400 + dongle.currentChannel : 0;
     const bankLabel = dongle.bank === 1 ? 'Bank A' : dongle.bank === 2 ? 'Bank B' : '单区';
-    const validHops = dongle.hopChannels.filter((hc) => hc.rfValid);
+    const validHops = hopChannels.filter((hc) => hc?.rfValid);
     const sortedByNoise = [...validHops].sort(
       (a, b) => b.rfBusyPct - a.rfBusyPct || b.rfPeakDbm - a.rfPeakDbm,
     );
@@ -561,7 +566,7 @@ export function RfView({
           <HButton
             variant="primary"
             size="sm"
-            disabled={!dongle || Boolean(dongle.diag.active)}
+            disabled={!dongle || Boolean(dongle.diag?.active)}
             onClick={async () => {
               if (!dongle) return;
               try {
@@ -579,13 +584,13 @@ export function RfView({
           </HButton>
 
           <HButton
-            variant={dongle?.diag.active ? 'amber' : 'secondary'}
+            variant={dongle?.diag?.active ? 'amber' : 'secondary'}
             size="sm"
             disabled={!dongle}
             onClick={async () => {
               if (!dongle) return;
               try {
-                await callBridge(dongle.diag.active ? 'dongles.diag_stop' : 'dongles.diag_start', {
+                await callBridge(dongle.diag?.active ? 'dongles.diag_stop' : 'dongles.diag_start', {
                   serial: dongle.serial,
                   mode: 2,
                 });
@@ -595,12 +600,12 @@ export function RfView({
               }
             }}
           >
-            {dongle?.diag.active ? (
+            {dongle?.diag?.active ? (
               <StopIcon className="size-3.5" />
             ) : (
               <PlayIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
             )}
-            {dongle?.diag.active ? '停止扫描' : '连续扫描'}
+            {dongle?.diag?.active ? '停止扫描' : '连续扫描'}
           </HButton>
 
           <HButton
@@ -787,7 +792,7 @@ export function RfView({
                     {hoveredInfo.wifiHint ? ` (${hoveredInfo.wifiHint})` : ''}
                     {hoveredInfo.rfValid
                       ? ` · ${gradeLabelCn(hoveredInfo.rfGrade)} · 拥堵 ${hoveredInfo.rfBusyPct}% · 均 ${hoveredInfo.rfAvgDbm} / 峰 ${hoveredInfo.rfPeakDbm} dBm`
-                      : ` · 丢包 ${hoveredInfo.lossAvg.toFixed(1)}%`}
+                      : ` · 丢包 ${Number.isFinite(hoveredInfo.lossAvg) ? hoveredInfo.lossAvg.toFixed(1) : '0.0'}%`}
                     {hoveredInfo.autoDropCount > 0 ? ` · 避让 ${hoveredInfo.autoDropCount}次` : ''}
                   </span>
                 </HBadge>
@@ -817,13 +822,19 @@ export function RfView({
                       </HBadge>
                     )
                   )}
-                  <HBadge tone="zinc">{dongle.kBytesPerSec.toFixed(1)} KB/s</HBadge>
+                  <HBadge tone="zinc">
+                    {Number.isFinite(dongle.kBytesPerSec) ? dongle.kBytesPerSec.toFixed(1) : '0.0'} KB/s
+                  </HBadge>
                   <HBadge tone={dongle.hopAutoDropNow > 0 || dongle.hopAutoDropTotal > 0 ? 'amber' : 'zinc'}>
                     避让 {dongle.hopAutoDropNow}/{dongle.hopAutoDropTotal}
                   </HBadge>
-                  {dongle.diag.active && (
+                  {dongle.diag?.active && (
                     <HBadge tone="emerald" dot>
-                      扫频 {dongle.diag.rfPasses} 轮 · {dongle.diag.elapsedSec.toFixed(0)}s
+                      扫频 {dongle.diag.rfPasses ?? 0} 轮 ·{' '}
+                      {Number.isFinite(dongle.diag.elapsedSec)
+                        ? dongle.diag.elapsedSec.toFixed(0)
+                        : '0'}
+                      s
                     </HBadge>
                   )}
                 </>
@@ -862,7 +873,10 @@ export function RfView({
                     <>
                       <span className="text-zinc-500 dark:text-zinc-400">
                         扫频 {Math.max(1, dongle.scanPasses)} 轮
-                        {typeof dongle.scanAgeSec === 'number' && dongle.scanAgeSec >= 0 && !dongle.diag.active
+                        {typeof dongle.scanAgeSec === 'number' &&
+                        Number.isFinite(dongle.scanAgeSec) &&
+                        dongle.scanAgeSec >= 0 &&
+                        !dongle.diag?.active
                           ? ` (${Math.round(dongle.scanAgeSec)}s前)`
                           : ''}
                       </span>
@@ -939,7 +953,7 @@ export function RfView({
                   }}
                   aria-hidden="true"
                 />
-                {dongle.hopChannels.map((hc) => {
+                {hopChannels.map((hc) => {
                   const homeOn = ((dongle.homeMask >> hc.index) & 1) !== 0;
                   const activeOn = ((dongle.channelMask >> hc.index) & 1) !== 0;
                   const dropped = homeOn && !activeOn;
@@ -1036,7 +1050,9 @@ export function RfView({
                           <span
                             className={`text-[10.5px] font-semibold leading-none tabular-nums ${busyTone}`}
                           >
-                            {hc.rfValid ? `${hc.rfBusyPct}%` : `${hc.lossAvg.toFixed(0)}%`}
+                            {hc.rfValid
+                              ? `${hc.rfBusyPct}%`
+                              : `${Number.isFinite(hc.lossAvg) ? hc.lossAvg.toFixed(0) : '0'}%`}
                           </span>
                           <span className="mt-1 text-[9.5px] leading-none tabular-nums text-zinc-500 dark:text-zinc-500">
                             {hc.rfValid ? `${hc.rfAvgDbm}` : '--'}

@@ -61,15 +61,21 @@ export interface SetupGuideModalProps {
   dongles: BridgeDongle[];
   refreshDongles: () => Promise<void>;
   pushLocalLog: (level: string, text: string) => void;
+  pushLocalLogsBatch?: (entries: Array<{ level: string; text: string }>) => void;
   toast: (msg: string, err?: boolean) => void;
   onClose: (reason: 'completed' | 'dismissed') => void;
   onNavigateTab: (
     tab: 'room' | 'rf' | 'devices' | 'bases' | 'firmware' | 'logs',
     fwSubTab?: FwSubTab,
   ) => void;
+  onFlashBusyChange?: (busy: boolean) => void;
   initialStep?: GuideStepId;
   initialRoute?: FirmwareRoute;
 }
+
+const MAX_GUIDE_LOG_LINES = 300;
+const MAX_GUIDE_POLL_ERRORS = 15;
+const MAX_GUIDE_POLL_IDLE = 12;
 
 type WirelessMode = 'stock' | 'doorman';
 
@@ -337,7 +343,11 @@ function GuideJobProgress({ jobStatus }: { jobStatus: JobStatus | null }) {
     return null;
   }
 
-  const pct = Math.max(0, Math.min(100, Math.round((jobStatus.progress ?? 0) * 100)));
+  const rawProgress = Number.isFinite(jobStatus.progress) ? jobStatus.progress : 0;
+  const pct = Math.max(0, Math.min(100, Math.round(rawProgress * 100)));
+  const allLogs = Array.isArray(jobStatus.logs) ? jobStatus.logs : [];
+  const truncated = allLogs.length > MAX_GUIDE_LOG_LINES;
+  const displayedLogs = truncated ? allLogs.slice(-MAX_GUIDE_LOG_LINES) : allLogs;
 
   return (
     <div className="space-y-2 rounded-xl bg-zinc-50 p-3 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
@@ -370,11 +380,18 @@ function GuideJobProgress({ jobStatus }: { jobStatus: JobStatus | null }) {
         <div className="pixel-segment-overlay absolute inset-0" />
       </div>
 
-      {jobStatus.logs.length > 0 && (
-        <div className="max-h-20 overflow-y-auto pt-0.5 font-mono text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">
-          {jobStatus.logs.map((line, idx) => (
-            <div key={idx}>{line}</div>
-          ))}
+      {allLogs.length > 0 && (
+        <div className="space-y-1 pt-0.5">
+          {truncated && (
+            <div className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+              仅显示最新 {MAX_GUIDE_LOG_LINES} 条日志（共 {allLogs.length} 条）
+            </div>
+          )}
+          <div className="max-h-20 overflow-y-auto font-mono text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">
+            {displayedLogs.map((line, idx) => (
+              <div key={idx}>{line}</div>
+            ))}
+          </div>
         </div>
       )}
     </div>
@@ -389,8 +406,10 @@ export function SetupGuideModal({
   dongles,
   refreshDongles,
   pushLocalLog,
+  pushLocalLogsBatch,
   toast,
   onClose,
+  onFlashBusyChange,
   initialStep,
   initialRoute,
 }: SetupGuideModalProps) {
@@ -469,13 +488,53 @@ export function SetupGuideModal({
   pairingBusyRef.current = pairingBusy;
   const scanInFlightRef = useRef(false);
   const pendingScanRadiosRef = useRef<boolean | null>(null);
+  const jobStartLockRef = useRef(false);
+  const flashBusyRef = useRef(false);
+  const pushLocalLogRef = useRef(pushLocalLog);
+  pushLocalLogRef.current = pushLocalLog;
+  const pushLocalLogsBatchRef = useRef(pushLocalLogsBatch);
+  pushLocalLogsBatchRef.current = pushLocalLogsBatch;
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
+  const onFlashBusyChangeRef = useRef(onFlashBusyChange);
+  onFlashBusyChangeRef.current = onFlashBusyChange;
+
+  const jobBusy = Boolean(jobStatus?.running);
+  const flashBusy = jobBusy || closingForFlash;
+  flashBusyRef.current = flashBusy || jobStartLockRef.current;
+
+  const appendLocalLogs = useCallback((level: 'info' | 'warn' | 'error', lines: string[]) => {
+    const entries: Array<{ level: string; text: string }> = [];
+    for (const raw of lines ?? []) {
+      const line = (raw ?? '').trim();
+      if (line) {
+        entries.push({ level, text: line });
+      }
+    }
+    if (entries.length === 0) return;
+    if (pushLocalLogsBatchRef.current) {
+      pushLocalLogsBatchRef.current(entries);
+    } else {
+      for (const entry of entries) {
+        pushLocalLogRef.current(entry.level, entry.text);
+      }
+    }
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      jobStartLockRef.current = false;
+      flashBusyRef.current = false;
+      onFlashBusyChangeRef.current?.(false);
     };
   }, []);
+
+  useEffect(() => {
+    if (!flashBusy && jobStartLockRef.current) return;
+    onFlashBusyChangeRef.current?.(open && flashBusy);
+  }, [open, flashBusy]);
 
   // Capture trigger element & reset state BEFORE Dialog mounts FocusTrap
   useLayoutEffect(() => {
@@ -501,6 +560,9 @@ export function SetupGuideModal({
       setJobStatus(null);
       setClosingForFlash(false);
       setPendingSteamvrJob(null);
+      jobStartLockRef.current = false;
+      flashBusyRef.current = false;
+      onFlashBusyChangeRef.current?.(false);
       setRendered(true);
     } else if (open && triggerEl && originElRef.current !== triggerEl) {
       originElRef.current = triggerEl;
@@ -1018,7 +1080,7 @@ export function SetupGuideModal({
 
   // Step-triggered refresh
   useEffect(() => {
-    if (!open) return;
+    if (!open || flashBusyRef.current) return;
     if (step === 'welcome' || step === 'driver') {
       void refreshInstallerStatus();
     } else if (step === 'dongle') {
@@ -1040,7 +1102,7 @@ export function SetupGuideModal({
 
   // Sequential chained polling while on the pair step (no overlapping HID calls)
   useEffect(() => {
-    if (!open || step !== 'pair') return;
+    if (!open || step !== 'pair' || flashBusy) return;
     let cancelled = false;
     let timerId: number | null = null;
 
@@ -1049,7 +1111,7 @@ export function SetupGuideModal({
       timerId = window.setTimeout(async () => {
         timerId = null;
         if (cancelled) return;
-        if (!pairingBusyRef.current) {
+        if (!pairingBusyRef.current && !flashBusyRef.current) {
           try {
             await refreshDongles();
           } catch {
@@ -1065,13 +1127,32 @@ export function SetupGuideModal({
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [open, step, refreshDongles]);
+  }, [open, step, flashBusy, refreshDongles]);
 
   // Sequential chained job.status polling (280ms after previous response resolves)
   useEffect(() => {
     if (!open || !jobStatus?.running || closingForFlash) return;
     let cancelled = false;
     let timerId: number | null = null;
+    let consecutiveErrors = 0;
+    let consecutiveIdle = 0;
+
+    const failPolling = (errMsg: string) => {
+      jobStartLockRef.current = false;
+      flashBusyRef.current = false;
+      onFlashBusyChangeRef.current?.(false);
+      setJobStatus((prev) => ({
+        running: false,
+        finished: true,
+        ok: false,
+        progress: prev?.progress ?? 0,
+        statusText: errMsg,
+        error: errMsg,
+        logs: [...(prev?.logs ?? []), `错误: ${errMsg}`],
+      }));
+      toastRef.current(errMsg, true);
+      pushLocalLogRef.current('error', errMsg);
+    };
 
     const pollOnce = () => {
       if (cancelled) return;
@@ -1081,25 +1162,48 @@ export function SetupGuideModal({
         try {
           const next = await callBridge<JobStatus>('job.status');
           if (cancelled || !mountedRef.current) return;
+          if (!next || typeof next !== 'object') {
+            consecutiveErrors += 1;
+            if (consecutiveErrors >= MAX_GUIDE_POLL_ERRORS) {
+              failPolling('无法获取刷写任务状态（返回数据无效），请检查连接后重试');
+              return;
+            }
+            pollOnce();
+            return;
+          }
+          consecutiveErrors = 0;
           setJobStatus(next);
           if (!next.running && next.finished) {
-            for (const line of next.logs ?? []) {
-              if (line.trim()) {
-                pushLocalLog(next.ok ? 'info' : 'error', line);
-              }
-            }
+            jobStartLockRef.current = false;
+            flashBusyRef.current = false;
+            onFlashBusyChangeRef.current?.(false);
+            appendLocalLogs(next.ok ? 'info' : 'error', next.logs ?? []);
             if (next.ok) {
-              toast(next.statusText || '刷写任务已完成');
-              pushLocalLog('info', next.statusText || '向导刷写任务已完成');
+              toastRef.current(next.statusText || '刷写任务已完成');
+              pushLocalLogRef.current('info', next.statusText || '向导刷写任务已完成');
             } else if (next.error) {
-              toast(next.error, true);
-              pushLocalLog('error', next.error);
+              toastRef.current(next.error, true);
+              pushLocalLogRef.current('error', next.error);
             }
             void scanHardware(stepRef.current === 'radio');
             return;
           }
-        } catch {
-          // ignore transient poll errors
+          if (!next.running && !next.finished) {
+            consecutiveIdle += 1;
+            if (consecutiveIdle >= MAX_GUIDE_POLL_IDLE) {
+              failPolling('刷写状态异常：后台任务未在运行且未返回完成结果，请检查连接后重试');
+              return;
+            }
+          } else {
+            consecutiveIdle = 0;
+          }
+        } catch (err) {
+          if (cancelled || !mountedRef.current) return;
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= MAX_GUIDE_POLL_ERRORS) {
+            failPolling(`轮询刷写状态连续失败：${formatBridgeError(err)}`);
+            return;
+          }
         }
         pollOnce();
       }, 280);
@@ -1117,7 +1221,14 @@ export function SetupGuideModal({
     method: string,
     params: Record<string, unknown>,
     forceCloseSteamvr = false,
+    alreadyLocked = false,
   ) => {
+    if (!alreadyLocked) {
+      if (jobStartLockRef.current || flashBusyRef.current) return;
+      jobStartLockRef.current = true;
+    }
+    flashBusyRef.current = true;
+    onFlashBusyChangeRef.current?.(true);
     try {
       if (forceCloseSteamvr) {
         setClosingForFlash(true);
@@ -1134,9 +1245,13 @@ export function SetupGuideModal({
         await new Promise((resolve) => window.setTimeout(resolve, 350));
         const afterSt = await callBridge<InstallerStatus>('installer.status').catch(() => null);
         await refreshInstallerStatus();
+        if (!mountedRef.current) return;
         const remaining = afterSt?.runningRuntimes ?? [];
         if (remaining.length > 0) {
           const msg = `无法强制结束以下进程：${remaining.join('、')}，请手动关闭 Steam / SteamVR 后重试`;
+          jobStartLockRef.current = false;
+          flashBusyRef.current = false;
+          onFlashBusyChangeRef.current?.(false);
           setClosingForFlash(false);
           setJobStatus({
             running: false,
@@ -1147,16 +1262,41 @@ export function SetupGuideModal({
             error: msg,
             logs: [`[前置检查] ${msg}`],
           });
-          toast(msg, true);
-          pushLocalLog('error', msg);
+          toastRef.current(msg, true);
+          pushLocalLogRef.current('error', msg);
           return;
         }
-        pushLocalLog('info', '向导刷写前已强制结束 Steam / SteamVR');
+        pushLocalLogRef.current('info', '向导刷写前已强制结束 Steam / SteamVR');
       }
       const snap = await callBridge<JobStatus>(method, params);
+      if (!mountedRef.current) return;
       setClosingForFlash(false);
+      if (!snap || typeof snap !== 'object') {
+        throw new Error('刷写任务启动失败：后台未返回有效状态');
+      }
       setJobStatus(snap);
+      if (!snap.running) {
+        jobStartLockRef.current = false;
+        flashBusyRef.current = false;
+        onFlashBusyChangeRef.current?.(false);
+        if (snap.finished) {
+          appendLocalLogs(snap.ok ? 'info' : 'error', snap.logs ?? []);
+          if (snap.ok) {
+            toastRef.current(snap.statusText || '刷写任务已完成');
+            pushLocalLogRef.current('info', snap.statusText || '向导刷写任务已完成');
+          } else {
+            const msg = snap.error || snap.statusText || '刷写任务失败';
+            toastRef.current(msg, true);
+            pushLocalLogRef.current('error', msg);
+          }
+          void scanHardware(stepRef.current === 'radio');
+        }
+      }
     } catch (e) {
+      jobStartLockRef.current = false;
+      flashBusyRef.current = false;
+      onFlashBusyChangeRef.current?.(false);
+      if (!mountedRef.current) return;
       setClosingForFlash(false);
       const msg = formatBridgeError(e);
       setJobStatus({
@@ -1168,21 +1308,28 @@ export function SetupGuideModal({
         error: msg,
         logs: [`错误: ${msg}`],
       });
-      toast(msg, true);
-      pushLocalLog('error', msg);
+      toastRef.current(msg, true);
+      pushLocalLogRef.current('error', msg);
     }
   };
 
   const startJob = async (method: string, params: Record<string, unknown>) => {
+    if (jobStartLockRef.current || flashBusyRef.current) return;
+    jobStartLockRef.current = true;
     if (method.startsWith('firmware.flash_')) {
       const liveSt = await callBridge<InstallerStatus>('installer.status').catch(() => null);
+      if (!mountedRef.current || !openRef.current) {
+        jobStartLockRef.current = false;
+        return;
+      }
       const liveRunning = liveSt?.runningRuntimes ?? installerStatus?.runningRuntimes ?? [];
       if (liveRunning.length > 0) {
+        jobStartLockRef.current = false;
         setPendingSteamvrJob({ method, params, runtimes: liveRunning });
         return;
       }
     }
-    await invokeJobNow(method, params, false);
+    await invokeJobNow(method, params, false, true);
   };
 
   const handleCloseRuntimes = async () => {
@@ -1237,6 +1384,7 @@ export function SetupGuideModal({
   };
 
   const goToStep = (target: GuideStepId) => {
+    if (flashBusyRef.current) return;
     const targetIdx = activeSteps.indexOf(target);
     if (targetIdx === -1 || target === step) return;
     stepDirRef.current = targetIdx >= currentStepIdx ? 1 : -1;
@@ -1244,6 +1392,7 @@ export function SetupGuideModal({
   };
 
   const goNext = () => {
+    if (flashBusyRef.current) return;
     const next = activeSteps[currentStepIdx + 1];
     if (next) {
       stepDirRef.current = 1;
@@ -1252,6 +1401,7 @@ export function SetupGuideModal({
   };
 
   const goPrev = () => {
+    if (flashBusyRef.current) return;
     const prev = activeSteps[currentStepIdx - 1];
     if (prev) {
       stepDirRef.current = -1;
@@ -1266,7 +1416,7 @@ export function SetupGuideModal({
   };
 
   const selectedBoardInfo: BoardGuideInfo | undefined = useMemo(() => {
-    const live = fwScan?.boards.find((b) => b.id === selectedBoardId && !b.indexRadio);
+    const live = (fwScan?.boards ?? []).find((b) => b && b.id === selectedBoardId && !b.indexRadio);
     if (live) {
       return {
         id: live.id,
@@ -1298,7 +1448,8 @@ export function SetupGuideModal({
   }, [dongles, pairDongleSerial]);
 
   const st = installerStatus;
-  const hasRunning = Boolean(st && st.runningRuntimes.length > 0);
+  const stRunningRuntimes = st?.runningRuntimes ?? [];
+  const hasRunning = stRunningRuntimes.length > 0;
   const guideNeedsDriverInstall = Boolean(st?.steamvrValid && (!st.installed || Boolean(st.replaced)));
   const showGuideRunningBanner = Boolean(hasRunning && (guideNeedsDriverInstall || driverPrompted));
 
@@ -1307,13 +1458,16 @@ export function SetupGuideModal({
       setDriverPrompted(false);
     }
   }, [hasRunning]);
-  const jobBusy = Boolean(jobStatus?.running);
-  const totalPaired = dongles.reduce((acc, d) => acc + d.paired, 0);
-  const totalJoined = dongles.reduce((acc, d) => acc + d.joined, 0);
+  const totalPaired = dongles.reduce((acc, d) => acc + (d.paired ?? 0), 0);
+  const totalJoined = dongles.reduce((acc, d) => acc + (d.joined ?? 0), 0);
   const pathEdited = Boolean(steamvrDraft.trim() && steamvrDraft.trim() !== (st?.steamvrRoot ?? ''));
 
   const handleRequestDismiss = useCallback(() => {
     if (!open) return;
+    if (flashBusyRef.current) {
+      toastRef.current('正在刷写固件，请等待刷写完成后再关闭向导', true);
+      return;
+    }
     onClose('dismissed');
   }, [open, onClose]);
 
@@ -1361,8 +1515,10 @@ export function SetupGuideModal({
                   <button
                     type="button"
                     aria-label="关闭向导"
+                    title={flashBusy ? '刷写进行中，禁止关闭' : '关闭向导'}
+                    disabled={flashBusy}
                     onClick={handleRequestDismiss}
-                    className="flex size-7 cursor-pointer items-center justify-center rounded-lg text-zinc-500 transition-colors hover:bg-zinc-900/[0.06] hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-white/[0.08] dark:hover:text-white"
+                    className="flex size-7 cursor-pointer items-center justify-center rounded-lg text-zinc-500 transition-colors hover:bg-zinc-900/[0.06] hover:text-zinc-900 disabled:pointer-events-none disabled:opacity-30 dark:text-zinc-400 dark:hover:bg-white/[0.08] dark:hover:text-white"
                   >
                     <XMarkIcon className="size-4" />
                   </button>
@@ -1388,8 +1544,9 @@ export function SetupGuideModal({
                         }}
                         type="button"
                         aria-current={isCurrent ? 'step' : undefined}
+                        disabled={flashBusy && !isCurrent}
                         onClick={() => goToStep(sid)}
-                        className={`relative z-1 inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors duration-200 ${
+                        className={`relative z-1 inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors duration-200 disabled:pointer-events-none disabled:opacity-45 ${
                           isCurrent
                             ? 'xjb-nav-tab-selected font-semibold'
                             : isPassed
@@ -1544,7 +1701,7 @@ export function SetupGuideModal({
                             <HBadge tone="emerald" dot>
                               无需操作
                             </HBadge>
-                          ) : st.runningRuntimes.length === 0 ? (
+                          ) : stRunningRuntimes.length === 0 ? (
                             <HBadge tone="emerald" dot>
                               已关闭
                             </HBadge>
@@ -1557,8 +1714,8 @@ export function SetupGuideModal({
                         <p className="mt-2.5 truncate font-mono text-xs text-zinc-500 dark:text-zinc-400">
                           {st?.installed && !st?.replaced
                             ? '驱动已注入就绪'
-                            : st && st.runningRuntimes.length > 0
-                              ? st.runningRuntimes.join(' · ')
+                            : stRunningRuntimes.length > 0
+                              ? stRunningRuntimes.join(' · ')
                               : '可直接操作'}
                         </p>
                       </div>
@@ -1790,7 +1947,7 @@ export function SetupGuideModal({
                       <HButton
                         variant="secondary"
                         size="xs"
-                        disabled={scanningHw || jobBusy}
+                        disabled={scanningHw || flashBusy}
                         onClick={() => void scanHardware(false)}
                       >
                         <ArrowPathIcon
@@ -1802,9 +1959,9 @@ export function SetupGuideModal({
                       </HButton>
                     </div>
 
-                    {fwScan && fwScan.doormanDongles.length > 0 && (
+                    {(fwScan?.doormanDongles?.length ?? 0) > 0 && (
                       <div className="space-y-1.5">
-                        {fwScan.doormanDongles.map((d) => (
+                        {(fwScan?.doormanDongles ?? []).map((d) => (
                           <div
                             key={d.serial}
                             className="flex items-center justify-between gap-2 rounded-xl bg-emerald-500/[0.08] px-3.5 py-2.5 ring-1 ring-inset ring-emerald-600/22 dark:bg-emerald-400/[0.08] dark:ring-emerald-400/22"
@@ -1819,7 +1976,7 @@ export function SetupGuideModal({
                               <HButton
                                 variant="primary"
                                 size="xs"
-                                disabled={jobBusy}
+                                disabled={flashBusy}
                                 onClick={() =>
                                   void startJob('firmware.flash_dongle_existing', {
                                     serial: d.serial,
@@ -1868,7 +2025,7 @@ export function SetupGuideModal({
                               <HButton
                                 variant="primary"
                                 size="xs"
-                                disabled={jobBusy}
+                                disabled={flashBusy}
                                 onClick={() =>
                                   void startJob('firmware.flash_slimevr', {
                                     port: sv.port,
@@ -1893,8 +2050,7 @@ export function SetupGuideModal({
                     />
                     </div>
 
-                    {fwScan &&
-                      fwScan.boards.filter((b) => !b.indexRadio).length >
+                    {(fwScan?.boards ?? []).filter((b) => b && !b.indexRadio).length >
                         QUICK_BOARD_META.length && (
                         <div className="flex items-center gap-2">
                           <span className="shrink-0 text-xs font-medium text-zinc-500 dark:text-zinc-400">
@@ -1902,12 +2058,12 @@ export function SetupGuideModal({
                           </span>
                           <HSelect
                             value={selectedBoardId}
-                            options={fwScan.boards
-                              .filter((b) => !b.indexRadio)
+                            options={(fwScan?.boards ?? [])
+                              .filter((b) => b && !b.indexRadio)
                               .map((b) => ({
                                 value: b.id,
                                 label: b.display,
-                                sublabel: `${b.soc} · ${b.bootloader === 'nordic_dfu' ? 'Nordic DFU' : 'UF2'}`,
+                                sublabel: `${b.soc ?? ''} · ${b.bootloader === 'nordic_dfu' ? 'Nordic DFU' : 'UF2'}`,
                               }))}
                             onChange={selectBoard}
                             className="min-w-0 flex-1"
@@ -1921,9 +2077,9 @@ export function SetupGuideModal({
                       compact
                     /> : <p role="status" className="text-xs">板型 #{selectedBoardId} 尚未识别，请扫描或选择支持的板型。</p>}
 
-                    {fwScan && (fwScan.uf2Drives.length > 0 || fwScan.dfuPorts.length > 0) ? (
+                    {((fwScan?.uf2Drives?.length ?? 0) > 0 || (fwScan?.dfuDevices?.length ?? 0) > 0 || (fwScan?.dfuPorts?.length ?? 0) > 0) ? (
                       <div className="space-y-2">
-                        {fwScan.uf2Drives.map((u) => (
+                        {(fwScan?.uf2Drives ?? []).map((u) => (
                           <div
                             key={u.mount}
                             className="flex items-center justify-between gap-2 rounded-xl bg-zinc-50 px-3.5 py-2.5 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10"
@@ -1939,7 +2095,7 @@ export function SetupGuideModal({
                             <HButton
                               variant="primary"
                               size="xs"
-                              disabled={jobBusy || !selectedBoardInfo}
+                              disabled={flashBusy || !selectedBoardInfo}
                               onClick={() =>
                                 void startJob('firmware.flash_dongle_uf2', {
                                   board: selectedBoardId,
@@ -1952,9 +2108,9 @@ export function SetupGuideModal({
                           </div>
                         ))}
 
-                        {(fwScan.dfuDevices && fwScan.dfuDevices.length > 0
-                          ? fwScan.dfuDevices.map((d) => d.port)
-                          : fwScan.dfuPorts
+                        {((fwScan?.dfuDevices?.length ?? 0) > 0
+                          ? (fwScan?.dfuDevices ?? []).map((d) => d.port)
+                          : (fwScan?.dfuPorts ?? [])
                         ).map((port) => (
                           <div
                             key={port}
@@ -1966,7 +2122,7 @@ export function SetupGuideModal({
                             <HButton
                               variant="primary"
                               size="xs"
-                              disabled={jobBusy || !selectedBoardInfo}
+                              disabled={flashBusy || !selectedBoardInfo}
                               onClick={() =>
                                 void startJob('firmware.flash_dongle_dfu', {
                                   board: selectedBoardId,
@@ -1999,7 +2155,7 @@ export function SetupGuideModal({
                       <HButton
                         variant="secondary"
                         size="xs"
-                        disabled={scanningHw || jobBusy}
+                        disabled={scanningHw || flashBusy}
                         onClick={() => void scanHardware(true)}
                       >
                         <ArrowPathIcon
@@ -2050,10 +2206,10 @@ export function SetupGuideModal({
                               <HButton
                                 variant="primary"
                                 size="xs"
-                                disabled={jobBusy || !fwScan || fwScan.wiredDevices.length === 0}
+                                disabled={flashBusy || (fwScan?.wiredDevices?.length ?? 0) === 0}
                                 onClick={() => {
-                                  if (!fwScan) return;
-                                  const selected = fwScan.wiredDevices.filter(
+                                  const wiredDevices = fwScan?.wiredDevices ?? [];
+                                  const selected = wiredDevices.filter(
                                     (w) => wiredSel[w.serial] ?? true,
                                   );
                                   const serials = selected.map((w) => w.serial);
@@ -2072,13 +2228,13 @@ export function SetupGuideModal({
                               </HButton>
                             </div>
 
-                            {!fwScan || fwScan.wiredDevices.length === 0 ? (
+                            {(fwScan?.wiredDevices?.length ?? 0) === 0 ? (
                               <div className="py-3 text-center text-xs text-zinc-500 dark:text-zinc-400">
                                 未检测到有线设备
                               </div>
                             ) : (
                               <div className="max-h-36 space-y-1.5 overflow-y-auto">
-                                {fwScan.wiredDevices.map((w) => {
+                                {(fwScan?.wiredDevices ?? []).map((w) => {
                                   const on = wiredSel[w.serial] ?? true;
                                   return (
                                     <div
@@ -2111,10 +2267,10 @@ export function SetupGuideModal({
                               <HButton
                                 variant="primary"
                                 size="xs"
-                                disabled={jobBusy || !fwScan || fwScan.wirelessDevices.length === 0}
+                                disabled={flashBusy || (fwScan?.wirelessDevices?.length ?? 0) === 0}
                                 onClick={() => {
-                                  if (!fwScan) return;
-                                  const selected = fwScan.wirelessDevices.filter(
+                                  const wirelessDevices = fwScan?.wirelessDevices ?? [];
+                                  const selected = wirelessDevices.filter(
                                     (w) => wirelessSel[w.key] ?? true,
                                   );
                                   const keys = selected.map((w) => w.key);
@@ -2134,13 +2290,13 @@ export function SetupGuideModal({
                               </HButton>
                             </div>
 
-                            {!fwScan || fwScan.wirelessDevices.length === 0 ? (
+                            {(fwScan?.wirelessDevices?.length ?? 0) === 0 ? (
                               <div className="py-3 text-center text-xs text-zinc-500 dark:text-zinc-400">
                                 未检测到无线设备
                               </div>
                             ) : (
                               <div className="max-h-36 space-y-1.5 overflow-y-auto">
-                                {fwScan.wirelessDevices.map((w) => {
+                                {(fwScan?.wirelessDevices ?? []).map((w) => {
                                   const on = wirelessSel[w.key] ?? true;
                                   return (
                                     <div
@@ -2173,9 +2329,10 @@ export function SetupGuideModal({
                         </div>
 
                         {(() => {
-                          const hasBoot = Boolean(fwScan && fwScan.indexBootloaders.length === 1);
+                          const idxBootloaders = fwScan?.indexBootloaders ?? [];
+                          const hasBoot = idxBootloaders.length === 1;
                           const target = hasBoot
-                            ? fwScan!.indexBootloaders[0].serial
+                            ? (idxBootloaders[0]?.serial ?? '')
                             : (fwScan?.pickedIndexRadio ?? '');
                           return (
                             <>
@@ -2196,7 +2353,7 @@ export function SetupGuideModal({
                               <HButton
                                 variant="primary"
                                 className="w-full"
-                                disabled={jobBusy || !target || !idxConfirm || (fwScan?.indexBootloaders.length ?? 0) > 1}
+                                disabled={flashBusy || !target || !idxConfirm || idxBootloaders.length > 1}
                                 onClick={() =>
                                   void startJob('firmware.flash_index_radio', {
                                     serial: target,
@@ -2225,9 +2382,9 @@ export function SetupGuideModal({
                             onChange={setBsConfirm}
                           />
 
-                          {fwScan && fwScan.baseStations.length > 0 ? (
+                          {(fwScan?.baseStations?.length ?? 0) > 0 ? (
                             <div className="space-y-2">
-                              {fwScan.baseStations.map((d) => (
+                              {(fwScan?.baseStations ?? []).map((d) => (
                                 <div
                                   key={d.mount}
                                   className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white px-3 py-2 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-950/80 dark:ring-white/10"
@@ -2239,7 +2396,7 @@ export function SetupGuideModal({
                                     <HButton
                                       variant="primary"
                                       size="xs"
-                                      disabled={jobBusy || !bsConfirm || !fwScan.hasLhbsImage}
+                                      disabled={flashBusy || !bsConfirm || !fwScan?.hasLhbsImage}
                                       onClick={() =>
                                         void startJob('firmware.flash_basestation', {
                                           restore: false,
@@ -2253,7 +2410,7 @@ export function SetupGuideModal({
                                     <HButton
                                       variant="amber"
                                       size="xs"
-                                      disabled={jobBusy || !bsConfirm || !fwScan.hasStockBaseImage}
+                                      disabled={flashBusy || !bsConfirm || !fwScan?.hasStockBaseImage}
                                       onClick={() =>
                                         void startJob('firmware.flash_basestation', {
                                           restore: true,
@@ -2422,7 +2579,7 @@ export function SetupGuideModal({
 
             {/* Clean Sticky Footer */}
             <div className="glass-panel-header flex shrink-0 items-center justify-between gap-3 border-t border-b-0 border-zinc-900/[0.08] px-6 py-3.5 dark:border-white/10">
-              <HButton variant="ghost" size="sm" onClick={handleRequestDismiss}>
+              <HButton variant="ghost" size="sm" disabled={flashBusy} onClick={handleRequestDismiss}>
                 跳过不再弹出
               </HButton>
 
@@ -2430,7 +2587,7 @@ export function SetupGuideModal({
                 <HButton
                   variant="secondary"
                   size="sm"
-                  disabled={currentStepIdx === 0}
+                  disabled={currentStepIdx === 0 || flashBusy}
                   onClick={goPrev}
                 >
                   <ChevronLeftIcon className="size-3.5" />
@@ -2438,12 +2595,19 @@ export function SetupGuideModal({
                 </HButton>
 
                 {step === 'done' ? (
-                  <HButton variant="primary" size="sm" onClick={() => onClose('completed')}>
+                  <HButton
+                    variant="primary"
+                    size="sm"
+                    disabled={flashBusy}
+                    onClick={() => {
+                      if (!flashBusyRef.current) onClose('completed');
+                    }}
+                  >
                     <CheckIcon className="size-3.5" />
                     完成
                   </HButton>
                 ) : (
-                  <HButton variant="primary" size="sm" onClick={goNext}>
+                  <HButton variant="primary" size="sm" disabled={flashBusy} onClick={goNext}>
                     下一步
                     <ChevronRightIcon className="size-3.5" />
                   </HButton>

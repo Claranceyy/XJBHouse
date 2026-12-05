@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -569,6 +570,14 @@ struct FaceTrackingTelemetry {
 };
 
 inline float ClampF(float v, float lo, float hi) {
+  if (lo > hi) {
+    const float tmp = lo;
+    lo = hi;
+    hi = tmp;
+  }
+  if (!std::isfinite(v)) {
+    return 0.0f < lo ? lo : (0.0f > hi ? hi : 0.0f);
+  }
   return v < lo ? lo : (v > hi ? hi : v);
 }
 

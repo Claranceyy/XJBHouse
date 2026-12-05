@@ -2,7 +2,9 @@ use libloading::Library;
 use serde_json::{json, Value};
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_ulonglong, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock, TryLockError};
+use std::time::{Duration, Instant};
 
 type FnVersion = unsafe extern "C" fn() -> *const c_char;
 type FnCall = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char;
@@ -79,7 +81,11 @@ fn parse_bridge_reply(text: &str) -> Result<Value, BridgeError> {
 }
 
 fn usb_lock_mode(method: &str) -> UsbLockMode {
-    if method.starts_with("firmware.") || method.starts_with("devicetype.") {
+    if method.starts_with("firmware.")
+        || method.starts_with("devicetype.")
+        || method == "dongles.update_radio"
+        || method == "dongles.update_repeater_ota"
+    {
         UsbLockMode::Exclusive
     } else if method.starts_with("dongles.") {
         UsbLockMode::Shared
@@ -89,7 +95,7 @@ fn usb_lock_mode(method: &str) -> UsbLockMode {
 }
 
 struct LoadedBridge {
-    _lib: Library,
+    _lib: Option<Library>,
     fn_version: FnVersion,
     fn_call: FnCall,
     fn_free: FnFree,
@@ -102,6 +108,38 @@ struct LoadedBridge {
     fn_vr_notify: Option<FnVrNotify>,
     fn_vr_stop: Option<FnVrStop>,
     usb_rwlock: RwLock<()>,
+    shutting_down: AtomicBool,
+    shutdown_called: AtomicBool,
+}
+
+impl LoadedBridge {
+    fn shutdown_once(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let _usb_guard = loop {
+            match self.usb_rwlock.try_write() {
+                Ok(g) => break Some(g),
+                Err(TryLockError::Poisoned(e)) => break Some(e.into_inner()),
+                Err(TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        if !self.shutdown_called.swap(true, Ordering::SeqCst) {
+            unsafe { (self.fn_shutdown)() };
+        }
+    }
+}
+
+impl Drop for LoadedBridge {
+    fn drop(&mut self) {
+        if !self.shutdown_called.load(Ordering::Acquire) {
+            self.shutdown_once();
+        }
+    }
 }
 
 unsafe impl Send for LoadedBridge {}
@@ -184,7 +222,7 @@ impl NativeBridge {
         let fn_vr_stop = lib.get::<FnVrStop>(b"xjb_vr_overlay_stop\0").ok().map(|s| *s);
 
         Ok(LoadedBridge {
-            _lib: lib,
+            _lib: Some(lib),
             fn_version,
             fn_call,
             fn_free,
@@ -197,6 +235,8 @@ impl NativeBridge {
             fn_vr_notify,
             fn_vr_stop,
             usb_rwlock: RwLock::new(()),
+            shutting_down: AtomicBool::new(false),
+            shutdown_called: AtomicBool::new(false),
         })
     }
 
@@ -214,6 +254,9 @@ impl NativeBridge {
         let Some(b) = &self.inner else {
             return env!("CARGO_PKG_VERSION").to_string();
         };
+        if b.shutting_down.load(Ordering::Acquire) {
+            return env!("CARGO_PKG_VERSION").to_string();
+        }
         unsafe {
             let ptr = (b.fn_version)();
             if ptr.is_null() {
@@ -231,6 +274,12 @@ impl NativeBridge {
                 access_denied: false,
             });
         };
+        if b.shutting_down.load(Ordering::Acquire) {
+            return Err(BridgeError {
+                message: "底层桥接正在关闭".to_string(),
+                access_denied: false,
+            });
+        }
         let c_method = CString::new(method).map_err(|e| BridgeError {
             message: e.to_string(),
             access_denied: false,
@@ -249,6 +298,21 @@ impl NativeBridge {
                     _usb_read = Some(b.usb_rwlock.read().unwrap_or_else(|e| e.into_inner()));
                     _usb_write = None;
                 }
+                UsbLockMode::Exclusive if method == "firmware.scan_usb" => {
+                    match b.usb_rwlock.try_write() {
+                        Ok(g) => {
+                            _usb_read = None;
+                            _usb_write = Some(g);
+                        }
+                        Err(TryLockError::Poisoned(e)) => {
+                            _usb_read = None;
+                            _usb_write = Some(e.into_inner());
+                        }
+                        Err(TryLockError::WouldBlock) => {
+                            return Ok(json!({ "busy": true }));
+                        }
+                    }
+                }
                 UsbLockMode::Exclusive => {
                     _usb_read = None;
                     _usb_write = Some(b.usb_rwlock.write().unwrap_or_else(|e| e.into_inner()));
@@ -257,6 +321,13 @@ impl NativeBridge {
                     _usb_read = None;
                     _usb_write = None;
                 }
+            }
+
+            if b.shutting_down.load(Ordering::Acquire) {
+                return Err(BridgeError {
+                    message: "底层桥接正在关闭".to_string(),
+                    access_denied: false,
+                });
             }
 
             let raw_reply = unsafe { (b.fn_call)(c_method.as_ptr(), c_params.as_ptr()) };
@@ -274,12 +345,22 @@ impl NativeBridge {
         parse_bridge_reply(&text)
     }
 
+    pub fn is_job_running(&self) -> bool {
+        self.call_checked("job.status", &json!({}))
+            .ok()
+            .and_then(|data| data.get("running").and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+
     pub fn call(&self, method: &str, params: &Value) -> Result<Value, String> {
         self.call_checked(method, params).map_err(|e| e.message)
     }
 
     pub fn vr_start(&self, key: &str, name: &str, width: i32, height: i32, width_meters: f32) -> bool {
         let Some(b) = &self.inner else { return false };
+        if b.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
         let Some(f) = b.fn_vr_start else { return false };
         let Ok(ck) = CString::new(key) else { return false };
         let Ok(cn) = CString::new(name) else { return false };
@@ -290,6 +371,9 @@ impl NativeBridge {
         let Some(b) = &self.inner else {
             return json!({"active": false, "visible": false, "quit": false, "events": []});
         };
+        if b.shutting_down.load(Ordering::Acquire) {
+            return json!({"active": false, "visible": false, "quit": false, "events": []});
+        }
         let Some(f) = b.fn_vr_poll else {
             return json!({"active": false, "visible": false, "quit": false, "events": []});
         };
@@ -305,6 +389,9 @@ impl NativeBridge {
 
     pub fn vr_submit_d3d11(&self, d3d11_tex: *mut c_void) -> bool {
         let Some(b) = &self.inner else { return false };
+        if b.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
         let Some(f) = b.fn_vr_submit_d3d11 else { return false };
         unsafe { f(d3d11_tex) != 0 }
     }
@@ -312,8 +399,17 @@ impl NativeBridge {
     #[allow(dead_code)]
     pub fn vr_submit_rgba(&self, rgba: &[u8], width: u32, height: u32) -> bool {
         let Some(b) = &self.inner else { return false };
+        if b.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
         let Some(f) = b.fn_vr_submit_rgba else { return false };
-        if rgba.len() < (width as usize) * (height as usize) * 4 {
+        let Some(required) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            return false;
+        };
+        if required == 0 || rgba.len() < required {
             return false;
         }
         unsafe { f(rgba.as_ptr(), width, height) != 0 }
@@ -321,6 +417,9 @@ impl NativeBridge {
 
     pub fn vr_show_keyboard(&self, desc: &str, existing: &str, user_value: u64) -> bool {
         let Some(b) = &self.inner else { return false };
+        if b.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
         let Some(f) = b.fn_vr_show_keyboard else { return false };
         let Ok(cd) = CString::new(desc) else { return false };
         let Ok(ce) = CString::new(existing) else { return false };
@@ -329,6 +428,9 @@ impl NativeBridge {
 
     pub fn vr_notify(&self, text: &str, persistent: bool) -> bool {
         let Some(b) = &self.inner else { return false };
+        if b.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
         let Some(f) = b.fn_vr_notify else { return false };
         let Ok(ct) = CString::new(text) else { return false };
         unsafe { f(ct.as_ptr(), if persistent { 1 } else { 0 }) != 0 }
@@ -336,6 +438,9 @@ impl NativeBridge {
 
     pub fn vr_stop(&self) {
         if let Some(b) = &self.inner {
+            if b.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
             if let Some(f) = b.fn_vr_stop {
                 unsafe { f() };
             }
@@ -344,7 +449,7 @@ impl NativeBridge {
 
     pub fn shutdown(&self) {
         if let Some(b) = &self.inner {
-            unsafe { (b.fn_shutdown)() };
+            b.shutdown_once();
         }
     }
 }
@@ -367,13 +472,217 @@ mod tests {
     #[test]
     fn usb_lock_mode_classifies_methods() {
         assert_eq!(usb_lock_mode("firmware.scan_all"), UsbLockMode::Exclusive);
+        assert_eq!(usb_lock_mode("firmware.scan_usb"), UsbLockMode::Exclusive);
         assert_eq!(usb_lock_mode("firmware.flash_dongle"), UsbLockMode::Exclusive);
         assert_eq!(usb_lock_mode("devicetype.scan"), UsbLockMode::Exclusive);
+        assert_eq!(usb_lock_mode("dongles.update_radio"), UsbLockMode::Exclusive);
+        assert_eq!(usb_lock_mode("dongles.update_repeater_ota"), UsbLockMode::Exclusive);
         assert_eq!(usb_lock_mode("dongles.snapshot"), UsbLockMode::Shared);
         assert_eq!(usb_lock_mode("dongles.scan_rf"), UsbLockMode::Shared);
+        assert_eq!(usb_lock_mode("dongles.identify"), UsbLockMode::Shared);
         assert_eq!(usb_lock_mode("job.status"), UsbLockMode::None);
         assert_eq!(usb_lock_mode("installer.status"), UsbLockMode::None);
         assert_eq!(usb_lock_mode("runtimes.list"), UsbLockMode::None);
+    }
+
+    #[test]
+    fn firmware_scan_usb_returns_busy_immediately_when_usb_lock_is_held() {
+        use std::sync::atomic::AtomicUsize;
+
+        static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn mock_version() -> *const c_char {
+            b"1.3.5\0".as_ptr() as *const c_char
+        }
+        unsafe extern "C" fn mock_call(method: *const c_char, _params: *const c_char) -> *mut c_char {
+            CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+            let m = CStr::from_ptr(method).to_string_lossy();
+            let reply = if m == "firmware.scan_usb" {
+                r#"{"ok":true,"data":{"busy":false,"boards":[]}}"#
+            } else {
+                r#"{"ok":true,"data":{}}"#
+            };
+            CString::new(reply).unwrap().into_raw()
+        }
+        unsafe extern "C" fn mock_free(ptr: *mut c_char) {
+            if !ptr.is_null() {
+                drop(CString::from_raw(ptr));
+            }
+        }
+        unsafe extern "C" fn mock_shutdown() {}
+
+        let loaded = Arc::new(LoadedBridge {
+            _lib: None,
+            fn_version: mock_version,
+            fn_call: mock_call,
+            fn_free: mock_free,
+            fn_shutdown: mock_shutdown,
+            fn_vr_start: None,
+            fn_vr_poll: None,
+            fn_vr_submit_d3d11: None,
+            fn_vr_submit_rgba: None,
+            fn_vr_show_keyboard: None,
+            fn_vr_notify: None,
+            fn_vr_stop: None,
+            usb_rwlock: RwLock::new(()),
+            shutting_down: AtomicBool::new(false),
+            shutdown_called: AtomicBool::new(false),
+        });
+        let bridge = NativeBridge {
+            inner: Some(loaded.clone()),
+            loaded_path: None,
+        };
+
+        CALL_COUNT.store(0, Ordering::SeqCst);
+        {
+            // Simulate an in-flight Shared reader (e.g. dongles.scan_rf / dongles.identify).
+            let _read_guard = loaded.usb_rwlock.read().unwrap();
+            let res = bridge.call_checked("firmware.scan_usb", &json!({})).unwrap();
+            assert_eq!(res["busy"], true);
+            assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 0);
+        }
+
+        // Once the Shared reader releases the lock, firmware.scan_usb proceeds normally.
+        let res = bridge.call_checked("firmware.scan_usb", &json!({})).unwrap();
+        assert_eq!(res["busy"], false);
+        assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn is_job_running_shutdown_once_and_rgba_overflow_guard() {
+        use std::sync::atomic::AtomicUsize;
+
+        static SHUTDOWN_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static JOB_ACTIVE: AtomicBool = AtomicBool::new(true);
+
+        unsafe extern "C" fn mock_version() -> *const c_char {
+            b"1.3.5\0".as_ptr() as *const c_char
+        }
+        unsafe extern "C" fn mock_call(method: *const c_char, _params: *const c_char) -> *mut c_char {
+            let m = CStr::from_ptr(method).to_string_lossy();
+            let reply = if m == "job.status" {
+                if JOB_ACTIVE.load(Ordering::SeqCst) {
+                    r#"{"ok":true,"data":{"running":true,"finished":false}}"#
+                } else {
+                    r#"{"ok":true,"data":{"running":false,"finished":true}}"#
+                }
+            } else {
+                r#"{"ok":true,"data":{}}"#
+            };
+            CString::new(reply).unwrap().into_raw()
+        }
+        unsafe extern "C" fn mock_free(ptr: *mut c_char) {
+            if !ptr.is_null() {
+                drop(CString::from_raw(ptr));
+            }
+        }
+        unsafe extern "C" fn mock_shutdown() {
+            SHUTDOWN_COUNT.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn mock_vr_submit_rgba(
+            _rgba: *const c_uchar,
+            _w: c_uint,
+            _h: c_uint,
+        ) -> c_int {
+            1
+        }
+
+        SHUTDOWN_COUNT.store(0, Ordering::SeqCst);
+        JOB_ACTIVE.store(true, Ordering::SeqCst);
+
+        let loaded = Arc::new(LoadedBridge {
+            _lib: None,
+            fn_version: mock_version,
+            fn_call: mock_call,
+            fn_free: mock_free,
+            fn_shutdown: mock_shutdown,
+            fn_vr_start: None,
+            fn_vr_poll: None,
+            fn_vr_submit_d3d11: None,
+            fn_vr_submit_rgba: Some(mock_vr_submit_rgba),
+            fn_vr_show_keyboard: None,
+            fn_vr_notify: None,
+            fn_vr_stop: None,
+            usb_rwlock: RwLock::new(()),
+            shutting_down: AtomicBool::new(false),
+            shutdown_called: AtomicBool::new(false),
+        });
+        let bridge = NativeBridge {
+            inner: Some(loaded.clone()),
+            loaded_path: None,
+        };
+
+        // is_job_running must stay lock-free even when usb_rwlock is exclusively locked.
+        {
+            let _write_guard = loaded.usb_rwlock.write().unwrap();
+            assert!(bridge.is_job_running());
+            JOB_ACTIVE.store(false, Ordering::SeqCst);
+            assert!(!bridge.is_job_running());
+        }
+
+        // vr_submit_rgba guards multiplication overflow and zero dimensions.
+        assert!(!bridge.vr_submit_rgba(&[0_u8; 16], u32::MAX, u32::MAX));
+        assert!(!bridge.vr_submit_rgba(&[0_u8; 16], 0, 10));
+        assert!(bridge.vr_submit_rgba(&[0_u8; 16], 2, 2));
+
+        // Explicit shutdown rejects subsequent calls and executes fn_shutdown once even on Drop.
+        bridge.shutdown();
+        bridge.shutdown();
+        assert_eq!(SHUTDOWN_COUNT.load(Ordering::SeqCst), 1);
+        assert!(bridge.call_checked("job.status", &json!({})).is_err());
+        assert!(!bridge.is_job_running());
+        assert!(!bridge.vr_submit_rgba(&[0_u8; 16], 2, 2));
+
+        drop(bridge);
+        drop(loaded);
+        assert_eq!(SHUTDOWN_COUNT.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn drop_invokes_shutdown_if_not_called_explicitly() {
+        use std::sync::atomic::AtomicUsize;
+
+        static DROP_SHUTDOWN_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn mock_version() -> *const c_char {
+            b"1.3.5\0".as_ptr() as *const c_char
+        }
+        unsafe extern "C" fn mock_call(_m: *const c_char, _p: *const c_char) -> *mut c_char {
+            CString::new(r#"{"ok":true,"data":{}}"#).unwrap().into_raw()
+        }
+        unsafe extern "C" fn mock_free(ptr: *mut c_char) {
+            if !ptr.is_null() {
+                drop(CString::from_raw(ptr));
+            }
+        }
+        unsafe extern "C" fn mock_shutdown() {
+            DROP_SHUTDOWN_COUNT.fetch_add(1, Ordering::SeqCst);
+        }
+
+        DROP_SHUTDOWN_COUNT.store(0, Ordering::SeqCst);
+        {
+            let _bridge = NativeBridge {
+                inner: Some(Arc::new(LoadedBridge {
+                    _lib: None,
+                    fn_version: mock_version,
+                    fn_call: mock_call,
+                    fn_free: mock_free,
+                    fn_shutdown: mock_shutdown,
+                    fn_vr_start: None,
+                    fn_vr_poll: None,
+                    fn_vr_submit_d3d11: None,
+                    fn_vr_submit_rgba: None,
+                    fn_vr_show_keyboard: None,
+                    fn_vr_notify: None,
+                    fn_vr_stop: None,
+                    usb_rwlock: RwLock::new(()),
+                    shutting_down: AtomicBool::new(false),
+                    shutdown_called: AtomicBool::new(false),
+                })),
+                loaded_path: None,
+            };
+        }
+        assert_eq!(DROP_SHUTDOWN_COUNT.load(Ordering::SeqCst), 1);
     }
 
     #[test]

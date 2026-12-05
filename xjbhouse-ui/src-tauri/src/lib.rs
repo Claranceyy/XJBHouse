@@ -212,8 +212,25 @@ pub struct AppState {
     pub vr: VrOverlayController,
     pub face_plugins: std::sync::Arc<face_plugins::FacePluginManager>,
     pub normal_bounds: std::sync::Mutex<Option<SavedNormalWindowBounds>>,
+    pub flash_guard: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub allow_exit: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "windows")]
     _single_instance: Option<SingleInstanceGuard>,
+}
+
+impl AppState {
+    pub fn is_flashing_active(&self) -> bool {
+        self.flash_guard
+            .load(std::sync::atomic::Ordering::Acquire)
+            || self.bridge.is_job_running()
+    }
+}
+
+#[tauri::command]
+fn xjb_set_flash_guard(state: State<'_, AppState>, active: bool) {
+    state
+        .flash_guard
+        .store(active, std::sync::atomic::Ordering::Release);
 }
 
 #[derive(Serialize)]
@@ -339,8 +356,15 @@ async fn xjb_toggle_vr_overlay(
 ) -> Result<bool, String> {
     if state.launch.overlay_mode {
         if !enable {
-            state.vr.stop();
-            state.vr.release_ipc();
+            state
+                .allow_exit
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let vr = state.vr.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                vr.stop();
+                vr.release_ipc();
+            })
+            .await;
             app.exit(0);
             return Ok(false);
         }
@@ -614,7 +638,8 @@ fn query_process_image_path(pid: u32) -> Option<String> {
         if !ok || size == 0 {
             return None;
         }
-        Some(String::from_utf16_lossy(&buf[..size as usize]))
+        let len = (size as usize).min(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
     }
 }
 
@@ -987,58 +1012,79 @@ async fn xjb_detect_streamers() -> Vec<String> {
 }
 
 #[tauri::command]
-fn xjb_face_plugins_list(
+async fn xjb_face_plugins_list(
     state: State<'_, AppState>,
 ) -> Result<face_plugins::FacePluginBundleState, String> {
-    state.face_plugins.list_state()
+    let mgr = state.face_plugins.clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.list_state())
+        .await
+        .map_err(|e| format!("面捕插件查询任务异常: {e}"))?
 }
 
 #[tauri::command]
-fn xjb_face_plugin_import(
+async fn xjb_face_plugin_import(
     state: State<'_, AppState>,
     file_name: Option<String>,
     raw_json: String,
     replace_revision: Option<String>,
 ) -> Result<face_plugins::FacePluginBundleState, String> {
-    state
-        .face_plugins
-        .import_json(file_name.as_deref(), &raw_json, replace_revision.as_deref())
+    let mgr = state.face_plugins.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        mgr.import_json(file_name.as_deref(), &raw_json, replace_revision.as_deref())
+    })
+    .await
+    .map_err(|e| format!("面捕插件导入任务异常: {e}"))?
 }
 
 #[tauri::command]
-fn xjb_face_plugin_set_enabled(
+async fn xjb_face_plugin_set_enabled(
     state: State<'_, AppState>,
     id: String,
     enabled: bool,
     osc_in_port: Option<u16>,
     approved_revision: Option<String>,
 ) -> Result<face_plugins::FacePluginBundleState, String> {
-    state
-        .face_plugins
-        .set_enabled(&id, enabled, osc_in_port.unwrap_or(9025), approved_revision.as_deref())
+    let mgr = state.face_plugins.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        mgr.set_enabled(
+            &id,
+            enabled,
+            osc_in_port.unwrap_or(9025),
+            approved_revision.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("面捕插件状态切换任务异常: {e}"))?
 }
 
 #[tauri::command]
-fn xjb_face_plugin_remove(
+async fn xjb_face_plugin_remove(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<face_plugins::FacePluginBundleState, String> {
-    state.face_plugins.remove(&id)
+    let mgr = state.face_plugins.clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.remove(&id))
+        .await
+        .map_err(|e| format!("面捕插件删除任务异常: {e}"))?
 }
 
 #[tauri::command]
-fn xjb_face_plugins_open_dir(state: State<'_, AppState>) -> Result<String, String> {
+async fn xjb_face_plugins_open_dir(state: State<'_, AppState>) -> Result<String, String> {
     let dir = state.face_plugins.root_dir().to_path_buf();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建插件目录: {e}"))?;
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
-    }
-    Ok(dir.to_string_lossy().to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建插件目录: {e}"))?;
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+        }
+        Ok(dir.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("打开插件目录任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -1048,7 +1094,13 @@ fn xjb_vr_overlay_set_high_fps(state: State<'_, AppState>, active: bool) -> Resu
 }
 
 #[tauri::command]
-fn xjb_configure_pico_connect_ft() -> Result<Value, String> {
+async fn xjb_configure_pico_connect_ft() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(configure_pico_connect_ft_blocking)
+        .await
+        .map_err(|e| format!("PICO Connect 配置任务异常: {e}"))?
+}
+
+fn configure_pico_connect_ft_blocking() -> Result<Value, String> {
     let appdata = std::env::var_os("APPDATA")
         .map(std::path::PathBuf::from)
         .ok_or_else(|| "无法读取 APPDATA 环境变量".to_string())?;
@@ -1301,14 +1353,16 @@ fn apply_deep_link_url(cfg: &mut LaunchConfig, raw_url: &str) {
         return;
     }
     cfg.deep_link_url = Some(trimmed.to_string());
-    let lower = trimmed.to_ascii_lowercase();
-    let Some(rest_offset) = lower
-        .strip_prefix("openhouse://")
-        .map(|_| "openhouse://".len())
-    else {
+    if !trimmed
+        .as_bytes()
+        .get(..12)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"openhouse://"))
+    {
+        return;
+    }
+    let Some(rest) = trimmed.get(12..) else {
         return;
     };
-    let rest = &trimmed[rest_offset..];
     let (path_part, query_part) = match rest.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (rest, None),
@@ -1390,7 +1444,11 @@ pub(crate) fn parse_cli_args_from(args: &[String]) -> (LaunchConfig, bool) {
                 apply_deep_link_url(&mut cfg, &args[i + 1]);
                 i += 1;
             }
-            arg if arg.len() > 12 && arg[..12].eq_ignore_ascii_case("openhouse://") => {
+            arg if arg
+                .as_bytes()
+                .get(..12)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"openhouse://")) =>
+            {
                 apply_deep_link_url(&mut cfg, arg);
             }
             _ => {}
@@ -1405,7 +1463,59 @@ fn parse_cli_args() -> (LaunchConfig, bool) {
     parse_cli_args_from(&args)
 }
 
+fn install_panic_hook() {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            use std::io::Write;
+
+            let dir = std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("xjbhouse");
+            let _ = std::fs::create_dir_all(&dir);
+            let log_path = dir.join("crash-rust.log");
+
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "<non-string panic payload>".to_string()
+            };
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "<unknown location>".to_string());
+            let thread_name = std::thread::current()
+                .name()
+                .unwrap_or("<unnamed>")
+                .to_string();
+            let line = format!(
+                "[ts={secs} pid={} thread={thread_name}] panic at {loc}: {msg}\n",
+                std::process::id()
+            );
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+            {
+                let _ = f.write_all(line.as_bytes());
+                let _ = f.flush();
+            }
+        }));
+        prev_hook(info);
+    }));
+}
+
 pub fn run() {
+    install_panic_hook();
+
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(first) = raw_args.first().map(String::as_str) {
         if first == "--elevated-install" || first == "--elevated-uninstall" {
@@ -1489,12 +1599,50 @@ pub fn run() {
         vr: vr.clone(),
         face_plugins: std::sync::Arc::new(face_plugins::FacePluginManager::new()),
         normal_bounds: std::sync::Mutex::new(None),
+        flash_guard: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        allow_exit: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         #[cfg(target_os = "windows")]
         _single_instance: single_instance,
     };
 
     tauri::Builder::default()
         .manage(app_state)
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                if let Some(st) = app.try_state::<AppState>() {
+                    let is_overlay = st.launch.overlay_mode;
+                    let is_page = st.launch.initial_page.is_some();
+                    let is_main_desktop = !is_overlay && !is_page && window.label() == "main";
+                    if is_main_desktop
+                        && !st.allow_exit.load(std::sync::atomic::Ordering::Acquire)
+                        && st.is_flashing_active()
+                    {
+                        api.prevent_close();
+                        let _ = window.emit(
+                            "xjb://close-blocked-flashing",
+                            json!({ "reason": "flashing" }),
+                        );
+                        return;
+                    }
+                    if is_overlay && window.label() == "main" {
+                        if !st.allow_exit.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            api.prevent_close();
+                            st.vr.request_stop();
+                            let vr = st.vr.clone();
+                            let app_clone = app.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("xjbhouse-vr-shutdown".to_string())
+                                .spawn(move || {
+                                    vr.stop();
+                                    vr.release_ipc();
+                                    app_clone.exit(0);
+                                });
+                        }
+                    }
+                }
+            }
+        })
         .setup(move |app| {
             telemetry.spawn_worker(Some(app.handle().clone()));
             if overlay_on_boot {
@@ -1522,6 +1670,7 @@ pub fn run() {
             xjb_telemetry_snapshot,
             xjb_telemetry_cmd,
             xjb_bridge_invoke,
+            xjb_set_flash_guard,
             xjb_vr_keyboard,
             xjb_toggle_vr_overlay,
             xjb_set_theme,
@@ -1544,16 +1693,38 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building XJBHouse")
-        .run(|app_handle, event| {
-            if let tauri::RunEvent::Exit = event {
+        .run(|app_handle, event| match event {
+            tauri::RunEvent::ExitRequested { api, .. } => {
+                let st = app_handle.state::<AppState>();
+                if !st.launch.overlay_mode
+                    && st.launch.initial_page.is_none()
+                    && !st.allow_exit.load(std::sync::atomic::Ordering::Acquire)
+                    && st.is_flashing_active()
+                {
+                    api.prevent_exit();
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        let _ = win.emit(
+                            "xjb://close-blocked-flashing",
+                            json!({ "reason": "flashing" }),
+                        );
+                    } else {
+                        let _ = app_handle.emit(
+                            "xjb://close-blocked-flashing",
+                            json!({ "reason": "flashing" }),
+                        );
+                    }
+                }
+            }
+            tauri::RunEvent::Exit => {
                 let st = app_handle.state::<AppState>();
                 st.face_plugins.stop_all();
+                st.vr.stop();
                 if st.launch.overlay_mode {
-                    st.vr.stop();
                     st.vr.release_ipc();
                 }
                 st.bridge.shutdown();
             }
+            _ => {}
         });
 }
 
@@ -1635,6 +1806,34 @@ mod tests {
         assert!(!dev_check);
         assert_eq!(dev_cfg.open_tab.as_deref(), Some("devices"));
         assert_eq!(dev_cfg.target_device.as_deref(), Some("LHR-12345678"));
+    }
+
+    #[test]
+    fn cli_args_handle_chinese_paths_without_utf8_panic() {
+        // Byte index 12 lands inside a multi-byte UTF-8 character in "C:\\用户\\测试文件夹".
+        let args = vec![
+            "C:\\用户\\测试文件夹".to_string(),
+            "中文目录测试路径".to_string(),
+            "D:\\游戏\\SteamVR\\中文驱动".to_string(),
+        ];
+        let (cfg, check_only) = parse_cli_args_from(&args);
+        assert!(!check_only);
+        assert!(cfg.deep_link_url.is_none());
+        assert!(cfg.open_tab.is_none());
+
+        // Case-insensitive bare deep link alongside Chinese arguments still parses cleanly.
+        let mixed = vec![
+            "C:\\用户\\测试文件夹".to_string(),
+            "OPENHOUSE://update-dongles?device=LHR-ABCD".to_string(),
+        ];
+        let (mixed_cfg, _) = parse_cli_args_from(&mixed);
+        assert_eq!(mixed_cfg.open_tab.as_deref(), Some("devices"));
+        assert_eq!(mixed_cfg.target_device.as_deref(), Some("LHR-ABCD"));
+
+        // Exact 12-byte scheme without path must not panic either.
+        let bare = vec!["openhouse://".to_string()];
+        let (bare_cfg, _) = parse_cli_args_from(&bare);
+        assert_eq!(bare_cfg.deep_link_url.as_deref(), Some("openhouse://"));
     }
 
     #[test]

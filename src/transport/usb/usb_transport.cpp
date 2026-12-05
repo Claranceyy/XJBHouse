@@ -38,6 +38,23 @@ void UsbTransport::Log(LogLevel level, const char* format, ...) {
   while (!line.empty() && line.back() == '\n') line.pop_back();
   sink_->OnTransportLog(level, line);
 }
+
+void UsbTransport::LogWithState(OpenWorkerState& state, LogLevel level, const char* format, ...) {
+  if (state.stopped.load(std::memory_order_acquire)) return;
+  va_list args, again;
+  va_start(args, format);
+  va_copy(again, args);
+  const int n = std::vsnprintf(nullptr, 0, format, args);
+  va_end(args);
+  std::string line(size_t(std::max(n, 0)), '\0');
+  if (n > 0) std::vsnprintf(line.data(), line.size() + 1, format, again);
+  va_end(again);
+  while (!line.empty() && line.back() == '\n') line.pop_back();
+  std::lock_guard lock(state.lifecycleMutex);
+  if (!state.stopped.load(std::memory_order_acquire) && state.sink) {
+    state.sink->OnTransportLog(level, line);
+  }
+}
 namespace {
 
 // No wireless data for this long: a new radio epoch (the receiver may have missed the off notification).
@@ -164,6 +181,10 @@ UsbTransport::UsbTransport(IInputSink* sink, UsbTransportOptions opts)
     opts_.steamLighthouseConfigDir = platform::SteamConfigDirectory();
   }
   if (!opts_.radioImageDir.empty()) SetRadioImageDirectory(opts_.radioImageDir);
+  openState_ = std::make_shared<OpenWorkerState>();
+  openState_->sink = sink_;
+  openState_->steamLighthouseConfigDir = opts_.steamLighthouseConfigDir;
+  openState_->fetchConfigIfMissing = opts_.fetchConfigIfMissing;
 }
 
 UsbTransport::~UsbTransport() { Stop(); }
@@ -274,7 +295,8 @@ bool UsbTransport::RequestProtocolVersion(hid_device_* dev, int version) {
   return hid_send_feature_report(dev, req, sizeof req) >= 0;
 }
 
-UsbTransport::OpenResult UsbTransport::OpenEndpoint(const HidEntry& entry, Open* out) {
+UsbTransport::OpenResult UsbTransport::OpenEndpointWithState(
+    OpenWorkerState& state, const HidEntry& entry, Open* out) {
   const HidEntry* d = &entry;
   // One open at a time: hidapi's hid_open_path resets and sets a process-wide error string,
   // which parallel opens would free twice. The config read after it stays parallel.
@@ -284,14 +306,22 @@ UsbTransport::OpenResult UsbTransport::OpenEndpoint(const HidEntry& entry, Open*
     std::lock_guard openLock(openMutex);
     h = hid_open_path(d->path.c_str());
   }
+  if (state.stopped.load(std::memory_order_acquire)) {
+    if (h) hid_close(h);
+    return OpenResult::Failed;
+  }
   if (!h) {
-    std::lock_guard lock(pathsMutex_);
-    if (failedPaths_.insert(d->path).second) Log(LogLevel::Warn, "cannot open %s\n", d->path.c_str());
+    bool firstFail = false;
+    {
+      std::lock_guard lock(state.pathsMutex);
+      firstFail = state.failedPaths.insert(d->path).second;
+    }
+    if (firstFail) LogWithState(state, LogLevel::Warn, "cannot open %s\n", d->path.c_str());
     return OpenResult::Failed;
   }
   {
-    std::lock_guard lock(pathsMutex_);
-    failedPaths_.erase(d->path);
+    std::lock_guard lock(state.pathsMutex);
+    state.failedPaths.erase(d->path);
   }
   hid_set_nonblocking(h, 1);
   EndpointKind kind{};
@@ -309,32 +339,42 @@ UsbTransport::OpenResult UsbTransport::OpenEndpoint(const HidEntry& entry, Open*
   DeviceInfo di;
   // Short query: a receiver without a device keeps answering "nothing yet".
   const bool haveInfo = kind == EndpointKind::Wireless && QueryDeviceInfo(h, &di, 1);
-  Log(LogLevel::Debug, "%s pid %04x iface %d: device info %s serial %08X in %.0f ms\n", o.info.serial.c_str(), o.info.pid,
-            o.info.iface, haveInfo ? "ok" : "failed", di.serial, (HostNow() - t0) * 1000);
+  if (state.stopped.load(std::memory_order_acquire)) {
+    hid_close(h);
+    o.dev = nullptr;
+    return OpenResult::Failed;
+  }
+  LogWithState(state, LogLevel::Debug, "%s pid %04x iface %d: device info %s serial %08X in %.0f ms\n",
+               o.info.serial.c_str(), o.info.pid, o.info.iface, haveInfo ? "ok" : "failed", di.serial,
+               (HostNow() - t0) * 1000);
   if (kind == EndpointKind::Wireless && (!haveInfo || di.serial == 0)) {
     // No device on this receiver (yet): reading its range modes and config would
     // only time out (~1.5 s each). The probe thread picks the device up later,
     // like the stock driver's "Connected to receiver".
     o.receiver = o.info.serial;
-    SetReceiver(o, "");
     return OpenResult::Idle;
   }
-  o.info.ep = nextEp_++;
   if (haveInfo && di.serial != 0) {
     char sn[16];
     snprintf(sn, sizeof sn, "LHR-%08X", di.serial);
     o.receiver = o.info.serial;
     o.info.serial = sn;  // device id = tracked device serial, not the dongle's
-    SetReceiver(o, sn);
   }
-  CompleteSetup(o, haveInfo && di.supportsVersioning);
-  Log(LogLevel::Debug, "%s set up in %.0f ms\n", o.info.serial.c_str(), (HostNow() - t0) * 1000);
+  CompleteSetupWithState(state, o, haveInfo && di.supportsVersioning);
+  if (state.stopped.load(std::memory_order_acquire)) {
+    hid_close(h);
+    o.dev = nullptr;
+    return OpenResult::Failed;
+  }
+  LogWithState(state, LogLevel::Debug, "%s set up in %.0f ms\n", o.info.serial.c_str(), (HostNow() - t0) * 1000);
   return OpenResult::Ready;
 }
 
 void UsbTransport::Enumerate(bool startup) {
   static const bool ohOnly = getenv("LH_DOORMAN_ONLY") != nullptr;  // only the Doorman Dongle (testing)
   if (ohOnly) return;
+  auto state = openState_;
+  if (!state) return;
   const std::vector<HidEntry> list = ListHid(kValveVid);
   std::set<std::string> present;
   std::vector<HidEntry> fresh;
@@ -343,13 +383,24 @@ void UsbTransport::Enumerate(bool startup) {
     EndpointKind kind;
     if (!Classify(d.pid, d.iface, kind)) continue;
     present.insert(d.path);
-    std::lock_guard lock(pathsMutex_);
-    if (!paths_.count(d.path) && !busyPaths_.count(d.path)) fresh.push_back(d);
+    bool alreadyOpen = false;
+    {
+      std::lock_guard lock(pathsMutex_);
+      alreadyOpen = paths_.count(d.path) != 0;
+    }
+    if (alreadyOpen) continue;
+    bool busy = false;
+    {
+      std::lock_guard lock(state->pathsMutex);
+      busy = state->busyPaths.count(d.path) != 0;
+    }
+    if (!busy) fresh.push_back(d);
   }
   // Opened in parallel: each reads its device's config (~0.4 s, wireless ~0.5 s), and a
   // host only accepts devices for a few seconds after Init (Monado: 3 s). Each on its own
   // thread, waited for up to the deadline; the state is shared, so a thread still stuck on its
-  // device when this returns finishes into lateOpens_ instead.
+  // device when this returns finishes into state->lateOpens instead (or closes its handle
+  // without ever touching `UsbTransport*` if Stop() already ran).
   struct Batch {
     std::mutex m;
     std::condition_variable cv;
@@ -365,10 +416,29 @@ void UsbTransport::Enumerate(bool startup) {
   batch->late.assign(fresh.size(), 0);
   batch->remaining = fresh.size();
   for (size_t i = 0; i < fresh.size(); ++i) {
-    ++openWorkers_;
-    std::thread([this, batch, entry = fresh[i], i] {
+    ++state->openWorkers;
+    std::thread([state, batch, entry = fresh[i], i] {
       Open o;
-      const OpenResult result = OpenEndpoint(entry, &o);
+      const OpenResult result = OpenEndpointWithState(*state, entry, &o);
+      if (state->stopped.load(std::memory_order_acquire)) {
+        if (o.dev) {
+          hid_close(o.dev);
+          o.dev = nullptr;
+        }
+        {
+          std::lock_guard lock(batch->m);
+          batch->results[i] = OpenResult::Failed;
+          batch->done[i] = 1;
+          --batch->remaining;
+        }
+        batch->cv.notify_all();
+        {
+          std::lock_guard lock(state->pathsMutex);
+          state->busyPaths.erase(entry.path);
+        }
+        --state->openWorkers;
+        return;
+      }
       bool late = false;
       {
         std::lock_guard lock(batch->m);
@@ -381,17 +451,28 @@ void UsbTransport::Enumerate(bool startup) {
       batch->cv.notify_all();
       if (late) {
         {
-          std::lock_guard lock(pathsMutex_);
-          busyPaths_.erase(entry.path);
+          std::lock_guard lock(state->pathsMutex);
+          state->busyPaths.erase(entry.path);
         }
         if (result == OpenResult::Failed) {
-          Log(LogLevel::Info, "%s answered, but couldn't be opened; trying again\n", Narrow(entry.serial.c_str()).c_str());
+          LogWithState(*state, LogLevel::Info, "%s answered, but couldn't be opened; trying again\n",
+                       Narrow(entry.serial.c_str()).c_str());
         } else {
-          std::lock_guard lock(pendingMutex_);
-          lateOpens_.emplace_back(o, result);
+          bool closeNow = false;
+          {
+            std::lock_guard lock(state->pendingMutex);
+            if (state->stopped.load(std::memory_order_acquire)) {
+              closeNow = true;
+            } else {
+              state->lateOpens.emplace_back(o, result);
+            }
+          }
+          if (closeNow && o.dev) {
+            hid_close(o.dev);
+          }
         }
       }
-      --openWorkers_;
+      --state->openWorkers;
     }).detach();
   }
   std::vector<Open> opened(fresh.size());
@@ -407,8 +488,8 @@ void UsbTransport::Enumerate(bool startup) {
       }
       batch->late[i] = 1;   // its thread hands it over when it's done
       {
-        std::lock_guard pathsLock(pathsMutex_);
-        busyPaths_.insert(fresh[i].path);
+        std::lock_guard pathsLock(state->pathsMutex);
+        state->busyPaths.insert(fresh[i].path);
       }
       Log(LogLevel::Warn, "%s (%s) isn't answering; going on without it. If it stays that way, unplug it and plug it back in\n",
           Narrow(fresh[i].serial.c_str()).c_str(), fresh[i].path.c_str());
@@ -423,8 +504,12 @@ void UsbTransport::Enumerate(bool startup) {
       std::lock_guard lock(pathsMutex_);
       paths_.insert(o.path);
     }
+    if (!o.receiver.empty()) {
+      SetReceiver(o, result == OpenResult::Idle ? "" : o.info.serial);
+    }
     if (!startup) Log(LogLevel::Info, "%s: plugged in (%s)\n", o.info.serial.c_str(), o.path.c_str());
     if (result == OpenResult::Idle) { idle_.push_back(o); continue; }
+    o.info.ep = nextEp_++;
     if (startup) {
       capture_.WriteEndpoint(o.info);
       decoder_.AddEndpoint(o.info);
@@ -453,24 +538,30 @@ void UsbTransport::Enumerate(bool startup) {
 }
 
 void UsbTransport::TakeLateOpens() {
+  auto state = openState_;
+  if (!state) return;
   std::vector<std::pair<Open, OpenResult>> late;
   {
-    std::lock_guard lock(pendingMutex_);
-    late.swap(lateOpens_);
+    std::lock_guard lock(state->pendingMutex);
+    late.swap(state->lateOpens);
   }
   for (auto& [o, result] : late) {
     if (stop_) {
-      hid_close(o.dev);
+      if (o.dev) hid_close(o.dev);
       continue;
     }
     {
       std::lock_guard lock(pathsMutex_);
       paths_.insert(o.path);
     }
+    if (!o.receiver.empty()) {
+      SetReceiver(o, result == OpenResult::Idle ? "" : o.info.serial);
+    }
     Log(LogLevel::Info, "%s: answering now (%s)\n", o.info.serial.c_str(), o.path.c_str());
     if (result == OpenResult::Idle) {
       idle_.push_back(o);
     } else {
+      o.info.ep = nextEp_++;
       std::lock_guard lock(pendingMutex_);
       pending_.push_back(o);
       havePending_ = true;
@@ -495,6 +586,11 @@ bool UsbTransport::Start() {
   capture_.SetRecent(opts_.recentCaptureDir, 60, 6);  // 5-6 minutes
   nextEp_ = 0;
   stop_ = false;
+  // Fresh shared worker state per session so any wedged worker from an earlier Stop() stays stopped.
+  openState_ = std::make_shared<OpenWorkerState>();
+  openState_->sink = sink_;
+  openState_->steamLighthouseConfigDir = opts_.steamLighthouseConfigDir;
+  openState_->fetchConfigIfMissing = opts_.fetchConfigIfMissing;
   {
     // Steam's watchdog (this driver, loaded in Steam) may be mid-query on a dongle: two
     // processes' device-info requests at once wedge it, and the next HID read here then
@@ -505,12 +601,15 @@ bool UsbTransport::Start() {
   }
   bool unopenable = false;
   {
-    std::lock_guard lock(pathsMutex_);
-    unopenable = !failedPaths_.empty();
+    std::lock_guard lock(openState_->pathsMutex);
+    unopenable = !openState_->failedPaths.empty();
   }
   // Interfaces that exist but can't be opened are held by someone else (SteamVR):
   // fail. With none plugged in at all, run and wait for one (hotplug).
-  if (open_.empty() && idle_.empty() && unopenable) return false;
+  if (open_.empty() && idle_.empty() && unopenable) {
+    Stop();
+    return false;
+  }
   if (open_.empty() && idle_.empty()) Log(LogLevel::Info, "no Lighthouse receivers yet; waiting for one to be plugged in\n");
   thread_ = std::thread(&UsbTransport::Run, this);
   probe_ = std::thread(&UsbTransport::ProbeMain, this);
@@ -549,38 +648,53 @@ void AddSensorType(std::string* json, int type) {
 }  // namespace
 
 void UsbTransport::CompleteSetup(Open& o, bool supportsVersioning) {
+  if (openState_) CompleteSetupWithState(*openState_, o, supportsVersioning);
+}
+
+void UsbTransport::CompleteSetupWithState(OpenWorkerState& state, Open& o, bool supportsVersioning) {
   if (o.info.kind == EndpointKind::Buttons) return;  // input only: no sensor type, ranges or config
+  if (state.stopped.load(std::memory_order_acquire)) return;
   if (o.info.kind != EndpointKind::Optical) {
     o.sensorType = ReadSensorType(o.dev);
-      Log(LogLevel::Debug, "%s: hardware sensor type %s\n", o.info.serial.c_str(),
-              o.sensorType < 0 ? "unavailable (inferring from sync widths)" : std::to_string(o.sensorType).c_str());
+    if (state.stopped.load(std::memory_order_acquire)) return;
+    LogWithState(state, LogLevel::Debug, "%s: hardware sensor type %s\n", o.info.serial.c_str(),
+                 o.sensorType < 0 ? "unavailable (inferring from sync widths)" : std::to_string(o.sensorType).c_str());
   }
-  if (o.info.kind != EndpointKind::Optical && !FetchRangeModes(o.dev, o.info.gyroRange, o.info.accelRange))
-    Log(LogLevel::Warn, "%s: unable to fetch gyro/accelerometer range modes\n", o.info.serial.c_str());
+  if (o.info.kind != EndpointKind::Optical && !FetchRangeModes(o.dev, o.info.gyroRange, o.info.accelRange)) {
+    if (state.stopped.load(std::memory_order_acquire)) return;
+    LogWithState(state, LogLevel::Warn, "%s: unable to fetch gyro/accelerometer range modes\n", o.info.serial.c_str());
+  }
+  if (state.stopped.load(std::memory_order_acquire)) return;
   // The device's own config, read once per session (as the stock driver: a config
   // rewritten with lighthouse_console takes effect on the next start); SteamVR's cached
   // copy only if the device can't be read. LH_PREFER_STEAM_CONFIG=1: the cache first.
   if (o.info.kind != EndpointKind::Optical) {
     {
-      std::lock_guard lock(configMutex_);
-      if (const auto it = sessionConfigs_.find(o.info.serial); it != sessionConfigs_.end()) o.info.configJson = it->second;
+      std::lock_guard lock(state.configMutex);
+      if (const auto it = state.sessionConfigs.find(o.info.serial); it != state.sessionConfigs.end())
+        o.info.configJson = it->second;
     }
     static const bool cacheFirst = getenv("LH_PREFER_STEAM_CONFIG") != nullptr;
-    if (o.info.configJson.empty() && cacheFirst) o.info.configJson = LoadSteamConfig(opts_.steamLighthouseConfigDir, o.info.serial);
-    if (o.info.configJson.empty() && opts_.fetchConfigIfMissing) {
+    if (o.info.configJson.empty() && cacheFirst)
+      o.info.configJson = LoadSteamConfig(state.steamLighthouseConfigDir, o.info.serial);
+    if (o.info.configJson.empty() && state.fetchConfigIfMissing) {
       std::string error;
       const double t0 = HostNow();
       if (ReadDeviceConfig([&](uint8_t* data, size_t size) { return hid_get_feature_report(o.dev, data, size); },
                            &o.info.configJson, &error)) {
-        Log(LogLevel::Info, "%s: read device config (%lu bytes) in %.0f ms\n", o.info.serial.c_str(), (unsigned long)o.info.configJson.size(),
-                (HostNow() - t0) * 1000);
-        std::lock_guard lock(configMutex_);
-        sessionConfigs_[o.info.serial] = o.info.configJson;
+        if (state.stopped.load(std::memory_order_acquire)) return;
+        LogWithState(state, LogLevel::Info, "%s: read device config (%lu bytes) in %.0f ms\n",
+                     o.info.serial.c_str(), (unsigned long)o.info.configJson.size(), (HostNow() - t0) * 1000);
+        std::lock_guard lock(state.configMutex);
+        state.sessionConfigs[o.info.serial] = o.info.configJson;
       } else {
-        Log(LogLevel::Warn, "%s: device config unavailable (%s); using SteamVR's cached copy\n", o.info.serial.c_str(), error.c_str());
+        if (state.stopped.load(std::memory_order_acquire)) return;
+        LogWithState(state, LogLevel::Warn, "%s: device config unavailable (%s); using SteamVR's cached copy\n",
+                     o.info.serial.c_str(), error.c_str());
       }
     }
-    if (o.info.configJson.empty()) o.info.configJson = LoadSteamConfig(opts_.steamLighthouseConfigDir, o.info.serial);
+    if (o.info.configJson.empty())
+      o.info.configJson = LoadSteamConfig(state.steamLighthouseConfigDir, o.info.serial);
   }
   if (o.sensorType >= 0 && !o.info.configJson.empty()) AddSensorType(&o.info.configJson, o.sensorType);
   o.wantVersion = supportsVersioning && (o.info.pid == 0x2101 || o.info.pid == 0x2102);
@@ -1056,19 +1170,34 @@ void UsbTransport::ProbeMain() {
 
 void UsbTransport::Stop() {
   stop_ = true;
+  auto state = openState_;
+  if (state) {
+    std::lock_guard lock(state->lifecycleMutex);
+    state->stopped.store(true, std::memory_order_release);
+    state->sink = nullptr;
+  }
   if (probe_.joinable()) probe_.join();
   if (thread_.joinable()) thread_.join();
-  // Opens still stuck on a device: a while for them to give up (each HID call does, in the end).
-  for (int i = 0; i < 100 && openWorkers_ > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  if (openWorkers_ > 0) Log(LogLevel::Warn, "%d device(s) still not answering at shutdown\n", int(openWorkers_));
-  {
-    std::lock_guard lock(pendingMutex_);
-    for (auto& [o, result] : lateOpens_) hid_close(o.dev);
-    lateOpens_.clear();
-  }
-  {
-    std::lock_guard lock(pathsMutex_);
-    busyPaths_.clear();
+  // Opens still stuck on a device: wait briefly for them to give up (each HID call does, in the end).
+  // Any worker still wedged after timeout holds shared_ptr<OpenWorkerState> (never raw `this`),
+  // sees state->stopped == true, closes its newly opened handle, and exits cleanly without UAF.
+  if (state) {
+    for (int i = 0; i < 100 && state->openWorkers.load(std::memory_order_acquire) > 0; ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const int remaining = state->openWorkers.load(std::memory_order_acquire);
+    if (remaining > 0) Log(LogLevel::Warn, "%d device(s) still not answering at shutdown\n", remaining);
+    {
+      std::lock_guard lock(state->pendingMutex);
+      for (auto& [o, result] : state->lateOpens) {
+        if (o.dev) hid_close(o.dev);
+      }
+      state->lateOpens.clear();
+    }
+    {
+      std::lock_guard lock(state->pathsMutex);
+      state->busyPaths.clear();
+      state->failedPaths.clear();
+    }
   }
   for (auto& o : idle_) hid_close(o.dev);
   idle_.clear();
@@ -1080,7 +1209,6 @@ void UsbTransport::Stop() {
   {
     std::lock_guard lock(pathsMutex_);
     paths_.clear();
-    failedPaths_.clear();
   }
   for (const auto& id : detached) sink_->OnDeviceDetached(id);
   {

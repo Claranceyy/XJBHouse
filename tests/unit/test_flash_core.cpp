@@ -4,10 +4,21 @@
 #include <cstdint>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
+#include "common/doorman_channel_settings.hpp"
 #include "drives.hpp"
+#include "platform/platform.hpp"
 #include "radio.hpp"
+#include "receiver_update.hpp"
+#include "system.hpp"
+
+namespace openhouse::installer {
+fs::path StockRadioImageExact(const fs::path& steamvr, uint32_t hwid);
+}
 
 namespace {
 using namespace openhouse::installer;
@@ -285,6 +296,175 @@ TEST(BaseStationImageSelectionTest, FilesystemOverloadUsesAdjacentBuildJson) {
   EXPECT_EQ(picked.extension(), ".bin");
 
   fs::remove_all(root, ec);
+}
+
+// ---- Stability regression tests: RunProcess timeout, ParsePolicy, StockRadioImageExact, FirmwareFlashLock ----
+
+TEST(RunProcessStabilityTest, KillsProcessThatExceedsTimeoutAndReportsTimeoutLine) {
+  std::vector<std::string> lines;
+  const auto t0 = std::chrono::steady_clock::now();
+#ifdef _WIN32
+  const std::vector<std::string> argv = {"ping.exe", "-n", "20", "127.0.0.1"};
+#else
+  const std::vector<std::string> argv = {"sleep", "10"};
+#endif
+  const int rc = RunProcess(argv, [&](const std::string& l) { lines.push_back(l); }, 250);
+  const auto elapsedMs =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+  EXPECT_EQ(rc, 124);
+  EXPECT_LT(elapsedMs, 5000);
+  bool sawTimeoutLine = false;
+  for (const auto& l : lines) {
+    if (l.find("timed out") != std::string::npos) {
+      sawTimeoutLine = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(sawTimeoutLine);
+
+  std::string reason;
+  EXPECT_EQ(ClassifyWatchmanOutput(rc, lines, &reason), WatchmanOutcome::Failed);
+  EXPECT_NE(reason.find("timed out"), std::string::npos);
+}
+
+TEST(RunProcessStabilityTest, QuickCommandSucceedsAndCapturesOutput) {
+  std::vector<std::string> lines;
+#ifdef _WIN32
+  const std::vector<std::string> argv = {"cmd.exe", "/c", "echo", "hello-openhouse"};
+#else
+  const std::vector<std::string> argv = {"/bin/sh", "-c", "printf 'hello-openhouse\\n'"};
+#endif
+  const int rc = RunProcess(argv, [&](const std::string& l) { lines.push_back(l); }, 5000);
+  EXPECT_EQ(rc, 0);
+  bool sawHello = false;
+  for (const auto& l : lines) {
+    if (l.find("hello-openhouse") != std::string::npos) sawHello = true;
+  }
+  EXPECT_TRUE(sawHello);
+}
+
+TEST(DoormanChannelPolicyStabilityTest, NonStringModeDoesNotThrowAndValidEntriesSurvive) {
+  const nlohmann::json settings = {
+      {"doormanChannels",
+       {{"dongles",
+         {{"OHDG-INT", {{"mode", 123}, {"channels", {2404, 2409, 2414, 2419, 2424}}}},
+          {"OHDG-NULL", {{"mode", nullptr}, {"channels", {2404}}}},
+          {"OHDG-ARR", {{"mode", nlohmann::json::array({"whitelist"})}, {"channels", {2404}}}},
+          {"OHDG-BOOL", {{"mode", true}, {"channels", {2404}}}},
+          {"OHDG-GOOD", {{"mode", "whitelist"}, {"channels", {2404, 2409, 2414, 2419, 2424}}}}}}}}};
+
+  lh::DoormanChannelPolicy policy;
+  EXPECT_NO_THROW(policy = lh::doorman_channels::ParsePolicy(settings));
+  EXPECT_EQ(policy.dongles.count("OHDG-INT"), 0u);
+  EXPECT_EQ(policy.dongles.count("OHDG-NULL"), 0u);
+  EXPECT_EQ(policy.dongles.count("OHDG-ARR"), 0u);
+  EXPECT_EQ(policy.dongles.count("OHDG-BOOL"), 0u);
+  ASSERT_EQ(policy.dongles.count("OHDG-GOOD"), 1u);
+  EXPECT_EQ(policy.dongles.at("OHDG-GOOD").mode, lh::DoormanChannelPolicy::Mode::Whitelist);
+  EXPECT_EQ(lh::doorman_channels::Popcount16(policy.dongles.at("OHDG-GOOD").mask), 5);
+}
+
+TEST(StockRadioImageStabilityTest, HandlesMalformedRadioBinAndNonStringJsonFieldsSafely) {
+  const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+  const fs::path root = fs::temp_directory_path() / ("xjb-radio-manifest-test-" + stamp);
+  const fs::path fwDir = root / "drivers" / "testdrv" / "resources" / "firmware";
+  std::error_code ec;
+  ASSERT_TRUE(fs::create_directories(fwDir, ec));
+
+  const fs::path goodFw = fwDir / "good.fw";
+  {
+    std::ofstream(goodFw, std::ios::binary) << "dummy-firmware";
+    std::ofstream(fwDir / "manifest.vrfirmware", std::ios::binary) << R"({
+      "0x110f0001": { "Name": "Unterminated", "RadioBin": "{unterminated" },
+      "0x110f0002": { "Name": "NoSlash", "RadioBin": "{testdrv}" },
+      "0x110f0003": { "Name": "EmptyBrace", "RadioBin": "{}" },
+      "0x110f0004": { "Name": "EmptyRel", "RadioBin": "{testdrv}/" },
+      "0x110f0005": { "Name": 999, "RadioBin": 12345 },
+      "0x110f0006": { "Name": "Good Device", "RadioBin": "{testdrv}/firmware/good.fw" },
+      "0x110f0007": { "Name": 42, "RadioBin": "{testdrv}/firmware/good.fw" }
+    })";
+  }
+
+  EXPECT_TRUE(StockRadioImageExact(root, 0x110f0001u).empty());
+  EXPECT_TRUE(StockRadioImageExact(root, 0x110f0002u).empty());
+  EXPECT_TRUE(StockRadioImageExact(root, 0x110f0003u).empty());
+  EXPECT_TRUE(StockRadioImageExact(root, 0x110f0004u).empty());
+  EXPECT_TRUE(StockRadioImageExact(root, 0x110f0005u).empty());
+  EXPECT_EQ(StockRadioImageExact(root, 0x110f0006u), goodFw);
+  EXPECT_EQ(StockRadioImageExact(root, 0x110f0007u), goodFw);
+
+  std::vector<StockModel> models;
+  EXPECT_NO_THROW(models = StockModels(root));
+  EXPECT_GE(models.size(), 2u);
+
+  fs::remove_all(root, ec);
+}
+
+TEST(FirmwareFlashLockTest, StrictlyExclusiveSameThreadAndCrossThreadUntilReleased) {
+  {
+    lh::platform::FirmwareFlashLock lock1;
+    ASSERT_TRUE(lock1.TryAcquire());
+    EXPECT_TRUE(lock1.Held());
+
+    // Non-reentrant: a second lock on the SAME thread must fail while lock1 is held.
+    lh::platform::FirmwareFlashLock sameThreadLock;
+    EXPECT_FALSE(sameThreadLock.TryAcquire());
+    EXPECT_FALSE(sameThreadLock.Held());
+
+    // Cross-thread: a lock on another thread must also fail while lock1 is held.
+    bool otherAcquired = true;
+    std::thread worker([&] {
+      lh::platform::FirmwareFlashLock otherLock;
+      otherAcquired = otherLock.TryAcquire();
+    });
+    worker.join();
+    EXPECT_FALSE(otherAcquired);
+
+    // Releasing lock1 immediately allows re-acquisition.
+    lock1.Release();
+    EXPECT_FALSE(lock1.Held());
+    EXPECT_TRUE(sameThreadLock.TryAcquire());
+    EXPECT_TRUE(sameThreadLock.Held());
+  }
+
+  // After destruction of sameThreadLock, a fresh lock succeeds immediately.
+  lh::platform::FirmwareFlashLock afterScope;
+  EXPECT_TRUE(afterScope.TryAcquire());
+  EXPECT_TRUE(afterScope.Held());
+}
+
+TEST(FirmwareFlashLockTest, StandaloneReceiverUpdateRefusesWhenExternalFlashLockIsHeld) {
+  lh::platform::FirmwareFlashLock externalLock;
+  ASSERT_TRUE(externalLock.TryAcquire());
+
+  ReceiverBootloader target;
+  std::string err;
+  bool enterCalled = false;
+  const bool okBlocked = EnterReceiverBootloader(
+      /*nordic=*/true, "nrf52840", "TESTSERIAL", "",
+      [&](std::string*) {
+        enterCalled = true;
+        return false;
+      },
+      &target, &err, /*callerHoldsFlashLock=*/false);
+  EXPECT_FALSE(okBlocked);
+  EXPECT_FALSE(enterCalled);
+  EXPECT_NE(err.find("并发写入"), std::string::npos);
+
+  // When callerHoldsFlashLock == true (e.g. inside BackgroundJob / Job), it proceeds without self-deadlock.
+  err.clear();
+  const bool okBypassedLock = EnterReceiverBootloader(
+      /*nordic=*/true, "nrf52840", "TESTSERIAL", "",
+      [&](std::string* e) {
+        enterCalled = true;
+        if (e) *e = "simulated-enter-abort";
+        return false;
+      },
+      &target, &err, /*callerHoldsFlashLock=*/true);
+  EXPECT_FALSE(okBypassedLock);
+  EXPECT_TRUE(enterCalled);
+  EXPECT_EQ(err, "simulated-enter-abort");
 }
 
 }  // namespace

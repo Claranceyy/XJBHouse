@@ -11,6 +11,12 @@
 #include <sstream>
 
 #ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#elif _WIN32_WINNT < 0x0601
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -33,6 +39,35 @@ namespace {
 
 constexpr const char* kBaseLabel = "CRP DISABLD";
 constexpr size_t kBaseFlash = 131072;
+
+#ifdef _WIN32
+// Suppresses modal Windows "Insert a disk / No Disk" dialogs when probing empty card readers
+// or accessing removable UF2/LPC bootloader volumes that detach mid-transfer.
+class ScopedSuppressCriticalErrors {
+ public:
+  ScopedSuppressCriticalErrors() {
+    DWORD oldMode = 0;
+    if (SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &oldMode)) {
+      oldMode_ = oldMode;
+      active_ = true;
+    }
+  }
+  ~ScopedSuppressCriticalErrors() {
+    if (active_) {
+      DWORD unused = 0;
+      SetThreadErrorMode(oldMode_, &unused);
+    }
+  }
+  ScopedSuppressCriticalErrors(const ScopedSuppressCriticalErrors&) = delete;
+  ScopedSuppressCriticalErrors& operator=(const ScopedSuppressCriticalErrors&) = delete;
+
+ private:
+  DWORD oldMode_ = 0;
+  bool active_ = false;
+};
+#else
+struct ScopedSuppressCriticalErrors {};
+#endif
 
 #ifdef _WIN32
 std::vector<Drive> AllDrives() {
@@ -105,7 +140,7 @@ void MountSmallRemovables() {
   for (const auto& d : MountedDrives()) mounted.push_back(d.device);
   std::error_code ec;
   for (const auto& e : fs::directory_iterator("/sys/block", ec)) {
-    const std::string name = e.path().filename().string();
+    const std::string name = Utf8(e.path().filename());
     if (name.rfind("sd", 0) != 0) continue;
     std::string removable, size;
     ReadFile(e.path() / "removable", &removable);
@@ -114,8 +149,10 @@ void MountSmallRemovables() {
     if (removable.rfind("1", 0) != 0 || sectors <= 0 || sectors > 2 * 1024 * 64) continue;  // up to 64 MiB
     // The disk itself, or its one partition.
     std::string device = "/dev/" + name;
-    for (const auto& part : fs::directory_iterator(e.path(), ec))
-      if (part.path().filename().string().rfind(name, 0) == 0 && part.path().filename() != name) device = "/dev/" + part.path().filename().string();
+    for (const auto& part : fs::directory_iterator(e.path(), ec)) {
+      const std::string partName = Utf8(part.path().filename());
+      if (partName.rfind(name, 0) == 0 && partName != name) device = "/dev/" + partName;
+    }
     if (std::find(mounted.begin(), mounted.end(), device) != mounted.end()) continue;
     Mount(device);
   }
@@ -136,7 +173,7 @@ std::string Label(const Drive& d) {
     const fs::path target = fs::canonical(e.path(), ec);
     if (!ec && target == d.device) {
       // by-label escapes spaces as \x20
-      std::string label = e.path().filename().string(), out;
+      std::string label = Utf8(e.path().filename()), out;
       for (size_t i = 0; i < label.size(); ++i) {
         if (label.compare(i, 2, "\\x") == 0 && i + 3 < label.size()) {
           out += char(std::strtol(label.substr(i + 2, 2).c_str(), nullptr, 16));
@@ -239,7 +276,7 @@ void IdentifyDrive(Drive* drive) {
   auto node = fs::canonical(fs::path("/sys/class/block") / dev.filename(), ec);
   for (; !ec && node.has_relative_path(); node = node.parent_path()) {
     if (!fs::exists(node / "idVendor", ec)) continue;
-    drive->usbPort = node.string();
+    drive->usbPort = Utf8(node);
     std::string serial, bus, address;
     std::getline(std::ifstream(node / "serial"), serial);
     drive->usbSerial = lh::slimevr_flash::Upper(lh::slimevr_flash::Trim(serial));
@@ -263,10 +300,12 @@ std::vector<Drive> MountedBaseStations(const std::vector<Drive>& volumes) {
 }  // namespace
 
 std::vector<Drive> FindBaseStations() {
+  ScopedSuppressCriticalErrors errorModeGuard;
   return MountedBaseStations(AllDrives());
 }
 
 bool ReadBaseStation(const Drive& d, std::string* image) {
+  ScopedSuppressCriticalErrors errorModeGuard;
   // Straight from the device, not a cached copy.
 #ifdef _WIN32
   HANDLE h = CreateFileW((d.mount / "firmware.bin").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -342,6 +381,7 @@ fs::path SelectBaseStationImage(const fs::path& basestationDir, const fs::path& 
 }
 
 bool WriteBaseStation(const Drive& d, const std::string& image, std::string* error, const std::function<void(float)>& progress) {
+  ScopedSuppressCriticalErrors errorModeGuard;
   const auto invalid = CheckBaseStationImage(image);
   if (!invalid.empty()) { *error = invalid; return false; }
   const size_t padded = (image.size() + 511) / 512 * 512;
@@ -393,6 +433,7 @@ bool WriteBaseStation(const Drive& d, const std::string& image, std::string* err
 }
 
 std::vector<Uf2Drive> FindUf2Drives() {
+  ScopedSuppressCriticalErrors errorModeGuard;
   std::vector<Uf2Drive> out;
   for (const auto& d : AllDrives()) {
     std::string info;
@@ -417,6 +458,7 @@ std::vector<Uf2Drive> FindUf2Drives() {
 namespace {
 bool WriteUf2ToMount(const Uf2Drive& d, const std::vector<uint8_t>& data, std::string* error,
                      const std::function<void(float)>& progress) {
+  ScopedSuppressCriticalErrors errorModeGuard;
   if (data.empty()) {
     if (error) *error = "UF2 firmware image is empty";
     return false;
@@ -481,10 +523,12 @@ bool CopyUf2(const Uf2Drive& d, const fs::path& boardZip, std::string* error, co
 
 bool CopyUf2Image(const Uf2Drive& d, const lh::doorman_boards::Board& /*board*/, const std::vector<uint8_t>& data,
                   std::string* error, const std::function<void(float)>& progress) {
+  ScopedSuppressCriticalErrors errorModeGuard;
   return WriteUf2ToMount(d, data, error, progress);
 }
 
 void Eject(const Drive& d) {
+  ScopedSuppressCriticalErrors errorModeGuard;
 #ifndef _WIN32
   if (!d.device.empty()) RunProcess({"udisksctl", "unmount", "--no-user-interaction", "-b", d.device}, nullptr);
 #else

@@ -43,8 +43,8 @@ class BaseStationService {
   mutable std::mutex mutex_;
   nlohmann::json status_ = nlohmann::json::object();
   nlohmann::json config_ = nlohmann::json::object();
-  std::atomic<bool> running_{false}, quit_{false};
-  bool stopped_ = false, missingLogged_ = false;
+  std::atomic<bool> running_{false}, quit_{false}, stopped_{false};
+  bool missingLogged_ = false;
   double nextStart_ = 0, backoff_ = 5;
   int deaths_ = 0;
   std::thread reader_;

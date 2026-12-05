@@ -36,7 +36,7 @@ std::string HelperPath() {
 BaseStationService::~BaseStationService() { Stop(""); }
 
 void BaseStationService::Tick(double now) {
-  if (stopped_ || running_) return;
+  if (stopped_.load(std::memory_order_acquire) || running_) return;
   if (reader_.joinable()) reader_.join();   // the last one's reader, done
   if (now < nextStart_) return;
   if (!Spawn()) {
@@ -51,9 +51,11 @@ void BaseStationService::Tick(double now) {
     const std::string line = config_.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
 #ifdef _WIN32
     DWORD n = 0;
-    WriteFile(in_, line.data(), DWORD(line.size()), &n, nullptr);
+    if (in_) WriteFile(in_, line.data(), DWORD(line.size()), &n, nullptr);
 #else
-    [[maybe_unused]] const auto n = write(in_, line.data(), line.size());
+    if (in_ >= 0) {
+      [[maybe_unused]] const auto n = write(in_, line.data(), line.size());
+    }
 #endif
   }
 }
@@ -89,8 +91,7 @@ nlohmann::json BaseStationService::Status() const {
 }
 
 void BaseStationService::Stop(const std::string& state) {
-  if (stopped_) return;
-  stopped_ = true;
+  if (stopped_.exchange(true, std::memory_order_acq_rel)) return;
   if (running_) Send({{"cmd", "exit"}, {"state", state}});
   // Its stdin closed: it ends after the exit (or at once without one). Not waited for, not killed.
   {
@@ -106,13 +107,31 @@ void BaseStationService::Stop(const std::string& state) {
   if (reader_.joinable()) {
     for (int i = 0; i < 40 && running_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     if (running_) {
-      quit_ = true;   // a helper that hangs: the reader stops anyway
+      {
+        std::lock_guard l(mutex_);
+        quit_.store(true, std::memory_order_release);
+      }
 #ifdef _WIN32
-      if (readerThread_) CancelSynchronousIo(readerThread_);
+      // Synchronize CancelSynchronousIo with Closed() under mutex_ so we never touch a closed/recycled HANDLE,
+      // and retry briefly in case ReadLoop was between the quit_ check and ReadFile().
+      for (int i = 0; i < 20 && running_; ++i) {
+        {
+          std::lock_guard l(mutex_);
+          if (readerThread_) CancelSynchronousIo(readerThread_);
+          else break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
 #endif
     }
     reader_.join();
   }
+#ifdef _WIN32
+  {
+    std::lock_guard l(mutex_);
+    if (process_) { CloseHandle(process_); process_ = nullptr; }
+  }
+#endif
 }
 
 bool BaseStationService::Spawn() {
@@ -148,10 +167,13 @@ bool BaseStationService::Spawn() {
   CloseHandle(outWrite);
   if (!ok) { CloseHandle(inWrite); CloseHandle(outRead); return false; }
   CloseHandle(pi.hThread);
-  if (process_) CloseHandle(process_);
-  process_ = pi.hProcess;
-  in_ = inWrite;
-  out_ = outRead;
+  {
+    std::lock_guard l(mutex_);
+    if (process_) CloseHandle(process_);
+    process_ = pi.hProcess;
+    in_ = inWrite;
+    out_ = outRead;
+  }
 #else
   int inPipe[2], outPipe[2];
   if (pipe2(inPipe, O_CLOEXEC) != 0) return false;
@@ -175,50 +197,86 @@ bool BaseStationService::Spawn() {
   if (!ok) { close(inPipe[1]); close(outPipe[0]); return false; }
   // A write to a helper that died mustn't kill the host with SIGPIPE.
   signal(SIGPIPE, SIG_IGN);
-  pid_ = pid;
-  in_ = inPipe[1];
-  out_ = outPipe[0];
+  {
+    std::lock_guard l(mutex_);
+    pid_ = pid;
+    in_ = inPipe[1];
+    out_ = outPipe[0];
+  }
 #endif
+  quit_.store(false, std::memory_order_release);
   running_ = true;
-  reader_ = std::thread([this] { ReadLoop(); });
+  reader_ = std::thread([this] {
+    try {
+      ReadLoop();
+    } catch (...) {
+      Closed();
+    }
+  });
   return true;
 }
 
 void BaseStationService::ReadLoop() {
+  bool shouldRun = !quit_.load(std::memory_order_acquire);
 #ifdef _WIN32
   // its own Win32 handle, for a cancel of a read that hangs (std::thread's isn't one under MinGW)
   HANDLE self = nullptr;
   DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self, 0, FALSE, DUPLICATE_SAME_ACCESS);
-  readerThread_ = self;
+  {
+    std::lock_guard l(mutex_);
+    readerThread_ = self;
+    shouldRun = !quit_.load(std::memory_order_acquire);
+  }
 #endif
-  std::string buffer;
-  char chunk[4096];
-  while (true) {
+  if (shouldRun) {
+    auto getStr = [](const nlohmann::json& obj, const char* key, const std::string& def = {}) -> std::string {
+      const auto it = obj.find(key);
+      return (it != obj.end() && it->is_string()) ? it->get<std::string>() : def;
+    };
+    auto getBool = [](const nlohmann::json& obj, const char* key, bool def = false) -> bool {
+      const auto it = obj.find(key);
+      return (it != obj.end() && it->is_boolean()) ? it->get<bool>() : def;
+    };
+    std::string buffer;
+    char chunk[4096];
+    while (!quit_.load(std::memory_order_acquire)) {
 #ifdef _WIN32
-    DWORD n = 0;
-    if (!ReadFile(out_, chunk, sizeof chunk, &n, nullptr) || n == 0) break;
+      DWORD n = 0;
+      if (!ReadFile(out_, chunk, sizeof chunk, &n, nullptr) || n == 0) break;
 #else
-    pollfd p{out_, POLLIN, 0};
-    const int ready = poll(&p, 1, 200);
-    if (quit_) break;
-    if (ready <= 0) continue;
-    const ssize_t n = read(out_, chunk, sizeof chunk);
-    if (n <= 0) break;
+      pollfd p{out_, POLLIN, 0};
+      const int ready = poll(&p, 1, 200);
+      if (quit_.load(std::memory_order_acquire)) break;
+      if (ready <= 0) continue;
+      const ssize_t n = read(out_, chunk, sizeof chunk);
+      if (n <= 0) break;
 #endif
-    buffer.append(chunk, size_t(n));
-    for (size_t nl; (nl = buffer.find('\n')) != std::string::npos;) {
-      const std::string line = buffer.substr(0, nl);
-      buffer.erase(0, nl + 1);
-      const auto j = nlohmann::json::parse(line, nullptr, false);
-      if (!j.is_object()) continue;
-      const std::string type = j.value("type", std::string());
-      if (type == "status") {
-        std::lock_guard l(mutex_);
-        status_ = j;
-        if (j.value("adapter", false)) backoff_ = 5;   // a helper that got this far isn't crash-looping
-      } else if (type == "log") {
-        const std::string level = j.value("level", std::string("info"));
-        if (!stopped_) log_(level == "error" ? 2 : level == "warn" ? 1 : 0, "base stations: " + j.value("text", std::string()));
+      buffer.append(chunk, size_t(n));
+      if (buffer.size() > 256 * 1024 && buffer.find('\n') == std::string::npos) {
+        buffer.clear();
+        continue;
+      }
+      for (size_t nl; (nl = buffer.find('\n')) != std::string::npos;) {
+        const std::string line = buffer.substr(0, nl);
+        buffer.erase(0, nl + 1);
+        try {
+          const auto j = nlohmann::json::parse(line, nullptr, false);
+          if (!j.is_object()) continue;
+          const std::string type = getStr(j, "type");
+          if (type == "status") {
+            std::lock_guard l(mutex_);
+            status_ = j;
+            if (getBool(j, "adapter", false)) backoff_ = 5;   // a helper that got this far isn't crash-looping
+          } else if (type == "log") {
+            const std::string level = getStr(j, "level", "info");
+            const std::string text = getStr(j, "text");
+            if (!stopped_.load(std::memory_order_acquire)) {
+              log_(level == "error" ? 2 : level == "warn" ? 1 : 0, "base stations: " + text);
+            }
+          }
+        } catch (...) {
+          // Malformed helper stdout must never crash vrserver.
+        }
       }
     }
   }
@@ -227,6 +285,7 @@ void BaseStationService::ReadLoop() {
 
 void BaseStationService::Closed() {
   bool died = false;
+  const bool wasStopped = stopped_.load(std::memory_order_acquire);
   {
     std::lock_guard l(mutex_);
 #ifdef _WIN32
@@ -240,13 +299,13 @@ void BaseStationService::Closed() {
     if (in_ >= 0) { close(in_); in_ = -1; }
     int status = 0;
     // Stopping: the helper still has the stations to turn off; it isn't waited for.
-    if (pid_ > 0 && waitpid(pid_, &status, stopped_ ? WNOHANG : 0) == pid_) died = !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+    if (pid_ > 0 && waitpid(pid_, &status, wasStopped ? WNOHANG : 0) == pid_) died = !WIFEXITED(status) || WEXITSTATUS(status) != 0;
     pid_ = 0;
 #endif
-    status_["error"] = stopped_ ? "" : "Base station helper stopped; starting it again";
+    status_["error"] = wasStopped ? "" : "Base station helper stopped; starting it again";
   }
   running_ = false;
-  if (!stopped_) {
+  if (!wasStopped) {
     ++deaths_;
     log_(died ? 2 : 1, std::string("base station helper ") + (died ? "crashed" : "exited") + "; started again in a while");
   }

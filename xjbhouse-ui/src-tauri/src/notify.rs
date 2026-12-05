@@ -318,16 +318,19 @@ fn show_desktop_notification_sync(
     copy_utf16_trunc(&mut nid.szInfoTitle, title);
     copy_utf16_trunc(&mut nid.szInfo, body);
 
-    let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
-    if added {
+    let mut shown = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
+    if shown {
         unsafe {
             let timer_id = SetTimer(hwnd, 1, NOTIFY_TIMEOUT_MS, None);
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            if timer_id != 0 {
+            if timer_id == 0 {
+                // Abort cleanly instead of entering an unbounded GetMessageW loop with no timer.
+                shown = false;
+            } else {
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
                 let _ = KillTimer(hwnd, 1);
             }
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -366,7 +369,7 @@ fn show_desktop_notification_sync(
         }
     }
 
-    added
+    shown
 }
 
 #[cfg(not(target_os = "windows"))]

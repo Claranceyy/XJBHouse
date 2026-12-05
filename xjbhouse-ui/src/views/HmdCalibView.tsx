@@ -273,7 +273,7 @@ function calibQualityBadgeMeta(
   if (typeof sc.axisCoveragePct === 'number' && sc.axisCoveragePct >= 0) {
     details.push(`多轴覆盖 ${sc.axisCoveragePct}%`);
   }
-  if (sc.rmsErrorMm > 0) {
+  if (Number.isFinite(sc.rmsErrorMm) && sc.rmsErrorMm > 0) {
     details.push(`残差 ${sc.rmsErrorMm.toFixed(2)} mm`);
   }
   const suffix = details.length > 0 ? `（${details.join(' · ')}）` : '';
@@ -428,6 +428,14 @@ export function HmdCalibView({
   const [runningStreamers, setRunningStreamers] = useState<string[]>([]);
   const [togglingExt, setTogglingExt] = useState(false);
   const extPollInFlightRef = useRef<Promise<void> | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const refreshBridgeConfigs = useCallback(async () => {
     if (extPollInFlightRef.current) return extPollInFlightRef.current;
@@ -439,6 +447,7 @@ export function HmdCalibView({
           callBridge<SavedSpaceCalibConfig>('spacecalib.get_saved_config'),
           detectRunningStreamers(),
         ]);
+        if (!mountedRef.current) return;
         if (
           extRes.status === 'fulfilled' &&
           extRes.value &&
@@ -525,7 +534,7 @@ export function HmdCalibView({
     if (liveState.hmd && liveState.hmd.connected) {
       return liveState.hmd;
     }
-    const fallback = liveState.devices.find((d) => d.role === 'hmd' && d.connected);
+    const fallback = (liveState.devices ?? []).find((d) => d?.role === 'hmd' && d.connected);
     if (!fallback) return null;
     return {
       connected: true,
@@ -561,8 +570,8 @@ export function HmdCalibView({
   const trackerNames = useMemo<Record<string, string>>(() => {
     const out: Record<string, string> = {};
     for (const d of dongles) {
-      for (const sl of d.slots) {
-        if (sl.serial && sl.nickname?.trim()) {
+      for (const sl of d.slots ?? []) {
+        if (sl?.serial && sl.nickname?.trim()) {
           out[sl.serial] = sl.nickname.trim();
         }
       }
@@ -752,8 +761,8 @@ export function HmdCalibView({
     const seen = new Set<string>();
 
     if (telemetryConnected && liveState) {
-      const sorted = [...liveState.devices]
-        .filter((d) => d.connected && d.role !== 'base')
+      const sorted = [...(liveState.devices ?? [])]
+        .filter((d) => d && d.connected && d.role !== 'base')
         .sort((a, b) => {
           const rank = (r: TelemetryDevice['role']) =>
             r === 'tracker' ? 0 : r === 'controller' ? 1 : 2;
@@ -774,8 +783,8 @@ export function HmdCalibView({
 
     // Include paired Doorman dongle slots when SteamVR is offline so user can pre-bind head tracker
     for (const dg of dongles) {
-      for (const sl of dg.slots) {
-        if (!sl.used || !sl.serial || seen.has(sl.serial)) continue;
+      for (const sl of dg.slots ?? []) {
+        if (!sl || !sl.used || !sl.serial || seen.has(sl.serial)) continue;
         seen.add(sl.serial);
         const remark = trackerNames[sl.serial];
         opts.push({
@@ -1162,7 +1171,7 @@ export function HmdCalibView({
     ) {
       parts.push(`旋转 ${manualDraft.yawDeg}°/${manualDraft.pitchDeg}°/${manualDraft.rollDeg}°`);
     }
-    if (Math.abs(manualDraft.scalePct - 100) > 0.05) {
+    if (Number.isFinite(manualDraft.scalePct) && Math.abs(manualDraft.scalePct - 100) > 0.05) {
       parts.push(`缩放 ${manualDraft.scalePct.toFixed(1)}%`);
     }
     return parts.length > 0 ? parts.join(' · ') : '0 cm · 0° · 100%';
@@ -1423,7 +1432,10 @@ export function HmdCalibView({
                 空间坐标
               </div>
               <div className="mt-0.5 truncate font-mono text-[13.5px] font-bold tabular-nums text-zinc-900 dark:text-white">
-                {resolvedHmd.valid
+                {resolvedHmd.valid &&
+                Array.isArray(resolvedHmd.p) &&
+                resolvedHmd.p.length >= 3 &&
+                resolvedHmd.p.every(Number.isFinite)
                   ? `[${resolvedHmd.p[0].toFixed(2)}, ${resolvedHmd.p[1].toFixed(2)}, ${resolvedHmd.p[2].toFixed(2)}] m`
                   : '--'}
               </div>
@@ -1618,7 +1630,9 @@ export function HmdCalibView({
               <div className="glass-well min-w-0 rounded-xl px-3.5 py-2.5">
                 <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">拟合残差</div>
                 <div className="mt-0.5 font-mono text-base font-bold tabular-nums text-zinc-900 dark:text-white">
-                  {spaceCalib && (spaceCalib.active || spaceCalib.rmsErrorMm > 0)
+                  {spaceCalib &&
+                  (spaceCalib.active || spaceCalib.rmsErrorMm > 0) &&
+                  Number.isFinite(spaceCalib.rmsErrorMm)
                     ? `${spaceCalib.rmsErrorMm.toFixed(2)} mm`
                     : '--'}
                 </div>
@@ -1628,9 +1642,9 @@ export function HmdCalibView({
                 <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">房间 ID</div>
                 <div
                   className="mt-0.5 truncate font-mono text-base font-bold text-zinc-900 dark:text-white"
-                  title={spaceCalib?.roomId || liveState?.room.id || '--'}
+                  title={spaceCalib?.roomId || liveState?.room?.id || '--'}
                 >
-                  {spaceCalib?.roomId || liveState?.room.id || '--'}
+                  {spaceCalib?.roomId || liveState?.room?.id || '--'}
                 </div>
               </div>
             </div>

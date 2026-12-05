@@ -391,18 +391,23 @@ impl TelemetryHub {
                                                     "Doorman 接收器 {} 检测到近场 2.4GHz 干扰（丢包 {:.0}%），请远离路由器或 USB 3.0 端口",
                                                     alert.short_id, alert.avg_loss
                                                 );
-                                                crate::notify::notify_user(
-                                                    Some(h),
-                                                    &st.bridge,
-                                                    st.vr.is_running(),
-                                                    suppress_desktop,
-                                                    &title,
-                                                    &body,
-                                                    Some(&vr_text),
-                                                    false,
-                                                    None,
-                                                    Some("rf"),
-                                                );
+                                                let app_handle = h.clone();
+                                                let bridge = st.bridge.clone();
+                                                let vr = st.vr.clone();
+                                                tauri::async_runtime::spawn_blocking(move || {
+                                                    crate::notify::notify_user(
+                                                        Some(&app_handle),
+                                                        &bridge,
+                                                        vr.is_running(),
+                                                        suppress_desktop,
+                                                        &title,
+                                                        &body,
+                                                        Some(&vr_text),
+                                                        false,
+                                                        None,
+                                                        Some("rf"),
+                                                    );
+                                                });
                                             }
                                         }
                                     }
