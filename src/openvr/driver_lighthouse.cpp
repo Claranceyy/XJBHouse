@@ -2746,6 +2746,8 @@ class Provider : public IServerTrackedDeviceProvider {
     std::string model;
     std::string manufacturer;
     std::string trackingSystem;
+    std::string registeredDeviceType;
+    std::string driverVersion;
     int32_t deviceClass = TrackedDeviceClass_Invalid;
     std::optional<int> battery;
     bool charging = false;
@@ -2754,6 +2756,8 @@ class Provider : public IServerTrackedDeviceProvider {
     std::optional<double> refreshHz;
     std::optional<int> renderWidth;
     std::optional<int> renderHeight;
+    std::optional<bool> wireless;
+    std::optional<double> displayLatencyMs;
     uint64_t universeId = 0;
   };
 
@@ -2764,6 +2768,8 @@ class Provider : public IServerTrackedDeviceProvider {
     std::string model;
     std::string manufacturer;
     std::string trackingSystem;
+    std::string registeredDeviceType;
+    std::string driverVersion;
     bool nativeLighthouse = false;
     std::optional<int> battery;
     bool charging = false;
@@ -2773,6 +2779,8 @@ class Provider : public IServerTrackedDeviceProvider {
     std::optional<double> refreshHz;
     std::optional<int> renderWidth;
     std::optional<int> renderHeight;
+    std::optional<bool> wireless;
+    std::optional<double> displayLatencyMs;
     uint64_t universeId = 0;
     bool valid = false;
     std::string result = "uninitialized";
@@ -2872,6 +2880,8 @@ class Provider : public IServerTrackedDeviceProvider {
         slot.model = ReadContainerString(c, Prop_ModelNumber_String);
         slot.manufacturer = ReadContainerString(c, Prop_ManufacturerName_String);
         slot.trackingSystem = ReadContainerString(c, Prop_TrackingSystemName_String);
+        slot.registeredDeviceType = ReadContainerString(c, Prop_RegisteredDeviceType_String);
+        slot.driverVersion = ReadContainerString(c, Prop_DriverVersion_String);
         ETrackedPropertyError clsErr = TrackedProp_Success;
         const int32_t cls = VRProperties()->GetInt32Property(c, Prop_DeviceClass_Int32, &clsErr);
         slot.deviceClass = clsErr == TrackedProp_Success ? cls : (idx == 0 ? int32_t(TrackedDeviceClass_HMD) : int32_t(TrackedDeviceClass_Invalid));
@@ -2923,6 +2933,22 @@ class Provider : public IServerTrackedDeviceProvider {
           const uint64_t uni = VRProperties()->GetUint64Property(c, Prop_CurrentUniverseId_Uint64, &uniErr);
           slot.universeId = (uniErr == TrackedProp_Success) ? uni : 0;
 
+          ETrackedPropertyError wlErr = TrackedProp_Success;
+          const bool wl = VRProperties()->GetBoolProperty(c, Prop_DeviceIsWireless_Bool, &wlErr);
+          if (wlErr == TrackedProp_Success) {
+            slot.wireless = wl;
+          } else {
+            slot.wireless.reset();
+          }
+
+          ETrackedPropertyError latErr = TrackedProp_Success;
+          const float latSec = VRProperties()->GetFloatProperty(c, Prop_SecondsFromVsyncToPhotons_Float, &latErr);
+          if (latErr == TrackedProp_Success && std::isfinite(latSec) && latSec >= 0.0f && latSec < 1.0f) {
+            slot.displayLatencyMs = double(latSec) * 1000.0;
+          } else {
+            slot.displayLatencyMs.reset();
+          }
+
           // 单眼推荐/失真目标分辨率：仅采用真实可读属性，绝不伪造数值
           slot.renderWidth.reset();
           slot.renderHeight.reset();
@@ -2969,6 +2995,8 @@ class Provider : public IServerTrackedDeviceProvider {
         out.hmd.model = slot.model;
         out.hmd.manufacturer = slot.manufacturer;
         out.hmd.trackingSystem = slot.trackingSystem;
+        out.hmd.registeredDeviceType = slot.registeredDeviceType;
+        out.hmd.driverVersion = slot.driverVersion;
         out.hmd.nativeLighthouse = filter.nativeHmdIds.count(idx) > 0 ||
                                    (!slot.serial.empty() && filter.nativeHmdSerials.count(slot.serial) > 0);
         out.hmd.battery = slot.battery;
@@ -2979,6 +3007,8 @@ class Provider : public IServerTrackedDeviceProvider {
         out.hmd.refreshHz = slot.refreshHz;
         out.hmd.renderWidth = slot.renderWidth;
         out.hmd.renderHeight = slot.renderHeight;
+        out.hmd.wireless = slot.wireless;
+        out.hmd.displayLatencyMs = slot.displayLatencyMs;
         out.hmd.universeId = slot.universeId;
         out.hmd.valid = rp.bPoseIsValid;
         out.hmd.result = HostTrackingResultName(rp.eTrackingResult);
@@ -3254,6 +3284,10 @@ class Provider : public IServerTrackedDeviceProvider {
       h.refreshHz = hostSnap.hmd.refreshHz;
       h.renderWidth = hostSnap.hmd.renderWidth;
       h.renderHeight = hostSnap.hmd.renderHeight;
+      h.wireless = hostSnap.hmd.wireless;
+      h.displayLatencyMs = hostSnap.hmd.displayLatencyMs;
+      h.registeredDeviceType = hostSnap.hmd.registeredDeviceType;
+      h.driverVersion = hostSnap.hmd.driverVersion;
 
       if (h.nativeLighthouse && nativeHmdState) {
         const lh::DeviceUpdate* u = nullptr;

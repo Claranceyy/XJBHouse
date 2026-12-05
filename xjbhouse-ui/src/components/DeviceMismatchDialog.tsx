@@ -39,7 +39,7 @@ export function DeviceMismatchDialog({
           open ? '' : 'pointer-events-none'
         }`}
       >
-        <DialogPanel className="w-full max-w-lg overflow-hidden rounded-2xl bg-white ring-1 ring-zinc-900/12 shadow-2xl dark:bg-zinc-950 dark:ring-white/14 dark:shadow-[0_24px_64px_rgba(0,0,0,0.85)]">
+        <DialogPanel className="glass-modal w-full max-w-lg overflow-hidden rounded-2xl shadow-2xl dark:shadow-[0_24px_64px_rgba(0,0,0,0.85)]">
           {/* Top Rose Guard Accent Strip */}
           <div className="h-[3px] w-full bg-rose-500 dark:bg-rose-400" />
 
@@ -77,7 +77,7 @@ export function DeviceMismatchDialog({
           {/* Mismatch Details */}
           {mismatch && (
             <div className="space-y-4 px-6 py-5">
-              <div className="space-y-3 rounded-xl bg-zinc-50 p-4 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
+              <div className="glass-well space-y-3 rounded-xl p-4">
                 {mismatch.target && (
                   <div className="flex items-center justify-between gap-3 border-b border-zinc-900/[0.07] pb-2.5 text-xs dark:border-white/8">
                     <span className="shrink-0 font-medium text-zinc-500 dark:text-zinc-400">
@@ -90,7 +90,7 @@ export function DeviceMismatchDialog({
                 )}
 
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                  <div className="rounded-lg bg-white p-3 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-950/80 dark:ring-white/10">
+                  <div className="glass-card rounded-lg p-3">
                     <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
                       界面预期型号
                     </div>
@@ -125,7 +125,7 @@ export function DeviceMismatchDialog({
           )}
 
           {/* Footer */}
-          <div className="flex items-center justify-end gap-2 border-t border-zinc-900/[0.08] bg-zinc-50 px-6 py-3.5 dark:border-white/10 dark:bg-zinc-900/80">
+          <div className="glass-panel-header flex items-center justify-end gap-2 border-t border-b-0 border-zinc-900/[0.08] px-6 py-3.5 dark:border-white/10">
             <HButton variant="secondary" size="sm" onClick={onClose}>
               关闭
             </HButton>

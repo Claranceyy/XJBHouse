@@ -301,7 +301,7 @@ function GuideBoardPillSelector({
       <div
         ref={pillRef}
         aria-hidden="true"
-        className="xjb-sliding-pill rounded-lg bg-zinc-900 shadow-xs dark:bg-zinc-100"
+        className="xjb-sliding-pill xjb-accent-pill rounded-lg"
         style={{ opacity: 0 }}
       />
       {QUICK_BOARD_META.map((m, idx) => {
@@ -319,7 +319,7 @@ function GuideBoardPillSelector({
             onKeyDown={(e) => handleKeyDown(e, idx)}
             className={`relative z-1 cursor-pointer truncate rounded-lg px-3 py-1.5 text-center text-xs font-semibold transition-colors duration-150 ${
               active
-                ? 'text-white dark:text-zinc-950'
+                ? 'xjb-accent-fg'
                 : 'text-zinc-600 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white'
             }`}
           >
@@ -364,7 +364,7 @@ function GuideJobProgress({ jobStatus }: { jobStatus: JobStatus | null }) {
 
       <div className="relative h-2 w-full overflow-hidden rounded-[3px] bg-zinc-900/12 dark:bg-white/10">
         <div
-          className="h-full w-full origin-left bg-zinc-800 transition-transform duration-180 ease-in-out motion-reduce:transition-none dark:bg-zinc-200"
+          className="xjb-progress-fill h-full w-full origin-left motion-reduce:transition-none"
           style={{ transform: `scaleX(${pct / 100})` }}
         />
         <div className="pixel-segment-overlay absolute inset-0" />
@@ -524,6 +524,82 @@ export function SetupGuideModal({
   const activeSteps = wirelessMode === 'doorman' ? DOORMAN_STEPS : STOCK_STEPS;
   const currentStepIdx = Math.max(0, activeSteps.indexOf(step));
   const progressRatio = (currentStepIdx + 1) / activeSteps.length;
+
+  // Smooth WAAPI sliding pill for the guide step navigation bar
+  const stepNavListRef = useRef<HTMLDivElement | null>(null);
+  const stepNavPillRef = useRef<HTMLDivElement | null>(null);
+  const stepNavBtnRefs = useRef<Partial<Record<GuideStepId, HTMLButtonElement | null>>>({});
+  const stepNavPillAnimRef = useRef<Animation | null>(null);
+  const stepNavPillVisibleRef = useRef(false);
+  const stepNavPillInitializedRef = useRef(false);
+
+  useLayoutEffect(() => {
+    if (!rendered || !open || !panelEl) {
+      stepNavPillInitializedRef.current = false;
+      stepNavPillVisibleRef.current = false;
+      stepNavPillAnimRef.current?.cancel();
+      stepNavPillAnimRef.current = null;
+      return;
+    }
+
+    const container = stepNavListRef.current;
+    const pill = stepNavPillRef.current;
+    const activeBtn = stepNavBtnRefs.current[step] ?? null;
+    if (!container || !pill || !activeBtn) return;
+
+    if (!stepNavPillInitializedRef.current) {
+      stepNavPillInitializedRef.current = true;
+      stepNavPillVisibleRef.current = snapSlidingPill(
+        container,
+        pill,
+        activeBtn,
+        stepNavPillAnimRef.current,
+      );
+      stepNavPillAnimRef.current = null;
+      return;
+    }
+
+    const res = animateSlidingPill(container, pill, activeBtn, {
+      desktopMs: MOTION_DURATIONS.pillNav.desktop,
+      keyboardMs: MOTION_DURATIONS.pillNav.keyboard,
+      wasVisible: stepNavPillVisibleRef.current,
+      runningAnim: stepNavPillAnimRef.current,
+    });
+    stepNavPillAnimRef.current = res.animation;
+    stepNavPillVisibleRef.current = res.visible;
+    if (res.animation) {
+      const anim = res.animation;
+      const clear = () => {
+        if (stepNavPillAnimRef.current === anim) stepNavPillAnimRef.current = null;
+      };
+      anim.onfinish = clear;
+      anim.oncancel = clear;
+    }
+    activeBtn.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+  }, [step, wirelessMode, open, rendered, panelEl]);
+
+  useEffect(() => {
+    if (!rendered || !open) return;
+    const onResize = () => {
+      const container = stepNavListRef.current;
+      const pill = stepNavPillRef.current;
+      const activeBtn = stepNavBtnRefs.current[step] ?? null;
+      if (!container || !pill || !activeBtn) return;
+      stepNavPillVisibleRef.current = snapSlidingPill(
+        container,
+        pill,
+        activeBtn,
+        stepNavPillAnimRef.current,
+      );
+      stepNavPillAnimRef.current = null;
+    };
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => {
+      window.removeEventListener('resize', onResize);
+      stepNavPillAnimRef.current?.cancel();
+      stepNavPillAnimRef.current = null;
+    };
+  }, [step, open, rendered]);
 
   const cancelAllDialogAnims = useCallback(() => {
     if (closeTimerRef.current !== null) {
@@ -1167,18 +1243,18 @@ export function SetupGuideModal({
       >
         <DialogPanel
           ref={setPanelEl}
-          className="flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl bg-white ring-1 ring-zinc-900/12 shadow-2xl will-change-transform dark:bg-zinc-950 dark:ring-white/14 dark:shadow-[0_24px_64px_rgba(0,0,0,0.85)]"
+          className="glass-modal flex h-[min(640px,84vh)] w-full max-w-3xl flex-col overflow-hidden rounded-2xl shadow-2xl will-change-transform dark:shadow-[0_24px_64px_rgba(0,0,0,0.85)]"
         >
           <div ref={setContentEl} className="flex min-h-0 flex-1 flex-col">
-            {/* Pure GPU scaleX Top Progress Bar */}
-            <div className="h-[3px] w-full shrink-0 bg-zinc-900/[0.06] dark:bg-white/[0.07]">
+            {/* Pure GPU scaleX Top Progress Bar with Smooth Spring-Like Glide */}
+            <div className="h-[3px] w-full shrink-0 overflow-hidden bg-zinc-900/[0.06] dark:bg-white/[0.07]">
               <div
-                className="h-full w-full origin-left bg-zinc-900 transition-transform duration-200 ease-in-out motion-reduce:transition-none dark:bg-zinc-100"
+                className="xjb-progress-fill h-full w-full origin-left will-change-transform motion-reduce:transition-none"
                 style={{ transform: `scaleX(${progressRatio})` }}
               />
             </div>
 
-            {/* Minimal Header + Ultra-Short Step Pills */}
+            {/* Minimal Header + Sliding Step Pills */}
             <div className="shrink-0 border-b border-zinc-900/[0.08] px-6 py-4 dark:border-white/10">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5">
@@ -1203,39 +1279,50 @@ export function SetupGuideModal({
                 </div>
               </div>
 
-              <nav aria-label="引导步骤" className="mt-3 flex items-center gap-1 overflow-x-auto">
-                {activeSteps.map((sid, idx) => {
-                  const isCurrent = sid === step;
-                  const isPassed = idx < currentStepIdx;
-                  return (
-                    <button
-                      key={sid}
-                      type="button"
-                      aria-current={isCurrent ? 'step' : undefined}
-                      onClick={() => goToStep(sid)}
-                      className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium transition-colors duration-150 ${
-                        isCurrent
-                          ? 'bg-zinc-900 font-semibold text-white shadow-xs dark:bg-zinc-100 dark:text-zinc-950'
-                          : isPassed
-                            ? 'bg-zinc-900/[0.05] text-zinc-800 hover:bg-zinc-900/[0.09] dark:bg-white/[0.06] dark:text-zinc-200 dark:hover:bg-white/[0.11]'
-                            : 'text-zinc-500 hover:bg-zinc-900/[0.04] hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-white/[0.05] dark:hover:text-zinc-200'
-                      }`}
-                    >
-                      <span
-                        className={`flex size-4 items-center justify-center rounded font-mono text-[10px] font-semibold ${
+              <nav aria-label="引导步骤" className="mt-3 overflow-x-auto pb-0.5">
+                <div ref={stepNavListRef} className="relative inline-flex items-center gap-1">
+                  <div
+                    ref={stepNavPillRef}
+                    aria-hidden="true"
+                    className="xjb-sliding-pill xjb-nav-pill rounded-lg"
+                    style={{ opacity: 0 }}
+                  />
+                  {activeSteps.map((sid, idx) => {
+                    const isCurrent = sid === step;
+                    const isPassed = idx < currentStepIdx;
+                    return (
+                      <button
+                        key={sid}
+                        ref={(el) => {
+                          stepNavBtnRefs.current[sid] = el;
+                        }}
+                        type="button"
+                        aria-current={isCurrent ? 'step' : undefined}
+                        onClick={() => goToStep(sid)}
+                        className={`relative z-1 inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors duration-200 ${
                           isCurrent
-                            ? 'bg-white/20 text-white dark:bg-zinc-950/15 dark:text-zinc-950'
+                            ? 'xjb-nav-tab-selected font-semibold'
                             : isPassed
-                              ? 'bg-emerald-600/15 text-emerald-700 dark:bg-emerald-400/18 dark:text-emerald-300'
-                              : 'bg-zinc-900/[0.06] text-zinc-500 dark:bg-white/[0.08] dark:text-zinc-400'
+                              ? 'bg-zinc-900/[0.05] text-zinc-800 hover:bg-zinc-900/[0.09] dark:bg-white/[0.05] dark:text-zinc-200 dark:hover:bg-white/[0.10]'
+                              : 'text-zinc-500 hover:bg-zinc-900/[0.04] hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-white/[0.05] dark:hover:text-zinc-200'
                         }`}
                       >
-                        {isPassed ? <CheckIcon className="size-3" /> : idx + 1}
-                      </span>
-                      <span>{STEP_LABELS[sid]}</span>
-                    </button>
-                  );
-                })}
+                        <span
+                          className={`flex size-4 items-center justify-center rounded font-mono text-[10px] font-semibold transition-colors duration-200 ${
+                            isCurrent
+                              ? 'bg-white/20 text-current dark:bg-white/12 dark:xjb-accent-text'
+                              : isPassed
+                                ? 'bg-emerald-600/15 text-emerald-700 dark:bg-emerald-400/18 dark:text-emerald-300'
+                                : 'bg-zinc-900/[0.06] text-zinc-500 dark:bg-white/[0.08] dark:text-zinc-400'
+                          }`}
+                        >
+                          {isPassed ? <CheckIcon className="size-3" /> : idx + 1}
+                        </span>
+                        <span>{STEP_LABELS[sid]}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </nav>
             </div>
 
@@ -2185,7 +2272,7 @@ export function SetupGuideModal({
             </div>
 
             {/* Clean Sticky Footer */}
-            <div className="flex shrink-0 items-center justify-between gap-3 border-t border-zinc-900/[0.08] bg-zinc-50 px-6 py-3.5 dark:border-white/10 dark:bg-zinc-900/80">
+            <div className="glass-panel-header flex shrink-0 items-center justify-between gap-3 border-t border-b-0 border-zinc-900/[0.08] px-6 py-3.5 dark:border-white/10">
               <HButton variant="ghost" size="sm" onClick={handleRequestDismiss}>
                 跳过不再弹出
               </HButton>

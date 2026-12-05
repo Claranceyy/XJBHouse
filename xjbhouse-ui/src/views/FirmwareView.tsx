@@ -73,7 +73,6 @@ const LOCALE_ITEMS: Array<{ id: UiLocale; label: string }> = [
 
 interface AboutCopy {
   cardTitle: string;
-  orgTagline: string;
   repoBtn: string;
   releasesBtn: string;
   intro: string;
@@ -91,8 +90,7 @@ interface AboutCopy {
 
 const ABOUT_COPY_BY_LOCALE: Record<UiLocale, AboutCopy> = {
   zh: {
-    cardTitle: '关于 XJBHouse',
-    orgTagline: 'XJBstudio 出品 · 开源全身体感与光学追踪桌面套件',
+    cardTitle: '关于',
     repoBtn: 'GitHub 开源仓库',
     releasesBtn: '版本发行日志',
     intro:
@@ -123,8 +121,7 @@ const ABOUT_COPY_BY_LOCALE: Record<UiLocale, AboutCopy> = {
     langLabel: '界面语言',
   },
   en: {
-    cardTitle: 'About XJBHouse',
-    orgTagline: 'Crafted by XJBstudio · Open-Source Lighthouse & FBT Suite',
+    cardTitle: 'About',
     repoBtn: 'GitHub Repository',
     releasesBtn: 'Release Notes',
     intro:
@@ -156,8 +153,7 @@ const ABOUT_COPY_BY_LOCALE: Record<UiLocale, AboutCopy> = {
     langHint: 'Full-app English localization is being rolled out incrementally.',
   },
   ja: {
-    cardTitle: 'XJBHouse について',
-    orgTagline: 'XJBstudio 開発 · オープンソース光学トラッキング統合スイート',
+    cardTitle: '概要',
     repoBtn: 'GitHub リポジトリ',
     releasesBtn: 'リリースノート',
     intro:
@@ -189,8 +185,7 @@ const ABOUT_COPY_BY_LOCALE: Record<UiLocale, AboutCopy> = {
     langHint: '他タブの日本語翻訳も順次対応予定です。',
   },
   ko: {
-    cardTitle: 'XJBHouse 정보',
-    orgTagline: 'XJBstudio 제작 · 오픈소스 풀트래킹 & 광학 위치추적 스위트',
+    cardTitle: '정보',
     repoBtn: 'GitHub 저장소',
     releasesBtn: '릴리스 노트',
     intro:
@@ -557,7 +552,7 @@ export function FirmwareView({
   const st = installerStatus;
   const hasRunning = Boolean(st && st.runningRuntimes.length > 0);
   const runningRuntimesKey = st?.runningRuntimes.join('|') ?? '';
-  const cleanVersion = (appVersion || st?.version || '1.3.0').split('-')[0].replace(/^v/i, '');
+  const cleanVersion = (appVersion || st?.version || '1.3.2').split('-')[0].replace(/^v/i, '');
   const outdated = isInstalledDriverOutdated(st, appVersion);
   const needsDriverInstall = Boolean(
     st?.steamvrValid && (!st.installed || outdated || Boolean(st.replaced)),
@@ -857,14 +852,9 @@ export function FirmwareView({
                     <span>目录无效，请重新指定</span>
                   </div>
                 ) : driverUpToDate ? (
-                  <div className="space-y-0.5">
-                    <div className="flex items-center gap-1.5 font-mono text-base font-bold text-emerald-800 dark:text-emerald-200">
-                      <CheckCircleIcon className="size-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                      <span>已注入 {formatVersionTag(st.installedVersion || st.version)}</span>
-                    </div>
-                    <div className="text-[11px] text-emerald-700/80 dark:text-emerald-300/75">
-                      驱动版本已与当前客户端同步
-                    </div>
+                  <div className="flex items-center gap-1.5 font-mono text-base font-bold text-emerald-800 dark:text-emerald-200">
+                    <CheckCircleIcon className="size-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    <span>已注入 {formatVersionTag(st.installedVersion || st.version)}</span>
                   </div>
                 ) : outdated ? (
                   <div className="space-y-0.5">
@@ -906,26 +896,16 @@ export function FirmwareView({
 
             <div className="glass-well flex flex-col justify-between rounded-2xl p-3">
               <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                原厂备份 (.stock)
+                原厂备份
               </div>
-              <div className="mt-1.5 space-y-0.5">
+              <div className="mt-1.5">
                 {st?.hasStockBackup ? (
-                  <>
-                    <div className="flex items-center gap-1.5 text-sm font-bold text-zinc-900 dark:text-white">
-                      <CheckCircleIcon className="size-4 shrink-0 text-sky-500 dark:text-sky-400" />
-                      <span>已安全备份</span>
-                    </div>
-                    <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                      可随时无损还原 SteamVR 原厂文件
-                    </div>
-                  </>
+                  <div className="flex items-center gap-1.5 text-sm font-bold text-zinc-900 dark:text-white">
+                    <CheckCircleIcon className="size-4 shrink-0 text-sky-500 dark:text-sky-400" />
+                    <span>已安全备份</span>
+                  </div>
                 ) : (
-                  <>
-                    <HBadge tone="zinc">尚未生成备份</HBadge>
-                    <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                      首次注入驱动时将自动备份原厂文件
-                    </div>
-                  </>
+                  <HBadge tone="zinc">尚未生成备份</HBadge>
                 )}
               </div>
             </div>
@@ -1150,15 +1130,6 @@ export function FirmwareView({
                 )}
                 <span>XJBHouse v{cleanVersion}</span>
               </div>
-              <div
-                className={`mt-0.5 text-[11px] ${
-                  appUpToDate
-                    ? 'text-emerald-700/80 dark:text-emerald-300/75'
-                    : 'text-zinc-500 dark:text-zinc-400'
-                }`}
-              >
-                {appUpToDate ? '当前软件已处于最新发布版本' : '本地桌面管理端'}
-              </div>
             </div>
 
             <div
@@ -1196,19 +1167,6 @@ export function FirmwareView({
                     ? formatVersionTag(effectiveOtaInfo.latestVersion)
                     : '--'}
                 </span>
-              </div>
-              <div
-                className={`mt-0.5 text-[11px] ${
-                  appHasUpdate
-                    ? 'font-medium text-amber-800/85 dark:text-amber-200/80'
-                    : 'text-zinc-500 dark:text-zinc-400'
-                }`}
-              >
-                {appHasUpdate
-                  ? '建议点击下方「一键更新并重启」升级'
-                  : appUpToDate
-                    ? '远端 Release 通道无更新版本'
-                    : '点击检查更新获取最新发行信息'}
               </div>
             </div>
           </div>
@@ -1315,7 +1273,7 @@ export function FirmwareView({
               </div>
               <div className="relative h-2 w-full overflow-hidden rounded-[3px] bg-zinc-900/12 dark:bg-white/10">
                 <div
-                  className="h-full w-full origin-left bg-zinc-800 transition-transform duration-180 ease-in-out motion-reduce:transition-none dark:bg-zinc-200"
+                  className="xjb-slider-fill h-full w-full origin-left transition-transform duration-180 ease-in-out motion-reduce:transition-none"
                   style={{ transform: `scaleX(${otaPct / 100})` }}
                 />
                 <div className="pixel-segment-overlay absolute inset-0" />
@@ -1359,7 +1317,7 @@ export function FirmwareView({
                   <CpuChipIcon className="size-4" />
                 </div>
                 <span className="text-sm font-semibold text-zinc-900 dark:text-white">
-                  恢复固件（追踪器）
+                  恢复固件
                 </span>
                 <HBadge tone="zinc">USB 有线</HBadge>
               </div>
@@ -1465,7 +1423,7 @@ export function FirmwareView({
                 </div>
                 <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-zinc-900/12 dark:bg-white/10">
                   <div
-                    className="h-full w-full origin-left bg-zinc-800 transition-transform duration-150 dark:bg-zinc-200"
+                    className="xjb-slider-fill h-full w-full origin-left transition-transform duration-150"
                     style={{
                       transform: `scaleX(${Math.max(0, Math.min(1, restoreJob.progress || 0))})`,
                     }}
@@ -1510,15 +1468,6 @@ export function FirmwareView({
                 {aboutCopy.cardTitle}
               </span>
             </div>
-
-            <div className="flex items-center gap-1.5">
-              <HBadge tone="zinc" className="font-mono">
-                XJBstudio
-              </HBadge>
-              <HBadge tone="sky" className="font-mono">
-                MIT Open Source
-              </HBadge>
-            </div>
           </div>
 
           {/* Hero Brand Block: Large Logo + Version + XJBstudio Organization + GitHub Actions */}
@@ -1534,14 +1483,7 @@ export function FirmwareView({
                   <span className="inline-flex items-center rounded-lg bg-emerald-500/14 px-2.5 py-0.5 font-mono text-xs font-bold text-emerald-800 ring-1 ring-inset ring-emerald-500/30 dark:bg-emerald-400/15 dark:text-emerald-300 dark:ring-emerald-400/30">
                     v{cleanVersion}
                   </span>
-                  <span className="inline-flex items-center rounded-lg bg-zinc-900/[0.06] px-2.5 py-0.5 font-mono text-xs font-semibold text-zinc-700 ring-1 ring-inset ring-zinc-900/10 dark:bg-white/[0.08] dark:text-zinc-200 dark:ring-white/12">
-                    @XJBstudio
-                  </span>
                 </div>
-
-                <p className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                  {aboutCopy.orgTagline}
-                </p>
 
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <HButton

@@ -2,14 +2,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AdjustmentsHorizontalIcon,
   ArrowPathIcon,
-  CpuChipIcon,
+  ChevronDownIcon,
   ExclamationTriangleIcon,
-  InformationCircleIcon,
   PlayIcon,
   StopIcon,
-  TrashIcon,
+  WifiIcon,
 } from '@heroicons/react/20/solid';
-import { callBridge, sendTelemetryCmd } from '../backend';
+import { callBridge, detectRunningStreamers, sendTelemetryCmd } from '../backend';
+import { HmdProductStage, resolveHmdProductArt } from '../components/HmdProductArt';
 import {
   HBadge,
   HBetaBadge,
@@ -17,6 +17,7 @@ import {
   HCard,
   HSelect,
   HSlider,
+  HSwitch,
   HSwitchRow,
   type BadgeTone,
   type SelectOption,
@@ -69,6 +70,103 @@ const COUNTDOWN_OPTIONS: SelectOption<number>[] = [
   { value: 5, label: '5 秒' },
   { value: 0, label: '立即' },
 ];
+
+const STREAMER_DISPLAY_NAMES: Record<string, string> = {
+  virtual_desktop: 'Virtual Desktop',
+  pico_connect: 'PICO Connect',
+  alvr: 'ALVR',
+  steam_link: 'Steam Link',
+  quest_link: 'Quest Link',
+  pimax_play: 'Pimax Play',
+  varjo_base: 'Varjo Base',
+  vive_streaming: 'VIVE Streaming',
+  ivry: 'iVRy',
+};
+
+interface ResolvedHmdConnectionMeta {
+  sourceName: string;
+  linkKind: 'wireless' | 'wired' | 'unknown';
+  linkLabel: string;
+  isStreaming: boolean;
+}
+
+function resolveHmdConnectionMeta(
+  hmd: TelemetryHmd | null,
+  runningStreamers: string[],
+  hmdBatPct: number | null,
+): ResolvedHmdConnectionMeta {
+  if (!hmd) {
+    return { sourceName: '未连接', linkKind: 'unknown', linkLabel: '--', isStreaming: false };
+  }
+
+  const ts = (hmd.trackingSystem || '').toLowerCase();
+  const reg = (hmd.registeredDeviceType || '').toLowerCase();
+  const drv = (hmd.driverVersion || '').toLowerCase();
+  const sig = `${ts} ${reg} ${drv}`;
+  const has = (id: string) => runningStreamers.includes(id);
+
+  let sourceName = '';
+  let isStreaming = !hmd.nativeLighthouse;
+
+  if (hmd.nativeLighthouse || ts === 'lighthouse') {
+    sourceName = '原生光学';
+    isStreaming = false;
+  } else if (sig.includes('virtualdesktop') || sig.includes('virtual desktop')) {
+    sourceName = 'Virtual Desktop';
+  } else if (sig.includes('alvr')) {
+    sourceName = 'ALVR';
+  } else if (sig.includes('steamlink') || sig.includes('vrlink')) {
+    sourceName = 'Steam Link';
+  } else if (sig.includes('wivrn')) {
+    sourceName = 'WiVRn';
+  } else if (sig.includes('pico')) {
+    sourceName = 'PICO Connect';
+  } else if (sig.includes('pimax') || sig.includes('aapvr')) {
+    sourceName = 'Pimax Play';
+    isStreaming = false;
+  } else if (sig.includes('varjo')) {
+    sourceName = 'Varjo Base';
+    isStreaming = false;
+  } else if (sig.includes('psvr2')) {
+    sourceName = 'PS VR2 驱动';
+    isStreaming = false;
+  } else if (sig.includes('ivry')) {
+    sourceName = 'iVRy';
+  } else if (sig.includes('holographic') || sig.includes('wmr')) {
+    sourceName = 'Windows MR';
+    isStreaming = false;
+  } else if (ts === 'oculus' || sig.includes('oculus')) {
+    // Virtual Desktop / ALVR / Steam Link 在 SteamVR 中常伪装为 oculus，需要结合运行中串流进程精准区分
+    if (has('virtual_desktop')) sourceName = 'Virtual Desktop';
+    else if (has('alvr')) sourceName = 'ALVR';
+    else if (has('steam_link')) sourceName = 'Steam Link';
+    else if (has('pico_connect')) sourceName = 'PICO Connect';
+    else sourceName = 'Quest Link';
+  } else if (runningStreamers.length > 0) {
+    sourceName = STREAMER_DISPLAY_NAMES[runningStreamers[0]] || runningStreamers[0];
+  } else {
+    sourceName = hmd.trackingSystem ? `${hmd.trackingSystem} 串流` : '串流混搭';
+  }
+
+  let linkKind: 'wireless' | 'wired' | 'unknown' = 'unknown';
+  if (typeof hmd.wireless === 'boolean') {
+    linkKind = hmd.wireless ? 'wireless' : 'wired';
+  } else if (!isStreaming || hmdBatPct === null) {
+    linkKind = 'wired';
+  } else if (
+    sourceName === 'Virtual Desktop' ||
+    sourceName === 'Steam Link' ||
+    sourceName === 'ALVR' ||
+    sourceName === 'WiVRn'
+  ) {
+    linkKind = 'wireless';
+  }
+
+  const linkLabel =
+    linkKind === 'wireless' ? '无线' : linkKind === 'wired' ? '有线' : '无线/USB';
+
+  return { sourceName, linkKind, linkLabel, isStreaming };
+}
 
 function normalizeBatteryPct(raw: number | null | undefined): number | null {
   if (raw === null || raw === undefined || !Number.isFinite(raw)) return null;
@@ -129,6 +227,74 @@ function calibStateMeta(
       return sc.active
         ? { label: '已应用', tone: 'emerald', dot: true }
         : { label: '待校准', tone: 'zinc', dot: false };
+  }
+}
+
+function calibQualityBadgeMeta(
+  sc: SpaceCalibState | undefined,
+  effectiveEnabled: boolean,
+  telemetryConnected: boolean,
+): {
+  label: string;
+  tone: BadgeTone;
+  title: string;
+} | null {
+  if (!effectiveEnabled || !telemetryConnected || !sc) return null;
+  if ((sc.state === 'sampling' || sc.state === 'learning_mount') && sc.needsMultiAxisHint) {
+    return {
+      label: '请多轴转动',
+      tone: 'amber',
+      title: sc.qualityHint || '旋转方向偏单一，请补充抬头、低头与左右歪头动作',
+    };
+  }
+  let grade = sc.qualityGrade;
+  if (!grade && sc.active && sc.rmsErrorMm > 0) {
+    if (sc.rmsErrorMm <= 8) grade = 'excellent';
+    else if (sc.rmsErrorMm <= 18) grade = 'good';
+    else if (sc.rmsErrorMm <= 35) grade = 'fair';
+    else grade = 'poor';
+  }
+  if (!grade || grade === 'none') return null;
+
+  const details: string[] = [];
+  if (typeof sc.qualityScore === 'number' && sc.qualityScore > 0) {
+    details.push(`评分 ${sc.qualityScore}`);
+  }
+  if (typeof sc.axisCoveragePct === 'number' && sc.axisCoveragePct >= 0) {
+    details.push(`多轴覆盖 ${sc.axisCoveragePct}%`);
+  }
+  if (sc.rmsErrorMm > 0) {
+    details.push(`残差 ${sc.rmsErrorMm.toFixed(2)} mm`);
+  }
+  const suffix = details.length > 0 ? `（${details.join(' · ')}）` : '';
+
+  switch (grade) {
+    case 'excellent':
+      return {
+        label: '数据极佳',
+        tone: 'emerald',
+        title: `${sc.qualityHint || '校准数据质量极佳，多轴覆盖充分'}${suffix}`,
+      };
+    case 'good':
+      return {
+        label: '数据良好',
+        tone: 'sky',
+        title: `${sc.qualityHint || '校准数据质量良好，满足日常使用'}${suffix}`,
+      };
+    case 'fair':
+      return {
+        label: '数据一般',
+        tone: 'amber',
+        title: `${sc.qualityHint || '数据质量一般，若大角度转头有晃动建议重校'}${suffix}`,
+      };
+    case 'poor':
+      return {
+        label: '数据偏弱',
+        tone: 'rose',
+        title: `${sc.qualityHint || '数据质量偏弱，建议多方向缓慢转头后重校'}${suffix}`,
+      };
+    default:
+      return null;
   }
 }
 
@@ -245,10 +411,11 @@ export function HmdCalibView({
     };
   }, []);
 
-  // 1. External SpaceCalibrator status & offline persisted spaceCalibration config
+  // 1. External SpaceCalibrator status, offline persisted spaceCalibration config & running streamers
   const [extStatus, setExtStatus] = useState<ExternalSpaceCalibStatus | null>(null);
   const [savedConfig, setSavedConfig] = useState<SavedSpaceCalibConfig>(DEFAULT_SAVED_CONFIG);
   const [savedConfigLoaded, setSavedConfigLoaded] = useState(false);
+  const [runningStreamers, setRunningStreamers] = useState<string[]>([]);
   const [togglingExt, setTogglingExt] = useState(false);
   const extPollInFlightRef = useRef<Promise<void> | null>(null);
 
@@ -257,9 +424,10 @@ export function HmdCalibView({
     let task: Promise<void> | null = null;
     task = (async () => {
       try {
-        const [extRes, cfgRes] = await Promise.allSettled([
+        const [extRes, cfgRes, strRes] = await Promise.allSettled([
           callBridge<ExternalSpaceCalibStatus>('spacecalib.external_status'),
           callBridge<SavedSpaceCalibConfig>('spacecalib.get_saved_config'),
+          detectRunningStreamers(),
         ]);
         if (
           extRes.status === 'fulfilled' &&
@@ -275,6 +443,9 @@ export function HmdCalibView({
         ) {
           setSavedConfig(cfgRes.value);
           setSavedConfigLoaded(true);
+        }
+        if (strRes.status === 'fulfilled' && Array.isArray(strRes.value)) {
+          setRunningStreamers(strRes.value);
         }
       } catch {
         // Ignore before bridge is ready
@@ -487,7 +658,21 @@ export function HmdCalibView({
   }, [spaceCalib]);
 
   // Manual sliders state & drag/settle guard
+  const [manualExpanded, setManualExpanded] = useState(false);
+  const manualCardRef = useRef<HTMLDivElement | null>(null);
   const [manualDraft, setManualDraft] = useState<SpaceCalibManual>(DEFAULT_MANUAL);
+
+  const toggleManualExpanded = () => {
+    setManualExpanded((prev) => {
+      const next = !prev;
+      if (next) {
+        window.requestAnimationFrame(() => {
+          manualCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        });
+      }
+      return next;
+    });
+  };
   const [draggingManual, setDraggingManual] = useState(false);
   const manualSettleUntilRef = useRef<number>(0);
 
@@ -527,32 +712,8 @@ export function HmdCalibView({
   }, []);
 
   const backendSpaceEnabled = optSwitches.enabled ?? spaceCalib?.enabled ?? savedConfig.enabled;
-  const spaceEnabled = true;
+  const spaceEnabled = backendSpaceEnabled;
   const autoApply = optSwitches.autoApply ?? spaceCalib?.autoApply ?? savedConfig.autoApply;
-  const autoEnabledLegacyRef = useRef(false);
-
-  useEffect(() => {
-    if (autoEnabledLegacyRef.current) return;
-    if ((savedConfigLoaded && !savedConfig.enabled) || (spaceCalib && !spaceCalib.enabled)) {
-      autoEnabledLegacyRef.current = true;
-      void persistSavedConfigPatch({ enabled: true });
-      if (telemetryConnected) {
-        void sendTelemetryCmd({
-          cmd: 'spaceCalib',
-          action: 'setEnabled',
-          enabled: true,
-          autoApply,
-        }).catch(() => {});
-      }
-    }
-  }, [
-    savedConfigLoaded,
-    savedConfig.enabled,
-    spaceCalib,
-    telemetryConnected,
-    autoApply,
-    persistSavedConfigPatch,
-  ]);
   const isContinuousOn =
     optSwitches.continuous ??
     (spaceCalib ? Boolean(spaceCalib.continuous) : savedConfig.continuous);
@@ -942,29 +1103,32 @@ export function HmdCalibView({
     }
   };
 
-  const handleClearCalib = async () => {
-    if (!telemetryConnected) return;
-    setPrepCountdown(0);
-    setManualDraft(DEFAULT_MANUAL);
-    try {
-      await sendTelemetryCmd({ cmd: 'spaceCalib', action: 'clear' });
-      toast('已清除当前房间校准');
-    } catch (e) {
-      toast(String(e), true);
-    }
-  };
-
   // Derived HMD display properties
   const hmdBatPct = normalizeBatteryPct(resolvedHmd?.battery);
+  const hmdConnMeta = useMemo(
+    () => resolveHmdConnectionMeta(resolvedHmd, runningStreamers, hmdBatPct),
+    [resolvedHmd, runningStreamers, hmdBatPct],
+  );
+  const resolvedHmdArt = useMemo(() => resolveHmdProductArt(resolvedHmd), [resolvedHmd]);
   const hmdDisplayName = useMemo(() => {
     if (!resolvedHmd) return '';
     const model = (resolvedHmd.model || '').trim();
     const mfg = (resolvedHmd.manufacturer || '').trim();
+    const lowModel = model.toLowerCase();
+    if (
+      resolvedHmdArt.friendlyModel &&
+      (lowModel === 'eureka' ||
+        lowModel === 'panther' ||
+        lowModel === 'seacliff' ||
+        lowModel === 'cambria')
+    ) {
+      return resolvedHmdArt.friendlyModel;
+    }
     if (model && mfg && !model.toLowerCase().includes(mfg.toLowerCase())) {
       return `${mfg} ${model}`;
     }
     return model || mfg || resolvedHmd.serial || 'SteamVR 头显';
-  }, [resolvedHmd]);
+  }, [resolvedHmd, resolvedHmdArt.friendlyModel]);
 
   const activityMeta = useMemo<{ label: string; tone: BadgeTone }>(() => {
     if (!resolvedHmd) return { label: '离线', tone: 'zinc' };
@@ -1005,6 +1169,7 @@ export function HmdCalibView({
   );
 
   const diagMeta = calibStateMeta(spaceCalib, spaceEnabled, telemetryConnected);
+  const qualityMeta = calibQualityBadgeMeta(spaceCalib, spaceEnabled, telemetryConnected);
   const extConflictActive = Boolean(
     spaceEnabled &&
       extStatus &&
@@ -1015,9 +1180,42 @@ export function HmdCalibView({
     spaceEnabled && extDisabledInstalled && extStatus?.disabledByXjb,
   );
 
+  const hasManualOffset =
+    Math.abs(manualDraft.xCm) > 0.01 ||
+    Math.abs(manualDraft.yCm) > 0.01 ||
+    Math.abs(manualDraft.zCm) > 0.01 ||
+    Math.abs(manualDraft.yawDeg) > 0.01 ||
+    Math.abs(manualDraft.pitchDeg) > 0.01 ||
+    Math.abs(manualDraft.rollDeg) > 0.01 ||
+    Math.abs(manualDraft.scalePct - 100) > 0.05;
+
+  const manualSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (
+      Math.abs(manualDraft.xCm) > 0.01 ||
+      Math.abs(manualDraft.yCm) > 0.01 ||
+      Math.abs(manualDraft.zCm) > 0.01
+    ) {
+      parts.push(`位移 ${manualDraft.xCm}/${manualDraft.yCm}/${manualDraft.zCm} cm`);
+    }
+    if (
+      Math.abs(manualDraft.yawDeg) > 0.01 ||
+      Math.abs(manualDraft.pitchDeg) > 0.01 ||
+      Math.abs(manualDraft.rollDeg) > 0.01
+    ) {
+      parts.push(`旋转 ${manualDraft.yawDeg}°/${manualDraft.pitchDeg}°/${manualDraft.rollDeg}°`);
+    }
+    if (Math.abs(manualDraft.scalePct - 100) > 0.05) {
+      parts.push(`缩放 ${manualDraft.scalePct.toFixed(1)}%`);
+    }
+    return parts.length > 0 ? parts.join(' · ') : '0 cm · 0° · 100%';
+  }, [manualDraft]);
+
+  const modeSwitchLocked = isSamplingOrComputing || prepCountdown > 0;
+
   return (
-    <div className="flex flex-col gap-3">
-      {/* 1. External SpaceCalibrator Conflict / Restorable Banner (when Built-in Calibration is ON) */}
+    <div className="flex flex-col gap-3.5 pb-4">
+      {/* 仅存在真实冲突时置顶醒目告警；"已停用可恢复"下沉至校准区页脚 */}
       {extConflictActive && (
         <div
           role="alert"
@@ -1026,7 +1224,7 @@ export function HmdCalibView({
           <div className="flex min-w-0 items-center gap-2.5">
             <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-700 dark:text-amber-300" />
             <span className="font-semibold text-amber-950 dark:text-amber-100">
-              检测到外部 SpaceCalibrator 正在运行
+              检测到外部 SpaceCalibrator 正在运行，可能与内置校准冲突
             </span>
           </div>
 
@@ -1041,115 +1239,133 @@ export function HmdCalibView({
         </div>
       )}
 
-      {extRestorableWhenEnabled && (
-        <div
-          role="status"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-white/88 px-3.5 py-2 text-xs ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/88 dark:ring-white/10"
-        >
-          <div className="flex min-w-0 items-center gap-2 text-zinc-600 dark:text-zinc-300">
-            <InformationCircleIcon className="size-4 shrink-0 text-zinc-500 dark:text-zinc-400" />
-            <span className="font-medium">已停用外部 SpaceCalibrator</span>
-          </div>
-
-          <HButton
-            variant="secondary"
-            size="xs"
-            disabled={togglingExt}
-            onClick={() => void handleSetExternalEnabled(true)}
-          >
-            {togglingExt ? '恢复中...' : '恢复启用'}
-          </HButton>
-        </div>
-      )}
-
-      {/* 2. Top Full-Width HMD & Streaming Peripherals Card */}
+      {/* 第一层：沉浸式头显视觉主场（居中大号头显图 + 顶部型号/手柄电量 + 底部无气泡一排参数） */}
       {!telemetryConnected || !resolvedHmd ? (
-        <HCard className="flex items-center justify-between gap-3 p-3.5">
-          <div className="flex items-center gap-3">
-            <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-zinc-900/[0.06] text-zinc-500 ring-1 ring-inset ring-zinc-900/8 dark:bg-white/[0.07] dark:text-zinc-400 dark:ring-white/10">
-              <CpuChipIcon className="size-5" />
-            </div>
-            <span className="text-sm font-bold text-zinc-900 dark:text-white">
+        <HCard className="relative flex flex-col items-center justify-center gap-3 overflow-hidden px-5 py-6 text-center">
+          <HmdProductStage hmd={null} alt="未检测到在线头显" online={false} hero />
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <span className="text-base font-bold text-zinc-900 dark:text-white">
               未检测到在线头显
             </span>
+            <HBadge tone={steamvrRunning ? 'amber' : 'zinc'} dot={steamvrRunning}>
+              {!telemetryConnected ? '驱动未连接' : steamvrRunning ? '等待头显' : '未启动'}
+            </HBadge>
           </div>
-          <HBadge tone={steamvrRunning ? 'amber' : 'zinc'} dot={steamvrRunning}>
-            {!telemetryConnected ? '驱动未连接' : steamvrRunning ? '等待头显' : '未启动'}
-          </HBadge>
+          <div className="text-xs text-zinc-500 dark:text-zinc-400">
+            启动 SteamVR 并连接头显后自动识别型号、切换主题配色并展示硬件参数
+          </div>
         </HCard>
       ) : (
-        <HCard className="space-y-3 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-zinc-900/[0.08] pb-3 dark:border-white/10">
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-zinc-900/[0.06] text-zinc-800 ring-1 ring-inset ring-zinc-900/8 dark:bg-white/[0.07] dark:text-zinc-100 dark:ring-white/10">
-                <AdjustmentsHorizontalIcon className="size-5" />
-              </div>
-              <span className="text-sm font-bold text-zinc-900 dark:text-white">
-                {hmdDisplayName}
-              </span>
-              {resolvedHmd.serial && (
-                <HBadge tone="zinc" className="font-mono">
-                  {resolvedHmd.serial}
-                </HBadge>
-              )}
-              <HBadge tone={resolvedHmd.nativeLighthouse ? 'sky' : 'indigo'}>
-                {`${resolvedHmd.trackingSystem || (resolvedHmd.nativeLighthouse ? 'lighthouse' : 'stream')} · ${
-                  resolvedHmd.nativeLighthouse ? '原生光学' : '串流混搭'
-                }`}
-              </HBadge>
-              <HBadge tone={activityMeta.tone} dot>
-                {activityMeta.label}
-              </HBadge>
-            </div>
+        <HCard className="relative flex flex-col gap-3 overflow-hidden px-5 py-4">
+          {/* 顶部柔和品牌聚光背景 */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 top-0 h-56 opacity-90"
+            style={{
+              background:
+                'radial-gradient(ellipse 52% 88% at 50% 34%, rgba(var(--xjb-accent-rgb), 0.13), transparent 74%)',
+            }}
+          />
 
-            {externalDevices.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                {externalDevices.map((ed) => {
-                  const roleTxt = extDeviceLabel(ed);
-                  const batPct = normalizeBatteryPct(ed.battery);
-                  const batText = !ed.connected
-                    ? '离线'
-                    : batPct !== null
-                      ? `${batPct}%${ed.charging ? ' ⚡' : ''}`
-                      : '在线';
-                  return (
-                    <HBadge
-                      key={`${ed.id}-${ed.serial}`}
-                      tone={ed.connected ? 'emerald' : 'zinc'}
-                      dot
-                      className="font-mono tabular-nums"
-                    >
-                      {`${roleTxt} ${batText}`}
-                    </HBadge>
-                  );
-                })}
+          {/* 顶行：头显名称、佩戴状态、串流软件与有线/无线连接状态 */}
+          <div className="relative z-[1] flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="text-xl font-bold tracking-tight text-zinc-900 dark:text-white">
+                  {hmdDisplayName}
+                </span>
+                <HBadge tone={activityMeta.tone} dot>
+                  {activityMeta.label}
+                </HBadge>
               </div>
-            )}
+              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-500 dark:text-zinc-400">
+                {resolvedHmd.serial && <span className="font-mono">{resolvedHmd.serial}</span>}
+                {resolvedHmd.serial && <span className="opacity-45">·</span>}
+                <span className="font-medium text-zinc-700 dark:text-zinc-200">
+                  {hmdConnMeta.sourceName}
+                </span>
+                <span className="opacity-45">·</span>
+                <span className="inline-flex items-center gap-1 font-medium text-zinc-700 dark:text-zinc-200">
+                  {hmdConnMeta.linkKind === 'wireless' && (
+                    <WifiIcon className="size-3.5 text-[var(--xjb-accent)]" />
+                  )}
+                  {hmdConnMeta.linkLabel}
+                </span>
+              </div>
+            </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-            <div className="glass-well min-w-0 rounded-xl px-3.5 py-2.5">
-              <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">电量</div>
-              <div className="mt-0.5 flex items-center gap-2">
-                <span className="font-mono text-base font-bold tabular-nums text-zinc-900 dark:text-white">
-                  {hmdBatPct !== null ? `${hmdBatPct}%` : '有线供电'}
-                </span>
-                {resolvedHmd.charging && <HBadge tone="amber">充电中</HBadge>}
-              </div>
-            </div>
+          {/* 中央视觉主力：居中大尺寸头显实拍产品舞台 */}
+          <div className="relative z-[1] flex items-center justify-center">
+            <HmdProductStage
+              hmd={resolvedHmd}
+              alt={hmdDisplayName}
+              online={!resolvedHmd.standby}
+              hero
+            />
+          </div>
 
-            <div className="glass-well min-w-0 rounded-xl px-3.5 py-2.5">
-              <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">瞳距 IPD</div>
-              <div className="mt-0.5 font-mono text-base font-bold tabular-nums text-zinc-900 dark:text-white">
-                {resolvedHmd.ipdMm !== null && Number.isFinite(resolvedHmd.ipdMm)
-                  ? `${resolvedHmd.ipdMm.toFixed(1)} mm`
-                  : '--'}
-              </div>
-            </div>
+          {/* 头显图正下方：统一格式的头显与手柄电量一排居中 */}
+          <div className="relative z-[1] flex flex-wrap items-center justify-center gap-x-6 gap-y-1.5 pt-0.5">
+            {(() => {
+              const hmdDotCls =
+                hmdBatPct === null
+                  ? 'bg-emerald-500 dark:bg-emerald-400'
+                  : hmdBatPct <= 20
+                    ? 'bg-rose-500'
+                    : hmdBatPct <= 45
+                      ? 'bg-amber-400'
+                      : 'bg-emerald-500 dark:bg-emerald-400';
+              const hmdBatLabel =
+                hmdBatPct !== null
+                  ? `${hmdBatPct}%${resolvedHmd.charging ? ' ⚡' : ''}`
+                  : '有线供电';
+              return (
+                <div className="flex items-center gap-2 text-xs">
+                  <span className={`size-2 shrink-0 rounded-full ${hmdDotCls}`} />
+                  <span className="font-medium text-zinc-500 dark:text-zinc-400">头显</span>
+                  <span className="font-mono text-sm font-bold tabular-nums text-zinc-900 dark:text-white">
+                    {hmdBatLabel}
+                  </span>
+                </div>
+              );
+            })()}
 
-            <div className="glass-well min-w-0 rounded-xl px-3.5 py-2.5">
-              <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">刷新率</div>
-              <div className="mt-0.5 font-mono text-base font-bold tabular-nums text-zinc-900 dark:text-white">
+            {externalDevices.map((ed) => {
+              const roleTxt = extDeviceLabel(ed);
+              const batPct = normalizeBatteryPct(ed.battery);
+              const batText = !ed.connected
+                ? '离线'
+                : batPct !== null
+                  ? `${batPct}%${ed.charging ? ' ⚡' : ''}`
+                  : '在线';
+              const dotCls = !ed.connected
+                ? 'bg-zinc-400 dark:bg-zinc-600'
+                : batPct !== null && batPct <= 20
+                  ? 'bg-rose-500'
+                  : batPct !== null && batPct <= 45
+                    ? 'bg-amber-400'
+                    : 'bg-emerald-500 dark:bg-emerald-400';
+              return (
+                <div
+                  key={`${ed.id}-${ed.serial}`}
+                  className="flex items-center gap-2 text-xs"
+                >
+                  <span className={`size-2 shrink-0 rounded-full ${dotCls}`} />
+                  <span className="font-medium text-zinc-500 dark:text-zinc-400">{roleTxt}</span>
+                  <span className="font-mono text-sm font-bold tabular-nums text-zinc-900 dark:text-white">
+                    {batText}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* 底部一排无气泡 5 格通栏头显硬件参数条（仅用极细竖向分隔线区分） */}
+          <div className="relative z-[1] grid grid-cols-2 gap-y-3 border-t border-zinc-900/[0.08] pt-3.5 sm:grid-cols-5 sm:gap-y-0 sm:divide-x sm:divide-zinc-900/[0.08] dark:border-white/[0.09] dark:sm:divide-white/[0.09]">
+            <div className="min-w-0 sm:px-3 sm:text-center">
+              <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">刷新率</div>
+              <div className="mt-0.5 font-mono text-[15px] font-bold tabular-nums text-zinc-900 dark:text-white">
                 {resolvedHmd.refreshHz !== null && Number.isFinite(resolvedHmd.refreshHz)
                   ? `${
                       Number.isInteger(resolvedHmd.refreshHz)
@@ -1160,11 +1376,11 @@ export function HmdCalibView({
               </div>
             </div>
 
-            <div className="glass-well min-w-0 rounded-xl px-3.5 py-2.5">
-              <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+            <div className="min-w-0 sm:px-3 sm:text-center">
+              <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
                 单眼分辨率
               </div>
-              <div className="mt-0.5 truncate font-mono text-base font-bold tabular-nums text-zinc-900 dark:text-white">
+              <div className="mt-0.5 truncate font-mono text-[15px] font-bold tabular-nums text-zinc-900 dark:text-white">
                 {resolvedHmd.renderWidth && resolvedHmd.renderHeight
                   ? `${resolvedHmd.renderWidth} × ${resolvedHmd.renderHeight}`
                   : resolvedHmd.valid
@@ -1173,9 +1389,37 @@ export function HmdCalibView({
               </div>
             </div>
 
-            <div className="glass-well col-span-2 min-w-0 rounded-xl px-3.5 py-2.5 sm:col-span-1">
-              <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">空间坐标</div>
-              <div className="mt-0.5 truncate font-mono text-sm font-bold tabular-nums text-zinc-900 xl:text-base dark:text-white">
+            <div className="min-w-0 sm:px-3 sm:text-center">
+              <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                瞳距 IPD
+              </div>
+              <div className="mt-0.5 font-mono text-[15px] font-bold tabular-nums text-zinc-900 dark:text-white">
+                {resolvedHmd.ipdMm !== null && Number.isFinite(resolvedHmd.ipdMm)
+                  ? `${resolvedHmd.ipdMm.toFixed(1)} mm`
+                  : '--'}
+              </div>
+            </div>
+
+            <div className="min-w-0 sm:px-3 sm:text-center">
+              <div
+                className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400"
+                title="OpenVR Vsync 至屏幕发光预测延迟（串流头显包含链路预测延迟）"
+              >
+                {hmdConnMeta.isStreaming ? '串流延迟' : '显示延迟'}
+              </div>
+              <div className="mt-0.5 font-mono text-[15px] font-bold tabular-nums text-zinc-900 dark:text-white">
+                {typeof resolvedHmd.displayLatencyMs === 'number' &&
+                Number.isFinite(resolvedHmd.displayLatencyMs)
+                  ? `${resolvedHmd.displayLatencyMs.toFixed(1)} ms`
+                  : '--'}
+              </div>
+            </div>
+
+            <div className="col-span-2 min-w-0 sm:col-span-1 sm:px-2.5 sm:text-center">
+              <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                空间坐标
+              </div>
+              <div className="mt-0.5 truncate font-mono text-[13.5px] font-bold tabular-nums text-zinc-900 dark:text-white">
                 {resolvedHmd.valid
                   ? `[${resolvedHmd.p[0].toFixed(2)}, ${resolvedHmd.p[1].toFixed(2)}, ${resolvedHmd.p[2].toFixed(2)}] m`
                   : '--'}
@@ -1185,205 +1429,265 @@ export function HmdCalibView({
         </HCard>
       )}
 
-      {/* 3. Bottom 12-Column Dual-Pane Workspace */}
-      <div className="grid grid-cols-12 items-start gap-3">
-        {/* Left Column (7 Cols): Unified Spatial Calibration Card */}
-        <HCard className="col-span-12 space-y-3.5 p-4 lg:col-span-7">
-          <div className="flex items-center justify-between border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
+      {/* 第二层：空间校准主工作台（模式分段切换 + 状态融合 + 总开关） */}
+      <HCard className="space-y-4 p-4">
+        {/* 工作台顶栏：标题 + 模式分段切换器 + 实时状态与总开关 */}
+        <div
+          className={`flex flex-wrap items-center justify-between gap-3 ${
+            spaceEnabled ? 'border-b border-zinc-900/[0.08] pb-3 dark:border-white/10' : ''
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center gap-2">
               <span className="text-sm font-bold text-zinc-900 dark:text-white">空间校准</span>
               <HBetaBadge />
             </div>
-          </div>
 
-          {/* 2x2 Device & Parameter Grid */}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                参考设备
-              </label>
-              <HSelect
-                value={effectiveRefSerial}
-                options={refOptions}
-                onChange={(v) => {
-                  setRefSerial(v);
-                  void persistSavedConfigPatch({ refSerial: v });
-                }}
-                placeholder="暂无参考设备"
-                disabled={
-                  !spaceEnabled || isContinuousOn || isSamplingOrComputing || prepCountdown > 0
-                }
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                目标设备
-              </label>
-              <HSelect
-                value={effectiveDeviceSerial}
-                options={deviceOptions}
-                onChange={(v) => void handleChangeDeviceSerial(v)}
-                placeholder="暂无目标设备"
-                disabled={!spaceEnabled || isSamplingOrComputing || prepCountdown > 0}
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                采样档位
-              </label>
-              <HSelect
-                value={speed}
-                options={SPEED_OPTIONS}
-                onChange={(v) => {
-                  setSpeed(v);
-                  void persistSavedConfigPatch({ speed: v });
-                }}
-                disabled={
-                  !spaceEnabled || isContinuousOn || isSamplingOrComputing || prepCountdown > 0
-                }
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                准备倒计时
-              </label>
-              <HSelect
-                value={countdownSec}
-                options={COUNTDOWN_OPTIONS}
-                onChange={setCountdownSec}
-                disabled={
-                  !spaceEnabled || isContinuousOn || isSamplingOrComputing || prepCountdown > 0
-                }
-              />
-            </div>
-          </div>
-
-          {/* Switches Section (Offline-capable via savedConfig) */}
-          <div className="space-y-1.5 border-t border-zinc-900/[0.08] pt-2.5 dark:border-white/10">
-            <HSwitchRow
-              label="自动应用上次校准"
-              checked={autoApply}
-              disabled={!spaceEnabled}
-              onChange={(v) => void handleSetEnabled(spaceEnabled, v)}
-            />
-            <HSwitchRow
-              label="校准提示音"
-              checked={soundEnabled}
-              disabled={!spaceEnabled}
-              onChange={toggleSoundEnabled}
-            />
-          </div>
-
-          {/* Continuous Head-Tracker Calibration Switch + Compact Glass-Well */}
-          <div className="space-y-2 border-t border-zinc-900/[0.08] pt-2.5 dark:border-white/10">
-            <HSwitchRow
-              label="连续校准"
-              accent
-              checked={isContinuousOn}
-              disabled={!spaceEnabled}
-              onChange={(v) => void handleSetContinuous(v)}
-            />
-            <div
-              className={`glass-well space-y-2 rounded-xl p-3 transition-opacity ${
-                !spaceEnabled || !isContinuousOn ? 'opacity-50' : ''
-              }`}
-            >
-              <HSwitchRow
-                label="游戏中隐藏该追踪器"
-                checked={hideHeadTracker}
-                disabled={!spaceEnabled || !isContinuousOn}
-                onChange={(v) => void handleToggleHideTracker(v)}
-              />
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-900/[0.06] pt-2 dark:border-white/8">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {isContinuousOn && spaceCalib?.state === 'learning_mount' ? (
-                    <HBadge tone="amber" dot>
-                      校准中
-                    </HBadge>
-                  ) : isContinuousOn &&
-                    (spaceCalib?.state === 'frozen_coasting' || spaceCalib?.coastingFrozen) ? (
-                    <HBadge tone="amber" dot>
-                      遮挡锁定
-                    </HBadge>
-                  ) : isContinuousOn ? (
-                    <HBadge tone="emerald" dot>
-                      连续校准开启
-                    </HBadge>
-                  ) : spaceCalib?.mountLearned ? (
-                    <HBadge tone="zinc">连续校准关闭</HBadge>
-                  ) : (
-                    <HBadge tone="zinc">
-                      {telemetryConnected ? '连续校准关闭' : '未连接'}
-                    </HBadge>
-                  )}
-                </div>
-
-                <HButton
-                  variant="secondary"
-                  size="xs"
-                  disabled={
-                    !telemetryConnected || !spaceEnabled || (!isContinuousOn && !spaceCalib?.mountLearned)
-                  }
-                  onClick={() => void handleResetMount()}
+            {spaceEnabled && (
+              <div
+                role="tablist"
+                aria-label="校准模式切换"
+                className="glass-well inline-flex items-center gap-1 rounded-xl p-1"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isContinuousOn}
+                  disabled={modeSwitchLocked}
+                  onClick={() => {
+                    if (!isContinuousOn) void handleSetContinuous(true);
+                  }}
+                  className={`cursor-pointer rounded-lg px-3 py-1 text-xs transition-all duration-150 disabled:pointer-events-none disabled:opacity-45 ${
+                    isContinuousOn
+                      ? 'xjb-btn-primary font-semibold shadow-xs'
+                      : 'font-medium text-zinc-600 hover:text-zinc-950 dark:text-zinc-400 dark:hover:text-white'
+                  }`}
                 >
-                  <ArrowPathIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
-                  重新校准
-                </HButton>
+                  连续校准
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={!isContinuousOn}
+                  disabled={modeSwitchLocked}
+                  onClick={() => {
+                    if (isContinuousOn) void handleSetContinuous(false);
+                  }}
+                  className={`cursor-pointer rounded-lg px-3 py-1 text-xs transition-all duration-150 disabled:pointer-events-none disabled:opacity-45 ${
+                    !isContinuousOn
+                      ? 'xjb-btn-primary font-semibold shadow-xs'
+                      : 'font-medium text-zinc-600 hover:text-zinc-950 dark:text-zinc-400 dark:hover:text-white'
+                  }`}
+                >
+                  单次校准
+                </button>
               </div>
-            </div>
+            )}
           </div>
 
-          {/* Primary Action & Compact Progress / Error Area */}
-          <div className="space-y-2.5 border-t border-zinc-900/[0.08] pt-3 dark:border-white/10">
-            {prepCountdown > 0 ? (
-              <div className="flex items-center gap-2.5">
-                <div className="glass-well flex flex-1 items-center justify-between rounded-xl px-3.5 py-2 text-xs">
-                  <span className="font-semibold text-amber-800 dark:text-amber-200">
-                    准备开始采样
-                  </span>
-                  <span className="font-mono font-bold tabular-nums text-zinc-900 dark:text-white">
-                    {prepCountdown}s
-                  </span>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <HBadge tone={diagMeta.tone} dot={diagMeta.dot}>
+              {diagMeta.label}
+            </HBadge>
+            {spaceEnabled && qualityMeta && (
+              <HBadge tone={qualityMeta.tone} dot title={qualityMeta.title}>
+                {qualityMeta.label}
+              </HBadge>
+            )}
+            <div
+              className="flex items-center gap-2 border-l border-zinc-900/[0.08] pl-2.5 dark:border-white/10"
+              title={
+                spaceEnabled
+                  ? '关闭内置空间校准（保留历史校准数据并切回纯净直通）'
+                  : '开启内置空间校准'
+              }
+            >
+              <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                {spaceEnabled ? '已开启' : '已关闭'}
+              </span>
+              <HSwitch
+                checked={spaceEnabled}
+                disabled={modeSwitchLocked}
+                onChange={(v) => void handleSetEnabled(v, autoApply)}
+              />
+            </div>
+          </div>
+        </div>
+
+        {spaceEnabled && (
+          <>
+
+        {/* 主体左右双区：左半为当前模式专属配置，右半为对齐指标 + 唯一主操作 */}
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-stretch">
+          {/* 左半 (7列)：只呈现当前模式真正生效的控件，无大片禁用态 */}
+          <div className="flex flex-col justify-between gap-3 lg:col-span-7">
+            {isContinuousOn ? (
+              <>
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">
+                    头顶追踪器
+                  </label>
+                  <HSelect
+                    value={effectiveDeviceSerial}
+                    options={deviceOptions}
+                    onChange={(v) => void handleChangeDeviceSerial(v)}
+                    placeholder="暂无可用追踪器"
+                    disabled={!spaceEnabled || modeSwitchLocked}
+                  />
                 </div>
-                <HButton variant="danger" size="md" onClick={() => void handleCancelStatic()}>
-                  <StopIcon className="size-4" />
-                  取消校准
-                </HButton>
-              </div>
-            ) : isSamplingOrComputing ? (
-              <div className="flex items-center gap-2.5">
-                <div className="glass-well flex min-w-0 flex-1 items-center gap-3 rounded-xl px-3.5 py-2 text-xs">
-                  <span className="shrink-0 font-semibold text-zinc-900 dark:text-white">
-                    {isComputing ? '解算矩阵中' : '采样中'}
-                  </span>
-                  <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-zinc-900/12 dark:bg-white/10">
-                    <div
-                      className="h-full w-full origin-left bg-zinc-900 transition-transform duration-150 ease-out dark:bg-zinc-100"
-                      style={{ transform: `scaleX(${samplePct / 100})` }}
+
+                <div className="glass-well flex items-center justify-between gap-3 rounded-xl px-3.5 py-2">
+                  <div className="min-w-0 flex-1">
+                    <HSwitchRow
+                      label="游戏中隐藏该追踪器"
+                      checked={hideHeadTracker}
+                      disabled={!spaceEnabled}
+                      onChange={(v) => void handleToggleHideTracker(v)}
                     />
-                    <div className="pixel-segment-overlay absolute inset-0" />
                   </div>
-                  <span className="shrink-0 font-mono font-semibold tabular-nums text-zinc-700 dark:text-zinc-200">
-                    {samplesCollected}/{samplesTarget}
-                  </span>
                 </div>
-                <HButton variant="danger" size="md" onClick={() => void handleCancelStatic()}>
-                  <StopIcon className="size-4" />
-                  取消校准
-                </HButton>
-              </div>
+              </>
             ) : (
-              <div className="flex items-center justify-end">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">
+                    参考设备
+                  </label>
+                  <HSelect
+                    value={effectiveRefSerial}
+                    options={refOptions}
+                    onChange={(v) => {
+                      setRefSerial(v);
+                      void persistSavedConfigPatch({ refSerial: v });
+                    }}
+                    placeholder="暂无参考设备"
+                    disabled={!spaceEnabled || modeSwitchLocked}
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">
+                    目标设备
+                  </label>
+                  <HSelect
+                    value={effectiveDeviceSerial}
+                    options={deviceOptions}
+                    onChange={(v) => void handleChangeDeviceSerial(v)}
+                    placeholder="暂无目标设备"
+                    disabled={!spaceEnabled || modeSwitchLocked}
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">
+                    采样档位
+                  </label>
+                  <HSelect
+                    value={speed}
+                    options={SPEED_OPTIONS}
+                    onChange={(v) => {
+                      setSpeed(v);
+                      void persistSavedConfigPatch({ speed: v });
+                    }}
+                    disabled={!spaceEnabled || modeSwitchLocked}
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">
+                    准备倒计时
+                  </label>
+                  <HSelect
+                    value={countdownSec}
+                    options={COUNTDOWN_OPTIONS}
+                    onChange={setCountdownSec}
+                    disabled={!spaceEnabled || modeSwitchLocked}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 右半 (5列)：融合后的对齐指标 + 唯一主操作按钮 */}
+          <div className="flex flex-col justify-between gap-3 lg:col-span-5 lg:border-l lg:border-zinc-900/[0.08] lg:pl-4 dark:lg:border-white/10">
+            <div className="grid grid-cols-2 gap-2.5">
+              <div className="glass-well min-w-0 rounded-xl px-3.5 py-2.5">
+                <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">拟合残差</div>
+                <div className="mt-0.5 font-mono text-base font-bold tabular-nums text-zinc-900 dark:text-white">
+                  {spaceCalib && (spaceCalib.active || spaceCalib.rmsErrorMm > 0)
+                    ? `${spaceCalib.rmsErrorMm.toFixed(2)} mm`
+                    : '--'}
+                </div>
+              </div>
+
+              <div className="glass-well min-w-0 rounded-xl px-3.5 py-2.5">
+                <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">房间 ID</div>
+                <div
+                  className="mt-0.5 truncate font-mono text-base font-bold text-zinc-900 dark:text-white"
+                  title={spaceCalib?.roomId || liveState?.room.id || '--'}
+                >
+                  {spaceCalib?.roomId || liveState?.room.id || '--'}
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              {isContinuousOn ? (
                 <HButton
                   variant="primary"
                   size="md"
+                  className="w-full"
+                  disabled={!telemetryConnected || !spaceEnabled}
+                  onClick={() => void handleResetMount()}
+                >
+                  <ArrowPathIcon className="size-4" />
+                  重新学习偏移
+                </HButton>
+              ) : prepCountdown > 0 ? (
+                <div className="flex items-center gap-2">
+                  <div className="glass-well flex flex-1 items-center justify-between rounded-xl px-3.5 py-2 text-xs">
+                    <span className="font-semibold text-amber-800 dark:text-amber-200">
+                      准备开始采样
+                    </span>
+                    <span className="font-mono font-bold tabular-nums text-zinc-900 dark:text-white">
+                      {prepCountdown}s
+                    </span>
+                  </div>
+                  <HButton variant="danger" size="md" onClick={() => void handleCancelStatic()}>
+                    <StopIcon className="size-4" />
+                    取消
+                  </HButton>
+                </div>
+              ) : isSamplingOrComputing ? (
+                <div className="flex items-center gap-2">
+                  <div className="glass-well flex min-w-0 flex-1 items-center gap-2.5 rounded-xl px-3 py-2 text-xs">
+                    <span className="shrink-0 font-semibold text-zinc-900 dark:text-white">
+                      {isComputing ? '解算中' : '采样中'}
+                    </span>
+                    <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-zinc-900/12 dark:bg-white/10">
+                      <div
+                        className="h-full w-full origin-left bg-[var(--xjb-accent)] transition-transform duration-150 ease-out"
+                        style={{ transform: `scaleX(${samplePct / 100})` }}
+                      />
+                      <div className="pixel-segment-overlay absolute inset-0" />
+                    </div>
+                    <span className="shrink-0 font-mono font-semibold tabular-nums text-zinc-700 dark:text-zinc-200">
+                      {samplesCollected}/{samplesTarget}
+                    </span>
+                  </div>
+                  <HButton variant="danger" size="md" onClick={() => void handleCancelStatic()}>
+                    <StopIcon className="size-4" />
+                    取消
+                  </HButton>
+                </div>
+              ) : (
+                <HButton
+                  variant="primary"
+                  size="md"
+                  className="w-full"
                   disabled={
                     !telemetryConnected ||
                     !spaceEnabled ||
-                    isContinuousOn ||
                     !effectiveRefSerial ||
                     !effectiveDeviceSerial
                   }
@@ -1392,87 +1696,91 @@ export function HmdCalibView({
                   <PlayIcon className="size-4" />
                   {spaceCalib?.active ? '重新校准' : '开始校准'}
                 </HButton>
-              </div>
-            )}
+              )}
 
-            {spaceCalib?.lastError && (
-              <div
-                role="alert"
-                className="flex items-center gap-2 rounded-xl bg-rose-500/[0.08] px-3.5 py-2 text-xs font-medium text-rose-800 ring-1 ring-inset ring-rose-600/20 dark:bg-rose-400/[0.09] dark:text-rose-200 dark:ring-rose-400/25"
-              >
-                <ExclamationTriangleIcon className="size-4 shrink-0 text-rose-600 dark:text-rose-300" />
-                <span className="truncate">{spaceCalib.lastError}</span>
-              </div>
-            )}
+              {spaceCalib?.lastError && (
+                <div
+                  role="alert"
+                  className="flex items-center gap-2 rounded-xl bg-rose-500/[0.08] px-3 py-1.5 text-xs font-medium text-rose-800 ring-1 ring-inset ring-rose-600/20 dark:bg-rose-400/[0.09] dark:text-rose-200 dark:ring-rose-400/25"
+                >
+                  <ExclamationTriangleIcon className="size-4 shrink-0 text-rose-600 dark:text-rose-300" />
+                  <span className="truncate">{spaceCalib.lastError}</span>
+                </div>
+              )}
+            </div>
           </div>
-        </HCard>
+        </div>
 
-        {/* Right Column (5 Cols): Diagnostics & Manual Spatial Fine-Tuning */}
-        <div className="col-span-12 flex flex-col gap-3 lg:col-span-5">
-          {/* Card 1: Alignment Status Diagnostics */}
-          <HCard className="space-y-3 p-4">
-            <div className="flex items-center justify-between gap-2 border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
-              <div className="flex items-center gap-2">
-                <span className="text-sm font-bold text-zinc-900 dark:text-white">对齐状态</span>
-                <HBadge tone={diagMeta.tone} dot={diagMeta.dot}>
-                  {diagMeta.label}
-                </HBadge>
-              </div>
+        {/* 底部轻量偏好条：次要选项与外部 SpaceCalibrator 恢复入口 */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-900/[0.08] pt-3 dark:border-white/10">
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+            <div className="flex items-center gap-2.5">
+              <span className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
+                自动应用上次校准
+              </span>
+              <HSwitch
+                checked={autoApply}
+                disabled={!spaceEnabled}
+                onChange={(v) => void handleSetEnabled(spaceEnabled, v)}
+              />
+            </div>
 
+            <div className="flex items-center gap-2.5">
+              <span className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
+                校准提示音
+              </span>
+              <HSwitch
+                checked={soundEnabled}
+                disabled={!spaceEnabled}
+                onChange={toggleSoundEnabled}
+              />
+            </div>
+          </div>
+
+          {extRestorableWhenEnabled && (
+            <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+              <span>已停用外部 SpaceCalibrator</span>
               <HButton
-                variant="danger"
+                variant="ghost"
                 size="xs"
-                disabled={!telemetryConnected || !spaceEnabled}
-                onClick={() => void handleClearCalib()}
+                disabled={togglingExt}
+                onClick={() => void handleSetExternalEnabled(true)}
               >
-                <TrashIcon className="size-3.5" />
-                清除校准
+                {togglingExt ? '恢复中...' : '恢复启用'}
               </HButton>
             </div>
+          )}
+        </div>
+          </>
+        )}
+      </HCard>
 
-            <div className="grid grid-cols-3 gap-2.5">
-              <div className="glass-well min-w-0 rounded-xl px-3 py-2">
-                <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">房间 ID</div>
-                <div
-                  className="mt-0.5 truncate font-mono text-sm font-bold text-zinc-900 dark:text-white"
-                  title={spaceCalib?.roomId || liveState?.room.id || '--'}
-                >
-                  {spaceCalib?.roomId || liveState?.room.id || '--'}
-                </div>
-              </div>
+      {/* 第三层：底部扩展页面 · 手动空间微调（非常用项默认收起在最底部，展开平滑延伸） */}
+      {spaceEnabled && (
+      <div ref={manualCardRef}>
+      <HCard className="overflow-hidden">
+        <div className="flex items-center justify-between gap-3 px-4 py-3">
+          <button
+            type="button"
+            aria-expanded={manualExpanded}
+            onClick={toggleManualExpanded}
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left"
+          >
+            <AdjustmentsHorizontalIcon className="size-4 shrink-0 text-zinc-500 dark:text-zinc-400" />
+            <span className="text-sm font-bold text-zinc-900 dark:text-white">手动空间微调</span>
+            {hasManualOffset ? (
+              <HBadge tone="amber" dot className="font-mono tabular-nums">
+                {manualSummary}
+              </HBadge>
+            ) : (
+              <span className="truncate font-mono text-xs text-zinc-400 dark:text-zinc-500">
+                {manualSummary}
+              </span>
+            )}
+          </button>
 
-              <div className="glass-well min-w-0 rounded-xl px-3 py-2">
-                <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">拟合残差</div>
-                <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-zinc-900 dark:text-white">
-                  {spaceCalib && (spaceCalib.active || spaceCalib.rmsErrorMm > 0)
-                    ? `${spaceCalib.rmsErrorMm.toFixed(2)} mm`
-                    : '--'}
-                </div>
-              </div>
-
-              <div className="glass-well min-w-0 rounded-xl px-3 py-2">
-                <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">当前模式</div>
-                <div className="mt-0.5 truncate text-sm font-bold text-zinc-900 dark:text-white">
-                  {!spaceEnabled
-                    ? '纯净直通'
-                    : !spaceCalib
-                      ? isContinuousOn
-                        ? '连续预设'
-                        : '单次预设'
-                      : !spaceCalib.active
-                        ? '未激活'
-                        : spaceCalib.continuous || spaceCalib.mode === 'continuous'
-                          ? '连续校准'
-                          : '单次校准'}
-                </div>
-              </div>
-            </div>
-          </HCard>
-
-          {/* Card 2: Manual Spatial Fine-Tuning */}
-          <HCard className="space-y-3 p-4">
-            <div className="flex items-center justify-between gap-2 border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
-              <span className="text-sm font-bold text-zinc-900 dark:text-white">手动空间微调</span>
+          <div className="flex shrink-0 items-center gap-2">
+            {(manualExpanded || hasManualOffset) && (
               <HButton
                 variant="secondary"
                 size="xs"
@@ -1482,14 +1790,34 @@ export function HmdCalibView({
                 <ArrowPathIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
                 重置微调
               </HButton>
-            </div>
-
-            <div
-              className="space-y-3"
-              onPointerDown={() => setDraggingManual(true)}
-              onPointerUp={() => setDraggingManual(false)}
+            )}
+            <button
+              type="button"
+              aria-expanded={manualExpanded}
+              onClick={toggleManualExpanded}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-900/[0.05] hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-white/[0.07] dark:hover:text-white"
             >
-              <div className="space-y-2">
+              <span>{manualExpanded ? '收起' : '展开'}</span>
+              <ChevronDownIcon
+                className={`size-4 transition-transform duration-200 ${
+                  manualExpanded ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+          </div>
+        </div>
+
+        {manualExpanded && (
+          <div
+            className="space-y-4 border-t border-zinc-900/[0.08] px-4 py-3.5 dark:border-white/10"
+            onPointerDown={() => setDraggingManual(true)}
+            onPointerUp={() => setDraggingManual(false)}
+          >
+            <div className="grid grid-cols-1 gap-x-6 gap-y-3 md:grid-cols-2">
+              <div className="space-y-2.5">
+                <div className="text-[11px] font-semibold tracking-wide text-zinc-400 dark:text-zinc-500">
+                  位置偏移
+                </div>
                 <HSlider
                   label="X 位移"
                   value={manualDraft.xCm}
@@ -1546,7 +1874,10 @@ export function HmdCalibView({
                 />
               </div>
 
-              <div className="space-y-2 border-t border-zinc-900/[0.08] pt-2.5 dark:border-white/10">
+              <div className="space-y-2.5">
+                <div className="text-[11px] font-semibold tracking-wide text-zinc-400 dark:text-zinc-500">
+                  角度偏转
+                </div>
                 <HSlider
                   label="Yaw 偏航"
                   value={manualDraft.yawDeg}
@@ -1602,31 +1933,33 @@ export function HmdCalibView({
                   }}
                 />
               </div>
-
-              <div className="border-t border-zinc-900/[0.08] pt-2.5 dark:border-white/10">
-                <HSlider
-                  label="空间缩放"
-                  value={manualDraft.scalePct}
-                  min={90}
-                  max={110}
-                  step={0.1}
-                  unit="%"
-                  disabled={!telemetryConnected || !spaceEnabled}
-                  onChange={(v) => {
-                    const next = roundStep(v, 0.1);
-                    setManualDraft((m) => ({ ...m, scalePct: next }));
-                  }}
-                  onCommit={(v) => {
-                    const next = { ...manualDraft, scalePct: roundStep(v, 0.1) };
-                    setManualDraft(next);
-                    void commitManual(next);
-                  }}
-                />
-              </div>
             </div>
-          </HCard>
-        </div>
+
+            <div className="border-t border-zinc-900/[0.08] pt-3 dark:border-white/10">
+              <HSlider
+                label="空间缩放"
+                value={manualDraft.scalePct}
+                min={90}
+                max={110}
+                step={0.1}
+                unit="%"
+                disabled={!telemetryConnected || !spaceEnabled}
+                onChange={(v) => {
+                  const next = roundStep(v, 0.1);
+                  setManualDraft((m) => ({ ...m, scalePct: next }));
+                }}
+                onCommit={(v) => {
+                  const next = { ...manualDraft, scalePct: roundStep(v, 0.1) };
+                  setManualDraft(next);
+                  void commitManual(next);
+                }}
+              />
+            </div>
+          </div>
+        )}
+      </HCard>
       </div>
+      )}
     </div>
   );
 }

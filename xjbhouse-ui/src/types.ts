@@ -54,6 +54,14 @@ export interface TelemetryHmd {
   refreshHz: number | null;
   renderWidth: number | null;
   renderHeight: number | null;
+  /** OpenVR Prop_DeviceIsWireless_Bool（旧驱动未上报时为 null/undefined） */
+  wireless?: boolean | null;
+  /** OpenVR Prop_SecondsFromVsyncToPhotons_Float 换算毫秒（显示/链路预测延迟） */
+  displayLatencyMs?: number | null;
+  /** OpenVR Prop_RegisteredDeviceType_String（辅助识别串流驱动来源） */
+  registeredDeviceType?: string;
+  /** OpenVR Prop_DriverVersion_String */
+  driverVersion?: string;
   valid: boolean;
   result: string;
   p: [number, number, number];
@@ -112,6 +120,11 @@ export interface SpaceCalibState {
   samplesTarget: number;
   rmsErrorMm: number;
   liveOffsetMm: number | null;
+  axisCoveragePct?: number;
+  qualityScore?: number;
+  qualityGrade?: 'none' | 'excellent' | 'good' | 'fair' | 'poor';
+  qualityHint?: string;
+  needsMultiAxisHint?: boolean;
   roomId: string;
   autoApply: boolean;
   manual: SpaceCalibManual;
@@ -140,7 +153,8 @@ export interface SavedSpaceCalibConfig {
 
 export interface TelemetryReceiver {
   serial: string;
-  connected: boolean;
+  /** C++ 驱动下发当前已连设备序列号字符串（空串表示未连），兼容旧 mock 布尔值 */
+  connected: boolean | string;
   kind?: string;
   linked?: boolean;
   slot?: number;
@@ -152,6 +166,19 @@ export interface TelemetryReceiver {
   framesPerSec?: number;
   viaRepeater?: number;
   viaRepeaterShare?: number;
+}
+
+export interface SharedBodyMapEntry {
+  itemKey: string;
+  serial?: string;
+  dongleSerial?: string;
+  slot?: number;
+  badge?: string;
+}
+
+export interface SharedBodyMapPayload {
+  version: number;
+  slots: Record<string, SharedBodyMapEntry>;
 }
 
 export interface TelemetryState {
@@ -203,7 +230,7 @@ export interface InstallerStatus {
 }
 
 export function formatVersionTag(ver: string | undefined): string {
-  const clean = (ver || '1.3.0').split('-')[0].replace(/^v/i, '');
+  const clean = (ver || '1.3.2').split('-')[0].replace(/^v/i, '');
   return `v${clean}`;
 }
 

@@ -50,6 +50,11 @@ struct SpaceCalibTelemetry {
   int samplesTarget = 150;
   double rmsErrorMm = 0.0;
   std::optional<double> liveOffsetMm;
+  int axisCoveragePct = -1;          // -1 未知/未校准，0..100 多轴旋转覆盖度
+  int qualityScore = 0;              // 0..100 综合校准数据质量分
+  std::string qualityGrade = "none"; // "none"|"excellent"|"good"|"fair"|"poor"
+  std::string qualityHint;
+  bool needsMultiAxisHint = false;   // 采样/学习中旋转轴偏单一时为 true
   std::string roomId;
   bool autoApply = true;
   SpaceCalibManual manual;
@@ -82,13 +87,25 @@ struct CalibSamplePair {
   Eigen::Isometry3d worldFromTarget = Eigen::Isometry3d::Identity();
 };
 
+// 标定求解质量诊断指标
+struct CalibSolveMetrics {
+  double rmsErrorMm = 0.0;
+  double axisSpreadRatio = 0.0;       // 旋转轴协方差奇异值比 sv(1)/sv(0)
+  double posCondRatio = 0.0;          // 平移矩阵最小/最大奇异值比 gsv(5)/gsv(0)
+  int axisCoveragePct = 0;            // 0..100 多轴几何覆盖度
+  int qualityScore = 0;               // 0..100 综合评分
+  std::string qualityGrade = "none";  // "none"|"excellent"|"good"|"fair"|"poor"
+  std::string qualityHint;
+};
+
 // 独立暴露的刚体手眼/世界解算器（便于直接单元测试验证数学精度）：
 // 求解 A_k * C = Y * B_k，返回 Y (hmdRawFromLhWorld)、C (refFromTarget) 与拟合 RMS 残差 (mm)。
 bool SolveSpaceCalibration(const std::vector<CalibSamplePair>& samples,
                            Eigen::Isometry3d* outY,
                            Eigen::Isometry3d* outC,
                            double* outRmsErrorMm,
-                           std::string* outError);
+                           std::string* outError,
+                           CalibSolveMetrics* outMetrics = nullptr);
 
 class SpaceCalibrator {
  public:
@@ -180,6 +197,7 @@ class SpaceCalibrator {
     bool hasY = false;
     Eigen::Isometry3d y = Eigen::Isometry3d::Identity();
     double rmsErrorMm = 0.0;
+    int axisCoveragePct = -1;
     SpaceCalibManual manual;
   };
 
@@ -202,12 +220,17 @@ class SpaceCalibrator {
   bool mountLearned_ = false;
   std::string mountTrackerSerial_;
   Eigen::Isometry3d mountC_ = Eigen::Isometry3d::Identity();
+  double mountRmsErrorMm_ = 0.0;
+  int mountAxisCoveragePct_ = -1;
 
   bool hasCalibration_ = false;
   Eigen::Isometry3d y_ = Eigen::Isometry3d::Identity();
   Eigen::Isometry3d lastSavedY_ = Eigen::Isometry3d::Identity();
   double lastAutoSaveTime_ = -1e300;
   double rmsErrorMm_ = 0.0;
+  int axisCoveragePct_ = -1;
+  bool liveNeedsMultiAxis_ = false;
+  std::string liveQualityHint_;
   SpaceCalibManual manual_;
 
   std::string state_ = "idle";

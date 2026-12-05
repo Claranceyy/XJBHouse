@@ -27,64 +27,143 @@ import {
   snapSlidingPill,
 } from '../lib/motion';
 
-/* ---- Full-Color Tri-Beacon Optical Prism Brand Mark (Proposal B) ---- */
-const TRI_BEACON_FACET_PATH =
-  'M64 71.5 L94.2 88.9 C95.6 89.7 95.6 91.7 94.2 92.5 L66 108.8 C64.8 109.5 63.2 109.5 62 108.8 L33.8 92.5 C32.4 91.7 32.4 89.7 33.8 88.9 L64 71.5 Z';
+/* ---- Pixelated Tri-Beacon Optical Prism Brand Mark (Mathematically Rasterized from xjbhouse.svg) ---- */
+interface PixelCell {
+  x: number;
+  y: number;
+  fill: string;
+  opacity?: number;
+}
+
+const PIXEL_LOGO_GRID = 26;
+const PIXEL_LOGO_VIEWBOX = 60;
+const PIXEL_LOGO_CELL = PIXEL_LOGO_VIEWBOX / PIXEL_LOGO_GRID;
+
+const PIXEL_LOGO_CELLS: ReadonlyArray<PixelCell> = (() => {
+  const ptInPoly = (x: number, y: number, poly: ReadonlyArray<readonly [number, number]>) => {
+    let inside = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const [xi, yi] = poly[i];
+      const [xj, yj] = poly[j];
+      const hit = yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi;
+      if (hit) inside = !inside;
+    }
+    return inside;
+  };
+
+  const rotPt = (x: number, y: number, deg: number): readonly [number, number] => {
+    const rad = (deg * Math.PI) / 180;
+    const dx = x - 64;
+    const dy = y - 64;
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+    return [64 + dx * c - dy * s, 64 + dx * s + dy * c];
+  };
+
+  // Exact diamond facet geometry from images/xjbhouse.svg with clean 1px inter-facet seams
+  const baseFacet: ReadonlyArray<readonly [number, number]> = [
+    [64, 71.8],
+    [94.2, 88.8],
+    [94.2, 91.5],
+    [64, 108.5],
+    [33.8, 91.5],
+    [33.8, 88.8],
+  ];
+
+  const facets = [
+    { poly: baseFacet.map(([x, y]) => rotPt(x, y, 0)), shades: ['#6EE7B7', '#34D399', '#059669'] },
+    { poly: baseFacet.map(([x, y]) => rotPt(x, y, 120)), shades: ['#7DD3FC', '#38BDF8', '#0284C7'] },
+    { poly: baseFacet.map(([x, y]) => rotPt(x, y, 240)), shades: ['#FDE68A', '#FBBF24', '#D97706'] },
+  ];
+
+  const N = PIXEL_LOGO_GRID;
+  const grid: Array<Array<string | null>> = Array.from({ length: N }, () => Array(N).fill(null));
+
+  for (let gy = 0; gy < N; gy++) {
+    for (let gx = 0; gx < N; gx++) {
+      const sx = 14 + ((gx + 0.5) / N) * 100;
+      const sy = 14 + ((gy + 0.5) / N) * 100;
+      const dist = Math.hypot(sx - 64, sy - 64);
+
+      if (dist <= 3.6) {
+        grid[gy][gx] = 'var(--xjb-accent)';
+        continue;
+      }
+      if (dist <= 7.4) {
+        grid[gy][gx] = '#FFFFFF';
+        continue;
+      }
+
+      for (const f of facets) {
+        if (ptInPoly(sx, sy, f.poly)) {
+          const t = (sy - 20) / 88;
+          const idx = t < 0.36 ? 0 : t < 0.68 ? 1 : 2;
+          grid[gy][gx] = f.shades[idx];
+          break;
+        }
+      }
+    }
+  }
+
+  const outline: Array<Array<boolean>> = Array.from({ length: N }, () => Array(N).fill(false));
+  const dirs: ReadonlyArray<readonly [number, number]> = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ];
+
+  for (let gy = 0; gy < N; gy++) {
+    for (let gx = 0; gx < N; gx++) {
+      if (grid[gy][gx]) continue;
+      for (const [dx, dy] of dirs) {
+        const nx = gx + dx;
+        const ny = gy + dy;
+        if (nx >= 0 && nx < N && ny >= 0 && ny < N && grid[ny][nx]) {
+          outline[gy][gx] = true;
+          break;
+        }
+      }
+    }
+  }
+
+  const cells: PixelCell[] = [];
+  for (let gy = 0; gy < N; gy++) {
+    for (let gx = 0; gx < N; gx++) {
+      const fill = grid[gy][gx] || (outline[gy][gx] ? '#070B16' : null);
+      if (!fill) continue;
+      cells.push({ x: gx * PIXEL_LOGO_CELL, y: gy * PIXEL_LOGO_CELL, fill });
+    }
+  }
+
+  // Two subtle detached pixel glints at top-right corner
+  cells.push({ x: 23 * PIXEL_LOGO_CELL, y: 1 * PIXEL_LOGO_CELL, fill: 'var(--xjb-accent)', opacity: 0.88 });
+  cells.push({ x: 24 * PIXEL_LOGO_CELL, y: 3 * PIXEL_LOGO_CELL, fill: '#FDE68A', opacity: 0.85 });
+
+  return cells;
+})();
 
 export function PixelBrandMark({ className = 'size-5' }: { className?: string }) {
-  const uid = React.useId().replace(/:/g, '');
-  const bgId = `xjb-bg-${uid}`;
-  const rimId = `xjb-rim-${uid}`;
-  const mintId = `xjb-mint-${uid}`;
-  const cyanId = `xjb-cyan-${uid}`;
-  const amberId = `xjb-amber-${uid}`;
-
+  const size = PIXEL_LOGO_CELL + 0.08;
   return (
-    <svg viewBox="0 0 128 128" fill="none" className={className} aria-hidden="true">
-      <defs>
-        <linearGradient id={bgId} x1="64" y1="4" x2="64" y2="124" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#191C24" />
-          <stop offset="100%" stopColor="#08090D" />
-        </linearGradient>
-        <linearGradient id={rimId} x1="64" y1="4" x2="64" y2="124" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.22" />
-          <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0.03" />
-        </linearGradient>
-        <linearGradient id={mintId} x1="64" y1="69" x2="64" y2="107" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#6EE7B7" />
-          <stop offset="100%" stopColor="#059669" />
-        </linearGradient>
-        <linearGradient id={cyanId} x1="64" y1="69" x2="64" y2="107" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#7DD3FC" />
-          <stop offset="100%" stopColor="#0284C7" />
-        </linearGradient>
-        <linearGradient id={amberId} x1="64" y1="69" x2="64" y2="107" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FDE68A" />
-          <stop offset="100%" stopColor="#D97706" />
-        </linearGradient>
-      </defs>
-      <rect x="4" y="4" width="120" height="120" rx="28" fill={`url(#${bgId})`} />
-      <rect
-        x="4.75"
-        y="4.75"
-        width="118.5"
-        height="118.5"
-        rx="27.25"
-        stroke={`url(#${rimId})`}
-        strokeWidth="1.5"
-      />
-      <circle cx="64" cy="64" r="46" stroke="#FFFFFF" strokeOpacity="0.07" strokeWidth="1.25" />
-      <g transform="rotate(0 64 64)">
-        <path transform="translate(0 -2.2)" d={TRI_BEACON_FACET_PATH} fill={`url(#${mintId})`} />
-      </g>
-      <g transform="rotate(120 64 64)">
-        <path transform="translate(0 -2.2)" d={TRI_BEACON_FACET_PATH} fill={`url(#${cyanId})`} />
-      </g>
-      <g transform="rotate(240 64 64)">
-        <path transform="translate(0 -2.2)" d={TRI_BEACON_FACET_PATH} fill={`url(#${amberId})`} />
-      </g>
-      <circle cx="64" cy="64" r="6.2" fill="#FFFFFF" />
-      <circle cx="64" cy="64" r="2.6" fill="#0EA5E9" />
+    <svg
+      viewBox={`0 0 ${PIXEL_LOGO_VIEWBOX} ${PIXEL_LOGO_VIEWBOX}`}
+      fill="none"
+      shapeRendering="crispEdges"
+      className={className}
+      aria-hidden="true"
+    >
+      {PIXEL_LOGO_CELLS.map((cell, idx) => (
+        <rect
+          key={idx}
+          x={cell.x}
+          y={cell.y}
+          width={size}
+          height={size}
+          fill={cell.fill}
+          opacity={cell.opacity}
+        />
+      ))}
     </svg>
   );
 }
@@ -111,40 +190,44 @@ export function HBetaBadge({ className = '' }: { className?: string }) {
   );
 }
 
-/* ---- Whisper-Restrained Studio Status Badges (Neutral Surface + Muted Semantic Hint) ---- */
-export type BadgeTone = 'zinc' | 'sky' | 'emerald' | 'amber' | 'rose' | 'indigo';
+/* ---- Whisper-Restrained Studio Status Badges (Neutral Surface + Semantic / HMD Accent) ---- */
+export type BadgeTone = 'zinc' | 'sky' | 'emerald' | 'amber' | 'rose' | 'indigo' | 'accent';
 
 const BADGE_STYLES: Record<BadgeTone, string> = {
-  zinc: 'bg-zinc-900/[0.04] text-zinc-600 ring-zinc-900/10 dark:bg-white/[0.045] dark:text-zinc-300 dark:ring-white/10',
-  sky: 'bg-zinc-900/[0.045] text-zinc-700 ring-zinc-900/10 dark:bg-white/[0.055] dark:text-zinc-200 dark:ring-white/12',
+  zinc: 'bg-zinc-900/[0.045] text-zinc-600 ring-zinc-900/10 dark:bg-white/[0.05] dark:text-zinc-300 dark:ring-white/10',
+  sky: 'bg-sky-500/[0.09] text-sky-800 ring-sky-600/20 dark:bg-sky-400/[0.11] dark:text-sky-200 dark:ring-sky-400/25',
   emerald:
-    'bg-zinc-900/[0.045] text-zinc-800 ring-zinc-900/10 dark:bg-white/[0.055] dark:text-zinc-100 dark:ring-white/12',
+    'bg-emerald-500/[0.09] text-emerald-800 ring-emerald-600/22 dark:bg-emerald-500/[0.13] dark:text-emerald-300 dark:ring-emerald-400/28',
   amber:
-    'bg-amber-500/[0.09] text-amber-800 ring-amber-600/20 dark:bg-amber-400/[0.09] dark:text-amber-200/90 dark:ring-amber-300/20',
-  rose: 'bg-rose-500/[0.08] text-rose-800 ring-rose-600/20 dark:bg-rose-400/[0.09] dark:text-rose-300/90 dark:ring-rose-300/20',
+    'bg-amber-500/[0.09] text-amber-800 ring-amber-600/20 dark:bg-amber-400/[0.11] dark:text-amber-200/95 dark:ring-amber-300/25',
+  rose: 'bg-rose-500/[0.08] text-rose-800 ring-rose-600/20 dark:bg-rose-400/[0.11] dark:text-rose-300/95 dark:ring-rose-300/25',
   indigo:
-    'bg-zinc-900/[0.045] text-zinc-700 ring-zinc-900/10 dark:bg-white/[0.055] dark:text-zinc-200 dark:ring-white/12',
+    'bg-indigo-500/[0.09] text-indigo-800 ring-indigo-600/20 dark:bg-indigo-400/[0.11] dark:text-indigo-200 dark:ring-indigo-300/25',
+  accent: 'xjb-accent-chip ring-0',
 };
 
 const DOT_STYLES: Record<BadgeTone, string> = {
   zinc: 'bg-zinc-400 dark:bg-zinc-500',
-  sky: 'bg-slate-500 dark:bg-slate-300',
-  emerald: 'bg-emerald-600/90 dark:bg-emerald-400/90',
-  amber: 'bg-amber-600/90 dark:bg-amber-300/90',
-  rose: 'bg-rose-600/90 dark:bg-rose-400/90',
-  indigo: 'bg-slate-500 dark:bg-slate-300',
+  sky: 'bg-sky-500 dark:bg-sky-400',
+  emerald: 'bg-emerald-600/90 dark:bg-emerald-400',
+  amber: 'bg-amber-600/90 dark:bg-amber-300',
+  rose: 'bg-rose-600/90 dark:bg-rose-400',
+  indigo: 'bg-indigo-500 dark:bg-indigo-400',
+  accent: 'bg-current',
 };
 
 export function HBadge({
   children,
   tone = 'zinc',
   dot = false,
+  title,
   onClick,
   className = '',
 }: {
   children: React.ReactNode;
   tone?: BadgeTone;
   dot?: boolean;
+  title?: string;
   onClick?: () => void;
   className?: string;
 }) {
@@ -152,6 +235,7 @@ export function HBadge({
   return (
     <Comp
       type={onClick ? 'button' : undefined}
+      title={title}
       onClick={onClick}
       className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium ring-1 ring-inset transition-colors ${
         BADGE_STYLES[tone]
@@ -167,8 +251,7 @@ export function HBadge({
 export type ButtonVariant = 'primary' | 'secondary' | 'soft' | 'amber' | 'danger' | 'ghost';
 
 const BUTTON_VARIANTS: Record<ButtonVariant, string> = {
-  primary:
-    'bg-zinc-900 hover:bg-zinc-800 text-white font-semibold shadow-xs dark:bg-zinc-100 dark:hover:bg-white dark:text-zinc-950',
+  primary: 'xjb-btn-primary font-semibold',
   secondary:
     'bg-white/75 hover:bg-white text-zinc-800 font-medium ring-1 ring-inset ring-zinc-900/10 dark:bg-white/[0.055] dark:hover:bg-white/[0.10] dark:text-zinc-100 dark:ring-white/10',
   soft:
@@ -211,14 +294,14 @@ export function HButton({
       title={title}
       disabled={disabled}
       onClick={onClick}
-      className={`inline-flex items-center justify-center transition-colors duration-150 cursor-pointer active:opacity-85 disabled:opacity-35 disabled:pointer-events-none ${sizeCls} ${BUTTON_VARIANTS[variant]} ${className}`}
+      className={`xjb-btn-glow inline-flex items-center justify-center transition-colors duration-150 cursor-pointer active:opacity-85 disabled:opacity-35 disabled:pointer-events-none ${sizeCls} ${BUTTON_VARIANTS[variant]} ${className}`}
     >
       {children}
     </button>
   );
 }
 
-/* ---- Machined Monochrome Precision Switch ---- */
+/* ---- Machined Spectral Precision Switch ---- */
 export function HSwitch({
   checked,
   onChange,
@@ -233,11 +316,11 @@ export function HSwitch({
       checked={checked}
       onChange={onChange}
       disabled={disabled}
-      className="group relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-md bg-zinc-900/14 p-0.5 ring-1 ring-inset ring-zinc-900/10 transition-colors duration-150 focus:outline-none dark:bg-white/10 dark:ring-white/12 data-checked:bg-zinc-900 data-checked:ring-zinc-900 dark:data-checked:bg-zinc-100 dark:data-checked:ring-zinc-100 data-disabled:opacity-35 data-disabled:cursor-not-allowed"
+      className="xjb-switch group relative inline-flex h-5 w-9.5 shrink-0 cursor-pointer items-center rounded-full border border-zinc-900/12 bg-zinc-900/14 p-0.5 transition-all duration-200 focus:outline-none dark:border-white/14 dark:bg-white/[0.08] data-disabled:opacity-35 data-disabled:cursor-not-allowed"
     >
       <span
         aria-hidden="true"
-        className="pointer-events-none inline-block size-4 translate-x-0 rounded-[4px] bg-white shadow-xs transition-transform duration-150 ease-out group-data-checked:translate-x-4 dark:bg-zinc-300 dark:group-data-checked:bg-zinc-950"
+        className="xjb-switch-thumb pointer-events-none inline-block size-3.5 translate-x-0 rounded-full bg-white shadow-xs transition-all duration-200 ease-out group-data-checked:translate-x-[18px] dark:bg-zinc-400"
       />
     </Switch>
   );
@@ -261,10 +344,10 @@ export function HSwitchRow({
   return (
     <div className={`flex items-center justify-between gap-3 py-1 ${disabled ? 'opacity-45' : ''}`}>
       <span
-        className={`inline-flex items-center gap-1.5 text-xs ${
+        className={`inline-flex items-center gap-1.5 text-[13px] ${
           accent
-            ? 'font-semibold text-zinc-900 dark:text-white'
-            : 'font-medium text-zinc-600 dark:text-zinc-300'
+            ? 'xjb-accent-label font-bold'
+            : 'font-medium text-zinc-700 dark:text-zinc-200'
         }`}
       >
         <span>{label}</span>
@@ -816,7 +899,7 @@ function HSelectInner<T extends string | number>({
           static
           modal={false}
           anchor="bottom start"
-          className={`z-50 [--anchor-gap:6px] max-h-64 w-(--button-width) min-w-[230px] overflow-auto rounded-xl bg-white p-1 text-xs ring-1 ring-zinc-900/12 shadow-xl focus:outline-none will-change-transform dark:bg-zinc-900 dark:ring-white/14 dark:shadow-[0_20px_48px_rgba(0,0,0,0.85)] ${
+          className={`glass-popover z-50 [--anchor-gap:6px] max-h-64 w-(--button-width) min-w-[230px] overflow-auto rounded-xl p-1 text-xs shadow-xl focus:outline-none will-change-transform dark:shadow-[0_20px_48px_rgba(0,0,0,0.85)] ${
             open ? '' : 'pointer-events-none'
           }`}
         >
@@ -824,24 +907,24 @@ function HSelectInner<T extends string | number>({
             <div
               ref={highlightRef}
               aria-hidden="true"
-              className="pointer-events-none absolute inset-x-0 top-0 z-0 rounded-lg bg-zinc-900 will-change-transform dark:bg-zinc-100"
+              className="xjb-accent-pill pointer-events-none absolute inset-x-0 top-0 z-0 rounded-lg will-change-transform"
               style={{ opacity: 0, height: 0, transform: 'translate3d(0, 0, 0)' }}
             />
             {options.map((opt) => (
               <ListboxOption
                 key={String(opt.value)}
                 value={opt.value}
-                className="group relative z-1 flex cursor-pointer items-center justify-between gap-2 rounded-lg py-1.5 pr-2.5 pl-7 text-zinc-800 transition-colors duration-100 select-none dark:text-zinc-200 data-focus:text-white dark:data-focus:text-zinc-950"
+                className="group relative z-1 flex cursor-pointer items-center justify-between gap-2 rounded-lg py-1.5 pr-2.5 pl-7 text-zinc-800 transition-colors duration-100 select-none dark:text-zinc-200 data-focus:xjb-accent-fg"
               >
                 <span className="truncate font-mono font-medium group-data-selected:font-semibold">
                   {opt.label}
                 </span>
                 {opt.sublabel && (
-                  <span className="shrink-0 font-mono text-[11px] text-zinc-500 transition-colors duration-100 dark:text-zinc-400 group-data-focus:text-zinc-300 dark:group-data-focus:text-zinc-600">
+                  <span className="shrink-0 font-mono text-[11px] text-zinc-500 transition-colors duration-100 dark:text-zinc-400 group-data-focus:opacity-80">
                     {opt.sublabel}
                   </span>
                 )}
-                <span className="absolute inset-y-0 left-0 hidden items-center pl-2 text-zinc-900 transition-colors duration-100 dark:text-zinc-100 group-data-selected:flex group-data-focus:text-white dark:group-data-focus:text-zinc-950">
+                <span className="absolute inset-y-0 left-0 hidden items-center pl-2 text-zinc-900 transition-colors duration-100 dark:xjb-accent-text group-data-selected:flex group-data-focus:text-current">
                   <CheckIcon className="size-3.5" aria-hidden="true" />
                 </span>
               </ListboxOption>
@@ -1002,7 +1085,7 @@ export function HSegmented<T extends string>({
         <div
           ref={pillRef}
           aria-hidden="true"
-          className="xjb-sliding-pill rounded-md bg-white shadow-xs dark:bg-zinc-100"
+          className="xjb-sliding-pill xjb-accent-pill rounded-md"
           style={{ opacity: 0 }}
         />
         {items.map((it, idx) => (
@@ -1012,7 +1095,7 @@ export function HSegmented<T extends string>({
             ref={(el: HTMLElement | null) => {
               tabRefs.current[idx] = el;
             }}
-            className="relative z-1 cursor-pointer rounded-md px-3 py-1.5 text-xs font-medium text-zinc-600 transition-colors focus:outline-none dark:text-zinc-400 data-hover:text-zinc-950 dark:data-hover:text-white data-selected:font-semibold data-selected:text-zinc-950 dark:data-selected:text-zinc-950"
+            className="relative z-1 cursor-pointer rounded-md px-3 py-1.5 text-xs font-medium text-zinc-600 transition-colors focus:outline-none dark:text-zinc-400 data-hover:text-zinc-950 dark:data-hover:text-white data-selected:font-semibold data-selected:xjb-accent-fg"
           >
             {it.label}
           </Tab>
@@ -1054,17 +1137,17 @@ export function HSlider({
 
   return (
     <div className={`space-y-1.5 ${disabled ? 'opacity-40' : ''}`}>
-      <div className="flex items-center justify-between text-xs">
-        <span className="font-medium text-zinc-700 dark:text-zinc-300">{label}</span>
-        <span className="rounded-md bg-zinc-900/[0.05] px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums text-zinc-800 ring-1 ring-inset ring-zinc-900/8 dark:bg-white/[0.06] dark:text-zinc-200 dark:ring-white/10">
+      <div className="flex items-center justify-between text-[13px]">
+        <span className="font-medium text-zinc-700 dark:text-zinc-200">{label}</span>
+        <span className="xjb-val-pill rounded-md px-2 py-0.5 font-mono text-[11.5px] font-semibold tabular-nums">
           {value}
           {unit}
         </span>
       </div>
       <div className="relative flex h-5 items-center">
-        <div className="pointer-events-none absolute inset-x-0 h-1.5 overflow-hidden rounded-[3px] bg-zinc-900/12 dark:bg-white/10">
+        <div className="pointer-events-none absolute inset-x-0 h-[7px] overflow-hidden rounded-[4px] bg-zinc-900/12 dark:bg-white/[0.10]">
           <div
-            className="h-full w-full origin-left bg-zinc-800 will-change-transform dark:bg-zinc-200"
+            className="xjb-slider-fill h-full w-full origin-left will-change-transform"
             style={{ transform: `scaleX(${pct / 100})` }}
           />
           <div className="pixel-segment-overlay absolute inset-0" />
@@ -1510,7 +1593,7 @@ export function HConfirmDialog({
       >
         <DialogPanel
           ref={setPanelEl}
-          className="w-full max-w-md overflow-hidden rounded-2xl bg-white p-6 ring-1 ring-zinc-900/12 shadow-2xl will-change-transform dark:bg-zinc-950 dark:ring-white/14 dark:shadow-[0_24px_64px_rgba(0,0,0,0.85)]"
+          className="glass-modal w-full max-w-md overflow-hidden rounded-2xl p-6 shadow-2xl will-change-transform dark:shadow-[0_24px_64px_rgba(0,0,0,0.85)]"
         >
           <div ref={setContentEl}>
             <DialogTitle className="text-base font-semibold text-zinc-900 dark:text-white">

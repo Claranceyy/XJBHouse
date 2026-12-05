@@ -912,11 +912,8 @@ export function RfView({
                 className={`h-full w-full ${dongle ? 'cursor-pointer' : 'invisible'}`}
               />
               {!dongle && (
-                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 px-6 text-center">
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-6 text-center">
                   <HBadge tone="zinc">仅限 Doorman 接收器</HBadge>
-                  <p className="max-w-md text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
-                    当前未检测到 Doorman 接收器。原装 Watchman / Index 接收器采用固定跳频无需手动配置；插上刷有 Doorman 固件的接收器后即可开启 2.4GHz 频谱扫描与信道掩码固化。
-                  </p>
                 </div>
               )}
             </div>

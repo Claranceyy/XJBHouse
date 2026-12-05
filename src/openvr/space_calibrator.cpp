@@ -114,6 +114,134 @@ double RotationDistanceRad(const Eigen::Matrix3d& a, const Eigen::Matrix3d& b) {
   return qa.angularDistance(qb);
 }
 
+int ComputeAxisCoveragePct(double axisSpreadRatio, double posCondRatio) {
+  if (!std::isfinite(axisSpreadRatio) || !std::isfinite(posCondRatio)) return 0;
+  // cov = sum(w * u * v^T) 是旋转轴向量的二次协方差矩阵，sqrt(sv1/sv0) 与实际次轴/主轴角度比呈线性关系
+  const double linearSpread = std::sqrt(std::max(0.0, axisSpreadRatio));
+  const double rotNorm = std::clamp((linearSpread - 0.316) / (0.60 - 0.316), 0.0, 1.0);
+  const double posNorm = std::clamp((posCondRatio - 0.03) / (0.18 - 0.03), 0.0, 1.0);
+  return static_cast<int>(std::lround(100.0 * (0.55 * rotNorm + 0.45 * posNorm)));
+}
+
+double ComputeLiveAxisSpreadRatio(const std::vector<CalibSamplePair>& samples) {
+  const std::size_t n = samples.size();
+  if (n < 12) return -1.0;
+  const std::size_t stride = std::max<std::size_t>(1, n / 48);
+  std::vector<std::size_t> idx;
+  idx.reserve(48);
+  for (std::size_t i = 0; i < n; i += stride) idx.push_back(i);
+  if (idx.back() != n - 1) idx.push_back(n - 1);
+
+  Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
+  int validPairs = 0;
+  for (std::size_t a = 0; a < idx.size(); ++a) {
+    const auto& sa = samples[idx[a]];
+    const Eigen::Matrix3d rAiT = sa.rawFromRef.linear().transpose();
+    const Eigen::Matrix3d rBiT = sa.worldFromTarget.linear().transpose();
+    for (std::size_t b = a + 1; b < idx.size(); ++b) {
+      const auto& sb = samples[idx[b]];
+      Eigen::Quaterniond qA(sb.rawFromRef.linear() * rAiT);
+      Eigen::Quaterniond qB(sb.worldFromTarget.linear() * rBiT);
+      qA.normalize();
+      qB.normalize();
+      Eigen::AngleAxisd aaA(qA), aaB(qB);
+      const double angA = aaA.angle();
+      const double angB = aaB.angle();
+      if (angA < kMinPairAngleRad || angA > kMaxPairAngleRad) continue;
+      if (angB < kMinPairAngleRad || angB > kMaxPairAngleRad) continue;
+      if (std::abs(angA - angB) >= kMaxPairAngleDiffRad) continue;
+      const Eigen::Vector3d axisA = aaA.axis();
+      const Eigen::Vector3d axisB = aaB.axis();
+      if (!axisA.allFinite() || !axisB.allFinite()) continue;
+      const double weight = std::sin(0.25 * (angA + angB));
+      cov.noalias() += weight * (axisA * axisB.transpose());
+      ++validPairs;
+    }
+  }
+  if (validPairs < 4) return -1.0;
+  Eigen::JacobiSVD<Eigen::Matrix3d> svd(cov);
+  const Eigen::Vector3d sv = svd.singularValues();
+  if (!(sv(0) > 1e-6)) return 0.0;
+  return sv(1) / sv(0);
+}
+
+void EvaluateCalibrationQuality(double rmsMm,
+                                int axisCoveragePct,
+                                int* outScore,
+                                std::string* outGrade,
+                                std::string* outHint) {
+  const double rms = std::isfinite(rmsMm) && rmsMm >= 0.0 ? rmsMm : 999.0;
+  double rmsScore = 0.0;
+  if (rms <= 3.0) {
+    rmsScore = 100.0;
+  } else if (rms <= 8.0) {
+    rmsScore = 100.0 - 15.0 * (rms - 3.0) / 5.0;
+  } else if (rms <= 18.0) {
+    rmsScore = 85.0 - 20.0 * (rms - 8.0) / 10.0;
+  } else if (rms <= 35.0) {
+    rmsScore = 65.0 - 25.0 * (rms - 18.0) / 17.0;
+  } else if (rms <= 60.0) {
+    rmsScore = 40.0 - 30.0 * (rms - 35.0) / 25.0;
+  } else {
+    rmsScore = 5.0;
+  }
+
+  int rmsGrade = 1;  // 1=poor, 2=fair, 3=good, 4=excellent
+  if (rms <= 8.0) rmsGrade = 4;
+  else if (rms <= 18.0) rmsGrade = 3;
+  else if (rms <= 35.0) rmsGrade = 2;
+
+  const bool haveCov = axisCoveragePct >= 0;
+  const int cov = haveCov ? std::clamp(axisCoveragePct, 0, 100) : -1;
+  int covGrade = 4;
+  if (haveCov) {
+    if (cov >= 70) covGrade = 4;
+    else if (cov >= 45) covGrade = 3;
+    else if (cov >= 25) covGrade = 2;
+    else covGrade = 1;
+  }
+
+  const int finalGrade = haveCov ? std::min(rmsGrade, covGrade) : rmsGrade;
+  double rawScore = haveCov ? (0.55 * rmsScore + 0.45 * static_cast<double>(cov)) : rmsScore;
+  int minScore = 5, maxScore = 39;
+  const char* gradeStr = "poor";
+  std::string hint;
+  switch (finalGrade) {
+    case 4:
+      minScore = 85;
+      maxScore = 100;
+      gradeStr = "excellent";
+      hint = "校准数据质量极佳，多轴覆盖充分，可长期稳定使用";
+      break;
+    case 3:
+      minScore = 65;
+      maxScore = 84;
+      gradeStr = "good";
+      hint = "校准数据质量良好，满足日常与全身追踪使用";
+      break;
+    case 2:
+      minScore = 40;
+      maxScore = 64;
+      gradeStr = "fair";
+      hint = (haveCov && covGrade < rmsGrade)
+                 ? "数据质量一般（多轴覆盖偏窄），若大角度转头有晃动建议重校"
+                 : "数据质量一般（拟合残差偏高），建议放慢速度重新校准";
+      break;
+    default:
+      minScore = 5;
+      maxScore = 39;
+      gradeStr = "poor";
+      hint = (haveCov && covGrade < rmsGrade)
+                 ? "数据质量偏弱（旋转方向偏单一），建议充分抬头/低头/歪头后重校"
+                 : "数据质量偏弱（拟合误差较大），建议稳固设备并放慢动作重校";
+      break;
+  }
+
+  if (outScore) *outScore = std::clamp(static_cast<int>(std::lround(rawScore)), minScore, maxScore);
+  if (outGrade) *outGrade = gradeStr;
+  if (outHint) *outHint = std::move(hint);
+}
+
 }  // namespace
 
 bool SpaceCalibManual::IsIdentity() const {
@@ -143,7 +271,9 @@ bool SolveSpaceCalibration(const std::vector<CalibSamplePair>& samples,
                            Eigen::Isometry3d* outY,
                            Eigen::Isometry3d* outC,
                            double* outRmsErrorMm,
-                           std::string* outError) {
+                           std::string* outError,
+                           CalibSolveMetrics* outMetrics) {
+  if (outMetrics) *outMetrics = CalibSolveMetrics{};
   const std::size_t n = samples.size();
   if (n < 12) {
     if (outError) *outError = "采样数量不足，请沿多个方向画 8 字旋转设备";
@@ -188,7 +318,9 @@ bool SolveSpaceCalibration(const std::vector<CalibSamplePair>& samples,
 
   Eigen::JacobiSVD<Eigen::Matrix3d> svdRot(cov, Eigen::ComputeFullU | Eigen::ComputeFullV);
   const Eigen::Vector3d sv = svdRot.singularValues();
-  if (!(sv(0) > 1e-6) || (sv(1) / sv(0)) <= kMinAxisSpreadRatio) {
+  const double axisSpreadRatio = (sv(0) > 1e-6) ? (sv(1) / sv(0)) : 0.0;
+  if (outMetrics) outMetrics->axisSpreadRatio = axisSpreadRatio;
+  if (!(sv(0) > 1e-6) || axisSpreadRatio <= kMinAxisSpreadRatio) {
     if (outError) *outError = "请沿多个方向画 8 字旋转设备";
     return false;
   }
@@ -218,7 +350,9 @@ bool SolveSpaceCalibration(const std::vector<CalibSamplePair>& samples,
 
   Eigen::JacobiSVD<Eigen::MatrixXd> svdPos(G, Eigen::ComputeThinU | Eigen::ComputeThinV);
   const auto& gsv = svdPos.singularValues();
-  if (gsv.size() < 6 || !(gsv(0) > 1e-6) || (gsv(5) / gsv(0)) < 1e-4) {
+  const double posCondRatio = (gsv.size() >= 6 && gsv(0) > 1e-6) ? (gsv(5) / gsv(0)) : 0.0;
+  if (outMetrics) outMetrics->posCondRatio = posCondRatio;
+  if (gsv.size() < 6 || !(gsv(0) > 1e-6) || posCondRatio < 1e-4) {
     if (outError) *outError = "请沿多个方向画 8 字旋转设备";
     return false;
   }
@@ -250,6 +384,15 @@ bool SolveSpaceCalibration(const std::vector<CalibSamplePair>& samples,
     outC->translation() = tC;
   }
   if (outRmsErrorMm) *outRmsErrorMm = rmsMm;
+  if (outMetrics) {
+    outMetrics->rmsErrorMm = rmsMm;
+    outMetrics->axisSpreadRatio = axisSpreadRatio;
+    outMetrics->posCondRatio = posCondRatio;
+    outMetrics->axisCoveragePct = ComputeAxisCoveragePct(axisSpreadRatio, posCondRatio);
+    EvaluateCalibrationQuality(rmsMm, outMetrics->axisCoveragePct,
+                               &outMetrics->qualityScore, &outMetrics->qualityGrade,
+                               &outMetrics->qualityHint);
+  }
   if (outError) outError->clear();
   return true;
 }
@@ -313,6 +456,8 @@ void SpaceCalibrator::LoadFromJson(const json& j) {
   mountLearned_ = false;
   mountTrackerSerial_.clear();
   mountC_ = Eigen::Isometry3d::Identity();
+  mountRmsErrorMm_ = 0.0;
+  mountAxisCoveragePct_ = -1;
   if (j.contains("mount") && j["mount"].is_object()) {
     const auto& m = j["mount"];
     const bool learned = m.value("learned", false);
@@ -321,6 +466,8 @@ void SpaceCalibrator::LoadFromJson(const json& j) {
     if (learned && JsonToIsometry(m, &c)) {
       mountC_ = c;
       mountTrackerSerial_ = trk;
+      mountRmsErrorMm_ = m.value("rmsErrorMm", 0.0);
+      mountAxisCoveragePct_ = m.value("axisCoveragePct", -1);
       if (!contTrackerSerial_.empty() && trk == contTrackerSerial_) {
         mountLearned_ = true;
       }
@@ -336,6 +483,7 @@ void SpaceCalibrator::LoadFromJson(const json& j) {
       if (rj.value("hasY", false) && JsonToIsometry(rj, &slot.y)) {
         slot.hasY = true;
         slot.rmsErrorMm = rj.value("rmsErrorMm", 0.0);
+        slot.axisCoveragePct = rj.value("axisCoveragePct", -1);
       }
       rooms_[roomKey] = slot;
     }
@@ -344,6 +492,8 @@ void SpaceCalibrator::LoadFromJson(const json& j) {
   instantAligned_ = false;
   ResetContinuousRuntimeState();
   samples_.clear();
+  liveNeedsMultiAxis_ = false;
+  liveQualityHint_.clear();
   lastError_.clear();
 
   if (autoApply_) {
@@ -351,6 +501,8 @@ void SpaceCalibrator::LoadFromJson(const json& j) {
   } else {
     hasCalibration_ = false;
     y_ = Eigen::Isometry3d::Identity();
+    rmsErrorMm_ = 0.0;
+    axisCoveragePct_ = -1;
     manual_ = {};
     state_ = (continuous_ && enabled_ && !contTrackerSerial_.empty())
                  ? (mountLearned_ ? "idle" : "learning_mount")
@@ -398,6 +550,8 @@ void SpaceCalibrator::SyncExternalConfig(const json& j) {
       mountLearned_ = false;
       mountTrackerSerial_.clear();
       mountC_ = Eigen::Isometry3d::Identity();
+      mountRmsErrorMm_ = 0.0;
+      mountAxisCoveragePct_ = -1;
       instantAligned_ = false;
     } else if (m.is_object()) {
       const bool extLearned = m.value("learned", false);
@@ -406,6 +560,8 @@ void SpaceCalibrator::SyncExternalConfig(const json& j) {
       if (!mountLearned_ && extLearned && JsonToIsometry(m, &extC)) {
         mountC_ = extC;
         mountTrackerSerial_ = extTrk;
+        mountRmsErrorMm_ = m.value("rmsErrorMm", 0.0);
+        mountAxisCoveragePct_ = m.value("axisCoveragePct", -1);
         if (!contTrackerSerial_.empty() && extTrk == contTrackerSerial_) {
           mountLearned_ = true;
         }
@@ -419,6 +575,8 @@ void SpaceCalibrator::SyncExternalConfig(const json& j) {
       mountLearned_ = true;
     }
     samples_.clear();
+    liveNeedsMultiAxis_ = false;
+    liveQualityHint_.clear();
     instantAligned_ = false;
     ResetContinuousRuntimeState();
   }
@@ -434,6 +592,7 @@ void SpaceCalibrator::SyncExternalConfig(const json& j) {
       if (rj.value("hasY", false) && JsonToIsometry(rj, &parsed.y)) {
         parsed.hasY = true;
         parsed.rmsErrorMm = rj.value("rmsErrorMm", 0.0);
+        parsed.axisCoveragePct = rj.value("axisCoveragePct", -1);
       }
       if (roomKey == curKey) {
         if (rj.contains("manual")) {
@@ -444,10 +603,12 @@ void SpaceCalibrator::SyncExternalConfig(const json& j) {
           y_ = parsed.y;
           lastSavedY_ = y_;
           rmsErrorMm_ = parsed.rmsErrorMm;
+          axisCoveragePct_ = parsed.axisCoveragePct;
           hasCalibration_ = true;
           rooms_[curKey].hasY = true;
           rooms_[curKey].y = y_;
           rooms_[curKey].rmsErrorMm = rmsErrorMm_;
+          rooms_[curKey].axisCoveragePct = axisCoveragePct_;
         }
       } else {
         rooms_[roomKey] = parsed;
@@ -460,6 +621,7 @@ void SpaceCalibrator::SyncExternalConfig(const json& j) {
       y_ = Eigen::Isometry3d::Identity();
       lastSavedY_ = y_;
       rmsErrorMm_ = 0.0;
+      axisCoveragePct_ = -1;
       manual_ = {};
       instantAligned_ = false;
       ResetContinuousRuntimeState();
@@ -503,6 +665,7 @@ json SpaceCalibrator::ToJson() const {
       rj["p"] = iso["p"];
       rj["q"] = iso["q"];
       rj["rmsErrorMm"] = slot.rmsErrorMm;
+      if (slot.axisCoveragePct >= 0) rj["axisCoveragePct"] = slot.axisCoveragePct;
     }
     rj["manual"] = ManualToJson(slot.manual);
     roomsJson[key] = std::move(rj);
@@ -511,6 +674,10 @@ json SpaceCalibrator::ToJson() const {
   json mountJson = IsometryToJson(mountC_);
   mountJson["learned"] = mountLearned_;
   mountJson["trackerSerial"] = mountLearned_ ? contTrackerSerial_ : mountTrackerSerial_;
+  if (mountLearned_) {
+    mountJson["rmsErrorMm"] = mountRmsErrorMm_;
+    if (mountAxisCoveragePct_ >= 0) mountJson["axisCoveragePct"] = mountAxisCoveragePct_;
+  }
 
   return json{
       {"enabled", enabled_},
@@ -533,6 +700,7 @@ void SpaceCalibrator::SaveToCurrentSlot() {
   slot.hasY = hasCalibration_;
   slot.y = y_;
   slot.rmsErrorMm = rmsErrorMm_;
+  slot.axisCoveragePct = axisCoveragePct_;
   slot.manual = manual_;
   lastSavedY_ = y_;
 }
@@ -544,12 +712,14 @@ void SpaceCalibrator::ApplyRoomSlot(const std::string& key) {
     y_ = it->second.hasY ? it->second.y : Eigen::Isometry3d::Identity();
     lastSavedY_ = y_;
     rmsErrorMm_ = it->second.hasY ? it->second.rmsErrorMm : 0.0;
+    axisCoveragePct_ = it->second.hasY ? it->second.axisCoveragePct : -1;
     manual_ = it->second.manual;
   } else {
     hasCalibration_ = false;
     y_ = Eigen::Isometry3d::Identity();
     lastSavedY_ = y_;
     rmsErrorMm_ = 0.0;
+    axisCoveragePct_ = -1;
     manual_ = {};
   }
 
@@ -610,6 +780,8 @@ bool SpaceCalibrator::StartStatic(const std::string& refSerial, const std::strin
   refSerial_ = refSerial.empty() ? "hmd" : refSerial;
   targetSerial_ = targetSerial;
   samples_.clear();
+  liveNeedsMultiAxis_ = false;
+  liveQualityHint_.clear();
   lastSampleTime_ = -1e300;
   lastError_.clear();
   state_ = "sampling";
@@ -620,6 +792,8 @@ bool SpaceCalibrator::StartStatic(const std::string& refSerial, const std::strin
 
 void SpaceCalibrator::Cancel() {
   samples_.clear();
+  liveNeedsMultiAxis_ = false;
+  liveQualityHint_.clear();
   lastError_.clear();
   coastingFrozen_ = false;
   if (continuous_ && enabled_ && !contTrackerSerial_.empty()) {
@@ -639,8 +813,12 @@ bool SpaceCalibrator::SetContinuous(bool enabled, const std::optional<std::strin
     // 切换了不同的参考追踪器时，需重新学习支架偏移（除非与已记忆的追踪器一致）
     if (mountTrackerSerial_ != contTrackerSerial_ || contTrackerSerial_.empty()) {
       mountLearned_ = false;
+    } else {
+      mountLearned_ = true;
     }
     samples_.clear();
+    liveNeedsMultiAxis_ = false;
+    liveQualityHint_.clear();
     instantAligned_ = false;
   }
   if (enabled && contTrackerSerial_.empty()) {
@@ -652,6 +830,8 @@ bool SpaceCalibrator::SetContinuous(bool enabled, const std::optional<std::strin
   ResetContinuousRuntimeState();
   lastError_.clear();
   samples_.clear();
+  liveNeedsMultiAxis_ = false;
+  liveQualityHint_.clear();
   lastSampleTime_ = -1e300;
 
   if (continuous_) {
@@ -669,9 +849,13 @@ void SpaceCalibrator::ResetMount() {
   mountLearned_ = false;
   mountTrackerSerial_.clear();
   mountC_ = Eigen::Isometry3d::Identity();
+  mountRmsErrorMm_ = 0.0;
+  mountAxisCoveragePct_ = -1;
   instantAligned_ = false;
   ResetContinuousRuntimeState();
   samples_.clear();
+  liveNeedsMultiAxis_ = false;
+  liveQualityHint_.clear();
   lastSampleTime_ = -1e300;
   lastError_.clear();
   if (continuous_ && enabled_ && !contTrackerSerial_.empty()) {
@@ -714,6 +898,8 @@ void SpaceCalibrator::SetEnabled(std::optional<bool> enabled, std::optional<bool
     }
     if (!enabled_) {
       samples_.clear();
+      liveNeedsMultiAxis_ = false;
+      liveQualityHint_.clear();
       lastError_.clear();
       ResetContinuousRuntimeState();
       pendingStartBuzz_.clear();
@@ -746,8 +932,11 @@ void SpaceCalibrator::ClearCurrentRoom() {
   y_ = Eigen::Isometry3d::Identity();
   lastSavedY_ = y_;
   rmsErrorMm_ = 0.0;
+  axisCoveragePct_ = -1;
   manual_ = {};
   samples_.clear();
+  liveNeedsMultiAxis_ = false;
+  liveQualityHint_.clear();
   lastError_.clear();
   instantAligned_ = false;
   ResetContinuousRuntimeState();
@@ -808,6 +997,13 @@ void SpaceCalibrator::Step(double now,
 
     samples_.push_back({ref->rawFromRef, tgt->worldFromTarget});
     lastSampleTime_ = now;
+    if (samples_.size() >= 18) {
+      const double spread = ComputeLiveAxisSpreadRatio(samples_);
+      liveNeedsMultiAxis_ = (spread >= 0.0 && spread < 0.16);
+      liveQualityHint_ = liveNeedsMultiAxis_
+                             ? "旋转方向偏单一，请补充抬头、低头与左右歪头动作"
+                             : "请沿多个方向缓慢画 8 字旋转设备";
+    }
 
     const int targetCount = SamplesTargetForSpeed(speed_);
     if (static_cast<int>(samples_.size()) >= targetCount) {
@@ -815,10 +1011,14 @@ void SpaceCalibrator::Step(double now,
       Eigen::Isometry3d solvedY, solvedC;
       double rmsMm = 0.0;
       std::string err;
-      if (SolveSpaceCalibration(samples_, &solvedY, &solvedC, &rmsMm, &err)) {
+      CalibSolveMetrics metrics;
+      if (SolveSpaceCalibration(samples_, &solvedY, &solvedC, &rmsMm, &err, &metrics)) {
         y_ = solvedY;
         hasCalibration_ = true;
         rmsErrorMm_ = rmsMm;
+        axisCoveragePct_ = metrics.axisCoveragePct;
+        liveNeedsMultiAxis_ = false;
+        liveQualityHint_.clear();
         state_ = "aligned";
         lastError_.clear();
         pendingSuccessBuzz_ = targetSerial_;
@@ -827,6 +1027,8 @@ void SpaceCalibrator::Step(double now,
       } else {
         state_ = "error";
         lastError_ = err;
+        liveNeedsMultiAxis_ = (metrics.axisSpreadRatio <= 0.16);
+        liveQualityHint_ = err;
       }
     }
     return;
@@ -910,20 +1112,34 @@ void SpaceCalibrator::Step(double now,
       }
       samples_.push_back({hmd->rawFromRef, tgt->worldFromTarget});
       lastSampleTime_ = now;
+      if (samples_.size() >= 18) {
+        const double spread = ComputeLiveAxisSpreadRatio(samples_);
+        liveNeedsMultiAxis_ = (spread >= 0.0 && spread < 0.16);
+        liveQualityHint_ = liveNeedsMultiAxis_
+                               ? "旋转方向偏单一，请补充抬头、低头与左右歪头动作"
+                               : "请缓慢多方向转头以学习支架偏移";
+      }
 
       // 收集满目标样本数（60 帧，处于 45..100 区间）后尝试自动解算支架偏移 C 与房间变换 Y
       if (static_cast<int>(samples_.size()) >= kMountLearnTarget) {
         Eigen::Isometry3d solvedY, solvedC;
         double rmsMm = 0.0;
         std::string err;
-        if (SolveSpaceCalibration(samples_, &solvedY, &solvedC, &rmsMm, &err) && rmsMm < 60.0) {
+        CalibSolveMetrics metrics;
+        const bool solved = SolveSpaceCalibration(samples_, &solvedY, &solvedC, &rmsMm, &err, &metrics);
+        if (solved && rmsMm < 60.0) {
           mountC_ = solvedC;
           mountTrackerSerial_ = contTrackerSerial_;
+          mountRmsErrorMm_ = rmsMm;
+          mountAxisCoveragePct_ = metrics.axisCoveragePct;
           mountLearned_ = true;
           y_ = solvedY;
           hasCalibration_ = true;
           instantAligned_ = true;
           rmsErrorMm_ = rmsMm;
+          axisCoveragePct_ = metrics.axisCoveragePct;
+          liveNeedsMultiAxis_ = false;
+          liveQualityHint_.clear();
           ResetContinuousRuntimeState();
           lastContTime_ = now;
           hasLastStepPose_ = true;
@@ -941,6 +1157,14 @@ void SpaceCalibrator::Step(double now,
           SaveToCurrentSlot();
           lastAutoSaveTime_ = now;
           dirty_ = true;
+        } else if (!solved) {
+          liveNeedsMultiAxis_ = (metrics.axisSpreadRatio <= 0.16 || metrics.posCondRatio < 0.02);
+          liveQualityHint_ = liveNeedsMultiAxis_
+                                 ? "旋转方向偏单一，请补充抬头、低头与左右歪头动作"
+                                 : "姿态变化不足，请多方向缓慢转头完成学习";
+        } else {
+          liveNeedsMultiAxis_ = false;
+          liveQualityHint_ = "拟合误差偏大，请放慢速度并确保追踪器固定稳固";
         }
       }
       return;
@@ -1299,12 +1523,38 @@ SpaceCalibTelemetry SpaceCalibrator::Telemetry() const {
                    : 0.0;
   if (t.state == "aligned") t.progress = 1.0;
 
-  t.rmsErrorMm = rmsErrorMm_;
+  const bool useMountQuality = continuous_ && mountLearned_ &&
+                               (mountAxisCoveragePct_ >= 0 || mountRmsErrorMm_ > 1e-9);
+  const double effectiveRms = useMountQuality ? mountRmsErrorMm_ : rmsErrorMm_;
+  const int effectiveCov = useMountQuality ? mountAxisCoveragePct_ : axisCoveragePct_;
+
+  t.rmsErrorMm = effectiveRms;
   t.liveOffsetMm = liveOffsetMm_;
   t.roomId = roomId_;
   t.autoApply = autoApply_;
   t.manual = manual_;
   t.lastError = lastError_;
+
+  if (state_ == "sampling" || state_ == "learning_mount") {
+    t.needsMultiAxisHint = liveNeedsMultiAxis_;
+    t.qualityGrade = "none";
+    t.qualityScore = 0;
+    t.axisCoveragePct = -1;
+    t.qualityHint = !liveQualityHint_.empty()
+                        ? liveQualityHint_
+                        : (state_ == "learning_mount"
+                               ? "请缓慢多方向转头以学习支架偏移"
+                               : "请沿多个方向缓慢画 8 字旋转设备");
+  } else if (hasCalibration_ || useMountQuality) {
+    t.axisCoveragePct = effectiveCov;
+    EvaluateCalibrationQuality(effectiveRms, effectiveCov, &t.qualityScore, &t.qualityGrade, &t.qualityHint);
+    if (state_ == "frozen_coasting") {
+      t.qualityHint = "绑头追踪器暂时遮挡，已冻结防飘，恢复可见后自动继续";
+    }
+  } else if (state_ == "error" && !liveQualityHint_.empty()) {
+    t.needsMultiAxisHint = liveNeedsMultiAxis_;
+    t.qualityHint = liveQualityHint_;
+  }
   return t;
 }
 
@@ -1327,6 +1577,11 @@ json SpaceCalibrator::TelemetryToJson(const SpaceCalibTelemetry& t) {
       {"samplesTarget", t.samplesTarget},
       {"rmsErrorMm", t.rmsErrorMm},
       {"liveOffsetMm", t.liveOffsetMm ? json(*t.liveOffsetMm) : json(nullptr)},
+      {"axisCoveragePct", t.axisCoveragePct},
+      {"qualityScore", t.qualityScore},
+      {"qualityGrade", t.qualityGrade},
+      {"qualityHint", t.qualityHint},
+      {"needsMultiAxisHint", t.needsMultiAxisHint},
       {"roomId", t.roomId},
       {"autoApply", t.autoApply},
       {"manual", ManualToJson(t.manual)},

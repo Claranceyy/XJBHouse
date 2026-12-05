@@ -228,6 +228,8 @@ pub fn prepare_overlay_window(app: &AppHandle) {
     let _ = win.set_title("XJBHouse VR Overlay");
     let _ = win.set_min_size(None::<tauri::PhysicalSize<u32>>);
     let _ = win.set_decorations(false);
+    let _ = win.set_shadow(false);
+    let _ = win.set_background_color(Some(tauri::window::Color(9, 11, 16, 255)));
     let _ = win.set_skip_taskbar(true);
     let _ = win.set_resizable(false);
     let _ = win.set_size(tauri::PhysicalSize::new(OVERLAY_WIDTH, OVERLAY_HEIGHT));

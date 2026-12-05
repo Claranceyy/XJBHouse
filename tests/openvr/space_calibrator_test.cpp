@@ -791,3 +791,169 @@ TEST(SpaceCalibrator, DanceHeadTurnDampsSteadyUpdateWithoutBlockingExplicitRecen
   EXPECT_LT(PosErrorMm(afterRecenter.translation(), recenteredY.translation()), 0.5);
   EXPECT_LT(AngleErrorDeg(afterRecenter.linear(), recenteredY.linear()), 0.05);
 }
+
+TEST(SpaceCalibrator, QualityMetricsExcellentOnRichMultiAxisAndPersisted) {
+  const Eigen::Isometry3d trueY = MakeIso(Eigen::Vector3d(0.8, -0.1, -1.4), 68.0, -1.0, 0.5);
+  const Eigen::Isometry3d mountC = MakeIso(Eigen::Vector3d(0.01, 0.11, -0.05), 35.0, -12.0, 4.0);
+  const Eigen::Isometry3d mountCInv = mountC.inverse();
+
+  SpaceCalibrator cal;
+  cal.SetRoomId("room-q-1");
+  std::string err;
+  ASSERT_TRUE(cal.SetContinuous(true, "LHR-HEAD", true, &err)) << err;
+
+  double now = 1.0;
+  for (int i = 0; i < 240 && !cal.Telemetry().mountLearned; ++i) {
+    now += 0.025;
+    const Eigen::Isometry3d b = FigureEightPose(i * 0.05);
+    CalibRefPose hmd{"QUEST3", true, true, 0.9, trueY * b * mountCInv};
+    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.9, b};
+    cal.Step(now, &hmd, {}, {headTk});
+  }
+
+  const auto st = cal.Telemetry();
+  ASSERT_TRUE(st.mountLearned);
+  EXPECT_EQ(st.qualityGrade, "excellent");
+  EXPECT_GE(st.qualityScore, 85);
+  EXPECT_GE(st.axisCoveragePct, 70);
+  EXPECT_FALSE(st.needsMultiAxisHint);
+  EXPECT_FALSE(st.qualityHint.empty());
+
+  const nlohmann::json tj = SpaceCalibrator::TelemetryToJson(st);
+  EXPECT_EQ(tj["qualityGrade"], "excellent");
+  EXPECT_GE(tj["axisCoveragePct"].get<int>(), 70);
+  EXPECT_GE(tj["qualityScore"].get<int>(), 85);
+
+  // 持久化后在新房间重新加载，仍保留已学支架的数据质量评级
+  const nlohmann::json saved = cal.ToJson();
+  ASSERT_TRUE(saved["mount"].contains("axisCoveragePct"));
+  SpaceCalibrator rebooted;
+  rebooted.SetRoomId("room-q-2");
+  rebooted.LoadFromJson(saved);
+  const auto st2 = rebooted.Telemetry();
+  EXPECT_TRUE(st2.mountLearned);
+  EXPECT_EQ(st2.qualityGrade, "excellent");
+  EXPECT_GE(st2.axisCoveragePct, 70);
+}
+
+TEST(SpaceCalibrator, QualityMetricsDowngradesOnHighNoiseOrNarrowRotation) {
+  const Eigen::Isometry3d trueY = MakeIso(Eigen::Vector3d(-1.1, 0.2, 1.3), -45.0, 2.0, -1.5);
+  const Eigen::Isometry3d trueC = MakeIso(Eigen::Vector3d(0.03, 0.08, -0.04), 20.0, -10.0, 8.0);
+  const Eigen::Isometry3d trueCInv = trueC.inverse();
+
+  // 1. 窄角度近似单轴旋转（大幅左右转 + 较弱俯仰/翻滚）：虽能解出且残差极低，但多轴覆盖偏低、质量应降级并提示
+  std::vector<CalibSamplePair> narrowSamples;
+  for (int i = 0; i < 80; ++i) {
+    const double t = i * 0.07;
+    const Eigen::Isometry3d b = MakeIso(
+        Eigen::Vector3d(0.2 * std::sin(t), 1.5, -0.3),
+        55.0 * std::sin(1.2 * t),
+        18.0 * std::sin(1.9 * t + 0.5),
+        3.0 * std::cos(1.5 * t));
+    narrowSamples.push_back({trueY * b * trueCInv, b});
+  }
+  Eigen::Isometry3d outY, outC;
+  double rmsMm = 0.0;
+  std::string err;
+  lh::openvr::CalibSolveMetrics narrowMetrics;
+  ASSERT_TRUE(SolveSpaceCalibration(narrowSamples, &outY, &outC, &rmsMm, &err, &narrowMetrics)) << err;
+  EXPECT_LT(rmsMm, 1.0);
+  EXPECT_LT(narrowMetrics.axisCoveragePct, 45)
+      << "spread=" << narrowMetrics.axisSpreadRatio << " posCond=" << narrowMetrics.posCondRatio;
+  EXPECT_NE(narrowMetrics.qualityGrade, "excellent");
+  EXPECT_NE(narrowMetrics.qualityGrade, "good");
+
+  // 1b. 正常佩戴自然转头（左右 ±45°、俯仰 ±25°、歪头 ±15°）：应达到数据极佳
+  std::vector<CalibSamplePair> naturalHeadSamples;
+  for (int i = 0; i < 80; ++i) {
+    const double t = i * 0.07;
+    const Eigen::Isometry3d b = MakeIso(
+        Eigen::Vector3d(0.15 * std::sin(t), 1.60 + 0.08 * std::sin(1.7 * t), -0.25 + 0.12 * std::cos(1.1 * t)),
+        45.0 * std::sin(1.1 * t),
+        25.0 * std::sin(1.9 * t + 0.4),
+        15.0 * std::cos(1.4 * t - 0.3));
+    naturalHeadSamples.push_back({trueY * b * trueCInv, b});
+  }
+  lh::openvr::CalibSolveMetrics naturalMetrics;
+  ASSERT_TRUE(SolveSpaceCalibration(naturalHeadSamples, &outY, &outC, &rmsMm, &err, &naturalMetrics)) << err;
+  EXPECT_EQ(naturalMetrics.qualityGrade, "excellent")
+      << "cov=" << naturalMetrics.axisCoveragePct << " spread=" << naturalMetrics.axisSpreadRatio
+      << " posCond=" << naturalMetrics.posCondRatio;
+
+  // 2. 丰富多轴轨迹叠加明显位置噪声（~28 mm 级别），质量应评为 fair 或 poor
+  std::mt19937 rng(7);
+  std::normal_distribution<double> noise(0.0, 0.016);  // 3D RMS ≈ sqrt(3) * 16mm ≈ 27.7mm
+  std::vector<CalibSamplePair> noisySamples;
+  for (int i = 0; i < 90; ++i) {
+    const Eigen::Isometry3d b = FigureEightPose(i * 0.06);
+    Eigen::Isometry3d a = trueY * b * trueCInv;
+    a.translation() += Eigen::Vector3d(noise(rng), noise(rng), noise(rng));
+    noisySamples.push_back({a, b});
+  }
+  lh::openvr::CalibSolveMetrics noisyMetrics;
+  ASSERT_TRUE(SolveSpaceCalibration(noisySamples, &outY, &outC, &rmsMm, &err, &noisyMetrics)) << err;
+  EXPECT_GT(rmsMm, 18.0);
+  EXPECT_LT(rmsMm, 35.0);
+  EXPECT_EQ(noisyMetrics.qualityGrade, "fair");
+  EXPECT_GE(noisyMetrics.axisCoveragePct, 70);
+}
+
+TEST(SpaceCalibrator, LiveMultiAxisHintDuringMountLearningAndLegacyJsonCompat) {
+  const Eigen::Isometry3d trueY = MakeIso(Eigen::Vector3d(0.4, 0.0, -1.0), 40.0, 0.0, 0.0);
+  const Eigen::Isometry3d mountC = MakeIso(Eigen::Vector3d(0.0, 0.10, -0.03), 0.0, -10.0, 0.0);
+  const Eigen::Isometry3d mountCInv = mountC.inverse();
+
+  SpaceCalibrator cal;
+  cal.SetRoomId("room-live-hint");
+  std::string err;
+  ASSERT_TRUE(cal.SetContinuous(true, "LHR-HEAD", true, &err)) << err;
+
+  // 1. 前 30 帧仅绕 Y 轴水平转头：应触发 needsMultiAxisHint 提示
+  double now = 1.0;
+  for (int i = 0; i < 65 && cal.Telemetry().samplesCollected < 30; ++i) {
+    now += 0.025;
+    const double yaw = 65.0 * std::sin(0.14 * i) + 2.5 * i;
+    const Eigen::Isometry3d b = MakeIso(Eigen::Vector3d(0.1, 1.6, -0.2), yaw, 0.0, 0.0);
+    CalibRefPose hmd{"PICO4", true, true, 0.8, trueY * b * mountCInv};
+    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.8, b};
+    cal.Step(now, &hmd, {}, {headTk});
+  }
+  const auto midSt = cal.Telemetry();
+  EXPECT_EQ(midSt.state, "learning_mount");
+  EXPECT_GE(midSt.samplesCollected, 20);
+  EXPECT_TRUE(midSt.needsMultiAxisHint);
+  EXPECT_NE(midSt.qualityHint.find("抬头"), std::string::npos) << midSt.qualityHint;
+
+  // 2. 补充多轴转动后应顺利完成学习并消除提示
+  for (int i = 0; i < 240 && !cal.Telemetry().mountLearned; ++i) {
+    now += 0.025;
+    const Eigen::Isometry3d b = FigureEightPose(i * 0.055);
+    CalibRefPose hmd{"PICO4", true, true, 0.9, trueY * b * mountCInv};
+    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.9, b};
+    cal.Step(now, &hmd, {}, {headTk});
+  }
+  const auto doneSt = cal.Telemetry();
+  ASSERT_TRUE(doneSt.mountLearned);
+  EXPECT_FALSE(doneSt.needsMultiAxisHint);
+  EXPECT_NE(doneSt.qualityGrade, "none");
+
+  // 3. 兼容旧版 settings.json（无 axisCoveragePct 字段，仅房间 rmsErrorMm）
+  const nlohmann::json legacy = {
+      {"enabled", true},
+      {"autoApply", true},
+      {"continuous", false},
+      {"rooms",
+       {{"legacy-room",
+         {{"hasY", true},
+          {"p", {0.5, 0.1, -0.8}},
+          {"q", {1.0, 0.0, 0.0, 0.0}},
+          {"rmsErrorMm", 4.2}}}}},
+  };
+  SpaceCalibrator legacyCal;
+  legacyCal.SetRoomId("legacy-room");
+  legacyCal.LoadFromJson(legacy);
+  const auto legSt = legacyCal.Telemetry();
+  EXPECT_EQ(legSt.qualityGrade, "excellent");
+  EXPECT_EQ(legSt.axisCoveragePct, -1);
+  EXPECT_GE(legSt.qualityScore, 85);
+}

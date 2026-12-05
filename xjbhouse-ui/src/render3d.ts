@@ -5,6 +5,8 @@ export interface RoomRenderOptions {
   showRays: boolean;
   showTrails: boolean;
   isDark: boolean;
+  accentRgb?: [number, number, number] | null;
+  baseNames?: Record<string, string>;
 }
 
 type V3 = [number, number, number];
@@ -770,15 +772,16 @@ export class HolographicRoomRenderer {
     const dpr = window.devicePixelRatio || 1;
     const ctx = this.ctx;
     const dark = opts.isDark;
+    const accentRgb: RGB = opts.accentRgb ?? [66, 133, 244];
     const cam = this.buildCamera(w, h);
     ctx.clearRect(0, 0, w, h);
 
-    // Ultra-subtle architectural floor vignette (zero neon tint)
-    const grad = ctx.createRadialGradient(w * 0.5, h * 0.56, 8, w * 0.5, h * 0.56, w * 0.52);
+    // Subtle HMD-synced atmospheric floor vignette
+    const grad = ctx.createRadialGradient(w * 0.5, h * 0.54, 8, w * 0.5, h * 0.54, w * 0.54);
     if (dark) {
-      grad.addColorStop(0, 'rgba(255, 255, 255, 0.032)');
-      grad.addColorStop(0.55, 'rgba(148, 163, 184, 0.014)');
-      grad.addColorStop(1, 'rgba(10, 11, 13, 0)');
+      grad.addColorStop(0, rgba(accentRgb, 0.08));
+      grad.addColorStop(0.52, rgba(accentRgb, 0.025));
+      grad.addColorStop(1, 'rgba(5, 8, 18, 0)');
     } else {
       grad.addColorStop(0, 'rgba(24, 24, 27, 0.035)');
       grad.addColorStop(0.55, 'rgba(24, 24, 27, 0.01)');
@@ -815,8 +818,8 @@ export class HolographicRoomRenderer {
       const major = i % 2 === 0;
       ctx.strokeStyle = dark
         ? major
-          ? 'rgba(255, 255, 255, 0.14)'
-          : 'rgba(255, 255, 255, 0.045)'
+          ? rgba(accentRgb, 0.17)
+          : 'rgba(168, 190, 235, 0.055)'
         : major
           ? 'rgba(24, 24, 27, 0.22)'
           : 'rgba(24, 24, 27, 0.08)';
@@ -824,9 +827,9 @@ export class HolographicRoomRenderer {
       this.drawLine3([gx - half, floorY, gz + off], [gx + half, floorY, gz + off], cam);
     }
 
-    // Crisp neutral dots at 1m Floor Grid Intersections
+    // Crisp dots at 1m Floor Grid Intersections
     const dotSize = 2.6 * dpr;
-    ctx.fillStyle = dark ? 'rgba(212, 212, 216, 0.28)' : 'rgba(24, 24, 27, 0.30)';
+    ctx.fillStyle = dark ? rgba(accentRgb, 0.30) : 'rgba(24, 24, 27, 0.30)';
     for (let ix = -half; ix <= half; ix++) {
       for (let iz = -half; iz <= half; iz++) {
         const pt = this.project([gx + ix, floorY, gz + iz], cam);
@@ -933,7 +936,7 @@ export class HolographicRoomRenderer {
         pushTrail(`ext:${ed.serial}`, ed.p, dark ? [167, 139, 250] : [124, 58, 237]);
       }
       for (const d of devices) {
-        pushTrail(d.serial, d.p);
+        pushTrail(d.serial, d.p, dark ? accentRgb : undefined);
       }
     }
 
@@ -1037,7 +1040,8 @@ export class HolographicRoomRenderer {
         // Colored legend dot + matched channel tag for instant base-to-FOV association
         const dotR = 3.2 * dpr;
         const prefixW = dotR * 2 + 4 * dpr;
-        const serialPart = `${b.serial} · `;
+        const baseDisplayName = opts.baseNames?.[b.serial]?.trim() || b.serial;
+        const serialPart = `${baseDisplayName} · `;
         const chPart = `Ch${b.channel || '?'}`;
         const serialW = ctx.measureText(serialPart).width;
         const chW = ctx.measureText(chPart).width;
@@ -1082,9 +1086,20 @@ export class HolographicRoomRenderer {
 
       const p = this.project(d.p, cam);
       if (p) {
+        if (dark) {
+          const haloR = (d.role === 'hmd' ? 18 : 15) * dpr;
+          const halo = ctx.createRadialGradient(p.sx, p.sy, 1, p.sx, p.sy, haloR);
+          halo.addColorStop(0, 'rgba(255, 255, 255, 0.85)');
+          halo.addColorStop(0.45, rgba(accentRgb, 0.65));
+          halo.addColorStop(1, 'rgba(0, 0, 0, 0)');
+          ctx.fillStyle = halo;
+          ctx.beginPath();
+          ctx.arc(p.sx, p.sy, haloR, 0, Math.PI * 2);
+          ctx.fill();
+        }
         const outer = (d.role === 'hmd' ? 14 : 11) * dpr;
         const inner = (d.role === 'hmd' ? 7 : 5) * dpr;
-        ctx.fillStyle = dark ? 'rgba(255, 255, 255, 0.18)' : 'rgba(24, 24, 27, 0.18)';
+        ctx.fillStyle = dark ? rgba(accentRgb, 0.32) : 'rgba(24, 24, 27, 0.18)';
         ctx.fillRect(p.sx - outer * 0.5, p.sy - outer * 0.5, outer, outer);
         ctx.fillStyle = dark ? '#ffffff' : '#18181b';
         ctx.fillRect(p.sx - inner * 0.5, p.sy - inner * 0.5, inner, inner);

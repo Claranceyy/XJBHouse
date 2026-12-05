@@ -2,28 +2,26 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowDownTrayIcon,
   ArrowPathIcon,
-  CpuChipIcon,
-  CubeTransparentIcon,
-  SignalIcon,
   StopIcon,
   VideoCameraIcon,
-  ViewfinderCircleIcon,
 } from '@heroicons/react/20/solid';
 import { sendTelemetryCmd } from '../backend';
 import { HBadge, HBetaBadge, HButton, HCard, HSlider, HSwitchRow } from '../components/ui';
+import { useBaseNames } from '../lib/baseNames';
 import { HolographicRoomRenderer } from '../render3d';
 import type { TelemetryState } from '../types';
 
 export function RoomView({
   isDark,
+  accentRgb = null,
   telemetryConnected,
   liveState,
   liveStateRef,
   subscribeTelemetry,
   toast,
-  steamvrRunning = false,
 }: {
   isDark: boolean;
+  accentRgb?: [number, number, number] | null;
   telemetryConnected: boolean;
   liveState: TelemetryState | null;
   liveStateRef?: React.RefObject<TelemetryState | null>;
@@ -89,23 +87,29 @@ export function RoomView({
     };
   }, []);
 
+  const [baseNames] = useBaseNames();
+  const accentRgbKey = accentRgb ? accentRgb.join(',') : 'default';
   const stateRef = useRef({
     isDark,
+    accentRgb,
     telemetryConnected,
     liveState,
     liveStateRef,
     showCones,
     showRays,
     showTrails,
+    baseNames,
   });
   stateRef.current = {
     isDark,
+    accentRgb,
     telemetryConnected,
     liveState,
     liveStateRef,
     showCones,
     showRays,
     showTrails,
+    baseNames,
   };
   const requestDrawRef = useRef<(() => void) | null>(null);
 
@@ -156,6 +160,8 @@ export function RoomView({
         showRays: cur.showRays,
         showTrails: cur.showTrails,
         isDark: cur.isDark,
+        accentRgb: cur.accentRgb,
+        baseNames: cur.baseNames,
       });
       commitCoordLabel(lbl, nowMs);
     };
@@ -200,10 +206,19 @@ export function RoomView({
     };
   }, [subscribeTelemetry]);
 
-  // Trigger single-frame redraw when theme, toggle chips, or fallback React state changes
+  // Trigger single-frame redraw when theme, toggle chips, base names, or fallback React state changes
   useEffect(() => {
     requestDrawRef.current?.();
-  }, [isDark, telemetryConnected, liveState, showCones, showRays, showTrails]);
+  }, [
+    isDark,
+    accentRgbKey,
+    telemetryConnected,
+    liveState,
+    showCones,
+    showRays,
+    showTrails,
+    baseNames,
+  ]);
 
   useEffect(() => {
     if (floorCountdown <= 0) return;
@@ -270,99 +285,25 @@ export function RoomView({
   const calObj = settings.calibration as { available?: boolean } | undefined;
   const calAvailable = Boolean(calObj?.available);
 
-  const seenBases = liveState ? liveState.bases.filter((b) => b.seen).length : 0;
-  const totalBases = liveState ? liveState.bases.length : 0;
-  const onlineDevs = liveState ? liveState.devices.filter((d) => d.connected).length : 0;
-  const sigmaMm = liveState ? (liveState.room.settleSigma * 1000).toFixed(1) : '--';
-
-  const isSteamvrLive = steamvrRunning || telemetryConnected;
-  const kpis = [
-    {
-      label: 'SteamVR 状态',
-      value: isSteamvrLive ? '运行中' : '未启动',
-      badge: telemetryConnected ? '定位在线' : steamvrRunning ? '等待驱动' : '未连接',
-      badgeTone: telemetryConnected
-        ? ('emerald' as const)
-        : steamvrRunning
-          ? ('amber' as const)
-          : ('zinc' as const),
-      badgeDot: telemetryConnected,
-      icon: SignalIcon,
-      accent: telemetryConnected
-        ? 'text-emerald-600/90 dark:text-emerald-400/90'
-        : steamvrRunning
-          ? 'text-amber-600/90 dark:text-amber-300/90'
-          : 'text-zinc-400 dark:text-zinc-500',
-    },
-    {
-      label: '房间几何收敛',
-      value: telemetryConnected && liveState ? `${sigmaMm} mm` : '--',
-      badge: telemetryConnected && liveState ? (liveState.room.settled ? '已收敛' : '收敛中') : null,
-      badgeTone: liveState?.room.settled ? ('emerald' as const) : ('amber' as const),
-      badgeDot: false,
-      icon: CubeTransparentIcon,
-      accent: 'text-zinc-600 dark:text-zinc-300',
-    },
-    {
-      label: '在线基站',
-      value: `${seenBases} / ${totalBases}`,
-      badge: null,
-      badgeTone: 'zinc' as const,
-      badgeDot: false,
-      icon: ViewfinderCircleIcon,
-      accent: 'text-zinc-600 dark:text-zinc-300',
-    },
-    {
-      label: '追踪设备',
-      value: `${onlineDevs}`,
-      badge: null,
-      badgeTone: 'zinc' as const,
-      badgeDot: false,
-      icon: CpuChipIcon,
-      accent: 'text-zinc-600 dark:text-zinc-300',
-    },
-  ];
-
   return (
     <div className="flex h-full flex-col gap-3.5">
-      {/* Sleek Monochrome Frosted KPI Strip (sits directly over Top Pixel Aurora!) */}
-      <div className="grid shrink-0 grid-cols-4 gap-3.5">
-        {kpis.map((k) => {
-          const Icon = k.icon;
-          return (
-            <HCard key={k.label} className="flex items-center gap-3.5 p-3.5">
-              <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-zinc-900/[0.06] ring-1 ring-inset ring-zinc-900/8 dark:bg-white/[0.07] dark:ring-white/10">
-                <Icon className={`size-5 ${k.accent}`} />
-              </div>
-              <div className="min-w-0">
-                <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">{k.label}</div>
-                <div className="mt-0.5 flex items-center gap-2">
-                  <span className="truncate font-mono text-base font-bold tabular-nums text-zinc-900 dark:text-white">
-                    {k.value}
-                  </span>
-                  {k.badge && (
-                    <HBadge tone={k.badgeTone} dot={k.badgeDot}>
-                      {k.badge}
-                    </HBadge>
-                  )}
-                </div>
-              </div>
-            </HCard>
-          );
-        })}
-      </div>
-
-      {/* Main Split */}
-      <div className="grid min-h-0 flex-1 grid-cols-12 gap-3.5">
-        <HCard className="col-span-8 flex min-h-[360px] flex-col p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 pb-3">
+      {/* Main Split (KPI strip is now cleanly unified into the top minimal Hero band) */}
+      <div className="grid min-h-0 flex-1 grid-cols-12 gap-4">
+        <HCard className="col-span-8 flex min-h-[380px] flex-col overflow-hidden">
+          <div className="glass-panel-header flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
             <div className="flex items-center gap-2.5">
-              <span className="text-sm font-bold text-zinc-900 dark:text-white">三维房间视口</span>
-              <HBadge tone="zinc">{coordText}</HBadge>
+              <span className="text-[13.5px] font-bold text-zinc-900 dark:text-white">
+                三维房间视口
+              </span>
+              {coordText && coordText !== '未连接' && (
+                <HBadge tone="zinc" className="font-mono text-[11px] tabular-nums">
+                  {coordText}
+                </HBadge>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              <div className="flex items-center gap-1 rounded-xl bg-zinc-900/[0.06] p-1 dark:bg-white/[0.06]">
+              <div className="glass-well flex items-center gap-1 rounded-lg p-0.5">
                 {[
                   { label: '光域', on: showCones, toggle: () => setShowCones((v) => !v) },
                   { label: '光路', on: showRays, toggle: () => setShowRays((v) => !v) },
@@ -372,10 +313,10 @@ export function RoomView({
                     key={chip.label}
                     type="button"
                     onClick={chip.toggle}
-                    className={`cursor-pointer rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors duration-150 ${
+                    className={`cursor-pointer rounded-md border px-2.5 py-1 text-xs font-semibold transition-all duration-150 ${
                       chip.on
-                        ? 'bg-zinc-900 text-white shadow-xs dark:bg-zinc-100 dark:text-zinc-950'
-                        : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
+                        ? 'xjb-chip-active'
+                        : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
                     }`}
                   >
                     {chip.label}
@@ -434,7 +375,11 @@ export function RoomView({
                   }
                 }}
               >
-                {isRecording ? <StopIcon className="size-3.5" /> : <VideoCameraIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />}
+                {isRecording ? (
+                  <StopIcon className="size-3.5" />
+                ) : (
+                  <VideoCameraIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
+                )}
                 {isRecording ? '停止录制' : '录制'}
               </HButton>
 
@@ -457,105 +402,189 @@ export function RoomView({
             </div>
           </div>
 
-          <div className="glass-well relative min-h-0 flex-1 overflow-hidden rounded-2xl">
+          <div className="relative min-h-0 flex-1 overflow-hidden">
             <canvas ref={canvasRef} className="h-full w-full" />
           </div>
         </HCard>
 
-        {/* Right: Driver Tracking Parameters */}
-        <HCard className="col-span-4 flex flex-col gap-4 overflow-y-auto p-5">
-          <div className="flex items-center justify-between border-b border-zinc-900/[0.08] pb-3 dark:border-white/10">
-            <span className="text-sm font-bold text-zinc-900 dark:text-white">驱动定位参数</span>
+        {/* Right: Driver Tracking Parameters (Terminal Line-Gutter Craft, Exact Existing Copy) */}
+        <HCard className="col-span-4 flex flex-col overflow-hidden">
+          <div className="glass-panel-header flex shrink-0 items-center justify-between px-4 py-2.5">
+            <span className="text-[13.5px] font-bold text-zinc-900 dark:text-white">
+              驱动定位参数
+            </span>
           </div>
 
-          <div
-            className="space-y-4"
-            onPointerDown={() => setDraggingSlider(true)}
-            onPointerUp={() => setDraggingSlider(false)}
-          >
-            <HSlider
-              label="位置平滑"
-              value={posSmooth}
-              min={0}
-              max={150}
-              step={5}
-              unit=" ms"
-              disabled={!telemetryConnected}
-              onChange={setPosSmooth}
-              onCommit={(v) => void applySetting('positionSmoothingMs', v)}
-            />
-            <HSlider
-              label="旋转平滑"
-              value={rotSmooth}
-              min={0}
-              max={150}
-              step={5}
-              unit=" ms"
-              disabled={!telemetryConnected}
-              onChange={setRotSmooth}
-              onCommit={(v) => void applySetting('rotationSmoothingMs', v)}
-            />
-          </div>
-
-          <div className="space-y-2 border-t border-zinc-900/[0.08] pt-3 dark:border-white/10">
-            <HSwitchRow
-              label="加速度预测"
-              checked={boolVal('predictWithAcceleration', false)}
-              disabled={!telemetryConnected}
-              onChange={(v) => void applySetting('predictWithAcceleration', v)}
-            />
-            <HSwitchRow
-              label="使用 SteamVR 房间标定"
-              checked={boolVal('useSteamVRRooms', true)}
-              disabled={!telemetryConnected || !isSteamvrHost}
-              onChange={(v) => void applySetting('useSteamVRRooms', v)}
-            />
-          </div>
-
-          <div className="space-y-2.5 border-t border-zinc-900/[0.08] pt-3 dark:border-white/10">
-            <HSwitchRow
-              label="1.0 + 2.0 混光追踪"
-              badge={<HBetaBadge />}
-              accent
-              checked={mixedLightOn}
-              disabled={!telemetryConnected}
-              onChange={(v) => void applySetting('mixedLight', v)}
-            />
+          <div className="flex flex-1 flex-col gap-3 overflow-y-auto py-4 pr-4 pl-1.5">
             <div
-              className={`glass-well space-y-1.5 rounded-xl p-3.5 transition-opacity ${
-                !telemetryConnected || !mixedLightOn ? 'opacity-50' : ''
-              }`}
+              className="space-y-3"
+              onPointerDown={() => setDraggingSlider(true)}
+              onPointerUp={() => setDraggingSlider(false)}
             >
-              <HSwitchRow
-                label="手柄混光解算"
-                checked={boolVal('mixedLightControllers', true)}
-                disabled={!telemetryConnected || !mixedLightOn}
-                onChange={(v) => void applySetting('mixedLightControllers', v)}
-              />
-              <HSwitchRow
-                label="追踪器混光解算"
-                checked={boolVal('mixedLightTrackers', true)}
-                disabled={!telemetryConnected || !mixedLightOn}
-                onChange={(v) => void applySetting('mixedLightTrackers', v)}
-              />
-              <HSwitchRow
-                label="混光侦察 (Scout)"
-                checked={boolVal('mixedLightScout', true)}
-                disabled={!telemetryConnected || !mixedLightOn}
-                onChange={(v) => void applySetting('mixedLightScout', v)}
-              />
-              <HSwitchRow
-                label="转子相位参考"
-                checked={boolVal('mixedLightRotorReference', true)}
-                disabled={!telemetryConnected || !mixedLightOn}
-                onChange={(v) => void applySetting('mixedLightRotorReference', v)}
-              />
-              <HSwitchRow
-                label="优先采信 2.0 基站"
-                checked={boolVal('mixedLightPreferLh2', false)}
-                disabled={!telemetryConnected || !mixedLightOn}
-                onChange={(v) => void applySetting('mixedLightPreferLh2', v)}
-              />
+              <div className="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
+                >
+                  01
+                </span>
+                <HSlider
+                  label="位置平滑"
+                  value={posSmooth}
+                  min={0}
+                  max={150}
+                  step={5}
+                  unit=" ms"
+                  disabled={!telemetryConnected}
+                  onChange={setPosSmooth}
+                  onCommit={(v) => void applySetting('positionSmoothingMs', v)}
+                />
+              </div>
+
+              <div className="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
+                >
+                  02
+                </span>
+                <HSlider
+                  label="旋转平滑"
+                  value={rotSmooth}
+                  min={0}
+                  max={150}
+                  step={5}
+                  unit=" ms"
+                  disabled={!telemetryConnected}
+                  onChange={setRotSmooth}
+                  onCommit={(v) => void applySetting('rotationSmoothingMs', v)}
+                />
+              </div>
+            </div>
+
+            <div className="ml-9 h-px bg-zinc-900/[0.08] dark:bg-white/[0.08]" />
+
+            <div className="space-y-2">
+              <div className="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
+                >
+                  03
+                </span>
+                <HSwitchRow
+                  label="加速度预测"
+                  checked={boolVal('predictWithAcceleration', false)}
+                  disabled={!telemetryConnected}
+                  onChange={(v) => void applySetting('predictWithAcceleration', v)}
+                />
+              </div>
+
+              <div className="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
+                >
+                  04
+                </span>
+                <HSwitchRow
+                  label="使用 SteamVR 房间标定"
+                  checked={boolVal('useSteamVRRooms', true)}
+                  disabled={!telemetryConnected || !isSteamvrHost}
+                  onChange={(v) => void applySetting('useSteamVRRooms', v)}
+                />
+              </div>
+            </div>
+
+            <div className="ml-9 h-px bg-zinc-900/[0.08] dark:bg-white/[0.08]" />
+
+            <div className="space-y-2.5">
+              <div className="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
+                >
+                  05
+                </span>
+                <HSwitchRow
+                  label="1.0 + 2.0 混光追踪"
+                  badge={<HBetaBadge />}
+                  accent
+                  checked={mixedLightOn}
+                  disabled={!telemetryConnected}
+                  onChange={(v) => void applySetting('mixedLight', v)}
+                />
+              </div>
+
+              <div className="grid grid-cols-[28px_minmax(0,1fr)] items-start gap-2">
+                <span
+                  aria-hidden="true"
+                  className="pt-3 text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
+                >
+                  06
+                </span>
+                <div
+                  className={`glass-well space-y-1.5 rounded-xl p-3 transition-opacity ${
+                    !telemetryConnected || !mixedLightOn ? 'opacity-45' : ''
+                  }`}
+                >
+                  <HSwitchRow
+                    label={
+                      <span className="inline-flex items-center gap-2">
+                        <span className="font-mono text-xs text-zinc-400 dark:text-zinc-500">├</span>
+                        <span>手柄混光解算</span>
+                      </span>
+                    }
+                    checked={boolVal('mixedLightControllers', true)}
+                    disabled={!telemetryConnected || !mixedLightOn}
+                    onChange={(v) => void applySetting('mixedLightControllers', v)}
+                  />
+                  <HSwitchRow
+                    label={
+                      <span className="inline-flex items-center gap-2">
+                        <span className="font-mono text-xs text-zinc-400 dark:text-zinc-500">├</span>
+                        <span>追踪器混光解算</span>
+                      </span>
+                    }
+                    checked={boolVal('mixedLightTrackers', true)}
+                    disabled={!telemetryConnected || !mixedLightOn}
+                    onChange={(v) => void applySetting('mixedLightTrackers', v)}
+                  />
+                  <HSwitchRow
+                    label={
+                      <span className="inline-flex items-center gap-2">
+                        <span className="font-mono text-xs text-zinc-400 dark:text-zinc-500">├</span>
+                        <span>混光侦察 (Scout)</span>
+                      </span>
+                    }
+                    checked={boolVal('mixedLightScout', true)}
+                    disabled={!telemetryConnected || !mixedLightOn}
+                    onChange={(v) => void applySetting('mixedLightScout', v)}
+                  />
+                  <HSwitchRow
+                    label={
+                      <span className="inline-flex items-center gap-2">
+                        <span className="font-mono text-xs text-zinc-400 dark:text-zinc-500">├</span>
+                        <span>转子相位参考</span>
+                      </span>
+                    }
+                    checked={boolVal('mixedLightRotorReference', true)}
+                    disabled={!telemetryConnected || !mixedLightOn}
+                    onChange={(v) => void applySetting('mixedLightRotorReference', v)}
+                  />
+                  <HSwitchRow
+                    label={
+                      <span className="inline-flex items-center gap-2">
+                        <span className="font-mono text-xs text-zinc-400 dark:text-zinc-500">└</span>
+                        <span>优先采信 2.0 基站</span>
+                      </span>
+                    }
+                    checked={boolVal('mixedLightPreferLh2', false)}
+                    disabled={!telemetryConnected || !mixedLightOn}
+                    onChange={(v) => void applySetting('mixedLightPreferLh2', v)}
+                  />
+                </div>
+              </div>
             </div>
           </div>
         </HCard>

@@ -1,7 +1,14 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { SparklesIcon, ViewfinderCircleIcon } from '@heroicons/react/20/solid';
+import {
+  CheckIcon,
+  PencilSquareIcon,
+  SparklesIcon,
+  ViewfinderCircleIcon,
+  XMarkIcon,
+} from '@heroicons/react/20/solid';
 import { callBridge } from '../backend';
 import { HBadge, HButton, HCard, HSelect } from '../components/ui';
+import { useBaseNames } from '../lib/baseNames';
 import {
   EASE_MORPH,
   EASE_SHIFT,
@@ -16,6 +23,8 @@ const CH_OPTIONS = Array.from({ length: 16 }, (_, i) => ({
   value: i + 1,
   label: `信道 ${i + 1}`,
 }));
+
+const BASE_NAME_PRESETS = ['左前', '右前', '左后', '右后', '床头', '书桌'] as const;
 
 interface BaseCardGeom {
   x: number;
@@ -69,6 +78,31 @@ export function BasesView({
   const [targetChMap, setTargetChMap] = useState<Record<string, number>>({});
   const [busySerial, setBusySerial] = useState<string | null>(null);
   const [resolving, setResolving] = useState(false);
+  const [baseNames, setBaseName] = useBaseNames();
+  const [editingSerial, setEditingSerial] = useState<string | null>(null);
+  const [editingDraft, setEditingDraft] = useState('');
+
+  const startEditName = (serial: string) => {
+    setEditingSerial(serial);
+    setEditingDraft(baseNames[serial] ?? '');
+  };
+
+  const commitEditName = (serial: string, rawValue: string) => {
+    const trimmed = rawValue.trim();
+    setBaseName(serial, trimmed);
+    setEditingSerial(null);
+    setEditingDraft('');
+    if (trimmed) {
+      toast(`已备注基站 ${serial} 为「${trimmed}」`);
+    } else if (baseNames[serial]) {
+      toast(`已清除基站 ${serial} 的备注`);
+    }
+  };
+
+  const cancelEditName = () => {
+    setEditingSerial(null);
+    setEditingDraft('');
+  };
 
   const viewRootRef = useRef<HTMLDivElement | null>(null);
   const gridRef = useRef<HTMLDivElement | null>(null);
@@ -388,25 +422,110 @@ export function BasesView({
             const curCh = Number(b.channel) || 1;
             const chosenCh = targetChMap[b.serial] ?? curCh;
             const isBusy = busySerial === b.serial;
+            const remark = baseNames[b.serial] || '';
+            const isEditing = editingSerial === b.serial;
 
             return (
               <div key={b.serial} data-base-id={b.serial} className="flex flex-col">
                 <HCard className="flex h-full flex-1 flex-col justify-between gap-4 p-5">
-                  <div className="flex items-start justify-between">
-                    <div>
-                      <div className="font-mono text-base font-bold text-zinc-900 dark:text-white">
-                        {b.serial}
-                      </div>
-                      <div className="mt-1.5 flex items-center gap-2">
-                        <HBadge tone="zinc">
-                          {b.lh2 ? 'Lighthouse 2.0' : `Lighthouse 1.0 (${b.mode || b.channel})`}
-                        </HBadge>
-                        <HBadge tone={b.seen ? 'emerald' : 'zinc'} dot={b.seen}>
-                          {b.seen ? '观测中' : '离线'}
-                        </HBadge>
-                      </div>
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      {isEditing ? (
+                        <div className="space-y-2">
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={editingDraft}
+                              maxLength={18}
+                              autoFocus
+                              placeholder="输入备注，如：左前 / 床头"
+                              onChange={(e) => setEditingDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  commitEditName(b.serial, editingDraft);
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  cancelEditName();
+                                }
+                              }}
+                              className="glass-well min-w-0 flex-1 rounded-lg px-2.5 py-1 text-sm font-semibold text-zinc-900 placeholder:font-normal placeholder:text-zinc-400 focus:ring-2 focus:ring-[var(--xjb-accent)] focus:outline-none dark:text-white dark:placeholder:text-zinc-500"
+                            />
+                            <button
+                              type="button"
+                              title="保存备注"
+                              onClick={() => commitEditName(b.serial, editingDraft)}
+                              className="xjb-btn-primary inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg"
+                            >
+                              <CheckIcon className="size-4" />
+                            </button>
+                            <button
+                              type="button"
+                              title="取消"
+                              onClick={cancelEditName}
+                              className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-zinc-900/[0.06] text-zinc-600 transition-colors hover:bg-zinc-900/[0.12] hover:text-zinc-900 dark:bg-white/[0.08] dark:text-zinc-300 dark:hover:bg-white/[0.14] dark:hover:text-white"
+                            >
+                              <XMarkIcon className="size-4" />
+                            </button>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1">
+                            {BASE_NAME_PRESETS.map((preset) => (
+                              <button
+                                key={preset}
+                                type="button"
+                                onClick={() => commitEditName(b.serial, preset)}
+                                className="cursor-pointer rounded-md bg-zinc-900/[0.05] px-2 py-0.5 text-[11px] font-medium text-zinc-600 transition-colors hover:bg-[var(--xjb-accent)] hover:text-[var(--xjb-accent-fg)] dark:bg-white/[0.07] dark:text-zinc-300"
+                              >
+                                {preset}
+                              </button>
+                            ))}
+                            {remark && (
+                              <button
+                                type="button"
+                                onClick={() => commitEditName(b.serial, '')}
+                                className="cursor-pointer rounded-md px-2 py-0.5 text-[11px] font-medium text-rose-600 transition-colors hover:bg-rose-500/12 dark:text-rose-300"
+                              >
+                                清空
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => startEditName(b.serial)}
+                              title="点击编辑基站备注"
+                              className="group inline-flex min-w-0 cursor-pointer items-center gap-1.5 text-left"
+                            >
+                              <span
+                                className={`truncate text-base font-bold text-zinc-900 transition-colors group-hover:text-[var(--xjb-accent)] dark:text-white ${
+                                  remark ? '' : 'font-mono'
+                                }`}
+                              >
+                                {remark || b.serial}
+                              </span>
+                              <PencilSquareIcon className="size-3.5 shrink-0 text-zinc-400 opacity-70 transition-all group-hover:text-[var(--xjb-accent)] group-hover:opacity-100 dark:text-zinc-500" />
+                            </button>
+                            {remark && (
+                              <span className="font-mono text-xs text-zinc-400 dark:text-zinc-500">
+                                {b.serial}
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-1.5 flex items-center gap-2">
+                            <HBadge tone="zinc">
+                              {b.lh2 ? 'Lighthouse 2.0' : `Lighthouse 1.0 (${b.mode || b.channel})`}
+                            </HBadge>
+                            <HBadge tone={b.seen ? 'emerald' : 'zinc'} dot={b.seen}>
+                              {b.seen ? '观测中' : '离线'}
+                            </HBadge>
+                          </div>
+                        </>
+                      )}
                     </div>
-                    <span className="rounded-xl bg-zinc-900/[0.06] px-3 py-1 font-mono text-sm font-bold text-zinc-900 ring-1 ring-inset ring-zinc-900/12 dark:bg-white/[0.08] dark:text-zinc-100 dark:ring-white/14">
+                    <span className="shrink-0 rounded-xl bg-zinc-900/[0.06] px-3 py-1 font-mono text-sm font-bold text-zinc-900 ring-1 ring-inset ring-zinc-900/12 dark:bg-white/[0.08] dark:text-zinc-100 dark:ring-white/14">
                       Ch {b.channel || '?'}
                     </span>
                   </div>
@@ -454,7 +573,9 @@ export function BasesView({
                               from: curCh,
                               to: chosenCh,
                             });
-                            toast(`基站 ${b.serial} 已切换至信道 ${chosenCh}`);
+                            toast(
+                              `基站 ${remark ? `${remark} (${b.serial})` : b.serial} 已切换至信道 ${chosenCh}`,
+                            );
                           } catch (e) {
                             toast(String(e), true);
                           } finally {

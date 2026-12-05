@@ -1,6 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BoltIcon, PowerIcon, TrashIcon, WifiIcon } from '@heroicons/react/20/solid';
-import { callBridge, sendTelemetryCmd } from '../backend';
+import {
+  callBridge,
+  loadSharedBodyMap,
+  saveSharedBodyMap,
+  sendTelemetryCmd,
+} from '../backend';
 import {
   TARKOV_BODY_SLOTS,
   TARKOV_SLOT_BY_ID,
@@ -19,7 +24,15 @@ import {
   HSwitch,
 } from '../components/ui';
 import { RfAndTopologyRenderer } from '../render_rf';
-import type { BridgeDongle, BridgeDongleSlot, TelemetryDevice, TelemetryState } from '../types';
+import type {
+  BridgeDongle,
+  BridgeDongleSlot,
+  SharedBodyMapEntry,
+  SharedBodyMapPayload,
+  TelemetryDevice,
+  TelemetryReceiver,
+  TelemetryState,
+} from '../types';
 
 const BODY_MAP_STORAGE_KEY = 'xjb-tarkov-body-map-v1';
 const STOCK_LABEL_STORAGE_KEY = 'xjb-stock-body-names-v1';
@@ -106,8 +119,46 @@ function saveStockLabels(labels: Record<string, string>): void {
 
 interface ResolvedSlotTelemetry {
   device: TelemetryDevice | null;
+  receiver: TelemetryReceiver | null;
   battery: number | null;
   charging: boolean;
+}
+
+function findReceiverForDevice(
+  serial: string,
+  liveState: TelemetryState | null,
+): TelemetryReceiver | null {
+  if (!liveState || !serial) return null;
+  return (
+    liveState.receivers.find(
+      (r) =>
+        (typeof r.connected === 'string' && r.connected === serial) || r.serial === serial,
+    ) ?? null
+  );
+}
+
+function resolveDeviceOptical(dv: TelemetryDevice | null): {
+  opticalState?: 'ok' | 'coasting' | 'lost';
+  seeingBases: number | null;
+} {
+  if (!dv || !dv.connected) return { seeingBases: null };
+  const seeingCount =
+    Array.isArray(dv.coverage) && dv.coverage.length > 0
+      ? dv.coverage.filter((c) => c && c.frames > 0 && c.base).length
+      : Array.isArray(dv.seeing) && dv.seeing.length > 0
+        ? dv.seeing.filter(Boolean).length
+        : dv.basesSeen;
+  if (
+    dv.valid &&
+    dv.state === 'tracking' &&
+    (dv.result === 'ok' || dv.result === 'running_ok' || seeingCount > 0)
+  ) {
+    return { opticalState: 'ok', seeingBases: seeingCount };
+  }
+  if (dv.state === 'coasting') {
+    return { opticalState: 'coasting', seeingBases: seeingCount };
+  }
+  return { opticalState: 'lost', seeingBases: seeingCount };
 }
 
 function resolveSlotTelemetry(
@@ -115,26 +166,26 @@ function resolveSlotTelemetry(
   sl: BridgeDongleSlot,
   liveState: TelemetryState | null,
 ): ResolvedSlotTelemetry {
-  if (!liveState) return { device: null, battery: null, charging: false };
-  let matchedSerial = sl.serial.trim();
-  if (!matchedSerial) {
-    const rx = liveState.receivers.find(
+  if (!liveState) return { device: null, receiver: null, battery: null, charging: false };
+  const rx =
+    liveState.receivers.find(
       (r) =>
         r.slot === sl.slot &&
         (r.serial === dongleSerial ||
           r.serial.startsWith(`${dongleSerial}:`) ||
           dongleSerial.includes(r.serial.split(':')[0] ?? '')),
-    );
-    const conn = (rx as { connected?: unknown } | undefined)?.connected;
-    if (typeof conn === 'string' && conn.trim()) {
-      matchedSerial = conn.trim();
-    }
+    ) ?? null;
+  let matchedSerial = sl.serial.trim();
+  if (!matchedSerial && rx && typeof rx.connected === 'string' && rx.connected.trim()) {
+    matchedSerial = rx.connected.trim();
   }
   const dv = matchedSerial
     ? (liveState.devices.find((d) => d.serial === matchedSerial) ?? null)
     : null;
+  const finalRx = rx ?? (matchedSerial ? findReceiverForDevice(matchedSerial, liveState) : null);
   return {
     device: dv,
+    receiver: finalRx,
     battery: normalizeBattery(dv?.battery),
     charging: Boolean(dv?.charging),
   };
@@ -194,7 +245,33 @@ export function DevicesView({
   const [bodyMap, setBodyMap] = useState<Partial<Record<TarkovBodySlotId, string>>>(() =>
     loadBodyMap(),
   );
+  const [sharedMapLoaded, setSharedMapLoaded] = useState(false);
+  const lastSyncedBodyJsonRef = useRef<string>('');
   const [stockLabels, setStockLabels] = useState<Record<string, string>>(() => loadStockLabels());
+
+  // 挂载时从跨进程共享文件加载塔科夫部位映射（与 SteamVR Overlay 共用同一份配置）
+  useEffect(() => {
+    let cancelled = false;
+    void loadSharedBodyMap().then((shared) => {
+      if (cancelled) return;
+      if (shared && shared.slots && typeof shared.slots === 'object') {
+        const next: Partial<Record<TarkovBodySlotId, string>> = {};
+        for (const meta of TARKOV_BODY_SLOTS) {
+          const entry = shared.slots[meta.id];
+          if (entry && typeof entry.itemKey === 'string' && entry.itemKey.trim()) {
+            next[meta.id] = entry.itemKey.trim();
+          }
+        }
+        lastSyncedBodyJsonRef.current = JSON.stringify(shared);
+        saveBodyMap(next);
+        setBodyMap(next);
+      }
+      setSharedMapLoaded(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Pointer 拖拽状态
   const [activeDrag, setActiveDrag] = useState<DragPayload | null>(null);
@@ -245,7 +322,7 @@ export function DevicesView({
 
   // 自动从 Doorman 硬件 Flash 已保存的部位名恢复身体槽位映射（换电脑插上也能自动识别部位）
   useEffect(() => {
-    if (!dongle) return;
+    if (!sharedMapLoaded || !dongle) return;
     setBodyMap((prev) => {
       let changed = false;
       const next = { ...prev };
@@ -264,7 +341,46 @@ export function DevicesView({
       if (changed) saveBodyMap(next);
       return changed ? next : prev;
     });
-  }, [dongle]);
+  }, [sharedMapLoaded, dongle]);
+
+  // 将当前部位映射及其解析出的设备序列号同步写入共享文件，供 SteamVR Overlay 实时读取
+  useEffect(() => {
+    if (!sharedMapLoaded) return;
+    const slots: Record<string, SharedBodyMapEntry> = {};
+    for (const meta of TARKOV_BODY_SLOTS) {
+      const itemKey = bodyMap[meta.id];
+      if (!itemKey) continue;
+      if (itemKey.startsWith('slot:')) {
+        const parts = itemKey.split(':');
+        const slotNum = Number(parts[parts.length - 1]);
+        const dSerial = parts.slice(1, -1).join(':');
+        const dFound = dongles.find((d) => d.serial === dSerial);
+        const slFound = dFound?.slots.find((s) => s.slot === slotNum);
+        const tel = slFound ? resolveSlotTelemetry(dSerial, slFound, liveState) : null;
+        const resolvedSerial = slFound?.serial?.trim() || tel?.device?.serial || undefined;
+        slots[meta.id] = {
+          itemKey,
+          serial: resolvedSerial,
+          dongleSerial: dSerial,
+          slot: Number.isFinite(slotNum) ? slotNum : undefined,
+          badge: Number.isFinite(slotNum) ? `S${slotNum}` : undefined,
+        };
+      } else if (itemKey.startsWith('lh:')) {
+        const devSer = itemKey.slice(3);
+        slots[meta.id] = {
+          itemKey,
+          serial: devSer,
+          badge: '原装',
+        };
+      }
+    }
+    const payload: SharedBodyMapPayload = { version: 1, slots };
+    const serialized = JSON.stringify(payload);
+    if (serialized !== lastSyncedBodyJsonRef.current) {
+      lastSyncedBodyJsonRef.current = serialized;
+      void saveSharedBodyMap(payload);
+    }
+  }, [sharedMapLoaded, bodyMap, dongles, liveState]);
 
   // 汇总原装接收器设备（未被任何 Doorman 槽位认领的 SteamVR Lighthouse 追踪器/手柄）
   const stockDevices = useMemo<TelemetryDevice[]>(() => {
@@ -290,10 +406,16 @@ export function DevicesView({
     return rev;
   }, [bodyMap]);
 
-  // 构建头显默认槽状态（自动读取 SteamVR 头显实时电量）
+  // 构建头显默认槽状态（自动读取 SteamVR 头显实时电量与刷新率/IPD）
   const hmdHudStatus = useMemo<TarkovSlotStatus>(() => {
     const hmd = liveState?.hmd;
     if (hmd && hmd.connected) {
+      const hzLabel =
+        hmd.refreshHz !== null && Number.isFinite(hmd.refreshHz)
+          ? `${Number.isInteger(hmd.refreshHz) ? hmd.refreshHz : hmd.refreshHz.toFixed(1)} Hz`
+          : '';
+      const ipdLabel =
+        hmd.ipdMm !== null && Number.isFinite(hmd.ipdMm) ? `IPD ${hmd.ipdMm.toFixed(1)}` : '';
       return {
         bound: true,
         online: true,
@@ -301,6 +423,10 @@ export function DevicesView({
         charging: Boolean(hmd.charging),
         badgeText: 'HMD',
         subText: hmd.model || hmd.serial,
+        wiredLabel: '有线',
+        opticalState: hmd.valid && !hmd.standby ? 'ok' : 'standby',
+        detailLeft: hmd.valid && !hmd.standby ? '定位正常' : '待机 / 丢步',
+        detailRight: [hzLabel, ipdLabel].filter(Boolean).join(' · ') || '有线供电',
       };
     }
     return {
@@ -312,7 +438,7 @@ export function DevicesView({
     };
   }, [liveState?.hmd]);
 
-  // 构建全身 11 个可拖拽部位的实时电量与在线状态
+  // 构建全身 11 个可拖拽部位的实时电量、丢包、信号与 FPS 状态
   const slotStatuses = useMemo<Partial<Record<TarkovBodySlotId, TarkovSlotStatus>>>(() => {
     const out: Partial<Record<TarkovBodySlotId, TarkovSlotStatus>> = {};
 
@@ -330,6 +456,25 @@ export function DevicesView({
 
         const tel = resolveSlotTelemetry(dSerial, slFound, liveState);
         const isOnline = slFound.active || Boolean(tel.device?.connected);
+        const opt = resolveDeviceOptical(tel.device);
+        const lossPct = Number.isFinite(slFound.lossPercent)
+          ? slFound.lossPercent
+          : typeof tel.receiver?.loss === 'number'
+            ? tel.receiver.loss
+            : null;
+        const rssiVal =
+          slFound.rssiDongle < 0
+            ? slFound.rssiDongle
+            : Array.isArray(tel.receiver?.rssi) && tel.receiver.rssi[0] < 0
+              ? tel.receiver.rssi[0]
+              : null;
+        const fpsVal =
+          slFound.active && Number.isFinite(slFound.framesPerSec)
+            ? slFound.framesPerSec
+            : typeof tel.receiver?.framesPerSec === 'number'
+              ? tel.receiver.framesPerSec
+              : null;
+
         out[meta.id] = {
           bound: true,
           online: isOnline,
@@ -337,6 +482,11 @@ export function DevicesView({
           charging: tel.charging,
           badgeText: `S${slFound.slot}`,
           subText: slFound.serial || slFound.pairId,
+          lossPercent: isOnline ? lossPct : null,
+          rssiDbm: isOnline ? rssiVal : null,
+          fps: isOnline ? fpsVal : null,
+          opticalState: opt.opticalState,
+          seeingBases: opt.seeingBases,
         };
       } else if (itemKey.startsWith('lh:')) {
         const devSer = itemKey.slice(3);
@@ -351,6 +501,8 @@ export function DevicesView({
             subText: devSer,
           };
         } else {
+          const rx = findReceiverForDevice(dv.serial, liveState);
+          const opt = resolveDeviceOptical(dv);
           out[meta.id] = {
             bound: true,
             online: dv.connected,
@@ -358,6 +510,12 @@ export function DevicesView({
             charging: dv.charging,
             badgeText: '原装',
             subText: dv.serial,
+            lossPercent: dv.connected && typeof rx?.loss === 'number' ? rx.loss : null,
+            rssiDbm:
+              dv.connected && Array.isArray(rx?.rssi) && rx.rssi[0] < 0 ? rx.rssi[0] : null,
+            fps: dv.connected && typeof rx?.framesPerSec === 'number' ? rx.framesPerSec : null,
+            opticalState: opt.opticalState,
+            seeingBases: opt.seeingBases,
           };
         }
       }
@@ -677,7 +835,6 @@ export function DevicesView({
             placeholder="未接入 Doorman（当前为原装接收器模式）"
             className="w-80"
           />
-          {!dongle && <HBadge tone="zinc">原装无线 / 未刷 Doorman</HBadge>}
         </div>
 
         <div className="flex items-center gap-2">
@@ -739,7 +896,7 @@ export function DevicesView({
           <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="text-sm font-bold text-zinc-900 dark:text-white">
-                躯体穿戴状态 · 电量 HUD
+                设备状态
               </span>
               <HBadge tone="zinc" className="font-mono tabular-nums">
                 已装备 {equippedCount} / 11
@@ -750,20 +907,6 @@ export function DevicesView({
                 </HBadge>
               )}
             </div>
-
-            {equippedCount > 0 && (
-              <HButton
-                variant="ghost"
-                size="xs"
-                onClick={() => {
-                  setBodyMap({});
-                  saveBodyMap({});
-                  toast('已清空小人身上的部位绑定');
-                }}
-              >
-                全部取下
-              </HButton>
-            )}
           </div>
 
           <TarkovBodyHud
@@ -772,6 +915,7 @@ export function DevicesView({
             slotStatuses={slotStatuses}
             draggingActive={Boolean(activeDrag)}
             hoverSlot={hoverBodySlot}
+            showSkinToggle
             onUnbindSlot={(slotId) => void handleUnbindSlot(slotId)}
           />
         </HCard>
@@ -781,18 +925,16 @@ export function DevicesView({
           <div className="mb-2.5 flex items-center justify-between border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
             <div className="flex items-center gap-2">
               <span className="text-sm font-bold text-zinc-900 dark:text-white">
-                {dongle ? 'Doorman 接收器槽位' : '已连接追踪设备（原装无线）'}
+                {dongle ? 'Doorman 接收器槽位' : '已连接追踪设备'}
               </span>
               <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
                 拖至左侧小人自动命名
               </span>
             </div>
-            {dongle ? (
+            {dongle && (
               <HBadge tone="zinc" className="font-mono tabular-nums">
                 在线 {dongle.joined} / 配对 {dongle.paired}
               </HBadge>
-            ) : (
-              <HBadge tone="zinc">Doorman 未接入</HBadge>
             )}
           </div>
 
@@ -1161,11 +1303,8 @@ export function DevicesView({
                 );
               })
             ) : (
-              <div className="glass-well flex h-full min-h-[260px] flex-col items-center justify-center gap-2 rounded-2xl px-6 text-center">
+              <div className="glass-well flex h-full min-h-[260px] items-center justify-center rounded-2xl px-6 text-center">
                 <HBadge tone="zinc">暂无可用追踪设备</HBadge>
-                <p className="max-w-sm text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
-                  未检测到 Doorman 接收器，且当前无原装接收器设备在线。插上 Doorman 接收器或启动 SteamVR 连接原装追踪器后，即可在此拖入左侧小人装备栏。
-                </p>
               </div>
             )}
           </div>
@@ -1195,15 +1334,10 @@ export function DevicesView({
               ref={topoCanvasRef}
               className={`h-full w-full ${!dongle ? 'invisible' : ''}`}
             />
-            {!dongle && (
-              <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
-                原装接收器无多槽链路与中继遥测（接入 Doorman 接收器后自动激活拓扑图）
-              </div>
-            )}
           </div>
         </HCard>
 
-        {/* 右下：无线中继器角色 (Repeater) 设置 */}
+        {/* 右下：无线中继器角色设置 */}
         <HCard
           className={`col-span-6 flex min-h-[228px] flex-col justify-between p-4 transition-opacity ${
             !dongle ? 'opacity-55' : ''
@@ -1211,7 +1345,7 @@ export function DevicesView({
         >
           <div className="flex items-center justify-between border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
             <span className="text-sm font-bold text-zinc-900 dark:text-white">
-              无线中继器角色 (Repeater)
+              无线中继器角色
             </span>
             {dongle ? (
               <HBadge tone="zinc" className="font-mono">
@@ -1243,8 +1377,7 @@ export function DevicesView({
                     </div>
                   ))}
                 </div>
-                <div className="glass-well flex items-center justify-between gap-2 rounded-2xl px-3 py-2.5 text-[11px] text-zinc-500 dark:text-zinc-400">
-                  <span>双棒协同无线中继仅适用于刷有 Doorman 固件的接收器</span>
+                <div className="glass-well flex items-center justify-end gap-2 rounded-2xl px-3 py-2.5 text-[11px] text-zinc-500 dark:text-zinc-400">
                   <HButton variant="secondary" size="xs" disabled>
                     手动输入主收地址
                   </HButton>

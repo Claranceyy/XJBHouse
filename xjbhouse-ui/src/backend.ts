@@ -16,6 +16,7 @@ import type {
   OtaCheckResult,
   OtaProgressEvent,
   SavedSpaceCalibConfig,
+  SharedBodyMapPayload,
   SpaceCalibManual,
   TelemetryLog,
   TelemetryState,
@@ -530,40 +531,87 @@ function getWebPreviewState(): WebPreviewState {
           basesSeen: 2,
           result: 'ok',
         },
+        {
+          serial: 'LHR-9A120005',
+          role: 'tracker',
+          model: 'VIVE Tracker 3.0',
+          connected: false,
+          enabled: true,
+          imuDisabled: false,
+          hidden: false,
+          battery: 0,
+          charging: false,
+          state: 'lost',
+          valid: false,
+          p: [0.16, 0.12, 0.02],
+          q: [1, 0, 0, 0],
+          bases: [],
+          seeing: [],
+          coverage: [],
+          basesSeen: 0,
+          result: 'offline',
+        },
       ],
       receivers: [
         {
           serial: 'DML-35A8C012:0',
-          connected: true,
+          connected: 'LHR-9A120001',
           kind: 'openhouse',
           linked: true,
           slot: 0,
           paired: true,
           loss: 0.2,
+          rssi: [-55, -57],
           kBytesPerSec: 9.2,
           framesPerSec: 250,
         },
         {
           serial: 'DML-35A8C012:1',
-          connected: true,
+          connected: 'LHR-9A120002',
           kind: 'openhouse',
           linked: true,
           slot: 1,
           paired: true,
           loss: 0.5,
+          rssi: [-61, -62],
           kBytesPerSec: 9.2,
           framesPerSec: 249,
         },
         {
           serial: 'DML-35A8C012:2',
-          connected: true,
+          connected: 'LHR-9A120003',
           kind: 'openhouse',
           linked: true,
           slot: 2,
           paired: true,
           loss: 1.4,
+          rssi: [-68, -70],
           kBytesPerSec: 9.2,
           framesPerSec: 245,
+        },
+        {
+          serial: 'DML-35A8C012:3',
+          connected: 'LHR-9A120004',
+          kind: 'openhouse',
+          linked: true,
+          slot: 3,
+          paired: true,
+          loss: 0.3,
+          rssi: [-59, -60],
+          kBytesPerSec: 9.2,
+          framesPerSec: 250,
+        },
+        {
+          serial: 'DML-35A8C012:4',
+          connected: '',
+          kind: 'openhouse',
+          linked: false,
+          slot: 4,
+          paired: true,
+          loss: 0,
+          rssi: [0, 0],
+          kBytesPerSec: 0,
+          framesPerSec: 0,
         },
       ],
       hmd: {
@@ -581,6 +629,9 @@ function getWebPreviewState(): WebPreviewState {
         refreshHz: 120,
         renderWidth: 2496,
         renderHeight: 2592,
+        wireless: true,
+        displayLatencyMs: 34.8,
+        registeredDeviceType: 'virtualdesktop/quest3',
         valid: true,
         result: 'ok',
         p: [0.0, 1.62, 0.0],
@@ -637,6 +688,11 @@ function getWebPreviewState(): WebPreviewState {
         samplesTarget: 150,
         rmsErrorMm: 1.18,
         liveOffsetMm: 1.4,
+        axisCoveragePct: 92,
+        qualityScore: 96,
+        qualityGrade: 'excellent',
+        qualityHint: '校准数据质量极佳，多轴覆盖充分，可长期稳定使用',
+        needsMultiAxisHint: false,
         roomId: 'RM-8F24A1',
         autoApply: true,
         manual: { ...defaultManual },
@@ -650,9 +706,11 @@ function getWebPreviewState(): WebPreviewState {
         steamvr: true,
         mixedLight: false,
         trackerNames: {
-          'LHR-9A120001': '头顶基准追',
-          'LHR-9A120002': '左脚追踪器',
-          'LHR-9A120003': '右脚追踪器',
+          'LHR-9A120001': '头',
+          'LHR-9A120002': '左足',
+          'LHR-9A120003': '腰',
+          'LHR-9A120004': '胸',
+          'LHR-9A120005': '右足',
         },
       },
     },
@@ -692,6 +750,182 @@ function cloneMockDongle(d: BridgeDongle): BridgeDongle {
   };
 }
 
+function resolveMockHmdOverride(
+  baseHmd: TelemetryState['hmd'],
+): TelemetryState['hmd'] {
+  if (!baseHmd || typeof window === 'undefined') return baseHmd ? { ...baseHmd } : null;
+  const preset = (new URLSearchParams(window.location.search).get('hmd') || '').toLowerCase();
+  if (!preset) return { ...baseHmd };
+  if (preset === 'offline' || preset === 'none') return null;
+
+  const presets: Record<string, Partial<NonNullable<TelemetryState['hmd']>>> = {
+    quest3: {
+      model: 'Quest 3',
+      manufacturer: 'Meta',
+      trackingSystem: 'oculus',
+      nativeLighthouse: false,
+      wireless: true,
+      displayLatencyMs: 34.8,
+      registeredDeviceType: 'virtualdesktop/quest3',
+    },
+    questpro: {
+      model: 'Quest Pro',
+      manufacturer: 'Meta',
+      trackingSystem: 'oculus',
+      nativeLighthouse: false,
+      wireless: true,
+      displayLatencyMs: 36.2,
+    },
+    quest2: {
+      model: 'Quest 2',
+      manufacturer: 'Meta',
+      trackingSystem: 'oculus',
+      nativeLighthouse: false,
+      wireless: true,
+      displayLatencyMs: 38.5,
+    },
+    picospace: {
+      model: 'PICO Space Pro',
+      manufacturer: 'PICO',
+      trackingSystem: 'pico',
+      serial: 'PSP-2026SWAN01',
+      nativeLighthouse: false,
+      battery: 88,
+      charging: false,
+      refreshHz: 120,
+      renderWidth: 3840,
+      renderHeight: 3552,
+      wireless: true,
+      displayLatencyMs: 32.4,
+      registeredDeviceType: 'pico/picospacepro',
+    },
+    pico4: {
+      model: 'PICO 4 Pro',
+      manufacturer: 'PICO',
+      trackingSystem: 'pico',
+      serial: 'PA7J10MGH204',
+      nativeLighthouse: false,
+      wireless: true,
+      displayLatencyMs: 35.1,
+    },
+    avp: {
+      model: 'Vision Pro',
+      manufacturer: 'Apple',
+      trackingSystem: 'alvr',
+      serial: 'H4HLP029VPRO',
+      nativeLighthouse: false,
+      battery: 91,
+      charging: true,
+      refreshHz: 96,
+      renderWidth: 3660,
+      renderHeight: 3200,
+      wireless: true,
+      displayLatencyMs: 38.6,
+      registeredDeviceType: 'alvr/visionpro',
+    },
+    visionpro: {
+      model: 'Vision Pro',
+      manufacturer: 'Apple',
+      trackingSystem: 'alvr',
+      serial: 'H4HLP029VPRO',
+      nativeLighthouse: false,
+      battery: 91,
+      charging: true,
+      refreshHz: 96,
+      renderWidth: 3660,
+      renderHeight: 3200,
+      wireless: true,
+      displayLatencyMs: 38.6,
+      registeredDeviceType: 'alvr/visionpro',
+    },
+    index: {
+      model: 'Index',
+      manufacturer: 'Valve',
+      trackingSystem: 'lighthouse',
+      serial: 'LHR-F93820A1',
+      nativeLighthouse: true,
+      battery: null,
+      charging: false,
+      refreshHz: 144,
+      wireless: false,
+      displayLatencyMs: 11.2,
+    },
+    vivepro: {
+      model: 'VIVE Pro Eye',
+      manufacturer: 'HTC',
+      trackingSystem: 'lighthouse',
+      serial: 'LHR-5510B8C2',
+      nativeLighthouse: true,
+      battery: null,
+      charging: false,
+      wireless: false,
+      displayLatencyMs: 11.6,
+    },
+    beyond: {
+      model: 'Beyond',
+      manufacturer: 'Bigscreen',
+      trackingSystem: 'lighthouse',
+      serial: 'LHR-BB004192',
+      nativeLighthouse: true,
+      battery: null,
+      charging: false,
+      refreshHz: 90,
+      renderWidth: 2560,
+      renderHeight: 2560,
+      wireless: false,
+      displayLatencyMs: 11.8,
+    },
+    pimax: {
+      model: 'Crystal',
+      manufacturer: 'Pimax',
+      trackingSystem: 'aapvr',
+      serial: 'P30001829301',
+      nativeLighthouse: false,
+      wireless: false,
+      displayLatencyMs: 14.5,
+    },
+    psvr2: {
+      model: 'PlayStation VR2',
+      manufacturer: 'Sony',
+      trackingSystem: 'psvr2',
+      serial: 'PSVR2-00491',
+      nativeLighthouse: false,
+      battery: null,
+      charging: false,
+      wireless: false,
+      displayLatencyMs: 12.1,
+    },
+    varjo: {
+      model: 'XR-4',
+      manufacturer: 'Varjo',
+      trackingSystem: 'varjo',
+      serial: 'VRJ-XR40082',
+      nativeLighthouse: false,
+      battery: null,
+      charging: false,
+      wireless: false,
+      displayLatencyMs: 12.4,
+    },
+    galaxyxr: {
+      model: 'Galaxy XR',
+      manufacturer: 'Samsung',
+      trackingSystem: 'androidxr',
+      serial: 'SM-I130U',
+      nativeLighthouse: false,
+    },
+    unknown: {
+      model: 'Custom HMD',
+      manufacturer: 'Generic',
+      trackingSystem: 'openxr',
+      serial: 'HMD-0001',
+      nativeLighthouse: false,
+    },
+  };
+
+  const patch = presets[preset];
+  return patch ? { ...baseHmd, ...patch } : { ...baseHmd };
+}
+
 function cloneMockTelemetry(t: TelemetryState): TelemetryState {
   return {
     ...t,
@@ -707,7 +941,7 @@ function cloneMockTelemetry(t: TelemetryState): TelemetryState {
       ),
     })),
     receivers: t.receivers.map((r) => ({ ...r })),
-    hmd: t.hmd ? { ...t.hmd } : null,
+    hmd: resolveMockHmdOverride(t.hmd),
     externalDevices: t.externalDevices ? t.externalDevices.map((e) => ({ ...e })) : [],
     spaceCalib: t.spaceCalib
       ? { ...t.spaceCalib, manual: { ...t.spaceCalib.manual } }
@@ -948,13 +1182,13 @@ function mockBridgeInvoke<T>(method: string, params: Record<string, unknown>): T
         new URLSearchParams(window.location.search).get('outdated') === '1';
       const mockInstaller: InstallerStatus = {
         product: 'XJBHouse',
-        version: '1.3.0-web',
+        version: '1.3.2-web',
         steamvrRoot: 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR',
         steamvrSaved: true,
         steamvrValid: true,
         driverFound: true,
         installed: true,
-        installedVersion: isOutdatedMock ? '1.2.0' : '1.3.0',
+        installedVersion: isOutdatedMock ? '1.3.0' : '1.3.2',
         driverOutdated: isOutdatedMock,
         buildTime: 0,
         hasStockBackup: true,
@@ -1184,7 +1418,7 @@ export async function getAppInfo(): Promise<AppInfo> {
       new URLSearchParams(window.location.search).get('overlay') === '1';
     return {
       product: 'XJBHouse',
-      version: '1.3.0-web',
+      version: '1.3.2-web',
       bridge_loaded: true,
       bridge_path: 'web-preview-mock',
       telemetry_port: 36840,
@@ -1285,8 +1519,8 @@ export async function checkAppUpdate(
       typeof window !== 'undefined' &&
       new URLSearchParams(window.location.search).get('outdated') === '1';
     return {
-      currentVersion: '1.3.0-web',
-      latestVersion: isOutdatedMock ? '1.4.0' : '1.3.0',
+      currentVersion: '1.3.2-web',
+      latestVersion: isOutdatedMock ? '1.4.0' : '1.3.2',
       hasUpdate: isOutdatedMock,
       releaseName: isOutdatedMock ? 'XJBHouse v1.4.0 稳定版' : '',
       notes: isOutdatedMock
@@ -1423,6 +1657,98 @@ export async function startMainWindowResize(direction: WindowResizeDirection): P
   if (!hasTauri()) return;
   try {
     await getCurrentWindow().startResizeDragging(direction);
+  } catch {
+    // ignore
+  }
+}
+
+export type WindowHudMode = 'normal' | 'mini' | 'silhouette';
+
+export async function setHudWindowMode(
+  mode: WindowHudMode,
+  alwaysOnTop?: boolean,
+): Promise<void> {
+  if (!hasTauri()) return;
+  try {
+    await invoke('xjb_set_hud_window_mode', {
+      mode,
+      alwaysOnTop: alwaysOnTop ?? null,
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export async function setWindowAlwaysOnTop(enabled: boolean): Promise<void> {
+  if (!hasTauri()) return;
+  try {
+    await invoke('xjb_set_always_on_top', { enabled });
+  } catch {
+    // ignore
+  }
+}
+
+export async function detectRunningStreamers(): Promise<string[]> {
+  if (!hasTauri()) {
+    const preset =
+      typeof window !== 'undefined'
+        ? (new URLSearchParams(window.location.search).get('hmd') || '').toLowerCase()
+        : '';
+    if (preset === 'picospace' || preset === 'pico4') return ['pico_connect'];
+    if (preset === 'avp' || preset === 'visionpro') return ['alvr'];
+    if (preset === 'pimax') return ['pimax_play'];
+    if (preset === 'varjo') return ['varjo_base'];
+    if (preset === 'index' || preset === 'vivepro' || preset === 'beyond' || preset === 'psvr2') {
+      return [];
+    }
+    return ['virtual_desktop'];
+  }
+  try {
+    const list = await invoke<string[]>('xjb_detect_streamers');
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+const WEB_SHARED_BODY_MAP_KEY = 'xjb-tarkov-body-map-shared-v1';
+
+export async function loadSharedBodyMap(): Promise<SharedBodyMapPayload | null> {
+  if (!hasTauri()) {
+    try {
+      const raw = window.localStorage.getItem(WEB_SHARED_BODY_MAP_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as SharedBodyMapPayload;
+      if (parsed && typeof parsed === 'object' && parsed.slots && typeof parsed.slots === 'object') {
+        return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+  try {
+    const res = await invoke<SharedBodyMapPayload | null>('xjb_load_body_map');
+    if (res && typeof res === 'object' && res.slots && typeof res.slots === 'object') {
+      return res;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveSharedBodyMap(payload: SharedBodyMapPayload): Promise<void> {
+  if (!hasTauri()) {
+    try {
+      window.localStorage.setItem(WEB_SHARED_BODY_MAP_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  try {
+    await invoke('xjb_save_body_map', { payload });
   } catch {
     // ignore
   }

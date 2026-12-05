@@ -193,11 +193,18 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+pub struct SavedNormalWindowBounds {
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
 pub struct AppState {
     pub launch: LaunchConfig,
     pub bridge: NativeBridge,
     pub telemetry: TelemetryHub,
     pub vr: VrOverlayController,
+    pub normal_bounds: std::sync::Mutex<Option<SavedNormalWindowBounds>>,
     #[cfg(target_os = "windows")]
     _single_instance: Option<SingleInstanceGuard>,
 }
@@ -608,7 +615,7 @@ pub(crate) fn is_matching_desktop_window_candidate(
     is_tool_window: bool,
     exe_path: &str,
 ) -> bool {
-    if class_name != "Window Class" || is_tool_window {
+    if (class_name != "Window Class" && class_name != "Tauri Window") || is_tool_window {
         return false;
     }
     let trimmed_title = title.trim();
@@ -686,7 +693,7 @@ fn find_desktop_window_via_enum() -> Option<(windows::Win32::Foundation::HWND, u
             return BOOL(1);
         }
         let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
-        if class_name != "Window Class" {
+        if class_name != "Window Class" && class_name != "Tauri Window" {
             return BOOL(1);
         }
 
@@ -847,6 +854,234 @@ async fn xjb_open_external(url: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || updater::open_external_url(&url))
         .await
         .map_err(|e| e.to_string())?
+}
+
+fn shared_body_map_path() -> std::path::PathBuf {
+    let base_dir = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base_dir.join("XJBHouse").join("tarkov-body-map.json")
+}
+
+pub(crate) fn read_body_map_from_path(path: &std::path::Path) -> Option<Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let parsed: Value = serde_json::from_str(&text).ok()?;
+    if parsed.is_object() {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn write_body_map_to_path(
+    path: &std::path::Path,
+    payload: &Value,
+) -> Result<(), String> {
+    if !payload.is_object() {
+        return Err("body map payload must be a JSON object".to_string());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let serialized = serde_json::to_string_pretty(payload).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, format!("{}\n", serialized)).map_err(|e| e.to_string())?;
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(path);
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn xjb_load_body_map() -> Result<Option<Value>, String> {
+    tokio::task::spawn_blocking(move || {
+        let path = shared_body_map_path();
+        Ok(read_body_map_from_path(&path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn xjb_save_body_map(payload: Value) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let path = shared_body_map_path();
+        write_body_map_to_path(&path, &payload)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn xjb_set_hud_window_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: String,
+    always_on_top: Option<bool>,
+) -> Result<(), String> {
+    let Some(win) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    let normalized = mode.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "mini" | "silhouette" => {
+            if let Ok(mut guard) = state.normal_bounds.lock() {
+                if guard.is_none() {
+                    let maximized = win.is_maximized().unwrap_or(false);
+                    let size = win
+                        .inner_size()
+                        .unwrap_or(tauri::PhysicalSize::new(1440, 900));
+                    *guard = Some(SavedNormalWindowBounds {
+                        width: size.width.max(1120),
+                        height: size.height.max(720),
+                        maximized,
+                    });
+                }
+            }
+            if win.is_maximized().unwrap_or(false) {
+                let _ = win.unmaximize();
+            }
+            if normalized == "silhouette" {
+                let _ = win.set_shadow(false);
+                let _ = win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+                let _ = win.set_min_size(Some(tauri::LogicalSize::new(110.0, 190.0)));
+                let _ = win.set_size(tauri::LogicalSize::new(210.0, 370.0));
+            } else {
+                let _ = win.set_shadow(true);
+                let _ = win.set_background_color(None);
+                let _ = win.set_min_size(Some(tauri::LogicalSize::new(420.0, 290.0)));
+                let _ = win.set_size(tauri::LogicalSize::new(620.0, 440.0));
+            }
+            if let Some(pin) = always_on_top {
+                let _ = win.set_always_on_top(pin);
+            }
+            Ok(())
+        }
+        "normal" => {
+            let _ = win.set_always_on_top(false);
+            let _ = win.set_shadow(true);
+            let _ = win.set_background_color(None);
+            let _ = win.set_min_size(Some(tauri::LogicalSize::new(1120.0, 720.0)));
+            let saved = state
+                .normal_bounds
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some(b) = saved {
+                let _ = win.set_size(tauri::PhysicalSize::new(b.width, b.height));
+                if b.maximized {
+                    let _ = win.maximize();
+                }
+            } else {
+                let _ = win.set_size(tauri::LogicalSize::new(1440.0, 900.0));
+            }
+            Ok(())
+        }
+        _ => Err(format!("unknown hud window mode: {}", mode)),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn detect_running_streamers_windows() -> Vec<String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> HANDLE;
+        fn Process32FirstW(h_snapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
+    }
+
+    let mut found: Vec<String> = Vec::new();
+    let mut push_unique = |id: &str| {
+        if !found.iter().any(|x| x == id) {
+            found.push(id.to_string());
+        }
+    };
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_invalid() {
+            return found;
+        }
+        let mut entry: ProcessEntry32W = std::mem::zeroed();
+        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                let exe = String::from_utf16_lossy(&entry.sz_exe_file[..len]).to_ascii_lowercase();
+                match exe.as_str() {
+                    "virtualdesktop.streamer.exe" => push_unique("virtual_desktop"),
+                    "pico connect.exe"
+                    | "picoconnect.exe"
+                    | "pico_connect.exe"
+                    | "streaming assistant.exe"
+                    | "streamingassistant.exe" => push_unique("pico_connect"),
+                    "alvr_dashboard.exe" | "alvr_launcher.exe" => push_unique("alvr"),
+                    "vrlink.exe" | "steamlink.exe" => push_unique("steam_link"),
+                    "ovrserver_x64.exe" | "oculusclient.exe" => push_unique("quest_link"),
+                    "pimaxclient.exe" | "pimaxplay.exe" | "pi_server.exe" => {
+                        push_unique("pimax_play")
+                    }
+                    "varjobase.exe" | "varjocompositor.exe" => push_unique("varjo_base"),
+                    "vivestreaminghub.exe" | "vhs.exe" | "rrconsole.exe" => {
+                        push_unique("vive_streaming")
+                    }
+                    "ivry.exe" => push_unique("ivry"),
+                    _ => {}
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    found
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_running_streamers_windows() -> Vec<String> {
+    Vec::new()
+}
+
+#[tauri::command]
+async fn xjb_detect_streamers() -> Vec<String> {
+    tokio::task::spawn_blocking(detect_running_streamers_windows)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn xjb_set_always_on_top(app: AppHandle, enabled: bool) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        win.set_always_on_top(enabled).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1146,6 +1381,7 @@ pub fn run() {
         bridge: bridge.clone(),
         telemetry: telemetry.clone(),
         vr: vr.clone(),
+        normal_bounds: std::sync::Mutex::new(None),
         #[cfg(target_os = "windows")]
         _single_instance: single_instance,
     };
@@ -1186,6 +1422,11 @@ pub fn run() {
             xjb_apply_update,
             xjb_open_external,
             xjb_notify_user,
+            xjb_load_body_map,
+            xjb_save_body_map,
+            xjb_set_hud_window_mode,
+            xjb_set_always_on_top,
+            xjb_detect_streamers,
         ])
         .build(tauri::generate_context!())
         .expect("error while building XJBHouse")
@@ -1259,6 +1500,12 @@ mod tests {
     fn desktop_window_candidate_filtering_excludes_explorer_notify_and_overlay() {
         assert!(is_matching_desktop_window_candidate(
             "Window Class",
+            "XJBHouse",
+            false,
+            "C:\\Users\\user\\AppData\\Local\\xjbhouse\\xjbhouse.exe"
+        ));
+        assert!(is_matching_desktop_window_candidate(
+            "Tauri Window",
             "XJBHouse",
             false,
             "C:\\Users\\user\\AppData\\Local\\xjbhouse\\xjbhouse.exe"
@@ -1378,5 +1625,35 @@ mod tests {
 
         drop(shm);
         assert!(DesktopWindowInfoMapping::read_named(&map_name).is_none());
+    }
+
+    #[test]
+    fn shared_body_map_roundtrip_and_overwrite() {
+        let tmp_dir = std::env::temp_dir().join(format!("xjb-bodymap-test-{}", std::process::id()));
+        let path = tmp_dir.join("tarkov-body-map.json");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert!(read_body_map_from_path(&path).is_none());
+
+        let first = json!({
+            "version": 1,
+            "slots": {
+                "head_tk": { "itemKey": "slot:DML-1:0", "serial": "LHR-001", "dongleSerial": "DML-1", "slot": 0, "badge": "S0" }
+            }
+        });
+        write_body_map_to_path(&path, &first).expect("write first body map");
+        assert_eq!(read_body_map_from_path(&path), Some(first));
+
+        let second = json!({
+            "version": 1,
+            "slots": {
+                "waist": { "itemKey": "lh:LHR-002", "serial": "LHR-002", "badge": "原装" }
+            }
+        });
+        write_body_map_to_path(&path, &second).expect("overwrite body map");
+        assert_eq!(read_body_map_from_path(&path), Some(second));
+
+        assert!(write_body_map_to_path(&path, &json!("invalid")).is_err());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

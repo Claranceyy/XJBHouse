@@ -26,15 +26,31 @@ import {
   notifyUser,
   onEvent,
   onMainWindowMaximizedChange,
+  setHudWindowMode,
+  setWindowAlwaysOnTop,
   setWindowTheme,
   showVrKeyboard,
   startMainWindowDrag,
   startMainWindowResize,
   toggleMaximizeMainWindow,
   type VrInputEvent,
+  type WindowHudMode,
   type WindowResizeDirection,
 } from './backend';
-import { PixelAuroraBackdrop, PixelClickSparks } from './components/PointerEffects';
+import { MiniTarkovWindow } from './components/MiniTarkovWindow';
+import {
+  HMD_THEME_SPECS,
+  applyHmdThemeVariables,
+  loadRememberedHmdArtId,
+  resolveHmdProductArt,
+  saveRememberedHmdArtId,
+  type HmdArtId,
+} from './components/HmdProductArt';
+import {
+  PixelAuroraBackdrop,
+  PixelClickSparks,
+  PointerRevealTracker,
+} from './components/PointerEffects';
 import { SetupGuideModal, type GuideStepId } from './components/SetupGuideModal';
 import { HBadge, HButton, PixelBrandMark } from './components/ui';
 import {
@@ -100,12 +116,12 @@ const NAV_ITEMS: Array<{
   beta?: boolean;
 }> = [
   { id: 'room', label: '房间定位', icon: CubeTransparentIcon },
-  { id: 'calib', label: '头显校准', icon: AdjustmentsHorizontalIcon, beta: true },
-  { id: 'rf', label: '信道', icon: SignalIcon },
+  { id: 'calib', label: '头显', icon: AdjustmentsHorizontalIcon, beta: true },
   { id: 'devices', label: '设备', icon: CpuChipIcon },
-  { id: 'bases', label: '基站管理', icon: ViewfinderCircleIcon },
-  { id: 'firmware', label: '驱动固件', icon: WrenchScrewdriverIcon },
-  { id: 'logs', label: '实时日志', icon: CommandLineIcon },
+  { id: 'rf', label: '信道', icon: SignalIcon },
+  { id: 'bases', label: '基站', icon: ViewfinderCircleIcon },
+  { id: 'firmware', label: '驱动', icon: WrenchScrewdriverIcon },
+  { id: 'logs', label: '日志', icon: CommandLineIcon },
 ];
 
 const THEME_OPTIONS: ReadonlyArray<{
@@ -115,7 +131,7 @@ const THEME_OPTIONS: ReadonlyArray<{
 }> = [
   { id: 'system', title: '跟随系统', icon: ComputerDesktopIcon },
   { id: 'light', title: '浅色陶瓷', icon: SunIcon },
-  { id: 'dark', title: '暗夜石墨', icon: MoonIcon },
+  { id: 'dark', title: '暗夜模式', icon: MoonIcon },
 ];
 
 function getToastExitDurationMs(): number {
@@ -151,7 +167,10 @@ function hasDiscreteTelemetryChange(prev: TelemetryState | null, next: Telemetry
   if ((prev.externalDevices?.length ?? 0) !== (next.externalDevices?.length ?? 0)) return true;
   if (
     Boolean(prev.hmd?.connected) !== Boolean(next.hmd?.connected) ||
-    prev.hmd?.activity !== next.hmd?.activity
+    prev.hmd?.activity !== next.hmd?.activity ||
+    prev.hmd?.model !== next.hmd?.model ||
+    prev.hmd?.manufacturer !== next.hmd?.manufacturer ||
+    prev.hmd?.trackingSystem !== next.hmd?.trackingSystem
   ) {
     return true;
   }
@@ -176,8 +195,24 @@ export function App() {
       new URLSearchParams(window.location.search).get('overlay') === '1',
     [],
   );
-  const [activeTab, setActiveTab] = useState<TabId>('room');
-  const activeTabRef = useRef<TabId>('room');
+  const [activeTab, setActiveTab] = useState<TabId>(() => {
+    if (typeof window !== 'undefined') {
+      const urlTab = new URLSearchParams(window.location.search).get('tab');
+      if (
+        urlTab === 'room' ||
+        urlTab === 'calib' ||
+        urlTab === 'rf' ||
+        urlTab === 'devices' ||
+        urlTab === 'bases' ||
+        urlTab === 'firmware' ||
+        urlTab === 'logs'
+      ) {
+        return urlTab;
+      }
+    }
+    return 'room';
+  });
+  const activeTabRef = useRef<TabId>(activeTab);
   activeTabRef.current = activeTab;
   const [tabAnnouncement, setTabAnnouncement] = useState('');
 
@@ -185,8 +220,22 @@ export function App() {
   const cliThemeSnapPendingRef = useRef(false);
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     try {
+      if (typeof window !== 'undefined') {
+        const urlTheme = new URLSearchParams(window.location.search).get('theme')?.toLowerCase();
+        if (urlTheme === 'night' || urlTheme === 'neon') {
+          cliThemeOverrideRef.current = true;
+          return 'dark';
+        }
+        if (urlTheme === 'light' || urlTheme === 'dark' || urlTheme === 'system') {
+          cliThemeOverrideRef.current = true;
+          return urlTheme;
+        }
+      }
       const saved = localStorage.getItem('xjb-theme');
-      if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
+      if (saved === 'neon' || saved === 'night') return 'dark';
+      if (saved === 'light' || saved === 'dark' || saved === 'system') {
+        return saved;
+      }
     } catch {
       // ignore
     }
@@ -200,6 +249,9 @@ export function App() {
       : true,
   );
   const isDark = themeMode === 'dark' || (themeMode === 'system' && systemDark);
+  const [rememberedHmdArtId, setRememberedHmdArtId] = useState<HmdArtId>(() =>
+    loadRememberedHmdArtId(),
+  );
 
   // Item #1: Main 6-tab sliding pill & same-side view entrance refs
   const navListRef = useRef<HTMLDivElement | null>(null);
@@ -240,6 +292,7 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
+    document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
     if (!cliThemeOverrideRef.current) {
       try {
         localStorage.setItem('xjb-theme', themeMode);
@@ -276,6 +329,32 @@ export function App() {
     };
   }, []);
 
+  const liveHmdArt = useMemo(() => {
+    if (!telemetryConnected || !liveState?.hmd?.connected) return null;
+    return resolveHmdProductArt(liveState.hmd);
+  }, [
+    telemetryConnected,
+    liveState?.hmd?.connected,
+    liveState?.hmd?.model,
+    liveState?.hmd?.manufacturer,
+    liveState?.hmd?.trackingSystem,
+    liveState?.hmd?.serial,
+  ]);
+
+  useEffect(() => {
+    if (liveHmdArt && liveHmdArt.id !== 'unknown' && liveHmdArt.id !== rememberedHmdArtId) {
+      saveRememberedHmdArtId(liveHmdArt.id);
+      setRememberedHmdArtId(liveHmdArt.id);
+    }
+  }, [liveHmdArt, rememberedHmdArtId]);
+
+  const effectiveHmdArtId: HmdArtId = liveHmdArt ? liveHmdArt.id : rememberedHmdArtId;
+  const activeHmdTheme = HMD_THEME_SPECS[effectiveHmdArtId] ?? HMD_THEME_SPECS.unknown;
+
+  useLayoutEffect(() => {
+    applyHmdThemeVariables(effectiveHmdArtId, isDark);
+  }, [effectiveHmdArtId, isDark]);
+
   const [liveLogs, setLiveLogs] = useState<TelemetryLog[]>([]);
   const pendingLogsRef = useRef<TelemetryLog[]>([]);
   const logFlushTimerRef = useRef<number | null>(null);
@@ -297,6 +376,16 @@ export function App() {
 
   const [vrOverlayVisible, setVrOverlayVisible] = useState(false);
   const [windowMaximized, setWindowMaximized] = useState(false);
+  const [hudWindowMode, setHudWindowModeState] = useState<WindowHudMode>(() => {
+    if (typeof window === 'undefined') return 'normal';
+    const q = (new URLSearchParams(window.location.search).get('mini') || '').toLowerCase();
+    if (q === '2' || q === 'silhouette') return 'silhouette';
+    if (q === '1' || q === 'true' || q === 'mini') return 'mini';
+    return 'normal';
+  });
+  const hudWindowModeRef = useRef<WindowHudMode>(hudWindowMode);
+  hudWindowModeRef.current = hudWindowMode;
+  const [miniAlwaysOnTop, setMiniAlwaysOnTop] = useState(false);
   const lastHeaderClickRef = useRef({ time: 0, x: 0, y: 0 });
 
   const [guideOpen, setGuideOpen] = useState(false);
@@ -582,7 +671,8 @@ export function App() {
       setAppInfo(info);
       setVrOverlayVisible(info.vr_overlay_visible);
 
-      const cliTheme = info.launch.initial_theme?.toLowerCase();
+      const cliThemeRaw = info.launch.initial_theme?.toLowerCase();
+      const cliTheme = cliThemeRaw === 'night' || cliThemeRaw === 'neon' ? 'dark' : cliThemeRaw;
       if (cliTheme === 'light' || cliTheme === 'dark' || cliTheme === 'system') {
         cliThemeOverrideRef.current = true;
         if (cliTheme !== themeModeRef.current) {
@@ -823,6 +913,10 @@ export function App() {
         return;
       }
 
+      if (hudWindowModeRef.current !== 'normal') {
+        void refreshDongles();
+      }
+
       let st = await refreshInstallerStatus();
 
       if (info.launch.post_ota) {
@@ -940,7 +1034,7 @@ export function App() {
         // High-frequency ~5 Hz live RF spectrum + continuous waterfall polling
         void refreshDongles();
       } else if (tickCount % 6 === 0) {
-        if (cur === 'rf' || cur === 'devices') {
+        if (cur === 'rf' || cur === 'devices' || hudWindowModeRef.current !== 'normal') {
           void refreshDongles();
         }
       }
@@ -1004,7 +1098,7 @@ export function App() {
   const isDriverOutdated =
     !isDriverReplaced && isInstalledDriverOutdated(installerStatus, appInfo?.version);
   const runningRuntimesCount = installerStatus?.runningRuntimes?.length ?? 0;
-  const cleanAppVersion = (appInfo?.version || '1.3.0').split('-')[0].replace(/^v/i, '');
+  const cleanAppVersion = (appInfo?.version || '1.3.2').split('-')[0].replace(/^v/i, '');
 
   // Immediate alert toast, log & native desktop/VR notification on false -> true driver-overwrite transition
   useEffect(() => {
@@ -1169,6 +1263,12 @@ export function App() {
 
   // Item #1: Main 6-tab shared sliding pill & same-side view entrance
   useLayoutEffect(() => {
+    if (hudWindowMode !== 'normal') {
+      navPillInitializedRef.current = false;
+      navPillVisibleRef.current = false;
+      viewMountedRef.current = false;
+      return;
+    }
     const container = navListRef.current;
     const pill = navPillRef.current;
     const target = navTabRefs.current[activeTab] ?? null;
@@ -1243,10 +1343,15 @@ export function App() {
     };
     viewAnim.onfinish = clearViewAnim;
     viewAnim.oncancel = clearViewAnim;
-  }, [activeTab]);
+  }, [activeTab, hudWindowMode]);
 
   // Item #7: Top-right 3-state theme switcher shared sliding pill
   useLayoutEffect(() => {
+    if (hudWindowMode !== 'normal') {
+      themePillInitializedRef.current = false;
+      themePillVisibleRef.current = false;
+      return;
+    }
     const container = themeGroupRef.current;
     const pill = themePillRef.current;
     const target = themeBtnRefs.current[themeMode] ?? null;
@@ -1279,10 +1384,11 @@ export function App() {
       anim.onfinish = clear;
       anim.oncancel = clear;
     }
-  }, [themeMode]);
+  }, [themeMode, hudWindowMode]);
 
   // Resize static exemption for both nav & theme sliding pills + unmount cleanup
   useEffect(() => {
+    if (hudWindowMode !== 'normal') return;
     const snapNav = () => {
       const container = navListRef.current;
       const pill = navPillRef.current;
@@ -1379,7 +1485,7 @@ export function App() {
       removeTimers.forEach((id) => window.clearTimeout(id));
       removeTimers.clear();
     };
-  }, []);
+  }, [hudWindowMode]);
 
   // Item #8: Toast stack enter/exit WAAPI choreography + vertical FLIP reflow
   useLayoutEffect(() => {
@@ -1583,6 +1689,41 @@ export function App() {
     [],
   );
 
+  useEffect(() => {
+    const transparent = !isOverlayMode && hudWindowMode === 'silhouette';
+    document.documentElement.classList.toggle('xjb-transparent-root', transparent);
+    return () => {
+      document.documentElement.classList.remove('xjb-transparent-root');
+    };
+  }, [isOverlayMode, hudWindowMode]);
+
+  const changeHudWindowMode = useCallback(
+    (next: WindowHudMode) => {
+      setHudWindowModeState(next);
+      hudWindowModeRef.current = next;
+      if (next === 'normal') {
+        setMiniAlwaysOnTop(false);
+        void setHudWindowMode('normal', false);
+        const needsUsb = activeTabRef.current === 'rf' || activeTabRef.current === 'devices';
+        if (!needsUsb) {
+          callBridge('dongles.set_active', { active: false }).catch(() => {});
+        }
+      } else {
+        void setHudWindowMode(next, miniAlwaysOnTop);
+        void refreshDongles();
+      }
+    },
+    [miniAlwaysOnTop, refreshDongles],
+  );
+
+  const handleToggleMiniAlwaysOnTop = useCallback(() => {
+    setMiniAlwaysOnTop((prev) => {
+      const next = !prev;
+      void setWindowAlwaysOnTop(next);
+      return next;
+    });
+  }, []);
+
   const isSteamvrActive = telemetryConnected || steamvrRunning;
 
   if (isOverlayMode) {
@@ -1593,6 +1734,21 @@ export function App() {
         isUrlPreview={isUrlOverlayMode}
         liveStateRef={latestLiveStateRef}
         subscribeTelemetry={subscribeTelemetry}
+      />
+    );
+  }
+
+  if (hudWindowMode === 'mini' || hudWindowMode === 'silhouette') {
+    return (
+      <MiniTarkovWindow
+        mode={hudWindowMode}
+        isDark={isDark}
+        dongles={dongles}
+        liveState={liveState}
+        alwaysOnTop={miniAlwaysOnTop}
+        onSetMode={changeHudWindowMode}
+        onToggleAlwaysOnTop={handleToggleMiniAlwaysOnTop}
+        onEdgeResize={handleEdgeResize}
       />
     );
   }
@@ -1649,31 +1805,26 @@ export function App() {
         </>
       )}
 
-      {/* Top Flowing Pixel-Block Aurora + Interactive Mouse Pixel Illumination Grid */}
-      <PixelAuroraBackdrop isDark={isDark} paused={guideOpen} />
+      {/* Top Flowing Pixel-Block Aurora + Ambient Breathing + Delegated Mouse Edge Glow */}
+      <PixelAuroraBackdrop
+        isDark={isDark}
+        accentRgb={activeHmdTheme.rgb}
+        paused={guideOpen}
+      />
+      <PointerRevealTracker />
 
       {/* Screen-reader polite announcement for tab changes */}
       <div className="sr-only" aria-live="polite" aria-atomic="true">
         {tabAnnouncement}
       </div>
 
-      {/* Restrained Floating Monochrome Header Dock (Custom Frameless Drag Titlebar) */}
+      {/* Frameless Top Command Bar (Custom Drag Titlebar) */}
       <header
         onMouseDown={handleHeaderMouseDown}
-        className="relative z-20 flex shrink-0 items-center justify-between gap-3 px-4 pt-3.5 select-none"
+        className="relative z-20 grid shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 px-6 pt-3 select-none"
       >
-        {/* Left: Brand Mark + Clean Version + Optional Update Badge */}
-        <div className="glass-dock flex shrink-0 items-center gap-2.5 rounded-xl py-1.5 pr-3 pl-2 whitespace-nowrap">
-          <PixelBrandMark className="size-7 shrink-0 drop-shadow-xs" />
-          <div className="flex items-baseline gap-1.5 pr-0.5">
-            <span className="text-sm font-semibold tracking-tight text-zinc-900 dark:text-white">
-              XJBHouse
-            </span>
-            <span className="font-mono text-[11px] font-medium text-zinc-400 dark:text-zinc-500">
-              v{(appInfo?.version || '1.3.0').split('-')[0]}
-            </span>
-          </div>
-
+        {/* Left: Optional Dismissed Status Badges */}
+        <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap">
           {isDriverReplaced && replacedBannerDismissed && (
             <HBadge
               tone="amber"
@@ -1705,17 +1856,17 @@ export function App() {
           )}
         </div>
 
-        {/* Center: Clean Monochrome Navigation Bar */}
-        <nav aria-label="主功能导航" className="glass-dock shrink-0 rounded-xl p-1">
+        {/* Center: Airy Spectral Command Navigation */}
+        <nav aria-label="主功能导航" className="shrink-0 rounded-xl p-0.5">
           <div
             ref={navListRef}
             role="tablist"
             aria-label="主功能视图"
-            className="relative flex items-center gap-0.5"
+            className="relative flex items-center gap-1"
           >
             <div
               ref={navPillRef}
-              className="xjb-sliding-pill rounded-lg bg-zinc-900 dark:bg-zinc-100"
+              className="xjb-sliding-pill xjb-nav-pill rounded-lg"
               aria-hidden="true"
             />
             {NAV_ITEMS.map((item, idx) => {
@@ -1735,16 +1886,16 @@ export function App() {
                   tabIndex={selected ? 0 : -1}
                   onClick={() => void switchTab(item.id)}
                   onKeyDown={(e) => handleNavKeyDown(e, idx)}
-                  className={`group relative z-1 flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs whitespace-nowrap transition-colors duration-150 xl:px-3 ${
+                  className={`group relative z-1 flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs whitespace-nowrap transition-colors duration-150 ${
                     selected
-                      ? 'text-white dark:text-zinc-950'
-                      : 'text-zinc-600 hover:bg-zinc-900/[0.05] hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/[0.07] dark:hover:text-white'
+                      ? 'xjb-nav-tab-selected'
+                      : 'text-zinc-600 hover:bg-zinc-900/[0.05] hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/[0.06] dark:hover:text-white'
                   }`}
                 >
                   <Icon
                     className={`size-3.5 ${
                       selected
-                        ? 'text-white/90 dark:text-zinc-900'
+                        ? 'xjb-nav-icon-selected'
                         : 'text-zinc-400 group-hover:text-zinc-700 dark:text-zinc-500 dark:group-hover:text-zinc-300'
                     }`}
                   />
@@ -1765,7 +1916,7 @@ export function App() {
                     <span
                       className={`rounded px-1 py-0.5 font-mono text-[9.5px] leading-none font-bold tracking-wide uppercase transition-colors ${
                         selected
-                          ? 'bg-amber-400/22 text-amber-300 ring-1 ring-inset ring-amber-300/35 dark:bg-amber-500/20 dark:text-amber-800 dark:ring-amber-600/30'
+                          ? 'bg-black/15 xjb-accent-fg ring-1 ring-inset ring-current/25 dark:bg-amber-400/15 dark:text-amber-300 dark:ring-amber-300/30'
                           : 'bg-amber-500/12 text-amber-800 ring-1 ring-inset ring-amber-600/22 dark:bg-amber-400/14 dark:text-amber-300 dark:ring-amber-300/24'
                       }`}
                     >
@@ -1778,17 +1929,17 @@ export function App() {
           </div>
         </nav>
 
-        {/* Right: System/Light/Dark Switcher + Setup Guide + Built-In Window Controls */}
-        <div className="glass-dock flex shrink-0 items-center gap-1.5 rounded-xl px-2 py-1.5 whitespace-nowrap">
+        {/* Right: 4-Mode Appearance Switcher + Setup Guide + Built-In Window Controls */}
+        <div className="flex shrink-0 items-center justify-end gap-1.5 whitespace-nowrap">
           <div
             ref={themeGroupRef}
             role="radiogroup"
             aria-label="外观主题"
-            className="relative flex items-center rounded-lg bg-zinc-900/[0.05] p-0.5 dark:bg-white/[0.06]"
+            className="glass-well relative flex items-center rounded-lg p-0.5"
           >
             <div
               ref={themePillRef}
-              className="xjb-sliding-pill rounded-md bg-white shadow-xs dark:bg-zinc-100"
+              className="xjb-sliding-pill xjb-theme-pill rounded-md"
               aria-hidden="true"
             />
             {THEME_OPTIONS.map((opt, idx) => {
@@ -1814,7 +1965,7 @@ export function App() {
                   onKeyDown={(e) => handleThemeKeyDown(e, idx)}
                   className={`relative z-1 flex size-6.5 cursor-pointer items-center justify-center rounded-md transition-colors duration-150 ${
                     on
-                      ? 'text-zinc-950 dark:text-zinc-950'
+                      ? 'text-zinc-950 dark:text-white'
                       : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
                   }`}
                 >
@@ -1917,6 +2068,144 @@ export function App() {
         </div>
       </header>
 
+      {/* Minimal Hero Brand Band (Top-Left Pixelated Logo + True-Centered Tree-Branch KPIs + 4-Bar Spectral Rule) */}
+      <section
+        onMouseDown={handleHeaderMouseDown}
+        className="relative z-20 flex shrink-0 flex-col gap-2.5 px-6 pt-2.5 select-none"
+      >
+        <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-6">
+          {/* Left: Only Logo — Pixelated Tri-Beacon + XJBHouse + Version + Mini */}
+          <div className="flex shrink-0 items-center gap-3.5 whitespace-nowrap">
+            <PixelBrandMark
+              className="size-[54px] shrink-0 transition-transform duration-200 hover:scale-105"
+            />
+            <div className="flex flex-col items-start gap-1.5">
+              <span className="text-[21px] leading-none font-bold tracking-tight text-zinc-900 dark:text-white">
+                XJBHouse
+              </span>
+              <div className="flex items-center gap-1.5">
+                <span className="xjb-val-pill rounded-md px-2 py-0.5 font-mono text-[10.5px] font-semibold">
+                  v{(appInfo?.version || '1.3.2').split('-')[0]}
+                </span>
+                <button
+                  type="button"
+                  title="切换 Mini 小人窗口（适合 OBS 窗口捕获）"
+                  onClick={() => changeHudWindowMode('mini')}
+                  className="xjb-btn-glow inline-flex cursor-pointer items-center gap-1 rounded-md border border-zinc-900/10 bg-white/70 px-2 py-0.5 text-[10.5px] font-semibold text-zinc-700 transition-colors duration-150 hover:text-zinc-950 dark:border-white/12 dark:bg-white/[0.06] dark:text-zinc-300 dark:hover:border-white/25 dark:hover:text-white"
+                >
+                  <span>Mini</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Center: Geometrically Centered 4-Item Tree-Branch Telemetry Strip */}
+          <div className="flex items-center justify-center gap-8 xl:gap-12">
+            <div className="flex shrink-0 flex-col gap-1">
+              <span className="text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400">
+                SteamVR 状态
+              </span>
+              <div className="flex items-center gap-1.5 whitespace-nowrap">
+                <span
+                  aria-hidden="true"
+                  className="font-mono text-sm leading-none text-zinc-400 dark:text-zinc-500"
+                >
+                  └
+                </span>
+                <span className="font-mono text-[15px] font-bold text-zinc-900 dark:text-white">
+                  {isSteamvrActive || telemetryConnected ? '运行中' : '未启动'}
+                </span>
+                {(telemetryConnected || isSteamvrActive) && (
+                  <HBadge
+                    tone={telemetryConnected ? 'emerald' : 'amber'}
+                    dot={telemetryConnected}
+                    className="px-2 py-0.5 text-[11px]"
+                  >
+                    {telemetryConnected ? '定位在线' : '等待驱动'}
+                  </HBadge>
+                )}
+              </div>
+            </div>
+
+            <div className="flex shrink-0 flex-col gap-1">
+              <span className="text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400">
+                房间几何收敛
+              </span>
+              <div className="flex items-center gap-1.5 whitespace-nowrap">
+                <span
+                  aria-hidden="true"
+                  className="font-mono text-sm leading-none text-zinc-400 dark:text-zinc-500"
+                >
+                  └
+                </span>
+                <span className="font-mono text-[15px] font-bold tabular-nums text-zinc-900 dark:text-white">
+                  {telemetryConnected && liveState
+                    ? `${(liveState.room.settleSigma * 1000).toFixed(1)} mm`
+                    : '--'}
+                </span>
+                {telemetryConnected && liveState && (
+                  <HBadge
+                    tone={liveState.room.settled ? 'accent' : 'amber'}
+                    className="px-2 py-0.5 text-[11px]"
+                  >
+                    {liveState.room.settled ? '已收敛' : '收敛中'}
+                  </HBadge>
+                )}
+              </div>
+            </div>
+
+            <div className="flex shrink-0 flex-col gap-1">
+              <span className="text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400">
+                在线基站
+              </span>
+              <div className="flex items-center gap-1.5 whitespace-nowrap">
+                <span
+                  aria-hidden="true"
+                  className="font-mono text-sm leading-none text-zinc-400 dark:text-zinc-500"
+                >
+                  └
+                </span>
+                <span className="font-mono text-[15px] font-bold tabular-nums text-zinc-900 dark:text-white">
+                  {liveState ? liveState.bases.filter((b) => b.seen).length : 0} /{' '}
+                  {liveState ? liveState.bases.length : 0}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 flex-col gap-1">
+              <span className="text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400">
+                追踪设备
+              </span>
+              <div className="flex items-center gap-1.5 whitespace-nowrap">
+                <span
+                  aria-hidden="true"
+                  className="font-mono text-sm leading-none text-zinc-400 dark:text-zinc-500"
+                >
+                  └
+                </span>
+                <span className="font-mono text-[15px] font-bold tabular-nums text-zinc-900 dark:text-white">
+                  {liveState ? liveState.devices.filter((d) => d.connected).length : 0}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Right: Symmetry Balance Spacer */}
+          <div aria-hidden="true" />
+        </div>
+
+        {/* Hairline Section Rule + 4-Segment Spectral Accent Bar */}
+        <div className="flex items-center gap-3">
+          <div className="xjb-rule-line flex-1" aria-hidden="true" />
+          <div className="flex items-center gap-1.5" aria-hidden="true">
+            <span className="xjb-spectral-bar xjb-spectral-b1" />
+            <span className="xjb-spectral-bar xjb-spectral-b2" />
+            <span className="xjb-spectral-bar xjb-spectral-b3" />
+            <span className="xjb-spectral-bar xjb-spectral-b4" />
+          </div>
+        </div>
+      </section>
+
       {/* Global SteamVR Driver-Overwrite / Outdated-After-OTA Alert Banner */}
       {installerStatus &&
         ((isDriverReplaced && !replacedBannerDismissed) ||
@@ -2006,7 +2295,7 @@ export function App() {
                 发现 XJBHouse 新版本 {otaInfo.latestVersion}
               </span>
               <span className="text-[11px] text-sky-900/80 dark:text-sky-200/80">
-                当前 v{(appInfo?.version || '1.3.0').split('-')[0]} → {otaInfo.latestVersion}
+                当前 v{(appInfo?.version || '1.3.2').split('-')[0]} → {otaInfo.latestVersion}
                 {otaInfo.releaseName && otaInfo.releaseName !== otaInfo.latestVersion
                   ? ` · ${otaInfo.releaseName}`
                   : ''}
@@ -2036,7 +2325,7 @@ export function App() {
       )}
 
       {/* Main Content Stage */}
-      <main className="relative z-10 min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-4 pt-3.5 pb-4">
+      <main className="relative z-10 min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-6 pt-3 pb-4.5">
         <div
           ref={viewStageRef}
           id={`tab-panel-${activeTab}`}
@@ -2047,6 +2336,7 @@ export function App() {
           {activeTab === 'room' && (
             <RoomView
               isDark={isDark}
+              accentRgb={activeHmdTheme.rgb}
               telemetryConnected={telemetryConnected}
               steamvrRunning={isSteamvrActive}
               liveState={liveState}
@@ -2105,7 +2395,7 @@ export function App() {
               initialBoardId={fwInitialBoardId}
               otaInfo={otaInfo}
               onOtaInfoChange={setOtaInfo}
-              appVersion={appInfo?.version || '1.3.0'}
+              appVersion={appInfo?.version || '1.3.2'}
               onOpenGuide={openGuide}
             />
           )}
@@ -2158,7 +2448,7 @@ export function App() {
             } ${
               t.err
                 ? 'bg-rose-600/95 text-white ring-rose-400/50'
-                : 'bg-white/96 text-zinc-900 ring-zinc-900/10 dark:bg-zinc-900/96 dark:text-white dark:ring-white/15'
+                : 'glass-popover text-zinc-900 dark:text-white'
             }`}
           >
             {t.msg}

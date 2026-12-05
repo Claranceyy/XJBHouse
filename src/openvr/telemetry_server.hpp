@@ -45,6 +45,10 @@ struct HmdTelemetry {
   std::optional<double> refreshHz;
   std::optional<int> renderWidth;
   std::optional<int> renderHeight;
+  std::optional<bool> wireless;
+  std::optional<double> displayLatencyMs;
+  std::string registeredDeviceType;
+  std::string driverVersion;
   bool valid = false;
   std::string result = "uninitialized";
   std::array<double, 3> p{0.0, 0.0, 0.0};

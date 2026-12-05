@@ -6,14 +6,20 @@
   <title>XJBHouse</title>
   <link
     rel="icon"
-    type="image/svg+xml"
-    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128' fill='none'%3E%3Cdefs%3E%3ClinearGradient id='bg' x1='64' y1='4' x2='64' y2='124' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%23191C24'/%3E%3Cstop offset='100%25' stop-color='%2308090D'/%3E%3C/linearGradient%3E%3ClinearGradient id='rim' x1='64' y1='4' x2='64' y2='124' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%23FFFFFF' stop-opacity='0.22'/%3E%3Cstop offset='100%25' stop-color='%23FFFFFF' stop-opacity='0.03'/%3E%3C/linearGradient%3E%3ClinearGradient id='m' x1='64' y1='69' x2='64' y2='107' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%236EE7B7'/%3E%3Cstop offset='100%25' stop-color='%23059669'/%3E%3C/linearGradient%3E%3ClinearGradient id='c' x1='64' y1='69' x2='64' y2='107' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%237DD3FC'/%3E%3Cstop offset='100%25' stop-color='%230284C7'/%3E%3C/linearGradient%3E%3ClinearGradient id='a' x1='64' y1='69' x2='64' y2='107' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%23FDE68A'/%3E%3Cstop offset='100%25' stop-color='%23D97706'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='4' y='4' width='120' height='120' rx='28' fill='url(%23bg)'/%3E%3Crect x='4.75' y='4.75' width='118.5' height='118.5' rx='27.25' stroke='url(%23rim)' stroke-width='1.5'/%3E%3Ccircle cx='64' cy='64' r='46' stroke='%23FFFFFF' stroke-opacity='0.07' stroke-width='1.25'/%3E%3Cg transform='rotate(0 64 64)'%3E%3Cpath transform='translate(0 -2.2)' d='M64 71.5 L94.2 88.9 C95.6 89.7 95.6 91.7 94.2 92.5 L66 108.8 C64.8 109.5 63.2 109.5 62 108.8 L33.8 92.5 C32.4 91.7 32.4 89.7 33.8 88.9 L64 71.5 Z' fill='url(%23m)'/%3E%3C/g%3E%3Cg transform='rotate(120 64 64)'%3E%3Cpath transform='translate(0 -2.2)' d='M64 71.5 L94.2 88.9 C95.6 89.7 95.6 91.7 94.2 92.5 L66 108.8 C64.8 109.5 63.2 109.5 62 108.8 L33.8 92.5 C32.4 91.7 32.4 89.7 33.8 88.9 L64 71.5 Z' fill='url(%23c)'/%3E%3C/g%3E%3Cg transform='rotate(240 64 64)'%3E%3Cpath transform='translate(0 -2.2)' d='M64 71.5 L94.2 88.9 C95.6 89.7 95.6 91.7 94.2 92.5 L66 108.8 C64.8 109.5 63.2 109.5 62 108.8 L33.8 92.5 C32.4 91.7 32.4 89.7 33.8 88.9 L64 71.5 Z' fill='url(%23a)'/%3E%3C/g%3E%3Ccircle cx='64' cy='64' r='6.2' fill='%23FFFFFF'/%3E%3Ccircle cx='64' cy='64' r='2.6' fill='%230EA5E9'/%3E%3C/svg%3E"
+    type="image/png"
+    href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAABZ0lEQVR4nGNgGAWjgE4gaMr/B1QxiJ1b7D8IEytOVcDOLfa/9vIfMEa2DMT++6wLjPE54u+zrhvoYkzEWgzCZSeeEVT77XYJztBglirTQBdjIWQxiCbGYnRHgACXag9Y/8+vrxhxqWXBZzmpFuNzCC5HMNHKcnSH4EobTAwDDJgG2gEsuCR2v/pDUDNysP67OYv+IfDjy0swpgSwkKPpvJ8c2GLLfT/hDuHgEWf4soWP9iFw3k8OpxyPzyfahcB5qMWw/MzBI/4fFvwg38PEeXwYwOmC2NBgIdVi5MRnegWR8EBiIDWkOoSFkOXoJRjIIt0TzSjqYPzLFrXwEg/ZIfgcwYhLAuYjZD6I/tcdjNdHTKVrwTS6XlxFMSNe00iwmBiHkOwAdm6x/6RajM0h+BzBhE8zSCPMJ7SwHAQIRgE50UBs8BPtAGSHEJMIibGYLAfgCw1SfE2RA2AAvYFBqsWjYBQwQAEA8+nLEFk9OVUAAAAASUVORK5CYII="
   />
   <script>
     (function () {
       try {
-        var pref = localStorage.getItem('xjb-theme') || 'system';
-        var dark = pref === 'dark' || (pref === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        var params = new URLSearchParams(window.location.search);
+        var urlTheme = (params.get('theme') || '').toLowerCase();
+        var pref = (urlTheme === 'light' || urlTheme === 'dark' || urlTheme === 'neon' || urlTheme === 'night' || urlTheme === 'system')
+          ? urlTheme
+          : (localStorage.getItem('xjb-theme') || 'system');
+        var sysDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+        var dark = pref === 'dark' || pref === 'neon' || pref === 'night' || (pref === 'system' && sysDark);
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light';
         if (dark) document.documentElement.classList.add('dark');
       } catch (e) {}
     })();
