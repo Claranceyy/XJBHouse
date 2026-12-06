@@ -3,7 +3,7 @@
 <img src="images/xjbhouse.png" alt="XJBHouse Logo" width="96">
 
 # XJBHouse
-**适用于vive lighthouse光学基站系统的现代化改进方案**  
+**适用于VIVE Lighthouse光学基站系统的现代化改进方案**  
 基于Openhouse的本地化优化版本——
 
 [![Releases](https://img.shields.io/github/v/release/Claranceyy/XJBHouse?include_prereleases&label=Releases&color=22c55e)](https://github.com/Claranceyy/XJBHouse/releases)
