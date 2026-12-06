@@ -292,10 +292,55 @@ export function App() {
   const navPillAnimRef = useRef<Animation | null>(null);
   const navPillVisibleRef = useRef(false);
   const navPillInitializedRef = useRef(false);
+  const mainStageRef = useRef<HTMLElement | null>(null);
+  const hitTestResyncRafRef = useRef<number | null>(null);
   const viewStageRef = useRef<HTMLDivElement | null>(null);
   const viewStageAnimRef = useRef<Animation | null>(null);
   const prevRenderedTabRef = useRef<TabId>('room');
   const viewMountedRef = useRef(false);
+
+  // Force Blink/WebView2 to rebuild <main>'s composited scroll-layer hit-test geometry
+  // after minimize/restore, DPI/display transitions, or focus recovery without visual flicker.
+  const resyncMainHitTest = useCallback(() => {
+    if (typeof document === 'undefined' || document.hidden) return;
+    if (viewStageAnimRef.current) {
+      viewStageAnimRef.current.cancel();
+      viewStageAnimRef.current = null;
+    }
+    const hasOpenDialog =
+      guideOpenRef.current ||
+      flashModalOpenRef.current ||
+      Boolean(document.querySelector('[role="dialog"]'));
+    const mainEl = mainStageRef.current;
+    if (!hasOpenDialog) {
+      const appRoot = document.getElementById('app');
+      if (appRoot?.inert) {
+        appRoot.inert = false;
+        appRoot.removeAttribute('aria-hidden');
+      }
+      if (mainEl?.inert) {
+        mainEl.inert = false;
+        mainEl.removeAttribute('aria-hidden');
+      }
+    }
+    if (!mainEl) return;
+    const savedScrollTop = mainEl.scrollTop;
+    const savedScrollLeft = mainEl.scrollLeft;
+    if (hitTestResyncRafRef.current !== null) {
+      window.cancelAnimationFrame(hitTestResyncRafRef.current);
+      hitTestResyncRafRef.current = null;
+    }
+    mainEl.style.transform = 'translateZ(0)';
+    void mainEl.offsetHeight;
+    hitTestResyncRafRef.current = window.requestAnimationFrame(() => {
+      hitTestResyncRafRef.current = null;
+      const curMain = mainStageRef.current;
+      if (!curMain) return;
+      curMain.style.transform = '';
+      curMain.scrollTop = savedScrollTop;
+      curMain.scrollLeft = savedScrollLeft;
+    });
+  }, []);
 
   // Item #7: Top-right 3-state theme switcher sliding pill refs
   const themeGroupRef = useRef<HTMLDivElement | null>(null);
@@ -970,6 +1015,13 @@ export function App() {
         );
 
         registerUnsub(
+          await onEvent<unknown>('xjb://window-resync', () => {
+            if (disposed || isOverlayModeRef.current) return;
+            resyncMainHitTest();
+          }),
+        );
+
+        registerUnsub(
           await onEvent<TelemetryState>('xjb://telemetry-state', (st) => {
             if (disposed) return;
             latestLiveStateRef.current = st;
@@ -1260,6 +1312,9 @@ export function App() {
 
     const flushDeferredOnVisible = () => {
       if (document.hidden) return;
+      if (!isOverlayModeRef.current) {
+        resyncMainHitTest();
+      }
       const latest = latestLiveStateRef.current;
       if (latest !== lastCommittedStateRef.current) {
         lastStateCommitAtRef.current = performance.now();
@@ -1302,6 +1357,13 @@ export function App() {
         window.clearTimeout(logFlushTimerRef.current);
         logFlushTimerRef.current = null;
       }
+      if (hitTestResyncRafRef.current !== null) {
+        window.cancelAnimationFrame(hitTestResyncRafRef.current);
+        hitTestResyncRafRef.current = null;
+      }
+      if (mainStageRef.current) {
+        mainStageRef.current.style.transform = '';
+      }
       window.removeEventListener('focus', flushDeferredOnVisible);
       document.removeEventListener('visibilitychange', flushDeferredOnVisible);
       unsubs.forEach((fn) => {
@@ -1312,7 +1374,7 @@ export function App() {
         }
       });
     };
-  }, [isUrlOverlayMode, refreshDongles, refreshInstallerStatus, checkDriverAfterStartup, switchTab, toast, pushLocalLog, queueDevicesAction]);
+  }, [isUrlOverlayMode, refreshDongles, refreshInstallerStatus, checkDriverAfterStartup, switchTab, toast, pushLocalLog, queueDevicesAction, resyncMainHitTest]);
 
   // Unified alert toast, log & native desktop/VR notification whenever a new OTA version is discovered
   useEffect(() => {
@@ -1419,6 +1481,10 @@ export function App() {
       viewStageAnimRef.current.cancel();
       viewStageAnimRef.current = null;
     }
+
+    // Avoid starting an offscreen WAAPI translate3d animation while minimized/hidden,
+    // which can stall compositor hit-testing until the next resize.
+    if (document.hidden) return;
 
     const reduced = prefersReducedMotion();
     const duration = getMotionDuration(
@@ -2373,7 +2439,10 @@ export function App() {
       )}
 
       {/* Main Content Stage */}
-      <main className="relative z-10 min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-6 pt-3 pb-4.5">
+      <main
+        ref={mainStageRef}
+        className="relative z-10 min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-6 pt-3 pb-4.5"
+      >
         <div
           ref={viewStageRef}
           id={`tab-panel-${activeTab}`}
