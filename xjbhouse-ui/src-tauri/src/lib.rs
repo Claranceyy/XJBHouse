@@ -439,6 +439,18 @@ const WIN_SUBCLASS_ID: usize = 0x584A_4201;
 const WM_APP_RESTORE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x42;
 
 #[cfg(target_os = "windows")]
+const WM_APP_RESYNC_WEBVIEW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x43;
+
+pub(crate) fn pack_wm_size_lparam(width: i32, height: i32) -> Option<isize> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let w = (width.min(u16::MAX as i32) as usize) & 0xFFFF;
+    let h = (height.min(u16::MAX as i32) as usize) & 0xFFFF;
+    Some(((h << 16) | w) as isize)
+}
+
+#[cfg(target_os = "windows")]
 unsafe extern "system" fn xjb_main_subclass_proc(
     hwnd: windows::Win32::Foundation::HWND,
     msg: u32,
@@ -448,27 +460,53 @@ unsafe extern "system" fn xjb_main_subclass_proc(
     _dw_ref_data: usize,
 ) -> windows::Win32::Foundation::LRESULT {
     use std::cell::Cell;
-    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SC_MINIMIZE, SC_RESTORE,
-        SW_RESTORE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_NCDESTROY, WM_SYSCOMMAND,
+        GetClientRect, IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow,
+        SetWindowPos, ShowWindow, SC_MINIMIZE, SC_RESTORE, SIZE_MAXIMIZED, SIZE_MINIMIZED,
+        SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SW_RESTORE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+        WM_NCDESTROY, WM_SIZE, WM_SYSCOMMAND,
     };
 
     thread_local! {
         static IN_RESTORE: Cell<bool> = const { Cell::new(false) };
+        static WAS_MINIMIZED: Cell<bool> = const { Cell::new(false) };
+        static RESYNC_PENDING: Cell<bool> = const { Cell::new(false) };
+        static IN_RESYNC: Cell<bool> = const { Cell::new(false) };
     }
+
+    let schedule_resync = |target_hwnd: windows::Win32::Foundation::HWND| {
+        if !RESYNC_PENDING.with(|f| f.replace(true)) {
+            let _ = PostMessageW(target_hwnd, WM_APP_RESYNC_WEBVIEW, WPARAM(0), LPARAM(0));
+        }
+    };
 
     match msg {
         WM_SYSCOMMAND => {
             let cmd = wparam.0 & 0xFFF0;
             if cmd == SC_RESTORE as usize {
-                return DefSubclassProc(hwnd, msg, WPARAM(SC_RESTORE as usize), lparam);
+                let res = DefSubclassProc(hwnd, msg, WPARAM(SC_RESTORE as usize), lparam);
+                schedule_resync(hwnd);
+                return res;
             }
             if cmd == SC_MINIMIZE as usize {
                 return DefSubclassProc(hwnd, msg, WPARAM(SC_MINIMIZE as usize), lparam);
             }
+        }
+        WM_SIZE => {
+            if wparam.0 == SIZE_MINIMIZED as usize {
+                WAS_MINIMIZED.with(|f| f.set(true));
+            } else if (wparam.0 == SIZE_RESTORED as usize || wparam.0 == SIZE_MAXIMIZED as usize)
+                && WAS_MINIMIZED.with(|f| f.replace(false))
+            {
+                schedule_resync(hwnd);
+            }
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            schedule_resync(hwnd);
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) != WA_INACTIVE as usize && IsIconic(hwnd).as_bool() {
@@ -484,6 +522,7 @@ unsafe extern "system" fn xjb_main_subclass_proc(
                         let _ = ShowWindow(hwnd, SW_RESTORE);
                     }
                     let _ = SetFocus(hwnd);
+                    schedule_resync(hwnd);
                     IN_RESTORE.with(|f| f.set(false));
                 }
                 return LRESULT(0);
@@ -510,6 +549,7 @@ unsafe extern "system" fn xjb_main_subclass_proc(
             }
             let _ = SetForegroundWindow(hwnd);
             let _ = SetFocus(hwnd);
+            schedule_resync(hwnd);
             if let Some(tab) = restored_route(wparam.0) {
                 if let Some(app) = MAIN_APP_HANDLE.get() {
                     let _ = app.emit("xjb://open-tab", json!({ "tab": tab }));
@@ -517,7 +557,57 @@ unsafe extern "system" fn xjb_main_subclass_proc(
             }
             return LRESULT(0);
         }
+        m if m == WM_APP_RESYNC_WEBVIEW => {
+            RESYNC_PENDING.with(|f| f.set(false));
+            if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                let reentrant = IN_RESYNC.with(|f| f.replace(true));
+                if !reentrant {
+                    // Re-deliver WM_SIZE + SWP_FRAMECHANGED so tao/wry re-commits
+                    // WebView2 controller bounds and DirectComposition rebuilds hit-testing
+                    // for composited scroll layers (<main>) after restore / DPI / display changes.
+                    let mut rc = RECT::default();
+                    if GetClientRect(hwnd, &mut rc).is_ok() {
+                        let w = rc.right - rc.left;
+                        let h = rc.bottom - rc.top;
+                        if let Some(packed) = pack_wm_size_lparam(w, h) {
+                            let size_type = if IsZoomed(hwnd).as_bool() {
+                                SIZE_MAXIMIZED as usize
+                            } else {
+                                SIZE_RESTORED as usize
+                            };
+                            let _ = DefSubclassProc(
+                                hwnd,
+                                WM_SIZE,
+                                WPARAM(size_type),
+                                LPARAM(packed),
+                            );
+                        }
+                    }
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE
+                            | SWP_NOSIZE
+                            | SWP_NOZORDER
+                            | SWP_NOACTIVATE
+                            | SWP_FRAMECHANGED,
+                    );
+                    if let Some(app) = MAIN_APP_HANDLE.get() {
+                        let _ = app.emit("xjb://window-resync", json!({ "reason": "restore" }));
+                    }
+                    IN_RESYNC.with(|f| f.set(false));
+                }
+            }
+            return LRESULT(0);
+        }
         WM_NCDESTROY => {
+            WAS_MINIMIZED.with(|f| f.set(false));
+            RESYNC_PENDING.with(|f| f.set(false));
+            IN_RESYNC.with(|f| f.set(false));
             let _ = RemoveWindowSubclass(hwnd, Some(xjb_main_subclass_proc), uid_subclass);
         }
         _ => {}
@@ -1965,6 +2055,21 @@ mod tests {
 
         drop(shm);
         assert!(DesktopWindowInfoMapping::read_named(&map_name).is_none());
+    }
+
+    #[test]
+    fn pack_wm_size_lparam_packs_valid_dimensions_and_rejects_empty() {
+        assert_eq!(pack_wm_size_lparam(0, 900), None);
+        assert_eq!(pack_wm_size_lparam(1440, 0), None);
+        assert_eq!(pack_wm_size_lparam(-10, 900), None);
+        assert_eq!(
+            pack_wm_size_lparam(1440, 900),
+            Some(((900_usize << 16) | 1440_usize) as isize)
+        );
+        assert_eq!(
+            pack_wm_size_lparam(100_000, 100_000),
+            Some(((0xFFFF_usize << 16) | 0xFFFF_usize) as isize)
+        );
     }
 
 }
