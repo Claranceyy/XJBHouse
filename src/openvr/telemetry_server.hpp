@@ -50,6 +50,7 @@ struct HmdTelemetry {
   std::optional<double> displayLatencyMs;
   std::string registeredDeviceType;
   std::string driverVersion;
+  std::string resourceRoot;
   bool valid = false;
   std::string result = "uninitialized";
   std::array<double, 3> p{0.0, 0.0, 0.0};
@@ -91,13 +92,15 @@ class TelemetryServer {
   // false (and *error) when the port can't be opened; the driver runs on without it.
   bool Start(int port, std::string host, std::string* error = nullptr);
   void Stop();
+  bool HasClients() const { return clientCount_.load(std::memory_order_acquire) > 0; }
 
   void Log(double time, LogLevel level, const std::string& serial, const std::string& text);
   void PublishState(double time, const SessionSnapshot& snapshot, const std::vector<DeviceUpdate>& updates,
                     const std::vector<Session::Receiver>& receivers, const RoomStatus& room,
                     const std::vector<DoormanRepeaterStatus>& doormanDongles = {},
                     const TelemetryExtra& extra = {});
-  // The driver's settings as the overlay shows them: a JSON object, sent in every state.
+  // The driver's settings as the overlay shows them: a JSON object, sent in every state
+  // (or on revision change for delta-capable clients).
   void SetSettings(std::string json);
 
   // Commands from clients (openhouse-overlay): one JSON object per line,
@@ -114,11 +117,31 @@ class TelemetryServer {
   static constexpr std::size_t kMaxQueued = 8 << 20;       // bytes
 
  private:
+  struct PendingState {
+    uint64_t seq = 0;
+    double time = 0;
+    SessionSnapshot snapshot;
+    std::vector<DeviceUpdate> updates;
+    std::vector<Session::Receiver> receivers;
+    RoomStatus room;
+    std::vector<DoormanRepeaterStatus> doormanDongles;
+    TelemetryExtra extra;
+  };
+  struct PendingLog {
+    uint64_t seq = 0;
+    double time = 0;
+    LogLevel level = LogLevel::Info;
+    std::string serial;
+    std::string text;
+  };
   struct Client {
     net::Socket socket = net::kInvalid;
     std::string out;
     std::string in;  // a command line still arriving
     uint64_t id = 0;
+    bool delta = false;  // client supports omitting unchanged settings & faceTracking.config
+    uint64_t sentSettingsRev = 0;
+    uint64_t sentFaceConfigRev = 0;
   };
   static constexpr std::size_t kMaxCommand = 64 << 10;  // bytes: longer lines drop the client
   static constexpr std::size_t kMaxPending = 256;        // commands not taken yet
@@ -128,9 +151,16 @@ class TelemetryServer {
   std::mutex mutex_;
   std::condition_variable wake_;
   std::vector<Client> clients_;
+  std::atomic<size_t> clientCount_{0};
+  uint64_t nextEventSeq_ = 1;
+  std::optional<PendingState> pendingState_;
+  std::deque<PendingLog> pendingLogs_;
   std::deque<std::string> backlog_;
   std::vector<Command> commands_;
   std::string settings_ = "{}";
+  uint64_t settingsRev_ = 1;
+  std::string lastFaceConfigDump_;
+  uint64_t faceConfigRev_ = 0;
   uint64_t nextClient_ = 1;
   net::Socket listener_ = net::kInvalid;
   std::string host_;

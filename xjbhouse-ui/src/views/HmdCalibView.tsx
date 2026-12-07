@@ -1,4 +1,23 @@
-import { calibrationCommand, saveCalibration } from '../calibration';
+import { loadSharedBodyMap } from '../bodyMap';
+import {
+  CALIB_SPEED_SPECS,
+  CalibSoundSynth,
+  DEFAULT_SAVED_SPACE_CALIB,
+  DEFAULT_SPACE_CALIB_MANUAL,
+  SPACE_CALIB_MANUAL_AXES,
+  calibrationCommand,
+  formatExternalSpaceCalibToast,
+  isExternalSpaceCalibRestorable,
+  loadCalibPrefs,
+  readCalibCountdownPref,
+  readCalibSoundPref,
+  roundCalibStep,
+  saveCalibration,
+  setExternalSpaceCalibEnabled,
+  writeCalibCountdownPref,
+  writeCalibSoundPref,
+  type CalibSpeed,
+} from '../calibration';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AdjustmentsHorizontalIcon,
@@ -10,12 +29,17 @@ import {
   WifiIcon,
 } from '@heroicons/react/20/solid';
 import { callBridge, detectRunningStreamers } from '../backend';
+import { CalibrationStage, type CalibDoneBanner } from '../components/CalibrationStage';
 import { HmdProductStage, resolveHmdProductArt } from '../components/HmdProductArt';
+import { TARKOV_BODY_SLOTS } from '../components/TarkovBodyHud';
+import { normalizeOpenVrBatteryPct, resolveHmdStatusMeta } from '../lib/hmdStatus';
 import {
   HBadge,
   HBetaBadge,
   HButton,
   HCard,
+  HCollapse,
+  HSegmented,
   HSelect,
   HSlider,
   HSwitch,
@@ -27,6 +51,7 @@ import type {
   BridgeDongle,
   ExternalSpaceCalibStatus,
   SavedSpaceCalibConfig,
+  SharedBodyMapPayload,
   SpaceCalibManual,
   SpaceCalibState,
   TelemetryDevice,
@@ -35,36 +60,13 @@ import type {
   TelemetryState,
 } from '../types';
 
-type CalibSpeed = 'fast' | 'normal' | 'slow';
+const DEFAULT_MANUAL = DEFAULT_SPACE_CALIB_MANUAL;
+const DEFAULT_SAVED_CONFIG = DEFAULT_SAVED_SPACE_CALIB;
 
-const SOUND_PREF_KEY = 'xjb-calib-sound';
-
-const DEFAULT_MANUAL: SpaceCalibManual = {
-  xCm: 0,
-  yCm: 0,
-  zCm: 0,
-  yawDeg: 0,
-  pitchDeg: 0,
-  rollDeg: 0,
-  scalePct: 100,
-};
-
-const DEFAULT_SAVED_CONFIG: SavedSpaceCalibConfig = {
-  enabled: true,
-  autoApply: true,
-  speed: 'normal',
-  refSerial: 'hmd',
-  targetSerial: '',
-  continuous: false,
-  contTrackerSerial: '',
-  hideHeadTracker: true,
-};
-
-const SPEED_OPTIONS: SelectOption<CalibSpeed>[] = [
-  { value: 'fast', label: '快速（约 4~6 秒）' },
-  { value: 'normal', label: '标准（约 8~12 秒）' },
-  { value: 'slow', label: '精细（约 15~20 秒）' },
-];
+const SPEED_OPTIONS: SelectOption<CalibSpeed>[] = CALIB_SPEED_SPECS.map((s) => ({
+  value: s.value,
+  label: s.fullLabel,
+}));
 
 const COUNTDOWN_OPTIONS: SelectOption<number>[] = [
   { value: 3, label: '3 秒' },
@@ -72,113 +74,7 @@ const COUNTDOWN_OPTIONS: SelectOption<number>[] = [
   { value: 0, label: '立即' },
 ];
 
-const STREAMER_DISPLAY_NAMES: Record<string, string> = {
-  virtual_desktop: 'Virtual Desktop',
-  pico_connect: 'PICO Connect',
-  alvr: 'ALVR',
-  steam_link: 'Steam Link',
-  quest_link: 'Quest Link',
-  pimax_play: 'Pimax Play',
-  varjo_base: 'Varjo Base',
-  vive_streaming: 'VIVE Streaming',
-  ivry: 'iVRy',
-};
-
-interface ResolvedHmdConnectionMeta {
-  sourceName: string;
-  linkKind: 'wireless' | 'wired' | 'unknown';
-  linkLabel: string;
-  isStreaming: boolean;
-}
-
-function resolveHmdConnectionMeta(
-  hmd: TelemetryHmd | null,
-  runningStreamers: string[],
-  hmdBatPct: number | null,
-): ResolvedHmdConnectionMeta {
-  if (!hmd) {
-    return { sourceName: '未连接', linkKind: 'unknown', linkLabel: '--', isStreaming: false };
-  }
-
-  const ts = (hmd.trackingSystem || '').toLowerCase();
-  const reg = (hmd.registeredDeviceType || '').toLowerCase();
-  const drv = (hmd.driverVersion || '').toLowerCase();
-  const sig = `${ts} ${reg} ${drv}`;
-  const has = (id: string) => runningStreamers.includes(id);
-
-  let sourceName = '';
-  let isStreaming = !hmd.nativeLighthouse;
-
-  if (hmd.nativeLighthouse || ts === 'lighthouse') {
-    sourceName = '原生光学';
-    isStreaming = false;
-  } else if (sig.includes('virtualdesktop') || sig.includes('virtual desktop')) {
-    sourceName = 'Virtual Desktop';
-  } else if (sig.includes('alvr')) {
-    sourceName = 'ALVR';
-  } else if (sig.includes('steamlink') || sig.includes('vrlink')) {
-    sourceName = 'Steam Link';
-  } else if (sig.includes('wivrn')) {
-    sourceName = 'WiVRn';
-  } else if (sig.includes('pico')) {
-    sourceName = 'PICO Connect';
-  } else if (sig.includes('pimax') || sig.includes('aapvr')) {
-    sourceName = 'Pimax Play';
-    isStreaming = false;
-  } else if (sig.includes('varjo')) {
-    sourceName = 'Varjo Base';
-    isStreaming = false;
-  } else if (sig.includes('psvr2')) {
-    sourceName = 'PS VR2 驱动';
-    isStreaming = false;
-  } else if (sig.includes('ivry')) {
-    sourceName = 'iVRy';
-  } else if (sig.includes('holographic') || sig.includes('wmr')) {
-    sourceName = 'Windows MR';
-    isStreaming = false;
-  } else if (ts === 'oculus' || sig.includes('oculus')) {
-    // Virtual Desktop / ALVR / Steam Link 在 SteamVR 中常伪装为 oculus，需要结合运行中串流进程精准区分
-    if (has('virtual_desktop')) sourceName = 'Virtual Desktop';
-    else if (has('alvr')) sourceName = 'ALVR';
-    else if (has('steam_link')) sourceName = 'Steam Link';
-    else if (has('pico_connect')) sourceName = 'PICO Connect';
-    else sourceName = 'Quest Link';
-  } else if (runningStreamers.length > 0) {
-    sourceName = STREAMER_DISPLAY_NAMES[runningStreamers[0]] || runningStreamers[0];
-  } else {
-    sourceName = hmd.trackingSystem ? `${hmd.trackingSystem} 串流` : '串流混搭';
-  }
-
-  let linkKind: 'wireless' | 'wired' | 'unknown' = 'unknown';
-  if (typeof hmd.wireless === 'boolean') {
-    linkKind = hmd.wireless ? 'wireless' : 'wired';
-  } else if (!isStreaming || hmdBatPct === null) {
-    linkKind = 'wired';
-  } else if (
-    sourceName === 'Virtual Desktop' ||
-    sourceName === 'Steam Link' ||
-    sourceName === 'ALVR' ||
-    sourceName === 'WiVRn'
-  ) {
-    linkKind = 'wireless';
-  }
-
-  const linkLabel =
-    linkKind === 'wireless' ? '无线' : linkKind === 'wired' ? '有线' : '无线/USB';
-
-  return { sourceName, linkKind, linkLabel, isStreaming };
-}
-
-function normalizeBatteryPct(raw: number | null | undefined): number | null {
-  if (raw === null || raw === undefined || !Number.isFinite(raw)) return null;
-  const pct = raw <= 1 && !Number.isInteger(raw) ? Math.round(raw * 100) : Math.round(raw);
-  return Math.max(0, Math.min(100, pct));
-}
-
-function roundStep(v: number, step: number): number {
-  const inv = Math.round(1 / step);
-  return inv > 0 ? Math.round(v * inv) / inv : v;
-}
+const roundStep = roundCalibStep;
 
 function extDeviceLabel(ed: TelemetryExternalDevice): string {
   if (ed.role === 'controller') {
@@ -197,38 +93,6 @@ function lhRoleLabel(role: TelemetryDevice['role'], hand?: string): string {
   }
   if (role === 'hmd') return '原生头显';
   return '追踪器';
-}
-
-function calibStateMeta(
-  sc: SpaceCalibState | undefined,
-  effectiveEnabled: boolean,
-  telemetryConnected: boolean,
-): {
-  label: string;
-  tone: BadgeTone;
-  dot: boolean;
-} {
-  if (!effectiveEnabled) return { label: '纯净直通', tone: 'zinc', dot: false };
-  if (!telemetryConnected || !sc) return { label: '离线预设', tone: 'sky', dot: false };
-  switch (sc.state) {
-    case 'sampling':
-      return { label: '采样中', tone: 'amber', dot: true };
-    case 'computing':
-      return { label: '解算中', tone: 'sky', dot: true };
-    case 'learning_mount':
-      return { label: '校准中', tone: 'amber', dot: true };
-    case 'aligned':
-      return { label: '空间已对齐', tone: 'emerald', dot: true };
-    case 'frozen_coasting':
-      return { label: '遮挡锁定', tone: 'amber', dot: true };
-    case 'error':
-      return { label: '校准异常', tone: 'rose', dot: true };
-    case 'idle':
-    default:
-      return sc.active
-        ? { label: '已应用', tone: 'emerald', dot: true }
-        : { label: '待校准', tone: 'zinc', dot: false };
-  }
 }
 
 function calibQualityBadgeMeta(
@@ -308,106 +172,26 @@ function calibQualityBadgeMeta(
   }
 }
 
-class CalibSoundSynth {
-  private ctx: AudioContext | null = null;
-
-  private ensureContext(): AudioContext | null {
-    if (typeof window === 'undefined') return null;
-    if (!this.ctx) {
-      const Ctor =
-        window.AudioContext ??
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!Ctor) return null;
-      this.ctx = new Ctor();
-    }
-    if (this.ctx.state === 'suspended') {
-      void this.ctx.resume().catch(() => {});
-    }
-    return this.ctx;
-  }
-
-  public play(kind: 'tick' | 'start' | 'aligned'): void {
-    try {
-      const ctx = this.ensureContext();
-      if (!ctx) return;
-      const now = ctx.currentTime;
-
-      if (kind === 'tick') {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'triangle';
-        osc.frequency.setValueAtTime(880, now);
-        gain.gain.setValueAtTime(0.0001, now);
-        gain.gain.linearRampToValueAtTime(0.11, now + 0.006);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.075);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(now);
-        osc.stop(now + 0.08);
-        return;
-      }
-
-      if (kind === 'start') {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(783.99, now);
-        osc.frequency.exponentialRampToValueAtTime(1174.66, now + 0.14);
-        gain.gain.setValueAtTime(0.0001, now);
-        gain.gain.linearRampToValueAtTime(0.16, now + 0.012);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(now);
-        osc.stop(now + 0.23);
-        return;
-      }
-
-      const notes: Array<{ freq: number; delay: number; dur: number; peak: number }> = [
-        { freq: 523.25, delay: 0, dur: 0.22, peak: 0.11 },
-        { freq: 659.25, delay: 0, dur: 0.22, peak: 0.09 },
-        { freq: 783.99, delay: 0.11, dur: 0.3, peak: 0.12 },
-        { freq: 1046.5, delay: 0.11, dur: 0.32, peak: 0.1 },
-      ];
-      for (const n of notes) {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        const t0 = now + n.delay;
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(n.freq, t0);
-        gain.gain.setValueAtTime(0.0001, t0);
-        gain.gain.linearRampToValueAtTime(n.peak, t0 + 0.015);
-        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + n.dur);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(t0);
-        osc.stop(t0 + n.dur + 0.01);
-      }
-    } catch {
-      // Ignore audio errors on headless or restricted environments
-    }
-  }
-
-  public dispose(): void {
-    if (this.ctx) {
-      void this.ctx.close().catch(() => {});
-      this.ctx = null;
-    }
-  }
-}
-
 export function HmdCalibView({
   telemetryConnected,
   steamvrRunning = false,
   liveState,
   dongles = [],
   toast,
+  externalStatus,
+  togglingExternal,
+  onSetExternalEnabled,
+  onSavedSpaceEnabledChange,
 }: {
   telemetryConnected: boolean;
   steamvrRunning?: boolean;
   liveState: TelemetryState | null;
   dongles?: BridgeDongle[];
   toast: (msg: string, err?: boolean) => void;
+  externalStatus?: ExternalSpaceCalibStatus | null;
+  togglingExternal?: boolean;
+  onSetExternalEnabled?: (enable: boolean) => Promise<void>;
+  onSavedSpaceEnabledChange?: (enabled: boolean) => void;
 }) {
   const soundRef = useRef<CalibSoundSynth | null>(null);
   if (!soundRef.current) {
@@ -425,6 +209,7 @@ export function HmdCalibView({
   const [extStatus, setExtStatus] = useState<ExternalSpaceCalibStatus | null>(null);
   const [savedConfig, setSavedConfig] = useState<SavedSpaceCalibConfig>(DEFAULT_SAVED_CONFIG);
   const [savedConfigLoaded, setSavedConfigLoaded] = useState(false);
+  const [sharedBodyMap, setSharedBodyMap] = useState<SharedBodyMapPayload | null>(null);
   const [runningStreamers, setRunningStreamers] = useState<string[]>([]);
   const [togglingExt, setTogglingExt] = useState(false);
   const extPollInFlightRef = useRef<Promise<void> | null>(null);
@@ -437,18 +222,23 @@ export function HmdCalibView({
     };
   }, []);
 
+  const useParentExternal = externalStatus !== undefined;
   const refreshBridgeConfigs = useCallback(async () => {
     if (extPollInFlightRef.current) return extPollInFlightRef.current;
     let task: Promise<void> | null = null;
     task = (async () => {
       try {
-        const [extRes, cfgRes, strRes] = await Promise.allSettled([
-          callBridge<ExternalSpaceCalibStatus>('spacecalib.external_status'),
+        const [extRes, cfgRes, strRes, bodyRes] = await Promise.allSettled([
+          useParentExternal
+            ? Promise.resolve(null)
+            : callBridge<ExternalSpaceCalibStatus>('spacecalib.external_status'),
           callBridge<SavedSpaceCalibConfig>('spacecalib.get_saved_config'),
           detectRunningStreamers(),
+          loadSharedBodyMap(),
         ]);
         if (!mountedRef.current) return;
         if (
+          !useParentExternal &&
           extRes.status === 'fulfilled' &&
           extRes.value &&
           typeof extRes.value.installed === 'boolean'
@@ -462,9 +252,13 @@ export function HmdCalibView({
         ) {
           setSavedConfig(cfgRes.value);
           setSavedConfigLoaded(true);
+          onSavedSpaceEnabledChange?.(cfgRes.value.enabled);
         }
         if (strRes.status === 'fulfilled' && Array.isArray(strRes.value)) {
           setRunningStreamers(strRes.value);
+        }
+        if (bodyRes.status === 'fulfilled') {
+          setSharedBodyMap(bodyRes.value);
         }
       } catch {
         // Ignore before bridge is ready
@@ -476,7 +270,7 @@ export function HmdCalibView({
     })();
     extPollInFlightRef.current = task;
     return task;
-  }, []);
+  }, [onSavedSpaceEnabledChange, useParentExternal]);
 
   useEffect(() => {
     void refreshBridgeConfigs();
@@ -496,31 +290,26 @@ export function HmdCalibView({
   const persistSavedConfigPatch = useCallback(async (patch: Partial<SavedSpaceCalibConfig>) => {
     const saved = await saveCalibration(telemetryConnected, patch);
     setSavedConfig((prev) => ({ ...prev, ...saved }));
-  }, [telemetryConnected]);
+    if (typeof saved.enabled === 'boolean') {
+      onSavedSpaceEnabledChange?.(saved.enabled);
+    }
+  }, [onSavedSpaceEnabledChange, telemetryConnected]);
+
+  const effectiveExtStatus = useParentExternal ? externalStatus ?? null : extStatus;
+  const effectiveTogglingExt = togglingExternal ?? togglingExt;
 
   const handleSetExternalEnabled = async (enable: boolean) => {
+    if (onSetExternalEnabled) {
+      await onSetExternalEnabled(enable);
+      return;
+    }
     if (togglingExt) return;
     setTogglingExt(true);
     try {
-      const res = await callBridge<{
-        enabled?: boolean;
-        disabledByXjb?: boolean;
-        needsRestart?: boolean;
-      }>('spacecalib.set_external_enabled', { enabled: enable });
+      const res = await setExternalSpaceCalibEnabled(telemetryConnected, enable);
       await refreshBridgeConfigs();
-      if (!enable) {
-        toast(
-          res?.needsRestart
-            ? '已停用外部 SpaceCalibrator，重启 SteamVR 后生效'
-            : '已停用外部 SpaceCalibrator',
-        );
-      } else {
-        toast(
-          res?.needsRestart
-            ? '已恢复启用外部 SpaceCalibrator，重启 SteamVR 后生效'
-            : '已恢复启用外部 SpaceCalibrator',
-        );
-      }
+      const notice = formatExternalSpaceCalibToast(enable, res);
+      toast(notice.message, notice.isError);
     } catch (e) {
       toast(`操作外部 SpaceCalibrator 失败: ${String(e)}`, true);
     } finally {
@@ -566,26 +355,65 @@ export function HmdCalibView({
     return [...liveState.externalDevices].sort((a, b) => order(a) - order(b));
   }, [telemetryConnected, liveState?.externalDevices]);
 
-  // 3. Tracker / device remark lookup
-  const trackerNames = useMemo<Record<string, string>>(() => {
-    const out: Record<string, string> = {};
-    for (const d of dongles) {
-      for (const sl of d.slots ?? []) {
-        if (sl?.serial && sl.nickname?.trim()) {
-          out[sl.serial] = sl.nickname.trim();
-        }
+  // 3. Tracker body-part label lookup (purely from local sharedBodyMap, never reading hardware sl.nickname)
+  const { trackerPartBySerial, trackerPartBySlotKey } = useMemo(() => {
+    const bySerial: Record<string, string> = {};
+    const bySlotKey: Record<string, string> = {};
+    const slots = sharedBodyMap?.slots;
+    if (!slots) return { trackerPartBySerial: bySerial, trackerPartBySlotKey: bySlotKey };
+
+    const rxBySlotKey = new Map<string, string>();
+    for (const r of liveState?.receivers ?? []) {
+      if (
+        r?.serial &&
+        typeof r.slot === 'number' &&
+        typeof r.connected === 'string' &&
+        r.connected.trim()
+      ) {
+        const baseDongle = r.serial.split(/[:/]/)[0];
+        rxBySlotKey.set(`slot:${baseDongle}:${r.slot}`, r.connected.trim());
       }
     }
-    const raw = liveState?.settings?.trackerNames;
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      for (const [ser, name] of Object.entries(raw as Record<string, unknown>)) {
-        if (typeof name === 'string' && name.trim()) {
-          out[ser] = name.trim();
+
+    for (const meta of TARKOV_BODY_SLOTS) {
+      const entry = slots[meta.id];
+      if (!entry) continue;
+      const label = meta.id === 'head_tk' ? '头追' : meta.shortName;
+      const explicitSerial = entry.serial?.trim();
+      if (explicitSerial) {
+        bySerial[explicitSerial] = label;
+      }
+      const itemKey = entry.itemKey?.trim() ?? '';
+      if (itemKey.startsWith('lh:')) {
+        const lhSer = itemKey.slice(3).trim();
+        if (lhSer) bySerial[lhSer] = label;
+      } else if (itemKey.startsWith('slot:')) {
+        bySlotKey[itemKey] = label;
+        const parts = itemKey.split(':');
+        const slotNum = Number(parts[parts.length - 1]);
+        const dSerial = parts.slice(1, -1).join(':');
+        const dFound = dongles.find((d) => d.serial === dSerial);
+        const slFound = (dFound?.slots ?? []).find((s) => s.slot === slotNum);
+        if (slFound?.used && slFound.serial?.trim()) {
+          bySerial[slFound.serial.trim()] = label;
         }
+        const rxSer = rxBySlotKey.get(itemKey);
+        if (rxSer) bySerial[rxSer] = label;
+      } else if (entry.dongleSerial && typeof entry.slot === 'number') {
+        const slotKey = `slot:${entry.dongleSerial}:${entry.slot}`;
+        bySlotKey[slotKey] = label;
+        const dFound = dongles.find((d) => d.serial === entry.dongleSerial);
+        const slFound = (dFound?.slots ?? []).find((s) => s.slot === entry.slot);
+        if (slFound?.used && slFound.serial?.trim()) {
+          bySerial[slFound.serial.trim()] = label;
+        }
+        const rxSer = rxBySlotKey.get(slotKey);
+        if (rxSer) bySerial[rxSer] = label;
       }
     }
-    return out;
-  }, [dongles, liveState?.settings]);
+
+    return { trackerPartBySerial: bySerial, trackerPartBySlotKey: bySlotKey };
+  }, [sharedBodyMap, dongles, liveState?.receivers]);
 
   const spaceCalib = telemetryConnected ? liveState?.spaceCalib : undefined;
 
@@ -593,29 +421,42 @@ export function HmdCalibView({
   const [refSerial, setRefSerial] = useState('');
   const [selectedDeviceSerial, setSelectedDeviceSerial] = useState('');
   const [speed, setSpeed] = useState<CalibSpeed>('normal');
-  const [countdownSec, setCountdownSec] = useState<number>(3);
+  const [countdownSec, setCountdownSec] = useState<number>(() => readCalibCountdownPref(3));
   const [prepCountdown, setPrepCountdown] = useState<number>(0);
-  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem(SOUND_PREF_KEY);
-      if (saved === '0') return false;
-      if (saved === '1') return true;
-    } catch {
-      // ignore
-    }
-    return true;
-  });
+  const [countdownStartMs, setCountdownStartMs] = useState<number>(0);
+  const [countdownTotalMs, setCountdownTotalMs] = useState<number>(3000);
+  const [calibMinimized, setCalibMinimized] = useState<boolean>(false);
+  const [calibElapsedSec, setCalibElapsedSec] = useState<number>(0);
+  const calibStartRef = useRef<number | null>(null);
+  const prevCalibActiveRef = useRef<boolean>(false);
+  const [calibDoneBanner, setCalibDoneBanner] = useState<CalibDoneBanner | null>(null);
+  const doneBannerTimerRef = useRef<number | null>(null);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => readCalibSoundPref());
 
   const soundEnabledRef = useRef(soundEnabled);
   soundEnabledRef.current = soundEnabled;
 
+  useEffect(() => {
+    let alive = true;
+    void loadCalibPrefs().then((prefs) => {
+      if (!alive) return;
+      setSoundEnabled(prefs.soundEnabled);
+      setCountdownSec(prefs.countdownSec);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
   const toggleSoundEnabled = (val: boolean) => {
     setSoundEnabled(val);
-    try {
-      localStorage.setItem(SOUND_PREF_KEY, val ? '1' : '0');
-    } catch {
-      // ignore
-    }
+    writeCalibSoundPref(val);
+    if (val) soundRef.current?.play('tick');
+  };
+
+  const handleChangeCountdownSec = (nextSec: number) => {
+    setCountdownSec(nextSec);
+    writeCalibCountdownPref(nextSec);
   };
 
   const [hideHeadTrackerDraft, setHideHeadTrackerDraft] = useState<boolean>(true);
@@ -672,15 +513,7 @@ export function HmdCalibView({
   const [manualDraft, setManualDraft] = useState<SpaceCalibManual>(DEFAULT_MANUAL);
 
   const toggleManualExpanded = () => {
-    setManualExpanded((prev) => {
-      const next = !prev;
-      if (next) {
-        window.requestAnimationFrame(() => {
-          manualCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-        });
-      }
-      return next;
-    });
+    setManualExpanded((prev) => !prev);
   };
   const [draggingManual, setDraggingManual] = useState(false);
   const manualSettleUntilRef = useRef<number>(0);
@@ -701,7 +534,7 @@ export function HmdCalibView({
   useEffect(() => {
     const m = spaceCalib?.manual;
     if (!m || draggingManual || performance.now() < manualSettleUntilRef.current) return;
-    setManualDraft({
+    const next = {
       xCm: roundStep(m.xCm ?? 0, 0.5),
       yCm: roundStep(m.yCm ?? 0, 0.5),
       zCm: roundStep(m.zCm ?? 0, 0.5),
@@ -709,7 +542,18 @@ export function HmdCalibView({
       pitchDeg: roundStep(m.pitchDeg ?? 0, 0.5),
       rollDeg: roundStep(m.rollDeg ?? 0, 0.5),
       scalePct: roundStep(m.scalePct ?? 100, 0.1),
-    });
+    };
+    setManualDraft((prev) =>
+      prev.xCm === next.xCm &&
+      prev.yCm === next.yCm &&
+      prev.zCm === next.zCm &&
+      prev.yawDeg === next.yawDeg &&
+      prev.pitchDeg === next.pitchDeg &&
+      prev.rollDeg === next.rollDeg &&
+      prev.scalePct === next.scalePct
+        ? prev
+        : next,
+    );
   }, [spaceCalib?.manual, draggingManual]);
 
   useEffect(() => {
@@ -770,7 +614,7 @@ export function HmdCalibView({
         });
       for (const d of sorted) {
         seen.add(d.serial);
-        const remark = trackerNames[d.serial];
+        const remark = trackerPartBySerial[d.serial];
         const roleTxt = lhRoleLabel(d.role, d.hand);
         opts.push({
           value: d.serial,
@@ -786,7 +630,8 @@ export function HmdCalibView({
       for (const sl of dg.slots ?? []) {
         if (!sl || !sl.used || !sl.serial || seen.has(sl.serial)) continue;
         seen.add(sl.serial);
-        const remark = trackerNames[sl.serial];
+        const remark =
+          trackerPartBySerial[sl.serial] ?? trackerPartBySlotKey[`slot:${dg.serial}:${sl.slot}`];
         opts.push({
           value: sl.serial,
           label: remark
@@ -798,7 +643,7 @@ export function HmdCalibView({
 
     const savedCont = spaceCalib?.contTrackerSerial || savedConfig.contTrackerSerial;
     if (savedCont && !seen.has(savedCont)) {
-      const remark = trackerNames[savedCont];
+      const remark = trackerPartBySerial[savedCont];
       opts.unshift({
         value: savedCont,
         label: remark ? `${remark} · ${savedCont}` : savedCont,
@@ -809,7 +654,8 @@ export function HmdCalibView({
     telemetryConnected,
     liveState,
     dongles,
-    trackerNames,
+    trackerPartBySerial,
+    trackerPartBySlotKey,
     spaceCalib?.contTrackerSerial,
     savedConfig.contTrackerSerial,
   ]);
@@ -867,36 +713,82 @@ export function HmdCalibView({
     [toast],
   );
 
-  const pendingStartParamsRef = useRef<{
-    refSerial: string;
-    targetSerial: string;
-    speed: CalibSpeed;
-  } | null>(null);
+  const pendingStartParamsRef = useRef<
+    | { kind: 'static'; refSerial: string; targetSerial: string; speed: CalibSpeed }
+    | { kind: 'continuous_reset' }
+    | null
+  >(null);
 
   useEffect(() => {
-    if (prepCountdown <= 0) return;
-    const timer = window.setTimeout(() => {
-      if (prepCountdown === 1) {
-        setPrepCountdown(0);
-        if (soundEnabledRef.current) {
-          soundRef.current?.play('start');
-        }
-        const params = pendingStartParamsRef.current;
-        if (params) {
-          void sendStartStatic(params.refSerial, params.targetSerial, params.speed);
-        }
+    return () => {
+      if (doneBannerTimerRef.current !== null) {
+        window.clearTimeout(doneBannerTimerRef.current);
+        doneBannerTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const isCountdownActive = prepCountdown > 0;
+
+  useEffect(() => {
+    if (!isCountdownActive) return;
+
+    const totalMs = Math.max(1000, countdownTotalMs);
+    let timerId: number | null = null;
+    let cancelled = false;
+
+    const triggerPending = () => {
+      if (cancelled) return;
+      setPrepCountdown(0);
+      if (soundEnabledRef.current) {
+        soundRef.current?.play('start');
+      }
+      const pending = pendingStartParamsRef.current;
+      pendingStartParamsRef.current = null;
+      if (!pending) return;
+      setCalibMinimized(false);
+      setCalibDoneBanner(null);
+      if (pending.kind === 'continuous_reset') {
+        void calibrationCommand('resetMount').catch((e) => toast(String(e), true));
       } else {
-        const next = prepCountdown - 1;
-        setPrepCountdown(next);
+        void sendStartStatic(pending.refSerial, pending.targetSerial, pending.speed);
+      }
+    };
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const elapsedMs = Math.max(0, performance.now() - countdownStartMs);
+      const remainMs = totalMs - elapsedMs;
+      if (remainMs <= 16) {
+        triggerPending();
+        return;
+      }
+      const curDigit = Math.ceil(remainMs / 1000);
+      const nextBoundaryMs = remainMs - (curDigit - 1) * 1000;
+      timerId = window.setTimeout(() => {
+        if (cancelled) return;
+        const nextRemain = totalMs - (performance.now() - countdownStartMs);
+        if (nextRemain <= 25) {
+          triggerPending();
+          return;
+        }
+        const nextDigit = Math.ceil(nextRemain / 1000);
+        setPrepCountdown(nextDigit);
         if (soundEnabledRef.current) {
           soundRef.current?.play('tick');
         }
-      }
-    }, 1000);
-    return () => window.clearTimeout(timer);
-  }, [prepCountdown, sendStartStatic]);
+        scheduleNext();
+      }, Math.max(16, nextBoundaryMs));
+    };
 
-  // Listen for calibration completion
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [isCountdownActive, countdownStartMs, countdownTotalMs, sendStartStatic, toast]);
+
+  // Listen for calibration errors
   const prevCalibStateRef = useRef<SpaceCalibState['state'] | undefined>(undefined);
   useEffect(() => {
     const curState = spaceCalib?.state;
@@ -904,12 +796,7 @@ export function HmdCalibView({
     prevCalibStateRef.current = curState;
 
     if (!curState || !prevState || prevState === curState) return;
-    if ((prevState === 'sampling' || prevState === 'computing') && curState === 'aligned') {
-      if (soundEnabledRef.current) {
-        soundRef.current?.play('aligned');
-      }
-      toast('空间校准完成');
-    } else if ((prevState === 'sampling' || prevState === 'computing') && curState === 'error') {
+    if ((prevState === 'sampling' || prevState === 'computing') && curState === 'error') {
       if (spaceCalib?.lastError) {
         toast(`校准未通过: ${spaceCalib.lastError}`, true);
       }
@@ -991,10 +878,30 @@ export function HmdCalibView({
   };
 
   const handleResetMount = async () => {
-    if (!telemetryConnected) return;
+    if (!telemetryConnected || !spaceEnabled) return;
+    setCalibDoneBanner(null);
+    setCalibMinimized(false);
+    if (countdownSec <= 0) {
+      if (soundEnabled) soundRef.current?.play('start');
+      try {
+        await calibrationCommand('resetMount');
+      } catch (e) {
+        toast(String(e), true);
+      }
+      return;
+    }
+    pendingStartParamsRef.current = { kind: 'continuous_reset' };
+    setCountdownTotalMs(countdownSec * 1000);
+    setCountdownStartMs(performance.now());
+    setPrepCountdown(countdownSec);
+    if (soundEnabled) soundRef.current?.play('tick');
+  };
+
+  const handleStopContinuousLearning = async () => {
     try {
-      await calibrationCommand('resetMount');
-      toast('已触发重新校准');
+      await persistSavedConfigPatch({ enabled: true, continuous: false });
+      setCalibMinimized(false);
+      toast('已停止连续学习并切换至单次模式');
     } catch (e) {
       toast(String(e), true);
     }
@@ -1014,7 +921,10 @@ export function HmdCalibView({
       return;
     }
 
+    setCalibDoneBanner(null);
+    setCalibMinimized(false);
     pendingStartParamsRef.current = {
+      kind: 'static',
       refSerial: effectiveRefSerial,
       targetSerial: effectiveDeviceSerial,
       speed,
@@ -1024,6 +934,8 @@ export function HmdCalibView({
       if (soundEnabled) soundRef.current?.play('start');
       void sendStartStatic(effectiveRefSerial, effectiveDeviceSerial, speed);
     } else {
+      setCountdownTotalMs(countdownSec * 1000);
+      setCountdownStartMs(performance.now());
       setPrepCountdown(countdownSec);
       if (soundEnabled) soundRef.current?.play('tick');
     }
@@ -1070,11 +982,11 @@ export function HmdCalibView({
   };
 
   // Derived HMD display properties
-  const hmdBatPct = normalizeBatteryPct(resolvedHmd?.battery);
   const hmdConnMeta = useMemo(
-    () => resolveHmdConnectionMeta(resolvedHmd, runningStreamers, hmdBatPct),
-    [resolvedHmd, runningStreamers, hmdBatPct],
+    () => resolveHmdStatusMeta(resolvedHmd, runningStreamers),
+    [resolvedHmd, runningStreamers],
   );
+  const hmdBatPct = hmdConnMeta.batteryPct;
   const resolvedHmdArt = useMemo(() => resolveHmdProductArt(resolvedHmd), [resolvedHmd]);
   const hmdDisplayName = useMemo(() => {
     if (!resolvedHmd) return '';
@@ -1096,23 +1008,75 @@ export function HmdCalibView({
     return model || mfg || resolvedHmd.serial || 'SteamVR 头显';
   }, [resolvedHmd, resolvedHmdArt.friendlyModel]);
 
-  const activityMeta = useMemo<{ label: string; tone: BadgeTone }>(() => {
-    if (!resolvedHmd) return { label: '离线', tone: 'zinc' };
-    if (resolvedHmd.standby || resolvedHmd.activity === 'standby') {
-      return { label: '休眠待机', tone: 'zinc' };
-    }
-    if (resolvedHmd.activity === 'wearing') {
-      return { label: '佩戴中', tone: 'emerald' };
-    }
-    if (resolvedHmd.activity === 'idle') {
-      return { label: '闲置放置', tone: 'amber' };
-    }
-    return { label: '状态未知', tone: 'zinc' };
-  }, [resolvedHmd]);
-
   const isSampling = spaceCalib?.state === 'sampling';
   const isComputing = spaceCalib?.state === 'computing';
   const isSamplingOrComputing = isSampling || isComputing;
+  const isCalibActiveState = Boolean(
+    spaceEnabled &&
+      telemetryConnected &&
+      spaceCalib &&
+      (spaceCalib.state === 'sampling' ||
+        spaceCalib.state === 'computing' ||
+        spaceCalib.state === 'learning_mount' ||
+        (isContinuousOn && !spaceCalib.mountLearned && spaceCalib.state === 'frozen_coasting')),
+  );
+  const showCalibStage =
+    prepCountdown > 0 || (isCalibActiveState && !calibMinimized) || calibDoneBanner !== null;
+
+  // Track calibration elapsed stopwatch + transition to completion card
+  useEffect(() => {
+    const wasActive = prevCalibActiveRef.current;
+    prevCalibActiveRef.current = isCalibActiveState;
+
+    if (isCalibActiveState && !wasActive) {
+      calibStartRef.current = performance.now();
+      setCalibElapsedSec(0);
+      setCalibDoneBanner(null);
+      setCalibMinimized(false);
+    } else if (!isCalibActiveState && wasActive) {
+      const finalElapsed =
+        calibStartRef.current !== null ? (performance.now() - calibStartRef.current) / 1000 : 0;
+      calibStartRef.current = null;
+      setCalibMinimized(false);
+      if (spaceCalib && (spaceCalib.state === 'aligned' || (isContinuousOn && spaceCalib.mountLearned))) {
+        if (soundEnabledRef.current) {
+          soundRef.current?.playCompletionFromUi();
+        }
+        toast('空间校准完成');
+        setCalibDoneBanner({
+          mode: isContinuousOn ? 'continuous' : 'static',
+          rmsErrorMm: spaceCalib.rmsErrorMm || 0,
+          axisCoveragePct: spaceCalib.axisCoveragePct ?? -1,
+          qualityGrade: spaceCalib.qualityGrade || 'good',
+          elapsedSec: finalElapsed,
+        });
+        if (doneBannerTimerRef.current !== null) window.clearTimeout(doneBannerTimerRef.current);
+        doneBannerTimerRef.current = window.setTimeout(() => {
+          doneBannerTimerRef.current = null;
+          setCalibDoneBanner(null);
+        }, 3500);
+      }
+    }
+  }, [isCalibActiveState, spaceCalib, isContinuousOn, toast]);
+
+  useEffect(() => {
+    if (!isCalibActiveState || calibMinimized) return;
+    if (calibStartRef.current === null) calibStartRef.current = performance.now();
+    let rafId = 0;
+    let lastTenths = -1;
+    const tick = () => {
+      if (calibStartRef.current !== null) {
+        const tenths = Math.floor(Math.max(0, (performance.now() - calibStartRef.current) / 100));
+        if (tenths !== lastTenths) {
+          lastTenths = tenths;
+          setCalibElapsedSec(tenths / 10);
+        }
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isCalibActiveState, calibMinimized]);
   const samplesCollected = spaceCalib?.samplesCollected ?? 0;
   const samplesTarget =
     spaceCalib?.samplesTarget && spaceCalib.samplesTarget > 0
@@ -1134,16 +1098,9 @@ export function HmdCalibView({
     ),
   );
 
-  const diagMeta = calibStateMeta(spaceCalib, spaceEnabled, telemetryConnected);
   const qualityMeta = calibQualityBadgeMeta(spaceCalib, spaceEnabled, telemetryConnected);
-  const extConflictActive = Boolean(
-    spaceEnabled &&
-      extStatus &&
-      (extStatus.enabled || (extStatus.processRunning && !extStatus.disabledByXjb)),
-  );
-  const extDisabledInstalled = Boolean(extStatus?.installed && !extStatus.enabled);
   const extRestorableWhenEnabled = Boolean(
-    spaceEnabled && extDisabledInstalled && extStatus?.disabledByXjb,
+    spaceEnabled && isExternalSpaceCalibRestorable(effectiveExtStatus),
   );
 
   const hasManualOffset =
@@ -1225,32 +1182,47 @@ export function HmdCalibView({
       ? ['左右转头', '抬头 / 低头', '左右歪头']
       : ['左右转腕', '上下俯仰', '拧腕翻滚'];
 
+  if (showCalibStage) {
+    return (
+      <CalibrationStage
+        variant="desktop"
+        prepCountdown={prepCountdown}
+        countdownStartMs={countdownStartMs}
+        countdownTotalMs={countdownTotalMs}
+        pendingKind={
+          pendingStartParamsRef.current?.kind ?? (isContinuousOn ? 'continuous_reset' : 'static')
+        }
+        sc={spaceCalib}
+        isContinuousOn={isContinuousOn}
+        samplePct={samplePct}
+        calibElapsedSec={calibElapsedSec}
+        staticRefLabel={selectedRefLabel}
+        staticTargetLabel={selectedTargetLabel}
+        isStaticRefHmd={isStaticRefHmd}
+        doneBanner={calibDoneBanner}
+        onCancelCountdown={() => {
+          setPrepCountdown(0);
+          pendingStartParamsRef.current = null;
+        }}
+        onCancelStatic={() => void handleCancelStatic()}
+        onResetMount={() =>
+          void calibrationCommand('resetMount').catch((e) => toast(String(e), true))
+        }
+        onStopContinuous={() => void handleStopContinuousLearning()}
+        onMinimize={() => setCalibMinimized(true)}
+        onCloseDone={() => {
+          if (doneBannerTimerRef.current !== null) {
+            window.clearTimeout(doneBannerTimerRef.current);
+            doneBannerTimerRef.current = null;
+          }
+          setCalibDoneBanner(null);
+        }}
+      />
+    );
+  }
+
   return (
     <div className="flex flex-col gap-3.5 pb-4">
-      {/* 仅存在真实冲突时置顶醒目告警；"已停用可恢复"下沉至校准区页脚 */}
-      {extConflictActive && (
-        <div
-          role="alert"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-amber-500/[0.14] px-3.5 py-2 text-xs ring-1 ring-inset ring-amber-600/30 dark:bg-amber-400/[0.13] dark:ring-amber-300/30"
-        >
-          <div className="flex min-w-0 items-center gap-2.5">
-            <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-700 dark:text-amber-300" />
-            <span className="font-semibold text-amber-950 dark:text-amber-100">
-              检测到外部 SpaceCalibrator 正在运行，可能与内置校准冲突
-            </span>
-          </div>
-
-          <HButton
-            variant="amber"
-            size="xs"
-            disabled={togglingExt}
-            onClick={() => void handleSetExternalEnabled(false)}
-          >
-            {togglingExt ? '停用中...' : '一键停用外部 SpaceCalibrator'}
-          </HButton>
-        </div>
-      )}
-
       {/* 第一层：沉浸式头显视觉主场（居中大号头显图 + 顶部型号/手柄电量 + 底部无气泡一排参数） */}
       {!telemetryConnected || !resolvedHmd ? (
         <HCard className="relative flex flex-col items-center justify-center gap-3 overflow-hidden px-5 py-6 text-center">
@@ -1262,9 +1234,6 @@ export function HmdCalibView({
             <HBadge tone={steamvrRunning ? 'amber' : 'zinc'} dot={steamvrRunning}>
               {!telemetryConnected ? '驱动未连接' : steamvrRunning ? '等待头显' : '未启动'}
             </HBadge>
-          </div>
-          <div className="text-xs text-zinc-500 dark:text-zinc-400">
-            启动 SteamVR 并连接头显后自动识别型号、切换主题配色并展示硬件参数
           </div>
         </HCard>
       ) : (
@@ -1286,9 +1255,6 @@ export function HmdCalibView({
                 <span className="text-xl font-bold tracking-tight text-zinc-900 dark:text-white">
                   {hmdDisplayName}
                 </span>
-                <HBadge tone={activityMeta.tone} dot>
-                  {activityMeta.label}
-                </HBadge>
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-500 dark:text-zinc-400">
                 {resolvedHmd.serial && <span className="font-mono">{resolvedHmd.serial}</span>}
@@ -1296,13 +1262,17 @@ export function HmdCalibView({
                 <span className="font-medium text-zinc-700 dark:text-zinc-200">
                   {hmdConnMeta.sourceName}
                 </span>
-                <span className="opacity-45">·</span>
-                <span className="inline-flex items-center gap-1 font-medium text-zinc-700 dark:text-zinc-200">
-                  {hmdConnMeta.linkKind === 'wireless' && (
-                    <WifiIcon className="size-3.5 text-[var(--xjb-accent)]" />
-                  )}
-                  {hmdConnMeta.linkLabel}
-                </span>
+                {hmdConnMeta.linkLabel && (
+                  <>
+                    <span className="opacity-45">·</span>
+                    <span className="inline-flex items-center gap-1 font-medium text-zinc-700 dark:text-zinc-200">
+                      {hmdConnMeta.linkKind === 'wireless' && (
+                        <WifiIcon className="size-3.5 text-[var(--xjb-accent)]" />
+                      )}
+                      {hmdConnMeta.linkLabel}
+                    </span>
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -1328,10 +1298,7 @@ export function HmdCalibView({
                     : hmdBatPct <= 45
                       ? 'bg-amber-400'
                       : 'bg-emerald-500 dark:bg-emerald-400';
-              const hmdBatLabel =
-                hmdBatPct !== null
-                  ? `${hmdBatPct}%${resolvedHmd.charging ? ' ⚡' : ''}`
-                  : '有线供电';
+              const hmdBatLabel = hmdConnMeta.powerStateLabel;
               return (
                 <div className="flex items-center gap-2 text-xs">
                   <span className={`size-2 shrink-0 rounded-full ${hmdDotCls}`} />
@@ -1345,7 +1312,7 @@ export function HmdCalibView({
 
             {externalDevices.map((ed) => {
               const roleTxt = extDeviceLabel(ed);
-              const batPct = normalizeBatteryPct(ed.battery);
+              const batPct = normalizeOpenVrBatteryPct(ed.battery);
               const batText = !ed.connected
                 ? '离线'
                 : batPct !== null
@@ -1444,14 +1411,11 @@ export function HmdCalibView({
         </HCard>
       )}
 
-      {/* 第二层：空间校准主工作台（模式分段切换 + 状态融合 + 总开关） */}
-      <HCard className="space-y-4 p-4">
+      {/* 第二层 + 第三层包裹：空间校准总开关切换时平滑展开/收起工作台与手动微调卡片 */}
+      <div>
+      <HCard className="p-4">
         {/* 工作台顶栏：标题 + 模式分段切换器 + 实时状态与总开关 */}
-        <div
-          className={`flex flex-wrap items-center justify-between gap-3 ${
-            spaceEnabled ? 'border-b border-zinc-900/[0.08] pb-3 dark:border-white/10' : ''
-          }`}
-        >
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center gap-2">
               <span className="text-sm font-bold text-zinc-900 dark:text-white">空间校准</span>
@@ -1459,58 +1423,35 @@ export function HmdCalibView({
             </div>
 
             {spaceEnabled && (
-              <div
-                role="tablist"
-                aria-label="校准模式切换"
-                className="glass-well inline-flex items-center gap-1 rounded-xl p-1"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={isContinuousOn}
-                  disabled={modeSwitchLocked}
-                  onClick={() => {
-                    if (!isContinuousOn) void handleSetContinuous(true);
-                  }}
-                  className={`cursor-pointer rounded-lg px-3 py-1 text-xs transition-all duration-150 disabled:pointer-events-none disabled:opacity-45 ${
-                    isContinuousOn
-                      ? 'xjb-btn-primary font-semibold shadow-xs'
-                      : 'font-medium text-zinc-600 hover:text-zinc-950 dark:text-zinc-400 dark:hover:text-white'
-                  }`}
-                >
-                  连续校准
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={!isContinuousOn}
-                  disabled={modeSwitchLocked}
-                  onClick={() => {
-                    if (isContinuousOn) void handleSetContinuous(false);
-                  }}
-                  className={`cursor-pointer rounded-lg px-3 py-1 text-xs transition-all duration-150 disabled:pointer-events-none disabled:opacity-45 ${
-                    !isContinuousOn
-                      ? 'xjb-btn-primary font-semibold shadow-xs'
-                      : 'font-medium text-zinc-600 hover:text-zinc-950 dark:text-zinc-400 dark:hover:text-white'
-                  }`}
-                >
-                  单次校准
-                </button>
-              </div>
+              <HSegmented
+                value={isContinuousOn ? 'continuous' : 'static'}
+                disabled={modeSwitchLocked}
+                items={[
+                  { id: 'continuous', label: '连续校准' },
+                  { id: 'static', label: '单次校准' },
+                ]}
+                onChange={(mode) => {
+                  const nextCont = mode === 'continuous';
+                  if (nextCont !== isContinuousOn) {
+                    void handleSetContinuous(nextCont);
+                  }
+                }}
+              />
             )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            <HBadge tone={diagMeta.tone} dot={diagMeta.dot}>
-              {diagMeta.label}
-            </HBadge>
             {spaceEnabled && qualityMeta && (
               <HBadge tone={qualityMeta.tone} dot title={qualityMeta.title}>
                 {qualityMeta.label}
               </HBadge>
             )}
             <div
-              className="flex items-center gap-2 border-l border-zinc-900/[0.08] pl-2.5 dark:border-white/10"
+              className={`flex items-center gap-2 ${
+                spaceEnabled && qualityMeta
+                  ? 'border-l border-zinc-900/[0.08] pl-2.5 dark:border-white/10'
+                  : ''
+              }`}
               title={
                 spaceEnabled
                   ? '关闭内置空间校准（保留历史校准数据并切回纯净直通）'
@@ -1530,8 +1471,8 @@ export function HmdCalibView({
           </div>
         </div>
 
-        {spaceEnabled && (
-          <>
+        <HCollapse open={spaceEnabled} innerClassName="pt-3">
+          <div className="space-y-4 border-t border-zinc-900/[0.08] pt-4 dark:border-white/10">
 
         {/* 主体左右双区：左半为当前模式专属配置，右半为对齐指标 + 唯一主操作 */}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-stretch">
@@ -1616,7 +1557,7 @@ export function HmdCalibView({
                   <HSelect
                     value={countdownSec}
                     options={COUNTDOWN_OPTIONS}
-                    onChange={setCountdownSec}
+                    onChange={handleChangeCountdownSec}
                     disabled={!spaceEnabled || modeSwitchLocked}
                   />
                 </div>
@@ -1651,16 +1592,28 @@ export function HmdCalibView({
 
             <div className="space-y-2">
               {isContinuousOn ? (
-                <HButton
-                  variant="primary"
-                  size="md"
-                  className="w-full"
-                  disabled={!telemetryConnected || !spaceEnabled}
-                  onClick={() => void handleResetMount()}
-                >
-                  <ArrowPathIcon className="size-4" />
-                  重新学习偏移
-                </HButton>
+                isCalibActiveState && calibMinimized ? (
+                  <HButton
+                    variant="primary"
+                    size="md"
+                    className="w-full"
+                    onClick={() => setCalibMinimized(false)}
+                  >
+                    <ArrowPathIcon className="size-4 animate-spin" />
+                    展开校准进度 ({samplesCollected}/{samplesTarget})
+                  </HButton>
+                ) : (
+                  <HButton
+                    variant="primary"
+                    size="md"
+                    className="w-full"
+                    disabled={!telemetryConnected || !spaceEnabled}
+                    onClick={() => void handleResetMount()}
+                  >
+                    <ArrowPathIcon className="size-4" />
+                    重新学习偏移
+                  </HButton>
+                )
               ) : prepCountdown > 0 ? (
                 <div className="flex items-center gap-2">
                   <div className="glass-well flex flex-1 items-center justify-between rounded-xl px-3.5 py-2 text-xs">
@@ -1716,21 +1669,21 @@ export function HmdCalibView({
                 </HButton>
               )}
 
-              {spaceCalib?.lastError && (
+              <HCollapse open={Boolean(spaceCalib?.lastError)} unmountOnExit>
                 <div
                   role="alert"
                   className="flex items-start gap-2 rounded-xl bg-rose-500/[0.08] px-3 py-1.5 text-xs font-medium text-rose-800 ring-1 ring-inset ring-rose-600/20 dark:bg-rose-400/[0.09] dark:text-rose-200 dark:ring-rose-400/25"
                 >
                   <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-rose-600 dark:text-rose-300" />
-                  <span className="leading-relaxed">{spaceCalib.lastError}</span>
+                  <span className="leading-relaxed">{spaceCalib?.lastError}</span>
                 </div>
-              )}
+              </HCollapse>
             </div>
           </div>
         </div>
 
         {/* 校准动作引导提示条（单次模式常驻要点，采样/学习阶段实时反馈速度、遮挡、贴合与多轴覆盖） */}
-        {showMotionGuide && (
+        <HCollapse open={showMotionGuide}>
           <div
             className={`flex flex-col gap-1.5 rounded-xl px-3.5 py-2.5 text-xs ring-1 ring-inset sm:flex-row sm:items-center sm:justify-between ${
               motionGuideTone === 'amber'
@@ -1766,7 +1719,7 @@ export function HmdCalibView({
               ))}
             </div>
           </div>
-        )}
+        </HCollapse>
 
         {/* 底部轻量偏好条：次要选项与外部 SpaceCalibrator 恢复入口 */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-900/[0.08] pt-3 dark:border-white/10">
@@ -1802,22 +1755,22 @@ export function HmdCalibView({
               <HButton
                 variant="ghost"
                 size="xs"
-                disabled={togglingExt}
+                disabled={effectiveTogglingExt}
                 onClick={() => void handleSetExternalEnabled(true)}
               >
-                {togglingExt ? '恢复中...' : '恢复启用'}
+                {effectiveTogglingExt ? '恢复中...' : '恢复启用'}
               </HButton>
             </div>
           )}
         </div>
-          </>
-        )}
+        </div>
+        </HCollapse>
       </HCard>
 
       {/* 第三层：底部扩展页面 · 手动空间微调（非常用项默认收起在最底部，展开平滑延伸） */}
-      {spaceEnabled && (
+      <HCollapse open={spaceEnabled} innerClassName="pt-3.5">
       <div ref={manualCardRef}>
-      <HCard className="overflow-hidden">
+      <HCard>
         <div className="flex items-center justify-between gap-3 px-4 py-3">
           <button
             type="button"
@@ -1866,7 +1819,25 @@ export function HmdCalibView({
           </div>
         </div>
 
-        {manualExpanded && (
+        <HCollapse
+          open={manualExpanded}
+          onExpanded={() => {
+            const el = manualCardRef.current;
+            const scroller = el?.closest('main');
+            if (el && scroller) {
+              const elRect = el.getBoundingClientRect();
+              const scRect = scroller.getBoundingClientRect();
+              if (elRect.bottom > scRect.bottom - 12) {
+                scroller.scrollBy({
+                  top: elRect.bottom - scRect.bottom + 18,
+                  behavior: 'smooth',
+                });
+              }
+            } else {
+              el?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+            }
+          }}
+        >
           <div
             className="space-y-4 border-t border-zinc-900/[0.08] px-4 py-3.5 dark:border-white/10"
             onPointerDown={() => setDraggingManual(true)}
@@ -1877,148 +1848,86 @@ export function HmdCalibView({
                 <div className="text-[11px] font-semibold tracking-wide text-zinc-400 dark:text-zinc-500">
                   位置偏移
                 </div>
-                <HSlider
-                  label="X 位移"
-                  value={manualDraft.xCm}
-                  min={-100}
-                  max={100}
-                  step={0.5}
-                  unit=" cm"
-                  disabled={!telemetryConnected || !spaceEnabled}
-                  onChange={(v) => {
-                    const next = roundStep(v, 0.5);
-                    setManualDraft((m) => ({ ...m, xCm: next }));
-                  }}
-                  onCommit={(v) => {
-                    const next = { ...manualDraft, xCm: roundStep(v, 0.5) };
-                    setManualDraft(next);
-                    void commitManual(next);
-                  }}
-                />
-                <HSlider
-                  label="Y 位移"
-                  value={manualDraft.yCm}
-                  min={-100}
-                  max={100}
-                  step={0.5}
-                  unit=" cm"
-                  disabled={!telemetryConnected || !spaceEnabled}
-                  onChange={(v) => {
-                    const next = roundStep(v, 0.5);
-                    setManualDraft((m) => ({ ...m, yCm: next }));
-                  }}
-                  onCommit={(v) => {
-                    const next = { ...manualDraft, yCm: roundStep(v, 0.5) };
-                    setManualDraft(next);
-                    void commitManual(next);
-                  }}
-                />
-                <HSlider
-                  label="Z 位移"
-                  value={manualDraft.zCm}
-                  min={-100}
-                  max={100}
-                  step={0.5}
-                  unit=" cm"
-                  disabled={!telemetryConnected || !spaceEnabled}
-                  onChange={(v) => {
-                    const next = roundStep(v, 0.5);
-                    setManualDraft((m) => ({ ...m, zCm: next }));
-                  }}
-                  onCommit={(v) => {
-                    const next = { ...manualDraft, zCm: roundStep(v, 0.5) };
-                    setManualDraft(next);
-                    void commitManual(next);
-                  }}
-                />
+                {SPACE_CALIB_MANUAL_AXES.filter((a) => a.group === 'position').map((axis) => (
+                  <HSlider
+                    key={axis.key}
+                    label={axis.label}
+                    value={manualDraft[axis.key]}
+                    min={axis.min}
+                    max={axis.max}
+                    step={axis.fineStep}
+                    unit={axis.unit}
+                    disabled={!telemetryConnected || !spaceEnabled}
+                    onChange={(v) => {
+                      const next = roundStep(v, axis.precision);
+                      setManualDraft((m) => ({ ...m, [axis.key]: next }));
+                    }}
+                    onCommit={(v) => {
+                      const next = { ...manualDraft, [axis.key]: roundStep(v, axis.precision) };
+                      setManualDraft(next);
+                      void commitManual(next);
+                    }}
+                  />
+                ))}
               </div>
 
               <div className="space-y-2.5">
                 <div className="text-[11px] font-semibold tracking-wide text-zinc-400 dark:text-zinc-500">
                   角度偏转
                 </div>
-                <HSlider
-                  label="Yaw 偏航"
-                  value={manualDraft.yawDeg}
-                  min={-180}
-                  max={180}
-                  step={0.5}
-                  unit="°"
-                  disabled={!telemetryConnected || !spaceEnabled}
-                  onChange={(v) => {
-                    const next = roundStep(v, 0.5);
-                    setManualDraft((m) => ({ ...m, yawDeg: next }));
-                  }}
-                  onCommit={(v) => {
-                    const next = { ...manualDraft, yawDeg: roundStep(v, 0.5) };
-                    setManualDraft(next);
-                    void commitManual(next);
-                  }}
-                />
-                <HSlider
-                  label="Pitch 俯仰"
-                  value={manualDraft.pitchDeg}
-                  min={-180}
-                  max={180}
-                  step={0.5}
-                  unit="°"
-                  disabled={!telemetryConnected || !spaceEnabled}
-                  onChange={(v) => {
-                    const next = roundStep(v, 0.5);
-                    setManualDraft((m) => ({ ...m, pitchDeg: next }));
-                  }}
-                  onCommit={(v) => {
-                    const next = { ...manualDraft, pitchDeg: roundStep(v, 0.5) };
-                    setManualDraft(next);
-                    void commitManual(next);
-                  }}
-                />
-                <HSlider
-                  label="Roll 翻滚"
-                  value={manualDraft.rollDeg}
-                  min={-180}
-                  max={180}
-                  step={0.5}
-                  unit="°"
-                  disabled={!telemetryConnected || !spaceEnabled}
-                  onChange={(v) => {
-                    const next = roundStep(v, 0.5);
-                    setManualDraft((m) => ({ ...m, rollDeg: next }));
-                  }}
-                  onCommit={(v) => {
-                    const next = { ...manualDraft, rollDeg: roundStep(v, 0.5) };
-                    setManualDraft(next);
-                    void commitManual(next);
-                  }}
-                />
+                {SPACE_CALIB_MANUAL_AXES.filter((a) => a.group === 'rotation').map((axis) => (
+                  <HSlider
+                    key={axis.key}
+                    label={axis.label}
+                    value={manualDraft[axis.key]}
+                    min={axis.min}
+                    max={axis.max}
+                    step={axis.fineStep}
+                    unit={axis.unit}
+                    disabled={!telemetryConnected || !spaceEnabled}
+                    onChange={(v) => {
+                      const next = roundStep(v, axis.precision);
+                      setManualDraft((m) => ({ ...m, [axis.key]: next }));
+                    }}
+                    onCommit={(v) => {
+                      const next = { ...manualDraft, [axis.key]: roundStep(v, axis.precision) };
+                      setManualDraft(next);
+                      void commitManual(next);
+                    }}
+                  />
+                ))}
               </div>
             </div>
 
             <div className="border-t border-zinc-900/[0.08] pt-3 dark:border-white/10">
-              <HSlider
-                label="空间缩放"
-                value={manualDraft.scalePct}
-                min={90}
-                max={110}
-                step={0.1}
-                unit="%"
-                disabled={!telemetryConnected || !spaceEnabled}
-                onChange={(v) => {
-                  const next = roundStep(v, 0.1);
-                  setManualDraft((m) => ({ ...m, scalePct: next }));
-                }}
-                onCommit={(v) => {
-                  const next = { ...manualDraft, scalePct: roundStep(v, 0.1) };
-                  setManualDraft(next);
-                  void commitManual(next);
-                }}
-              />
+              {SPACE_CALIB_MANUAL_AXES.filter((a) => a.group === 'scale').map((axis) => (
+                <HSlider
+                  key={axis.key}
+                  label={axis.label}
+                  value={manualDraft[axis.key]}
+                  min={axis.min}
+                  max={axis.max}
+                  step={axis.fineStep}
+                  unit={axis.unit}
+                  disabled={!telemetryConnected || !spaceEnabled}
+                  onChange={(v) => {
+                    const next = roundStep(v, axis.precision);
+                    setManualDraft((m) => ({ ...m, [axis.key]: next }));
+                  }}
+                  onCommit={(v) => {
+                    const next = { ...manualDraft, [axis.key]: roundStep(v, axis.precision) };
+                    setManualDraft(next);
+                    void commitManual(next);
+                  }}
+                />
+              ))}
             </div>
           </div>
-        )}
+        </HCollapse>
       </HCard>
       </div>
-      )}
+      </HCollapse>
+      </div>
     </div>
   );
 }

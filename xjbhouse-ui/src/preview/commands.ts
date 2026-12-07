@@ -143,9 +143,12 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
     }
 
     case 'dongles.set_name': {
+      const targetSerial = typeof params.serial === 'string' ? params.serial : d.serial;
+      const targetDongle =
+        [d, ...st.extraDongles].find((item) => item.serial === targetSerial) ?? d;
       const slotIdx = Number(params.slot ?? -1);
       const nextName = typeof params.name === 'string' ? params.name : '';
-      const found = d.slots.find((s) => s.slot === slotIdx);
+      const found = targetDongle.slots.find((s) => s.slot === slotIdx);
       if (found) {
         found.nickname = nextName;
       }
@@ -327,6 +330,38 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
       d.repeaterEnabled = Boolean(params.enabled);
       return { ok: true, enabled: d.repeaterEnabled } as unknown as T;
 
+    case 'dongles.set_repeaters': {
+      const targetSerial = String(params.serial ?? d.serial);
+      const target =
+        [d, ...st.extraDongles].find((x) => x.serial === targetSerial) ?? d;
+      const mask = Number(params.mask ?? target.satMask) & 0x03;
+      target.satMask = mask;
+      target.relaying = mask !== 0;
+      target.relaySats.forEach((rs) => {
+        rs.enabled = ((mask >> rs.id) & 1) !== 0;
+      });
+      return { ok: true, satMask: target.satMask } as unknown as T;
+    }
+
+    case 'dongles.set_role': {
+      const targetSerial = String(params.serial ?? d.serial);
+      const target =
+        [d, ...st.extraDongles].find((x) => x.serial === targetSerial) ?? d;
+      const roleNum = Number(params.role ?? 0);
+      target.storedRole = roleNum;
+      target.role = roleNum === 1 ? 'repeater' : 'main';
+      target.satId = Number(params.satId ?? 0);
+      if (roleNum === 1) {
+        target.mainBase = String(params.mainBase || d.netBase);
+        target.satSynced = true;
+        target.satMainRssi = -56;
+      } else {
+        target.mainBase = target.netBase;
+        target.satSynced = false;
+      }
+      return { ok: true, role: target.role } as unknown as T;
+    }
+
     case 'dongles.update_repeater_ota': {
       const satId = Number(params.satId ?? 0);
       const sat = d.relaySats.find((r) => r.id === satId);
@@ -422,28 +457,72 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
       return { ok: true } as unknown as T;
 
     case 'installer.status': {
-      const isOutdatedMock =
-        typeof window !== 'undefined' &&
-        new URLSearchParams(window.location.search).get('outdated') === '1';
       const mockInstaller: InstallerStatus = {
-        product: 'XJBHouse',
-        version: '1.3.5.02-web',
-        steamvrRoot: 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR',
-        steamvrSaved: true,
-        steamvrValid: true,
-        driverFound: true,
-        installed: true,
-        installedVersion: isOutdatedMock ? '1.3.0' : '1.3.5.02',
-        driverOutdated: isOutdatedMock,
-        buildTime: 0,
-        hasStockBackup: true,
-        replaced: false,
-        packageHasDriver: true,
-        deviceAccessInstalled: true,
+        ...st.installer,
         runningRuntimes: [...st.runningRuntimes],
-        dataDir: '',
       };
       return mockInstaller as unknown as T;
+    }
+
+    case 'installer.set_steamvr': {
+      const nextPath = String(params.steamvr ?? '').trim();
+      if (nextPath) {
+        st.installer.steamvrRoot = nextPath;
+        st.installer.steamvrSaved = true;
+        st.installer.steamvrValid = true;
+      }
+      return {
+        ...st.installer,
+        runningRuntimes: [...st.runningRuntimes],
+      } as unknown as T;
+    }
+
+    case 'installer.pick_steamvr': {
+      st.installer.steamvrSaved = true;
+      st.installer.steamvrValid = true;
+      return {
+        ...st.installer,
+        runningRuntimes: [...st.runningRuntimes],
+        cancelled: false,
+      } as unknown as T;
+    }
+
+    case 'installer.install': {
+      st.installer.installed = true;
+      st.installer.installedVersion = '1.3.6';
+      st.installer.driverOutdated = false;
+      st.installer.replaced = false;
+      st.installer.hasStockBackup = true;
+      const status: InstallerStatus = {
+        ...st.installer,
+        runningRuntimes: [...st.runningRuntimes],
+      };
+      return {
+        logs: [
+          `目标目录: ${st.installer.steamvrRoot}`,
+          '已校验原厂驱动备份 (driver_lighthouse.stock.dll)',
+          '已写入 XJBHouse 驱动 v1.3.6 并同步配置文件',
+        ],
+        status,
+      } as unknown as T;
+    }
+
+    case 'installer.uninstall': {
+      st.installer.installed = false;
+      st.installer.installedVersion = '';
+      st.installer.driverOutdated = false;
+      st.installer.replaced = false;
+      const status: InstallerStatus = {
+        ...st.installer,
+        runningRuntimes: [...st.runningRuntimes],
+      };
+      return {
+        logs: [
+          `目标目录: ${st.installer.steamvrRoot}`,
+          '已恢复 SteamVR 原厂 driver_lighthouse.dll',
+        ],
+        status,
+      } as unknown as T;
     }
 
     case 'runtimes.list':
@@ -463,35 +542,36 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
       return structuredClone(st.usbScan) as unknown as T;
     }
 
-    case 'firmware.scan_all':
+    case 'firmware.scan_all': {
+      const allDongles = [d, ...st.extraDongles];
       return {
-        firmwareFolder: 'C:\\Users\\user\\AppData\\Local\\xjbhouse\\firmwares',
+        firmwareFolder: 'C:\\Users\\demo\\AppData\\Local\\XJBHouse\\firmwares',
         packagedDongleVersion: 0x0038,
         minDongleVersion: 0x0036,
-        xjbExtVersion: 1,
+        xjbExtVersion: 2,
         hasLhbsImage: true,
         hasStockBaseImage: true,
-        boards: [],
-        baseStations: [],
-        uf2Drives: [],
-        dfuPorts: [],
-        slimevrReceivers: [],
-        doormanDongles: [],
-        indexRadios: [],
-        pickedIndexRadio: '',
-        indexBootloaders: [],
-        wiredDevices: [
-          {
-            serial: 'LHR-9A120001',
-            pid: 0x2015,
-            hwid: 0x0900000d,
-            modelName: 'VIVE Tracker 3.0',
-            known: true,
-            family: 'newer',
-            hasOurImage: true,
-            hasStockImage: true,
-          },
-        ],
+        boards: structuredClone(st.usbScan.boards ?? []),
+        baseStations: structuredClone(st.usbScan.baseStations ?? []),
+        uf2Drives: structuredClone(st.usbScan.uf2Drives ?? []),
+        dfuPorts: [...(st.usbScan.dfuPorts ?? [])],
+        dfuDevices: structuredClone(st.usbScan.dfuDevices ?? []),
+        slimevrReceivers: structuredClone(st.usbScan.slimevrReceivers ?? []),
+        doormanDongles: allDongles.map((dg) => ({
+          serial: dg.serial,
+          label: `${dg.boardName} (${dg.serial})`,
+          firmware: dg.firmware,
+          boardId: dg.boardId,
+          boardName: dg.boardName,
+          bootloader: dg.bootloader,
+          bank: dg.bank,
+          banked: dg.bootloader !== 'valve_serial',
+          nordicDfu: dg.bootloader === 'nordic_dfu',
+          indexRadio: false,
+          slots: dg.slotCount,
+          needsUpdate: Boolean(dg.update?.available),
+        })),
+        wiredDevices: structuredClone(st.usbScan.wiredDevices ?? []),
         wirelessDevices: [
           {
             key: 'DML-35A8C012:0',
@@ -503,7 +583,7 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
             modelName: 'VIVE Tracker 3.0',
             known: true,
             family: 'newer',
-            radioVersion: 1715000000,
+            radioVersion: 0x6a00002d,
             isDoormanRadio: true,
             needsUpdate: false,
             hasOurImage: true,
@@ -519,9 +599,9 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
             modelName: 'VIVE Tracker 3.0',
             known: true,
             family: 'newer',
-            radioVersion: 1715000000,
+            radioVersion: 0x6a00002c,
             isDoormanRadio: true,
-            needsUpdate: false,
+            needsUpdate: true,
             hasOurImage: true,
             hasStockImage: true,
           },
@@ -533,6 +613,7 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
           { index: 3, hwid: 0x0900000a, name: 'Valve Index Controller' },
         ],
       } as unknown as T;
+    }
 
     case 'job.status':
       return pollMockFlashJob(st) as unknown as T;
@@ -669,7 +750,7 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
         ok: true,
         finalStatusText: restore
           ? `${targetSerial}: SteamVR 原厂无线电固件已恢复并通过复检`
-          : `${targetSerial}: XJBHouse 无线电固件已刷入并通过复检`,
+          : `${targetSerial}: Doorman 无线电固件已刷入并通过复检`,
         finalLogs: [
           'Done',
           `[复检] ${targetSerial} 已回到应用态 PID 0x2300，无 28de:2301 残留`,
@@ -851,9 +932,19 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
 
     case 'spacecalib.set_external_enabled': {
       const en = Boolean(params.enabled);
+      const killed = !en && st.extCalib.processRunning ? 1 : 0;
       st.extCalib.enabled = en;
+      st.extCalib.autolaunchEnabled = en;
+      if (!en) st.extCalib.processRunning = false;
       st.extCalib.disabledByXjb = !en;
-      return { enabled: en, disabledByXjb: !en, needsRestart: false } as unknown as T;
+      return {
+        enabled: en,
+        autolaunchEnabled: en,
+        processRunning: st.extCalib.processRunning,
+        killedProcesses: killed,
+        disabledByXjb: !en,
+        needsRestart: false,
+      } as unknown as T;
     }
 
     case 'spacecalib.get_saved_config':
@@ -898,6 +989,18 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
       return { moved: moves.slice(0, free.length).map((m, i) => ({ ...m, to: free[i] })) } as T;
     }
 
+    case 'ble.set_base_channel': {
+      const serial = String(params.serial ?? '');
+      const to = Number(params.to ?? 0);
+      const base = st.telemetry.bases.find((b) => b.serial === serial);
+      if (base && to >= 1 && to <= 16) {
+        base.channel = to;
+        base.mode = String(to);
+        emitWebEvent('xjb://telemetry-state', cloneMockTelemetry(st.telemetry));
+      }
+      return { ok: true, serial, channel: to } as unknown as T;
+    }
+
     case 'facetracking.get_saved_config':
       return structuredClone(st.savedFaceTracking) as unknown as T;
 
@@ -908,7 +1011,36 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
     }
 
     case 'devicetype.scan':
-      return { devices: [], backupDir: '' } as T;
+      return {
+        devices: st.deviceTypes.map((item) => ({ ...item })),
+        backupDir: 'C:\\Users\\demo\\AppData\\Local\\XJBHouse\\device-type-backups',
+      } as T;
+
+    case 'devicetype.convert': {
+      const serial = String(params.serial ?? '');
+      const to = params.to === 'controller' ? 'controller' : 'tracker';
+      const entry = st.deviceTypes.find((item) => item.serial === serial);
+      return startMockFlashJob(st, {
+        steps: [
+          {
+            progress: 0.28,
+            statusText: `正在备份 ${serial} 原厂设备配置...`,
+            log: `[DeviceType] 已备份 ${serial} JSON 至 device-type-backups`,
+          },
+          {
+            progress: 0.72,
+            statusText: `正在写入新设备类型 (${to === 'tracker' ? '追踪器' : '手柄'})...`,
+            log: `[DeviceType] 正在更新 ${serial} device_class -> ${to}`,
+          },
+        ],
+        ok: true,
+        finalStatusText: `${serial} 已切换为${to === 'tracker' ? '追踪器' : '手柄'}`,
+        finalLogs: [`[DeviceType] ${serial} 转换并校验完成`],
+        onFinish: () => {
+          if (entry) entry.kind = to;
+        },
+      }) as unknown as T;
+    }
 
     default:
       throw new Error(`浏览器预览未实现桥接方法 ${method}`);
@@ -962,6 +1094,7 @@ function applyMockFaceTrackingCommand(
       regionCheek: true,
       regionMouth: true,
       regionTongue: true,
+      shapeRanges: {},
     };
     const scope = String(payload.scope ?? 'global');
     const avId = String(payload.avatarId ?? ft?.avatarId ?? '');
@@ -1292,6 +1425,8 @@ export function mockHandleTelemetryCmd(command: Record<string, unknown>): number
         rollDeg: 0,
         scalePct: 100,
       };
+    } else if (action === 'setExternalDriver') {
+      return 1;
     } else if (action === 'clear') {
       sc.active = false;
       sc.mountLearned = false;
@@ -1323,6 +1458,44 @@ export function mockHandleTelemetryCmd(command: Record<string, unknown>): number
     st.telemetry.settings[command.key] = command.value;
   } else if (command.cmd === 'record' && st.telemetry.settings) {
     st.telemetry.settings.recording = Boolean(command.on);
+  } else if (command.cmd === 'calibrate') {
+    emitWebEvent('xjb://telemetry-log', {
+      type: 'log',
+      t: Date.now() / 1000,
+      level: 'info',
+      serial: 'Room',
+      text: `已执行校准指令 (${String(command.action ?? 'floorControllers')})`,
+    });
+    return 1;
+  } else if (command.cmd === 'resetRoom') {
+    st.telemetry.room.resets += 1;
+    st.telemetry.room.epoch += 1;
+    st.telemetry.room.settleSigma = 0.0011;
+    emitWebEvent('xjb://telemetry-log', {
+      type: 'log',
+      t: Date.now() / 1000,
+      level: 'info',
+      serial: st.telemetry.room.id,
+      text: `已重置房间几何（当前 epoch #${st.telemetry.room.epoch}）`,
+    });
+  } else if (command.cmd === 'saveRecent') {
+    emitWebEvent('xjb://telemetry-log', {
+      type: 'log',
+      t: Date.now() / 1000,
+      level: 'info',
+      serial: 'Recorder',
+      text: '已导出模拟追踪回放至 C:\\Users\\demo\\AppData\\Local\\XJBHouse\\captures\\recent.lhc',
+    });
+    return 1;
+  } else if (command.cmd === 'saveReport') {
+    emitWebEvent('xjb://telemetry-log', {
+      type: 'log',
+      t: Date.now() / 1000,
+      level: 'info',
+      serial: 'Diagnostics',
+      text: '已生成模拟诊断包 C:\\Users\\demo\\AppData\\Local\\XJBHouse\\reports\\xjb-diag-preview.zip',
+    });
+    return 1;
   } else if (command.cmd === 'pair' || command.cmd === 'identify' || command.cmd === 'powerOff') {
     return 1;
   } else {

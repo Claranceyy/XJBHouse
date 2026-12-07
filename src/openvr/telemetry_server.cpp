@@ -87,6 +87,9 @@ void TelemetryServer::Stop() {
   std::lock_guard lock(mutex_);
   for (auto& c : clients_) net::Close(c.socket);
   clients_.clear();
+  clientCount_.store(0, std::memory_order_release);
+  pendingState_.reset();
+  pendingLogs_.clear();
   net::Close(listener_);
   listener_ = net::kInvalid;
 }
@@ -101,24 +104,47 @@ void TelemetryServer::Broadcast(const std::string& line) {
 
 void TelemetryServer::Log(double time, LogLevel level, const std::string& serial, const std::string& text) {
   if (!thread_.joinable()) return;
-  const std::string line =
-      json{{"type", "log"}, {"t", time}, {"level", LogLevelName(level)}, {"serial", serial}, {"text", text}}.dump(
-          -1, ' ', false, json::error_handler_t::replace) + "\n";
-  std::lock_guard lock(mutex_);
-  backlog_.push_back(line);
-  while (backlog_.size() > kBacklog) backlog_.pop_front();
-  Broadcast(line);
+  {
+    std::lock_guard lock(mutex_);
+    if (pendingLogs_.size() >= kBacklog) pendingLogs_.pop_front();
+    pendingLogs_.push_back({nextEventSeq_++, time, level, serial, text});
+  }
+  wake_.notify_one();
 }
 
 void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot, const std::vector<DeviceUpdate>& updates,
                                    const std::vector<Session::Receiver>& receivers, const RoomStatus& room,
                                    const std::vector<DoormanRepeaterStatus>& doormanDongles,
                                    const TelemetryExtra& extra) {
-  if (!thread_.joinable()) return;
+  if (!thread_.joinable() || !HasClients()) return;
+  // Hand off raw C++ snapshot to TelemetryServer::Main() so JSON construction/dumping
+  // never runs on the pose-submission thread.
+  PendingState st;
+  st.time = time;
+  st.snapshot = snapshot;
+  st.updates = updates;
+  st.receivers = receivers;
+  st.room = room;
+  st.doormanDongles = doormanDongles;
+  st.extra = extra;
   {
     std::lock_guard lock(mutex_);
-    if (clients_.empty()) return;  // nobody watching: skip the work
+    if (clients_.empty()) return;
+    st.seq = nextEventSeq_++;
+    pendingState_ = std::move(st);
   }
+  wake_.notify_one();
+}
+
+namespace {
+std::string DumpJson(const json& j) {
+  return j.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+json BuildStateBaseJson(double time, const SessionSnapshot& snapshot, const std::vector<DeviceUpdate>& updates,
+                        const std::vector<Session::Receiver>& receivers, const RoomStatus& room,
+                        const std::vector<DoormanRepeaterStatus>& doormanDongles, const TelemetryExtra& extra,
+                        bool includeFaceConfig) {
   json bases = json::array();
   for (const auto& b : snapshot.bases) {
     const auto& p = b.worldFromBase.position;
@@ -201,6 +227,15 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
       e["repeaterId"] = p.id; e["mainBase"] = base; e["main"] = p.mainSerial; e["following"] = p.following;
       e["mainRssi"] = p.mainRssi; e["heard"] = heard; e["state"] = p.state;
     }
+    if (p.haveChannelStats) {
+      e["channelMask"] = p.channelMask;
+      e["homeMask"] = p.homeMask;
+      e["hopAutoDropNow"] = p.hopAutoDropNow;
+      e["hopAutoDropTotal"] = p.hopAutoDropTotal;
+      e["hopLoss"] = p.hopLoss;
+      e["hopAutoDropCount"] = p.hopAutoDropCount;
+      e["hopAutoDropSec"] = p.hopAutoDropSec;
+    }
     dongles.push_back(std::move(e));
   }
   json hmdJson = nullptr;
@@ -225,6 +260,7 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
         {"displayLatencyMs", h.displayLatencyMs ? json(*h.displayLatencyMs) : json(nullptr)},
         {"registeredDeviceType", h.registeredDeviceType},
         {"driverVersion", h.driverVersion},
+        {"resourceRoot", h.resourceRoot},
         {"valid", h.valid},
         {"result", h.result},
         {"p", json::array({h.p[0], h.p[1], h.p[2]})},
@@ -254,27 +290,40 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
   if (calibState.roomId.empty() && !snapshot.roomId.empty()) calibState.roomId = snapshot.roomId;
   const json spaceCalibJson = SpaceCalibrator::TelemetryToJson(calibState);
   const json faceTrackingJson = extra.faceTracking
-      ? lh::face::TelemetryToJson(*extra.faceTracking)
+      ? lh::face::TelemetryToJson(*extra.faceTracking, includeFaceConfig)
       : json(nullptr);
 
-  const std::string line =
-      json{{"type", "state"}, {"t", time},
-           {"room", {{"id", snapshot.roomId}, {"settled", room.settled}, {"epoch", room.epoch}, {"settleSigma", room.settleSigma},
-                     {"resets", room.resets}, {"learned", learned}, {"seen", seenBases}}},
-           {"bases", bases}, {"devices", devices}, {"receivers", rx}, {"dongles", dongles},
-           {"hmd", hmdJson}, {"externalDevices", extDevices}, {"spaceCalib", spaceCalibJson},
-           {"faceTracking", faceTrackingJson}}
-          .dump(-1, ' ', false, json::error_handler_t::replace);
-  std::lock_guard lock(mutex_);
-  // The settings object goes in as it was set (the driver built it as JSON).
-  Broadcast(line.substr(0, line.size() - 1) + ",\"settings\":" + settings_ + "}\n");
+  return json{{"type", "state"}, {"t", time},
+              {"room", {{"id", snapshot.roomId}, {"settled", room.settled}, {"epoch", room.epoch}, {"settleSigma", room.settleSigma},
+                        {"resets", room.resets}, {"learned", learned}, {"seen", seenBases}}},
+              {"bases", bases}, {"devices", devices}, {"receivers", rx}, {"dongles", dongles},
+              {"hmd", hmdJson}, {"externalDevices", extDevices}, {"spaceCalib", spaceCalibJson},
+              {"faceTracking", faceTrackingJson}};
 }
 
+std::string AppendSettingsField(const std::string& baseDump, const std::string& settingsJson, uint64_t settingsRev) {
+  if (baseDump.size() < 2 || baseDump.back() != '}') return baseDump + "\n";
+  return baseDump.substr(0, baseDump.size() - 1) + ",\"settingsRev\":" + std::to_string(settingsRev) +
+         ",\"settings\":" + settingsJson + "}\n";
+}
+
+std::string AppendDeltaRevOnly(const std::string& baseDump, uint64_t settingsRev) {
+  if (baseDump.size() < 2 || baseDump.back() != '}') return baseDump + "\n";
+  return baseDump.substr(0, baseDump.size() - 1) + ",\"settingsRev\":" + std::to_string(settingsRev) + "}\n";
+}
+}  // namespace
+
 void TelemetryServer::SetSettings(std::string text) {
-  const json j = json::parse(text, nullptr, false);
-  if (!j.is_object()) return;
+  // Fast path: avoid re-parsing + re-dumping when caller passes a valid JSON object string unchanged.
+  if (text.size() < 2 || text.front() != '{' || text.back() != '}') {
+    const json j = json::parse(text, nullptr, false);
+    if (!j.is_object()) return;
+    text = DumpJson(j);
+  }
   std::lock_guard lock(mutex_);
-  settings_ = j.dump(-1, ' ', false, json::error_handler_t::replace);
+  if (text == settings_) return;
+  settings_ = std::move(text);
+  ++settingsRev_;
 }
 
 std::vector<TelemetryServer::Command> TelemetryServer::TakeCommands() {
@@ -295,27 +344,54 @@ void TelemetryServer::Reply(uint64_t client, const std::string& text) {
 
 void TelemetryServer::Main() {
   while (!stop_) {
+    std::optional<PendingState> toSerialize;
+    std::deque<PendingLog> logsBatch;
+    std::string settingsCopy;
+    uint64_t settingsRevCopy = 0;
+    {
+      std::unique_lock lock(mutex_);
+      // Drain logs queued BEFORE any new client accepts so backlog contains pre-connect logs.
+      if (!pendingLogs_.empty() && !pendingState_.has_value()) {
+        logsBatch.swap(pendingLogs_);
+      }
+    }
+
+    auto formatLog = [](const PendingLog& lg) {
+      return json{{"type", "log"}, {"t", lg.time}, {"level", LogLevelName(lg.level)},
+                  {"serial", lg.serial}, {"text", lg.text}}
+                 .dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
+    };
+
+    if (!logsBatch.empty()) {
+      std::vector<std::string> lines;
+      lines.reserve(logsBatch.size());
+      for (const auto& lg : logsBatch) lines.push_back(formatLog(lg));
+      logsBatch.clear();
+      std::lock_guard lock(mutex_);
+      for (const auto& line : lines) {
+        backlog_.push_back(line);
+        while (backlog_.size() > kBacklog) backlog_.pop_front();
+        Broadcast(line);
+      }
+    }
+
     {
       std::unique_lock lock(mutex_);
       for (unsigned accepts = 0; accepts < 16; ++accepts) {
         const net::Socket s = net::Accept(listener_);
         if (s == net::kInvalid) break;
         if (clients_.size() >= 16) { net::Close(s); continue; }
-        Client c{s, json{{"type", "hello"}, {"protocol", telemetry::kProtocolVersion}, {"name", "xjbhouse"}, {"version", lh::kVersion}, {"host", host_},
-                         {"pid", int(LH_GETPID())}}.dump() + "\n"};
+        Client c;
+        c.socket = s;
+        c.out = json{{"type", "hello"}, {"protocol", telemetry::kProtocolVersion}, {"name", "xjbhouse"}, {"version", lh::kVersion}, {"host", host_},
+                     {"pid", int(LH_GETPID())}, {"deltaSupported", true}}.dump() + "\n";
         for (const auto& line : backlog_) c.out += line;
         c.id = nextClient_++;
         clients_.push_back(std::move(c));
       }
       for (auto it = clients_.begin(); it != clients_.end();) {
         bool drop = it->out.size() > kMaxQueued;
-        while (!drop && !it->out.empty()) {
-          const long n = net::SendSome(it->socket, it->out.data(), it->out.size());
-          if (n < 0) drop = true;
-          else if (n == 0) break;
-          else it->out.erase(0, size_t(n));
-        }
-        // What a client sends: command lines (it also notices a closed client).
+        // Read first so a newly connected client's `{"type":"caps","delta":true}` takes effect promptly.
         char chunk[4096];
         for (int reads = 0; !drop && reads < 16; ++reads) {
           const long n = net::RecvSome(it->socket, chunk, sizeof chunk);
@@ -326,14 +402,140 @@ void TelemetryServer::Main() {
         size_t start = 0;
         for (size_t nl; !drop && (nl = it->in.find('\n', start)) != std::string::npos; start = nl + 1) {
           if (nl - start > kMaxCommand || commands_.size() >= kMaxPending) { drop = true; break; }
-          commands_.push_back({it->id, it->in.substr(start, nl - start)});
+          std::string line = it->in.substr(start, nl - start);
+          if (line.find("\"caps\"") != std::string::npos) {
+            const json cj = json::parse(line, nullptr, false);
+            if (cj.is_object() && cj.value("type", "") == "caps") {
+              it->delta = cj.value("delta", false);
+              continue;
+            }
+          }
+          commands_.push_back({it->id, std::move(line)});
         }
         it->in.erase(0, start);
         if (it->in.size() > kMaxCommand) drop = true;
         if (drop) { net::Close(it->socket); it = clients_.erase(it); }
         else ++it;
       }
-      wake_.wait_for(lock, std::chrono::milliseconds(20));
+      clientCount_.store(clients_.size(), std::memory_order_release);
+      if (!pendingLogs_.empty()) {
+        logsBatch.swap(pendingLogs_);
+      }
+      if (pendingState_.has_value() && !clients_.empty()) {
+        toSerialize = std::move(pendingState_);
+        pendingState_.reset();
+        settingsCopy = settings_;
+        settingsRevCopy = settingsRev_;
+      }
+    }
+
+    // Format logs in strict sequence order relative to `toSerialize` so PublishState + Log never reorder.
+    std::vector<std::string> logsBeforeState;
+    std::vector<std::string> logsAfterState;
+    for (const auto& lg : logsBatch) {
+      if (toSerialize.has_value() && lg.seq > toSerialize->seq) {
+        logsAfterState.push_back(formatLog(lg));
+      } else {
+        logsBeforeState.push_back(formatLog(lg));
+      }
+    }
+
+    if (toSerialize.has_value() || !logsBeforeState.empty() || !logsAfterState.empty()) {
+      std::string slimBase;
+      std::string fullFaceBase;
+      json baseJson;
+      json faceConfigObj;
+      bool hasFace = false;
+      uint64_t curFaceRev = faceConfigRev_;
+      if (toSerialize.has_value()) {
+        hasFace = toSerialize->extra.faceTracking.has_value();
+        if (hasFace) {
+          faceConfigObj = lh::face::ConfigToJson(toSerialize->extra.faceTracking->config);
+          const std::string cfgDump = DumpJson(faceConfigObj);
+          if (cfgDump != lastFaceConfigDump_) {
+            lastFaceConfigDump_ = cfgDump;
+            ++faceConfigRev_;
+          }
+        }
+        curFaceRev = faceConfigRev_;
+        baseJson = BuildStateBaseJson(toSerialize->time, toSerialize->snapshot, toSerialize->updates,
+                                      toSerialize->receivers, toSerialize->room, toSerialize->doormanDongles,
+                                      toSerialize->extra, /*includeFaceConfig=*/false);
+        if (hasFace && baseJson["faceTracking"].is_object()) {
+          baseJson["faceTracking"]["configRev"] = curFaceRev;
+        }
+        slimBase = DumpJson(baseJson);
+      }
+
+      auto getFullFaceBase = [&]() -> const std::string& {
+        if (fullFaceBase.empty()) {
+          if (hasFace && baseJson["faceTracking"].is_object()) {
+            baseJson["faceTracking"]["config"] = faceConfigObj;
+          }
+          fullFaceBase = DumpJson(baseJson);
+        }
+        return fullFaceBase;
+      };
+
+      std::string lineSlimNoSettings;
+      std::string lineSlimWithSettings;
+      std::string lineFullNoSettings;
+      std::string lineFullWithSettings;
+
+      std::lock_guard lock(mutex_);
+      for (const auto& line : logsBeforeState) {
+        backlog_.push_back(line);
+        while (backlog_.size() > kBacklog) backlog_.pop_front();
+        Broadcast(line);
+      }
+      if (toSerialize.has_value()) {
+        for (auto& c : clients_) {
+          if (c.out.size() > kMaxQueued) continue;
+          const bool needSettings = !c.delta || c.sentSettingsRev != settingsRevCopy;
+          const bool needFaceCfg = hasFace && (!c.delta || c.sentFaceConfigRev != curFaceRev);
+          const std::string* chosen = nullptr;
+          if (!needFaceCfg && !needSettings) {
+            if (lineSlimNoSettings.empty()) lineSlimNoSettings = AppendDeltaRevOnly(slimBase, settingsRevCopy);
+            chosen = &lineSlimNoSettings;
+          } else if (!needFaceCfg && needSettings) {
+            if (lineSlimWithSettings.empty()) lineSlimWithSettings = AppendSettingsField(slimBase, settingsCopy, settingsRevCopy);
+            chosen = &lineSlimWithSettings;
+          } else if (needFaceCfg && !needSettings) {
+            if (lineFullNoSettings.empty()) lineFullNoSettings = AppendDeltaRevOnly(getFullFaceBase(), settingsRevCopy);
+            chosen = &lineFullNoSettings;
+          } else {
+            if (lineFullWithSettings.empty()) lineFullWithSettings = AppendSettingsField(getFullFaceBase(), settingsCopy, settingsRevCopy);
+            chosen = &lineFullWithSettings;
+          }
+          c.out += *chosen;
+          if (needSettings) c.sentSettingsRev = settingsRevCopy;
+          if (needFaceCfg) c.sentFaceConfigRev = curFaceRev;
+        }
+      }
+      for (const auto& line : logsAfterState) {
+        backlog_.push_back(line);
+        while (backlog_.size() > kBacklog) backlog_.pop_front();
+        Broadcast(line);
+      }
+    }
+
+    {
+      std::unique_lock lock(mutex_);
+      for (auto it = clients_.begin(); it != clients_.end();) {
+        bool drop = it->out.size() > kMaxQueued;
+        while (!drop && !it->out.empty()) {
+          const long n = net::SendSome(it->socket, it->out.data(), it->out.size());
+          if (n < 0) drop = true;
+          else if (n == 0) break;
+          else it->out.erase(0, size_t(n));
+        }
+        if (drop) { net::Close(it->socket); it = clients_.erase(it); }
+        else ++it;
+      }
+      clientCount_.store(clients_.size(), std::memory_order_release);
+      if (!pendingState_.has_value() && pendingLogs_.empty() && !stop_) {
+        wake_.wait_for(lock, std::chrono::milliseconds(20));
+      }
     }
   }
 }

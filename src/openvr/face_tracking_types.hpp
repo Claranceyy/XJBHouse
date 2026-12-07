@@ -3,9 +3,11 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -452,6 +454,24 @@ inline bool FindUeParamByName(const std::string& name, UeParam* outParam) {
   return false;
 }
 
+// Per-shape output travel clamp [min, max] (in [-1, 1] for signed gaze axes, [0, 1] for weights).
+struct FaceShapeRange {
+  float min = 0.0f;
+  float max = 1.0f;
+};
+
+inline bool IsSignedShapeRangeKey(std::string_view key) {
+  return key == "eyeGazeX" || key == "eyeGazeY";
+}
+
+inline bool IsValidShapeRangeKey(std::string_view key) {
+  return key == "eyeGazeX" || key == "eyeGazeY" ||
+         key == "eyeOpenness" || key == "eyeWide" || key == "eyeSquint" ||
+         key == "browUp" || key == "browDown" ||
+         key == "jawOpen" || key == "mouthSmile" || key == "mouthFrown" ||
+         key == "lipPucker" || key == "cheekPuff" || key == "tongueOut";
+}
+
 // Per-tuning profile (used both for global defaults and per-avatar overrides).
 struct FaceTuningParams {
   float eyeSmoothing = 0.25f;         // 0..1 One-Euro smoothing for gaze
@@ -472,6 +492,7 @@ struct FaceTuningParams {
   bool regionCheek = true;
   bool regionMouth = true;
   bool regionTongue = true;
+  std::unordered_map<std::string, FaceShapeRange> shapeRanges;
 };
 
 // Declarative zero-crash custom mapping rule (loaded from imported JSON rule packs).
@@ -582,6 +603,16 @@ inline float ClampF(float v, float lo, float hi) {
 }
 
 inline nlohmann::json TuningToJson(const FaceTuningParams& t) {
+  nlohmann::json rangesObj = nlohmann::json::object();
+  for (const auto& [key, r] : t.shapeRanges) {
+    if (!IsValidShapeRangeKey(key)) continue;
+    const float loBound = IsSignedShapeRangeKey(key) ? -1.0f : 0.0f;
+    float mn = ClampF(r.min, loBound, 1.0f);
+    float mx = ClampF(r.max, loBound, 1.0f);
+    if (mn > mx) std::swap(mn, mx);
+    if (std::fabs(mn - loBound) < 1e-4f && std::fabs(mx - 1.0f) < 1e-4f) continue;
+    rangesObj[key] = nlohmann::json{{"min", mn}, {"max", mx}};
+  }
   return nlohmann::json{
     {"eyeSmoothing", t.eyeSmoothing},
     {"faceSmoothing", t.faceSmoothing},
@@ -601,6 +632,7 @@ inline nlohmann::json TuningToJson(const FaceTuningParams& t) {
     {"regionCheek", t.regionCheek},
     {"regionMouth", t.regionMouth},
     {"regionTongue", t.regionTongue},
+    {"shapeRanges", std::move(rangesObj)},
   };
 }
 
@@ -634,6 +666,83 @@ inline void TuningFromJson(const nlohmann::json& j, FaceTuningParams& t) {
   flag("regionCheek", t.regionCheek);
   flag("regionMouth", t.regionMouth);
   flag("regionTongue", t.regionTongue);
+  if (auto it = j.find("shapeRanges"); it != j.end() && it->is_object()) {
+    t.shapeRanges.clear();
+    for (auto rit = it->begin(); rit != it->end(); ++rit) {
+      if (t.shapeRanges.size() >= 32) break;
+      const std::string& key = rit.key();
+      if (!IsValidShapeRangeKey(key) || !rit.value().is_object()) continue;
+      const float loBound = IsSignedShapeRangeKey(key) ? -1.0f : 0.0f;
+      float mn = loBound;
+      float mx = 1.0f;
+      if (auto mit = rit.value().find("min"); mit != rit.value().end() && mit->is_number()) {
+        mn = ClampF(mit->get<float>(), loBound, 1.0f);
+      }
+      if (auto xit = rit.value().find("max"); xit != rit.value().end() && xit->is_number()) {
+        mx = ClampF(xit->get<float>(), loBound, 1.0f);
+      }
+      if (mn > mx) std::swap(mn, mx);
+      if (std::fabs(mn - loBound) < 1e-4f && std::fabs(mx - 1.0f) < 1e-4f) continue;
+      t.shapeRanges[key] = FaceShapeRange{mn, mx};
+    }
+  }
+}
+
+// Applies per-shape [min, max] output travel clamps to enabled primary UE channels.
+// Call after gains and before FinalizeDerivedUeParams so all derived & native channels inherit limits.
+inline void ApplyShapeRanges(
+    const FaceTuningParams& tuning,
+    std::array<float, kUeCount>& ue,
+    bool eyeEnabled = true,
+    bool faceEnabled = true) {
+  if (tuning.shapeRanges.empty()) return;
+
+  auto clampList = [&](const char* key, bool active, float loBound, std::initializer_list<UeParam> params) {
+    if (!active) return;
+    const auto it = tuning.shapeRanges.find(key);
+    if (it == tuning.shapeRanges.end()) return;
+    float mn = ClampF(it->second.min, loBound, 1.0f);
+    float mx = ClampF(it->second.max, loBound, 1.0f);
+    if (mn > mx) std::swap(mn, mx);
+    for (UeParam p : params) {
+      auto& v = ue[static_cast<size_t>(p)];
+      v = ClampF(v, mn, mx);
+    }
+  };
+
+  clampList("eyeGazeX", eyeEnabled && tuning.regionEyeGaze, -1.0f, {
+      UeParam::EyeLeftX, UeParam::EyeRightX});
+  clampList("eyeGazeY", eyeEnabled && tuning.regionEyeGaze, -1.0f, {
+      UeParam::EyeLeftY, UeParam::EyeRightY});
+  clampList("eyeOpenness", eyeEnabled && tuning.regionEyeLid, 0.0f, {
+      UeParam::EyeOpennessLeft, UeParam::EyeOpennessRight});
+  clampList("eyeWide", eyeEnabled && tuning.regionEyeLid, 0.0f, {
+      UeParam::EyeWideLeft, UeParam::EyeWideRight});
+  clampList("eyeSquint", eyeEnabled && tuning.regionEyeLid, 0.0f, {
+      UeParam::EyeSquintLeft, UeParam::EyeSquintRight});
+  clampList("browUp", faceEnabled && tuning.regionBrow, 0.0f, {
+      UeParam::BrowInnerUpLeft, UeParam::BrowInnerUpRight,
+      UeParam::BrowOuterUpLeft, UeParam::BrowOuterUpRight});
+  clampList("browDown", faceEnabled && tuning.regionBrow, 0.0f, {
+      UeParam::BrowLowererLeft, UeParam::BrowLowererRight,
+      UeParam::BrowPinchLeft, UeParam::BrowPinchRight});
+  clampList("jawOpen", faceEnabled && tuning.regionMouth, 0.0f, {
+      UeParam::JawOpen});
+  clampList("mouthSmile", faceEnabled && tuning.regionMouth, 0.0f, {
+      UeParam::MouthCornerPullLeft, UeParam::MouthCornerPullRight,
+      UeParam::MouthCornerSlantLeft, UeParam::MouthCornerSlantRight});
+  clampList("mouthFrown", faceEnabled && tuning.regionMouth, 0.0f, {
+      UeParam::MouthFrownLeft, UeParam::MouthFrownRight});
+  clampList("lipPucker", faceEnabled && tuning.regionMouth, 0.0f, {
+      UeParam::LipPuckerUpperLeft, UeParam::LipPuckerUpperRight,
+      UeParam::LipPuckerLowerLeft, UeParam::LipPuckerLowerRight,
+      UeParam::LipFunnelUpperLeft, UeParam::LipFunnelUpperRight,
+      UeParam::LipFunnelLowerLeft, UeParam::LipFunnelLowerRight});
+  clampList("cheekPuff", faceEnabled && tuning.regionCheek, 0.0f, {
+      UeParam::CheekPuffLeft, UeParam::CheekPuffRight,
+      UeParam::CheekSuckLeft, UeParam::CheekSuckRight});
+  clampList("tongueOut", faceEnabled && tuning.regionTongue, 0.0f, {
+      UeParam::TongueOut});
 }
 
 inline nlohmann::json CustomRuleToJson(const FaceCustomRule& r) {
@@ -826,8 +935,8 @@ inline bool ApplyConfigPatch(const nlohmann::json& patch, FaceTrackingConfig& co
   return true;
 }
 
-inline nlohmann::json TelemetryToJson(const FaceTrackingTelemetry& t) {
-  return nlohmann::json{
+inline nlohmann::json TelemetryToJson(const FaceTrackingTelemetry& t, bool includeConfig = true) {
+  nlohmann::json j{
     {"enabled", t.enabled},
     {"paused", t.paused},
     {"running", t.running},
@@ -872,8 +981,11 @@ inline nlohmann::json TelemetryToJson(const FaceTrackingTelemetry& t) {
       {"tongueOut", t.tongueOut},
     }},
     {"usingAvatarOverride", t.usingAvatarOverride},
-    {"config", ConfigToJson(t.config)},
   };
+  if (includeConfig) {
+    j["config"] = ConfigToJson(t.config);
+  }
+  return j;
 }
 
 }  // namespace lh::face

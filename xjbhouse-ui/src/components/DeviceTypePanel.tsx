@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { callBridge, formatBridgeError } from '../backend';
-import type { DeviceTypeEntry, DeviceTypeScan, JobStatus } from '../types';
+import type { DeviceTypeEntry, DeviceTypeScan, InstallerStatus, JobStatus } from '../types';
 import { HButton, HCard, HConfirmDialog } from './ui';
 
 type Target = { device: DeviceTypeEntry; kind: 'tracker' | 'controller' };
@@ -32,6 +32,22 @@ export function DeviceTypePanel({
     };
   }, []);
 
+  const ensureRuntimesClosed = async () => {
+    const st = await callBridge<InstallerStatus>('installer.status', steamvr ? { steamvr } : {});
+    const running = st?.runningRuntimes ?? [];
+    if (running.length === 0) return;
+    if (mounted.current) {
+      setMessage(`正在关闭 Steam / SteamVR (${running.join(', ')})...`);
+    }
+    await callBridge('runtimes.close', {});
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    const recheck = await callBridge<InstallerStatus>('installer.status', steamvr ? { steamvr } : {});
+    const still = recheck?.runningRuntimes ?? [];
+    if (still.length > 0) {
+      throw new Error(`部分进程未能自动关闭 (${still.join(', ')})，请手动退出 Steam 与 SteamVR 后再试`);
+    }
+  };
+
   const run = async (target?: Target) => {
     if (inFlight.current) return;
     inFlight.current = true;
@@ -40,6 +56,8 @@ export function DeviceTypePanel({
     setPending(null);
     setMessage('');
     try {
+      await ensureRuntimesClosed();
+      if (!mounted.current) return;
       if (target) {
         const { device, kind } = target;
         let job = await callBridge<JobStatus>('devicetype.convert', {

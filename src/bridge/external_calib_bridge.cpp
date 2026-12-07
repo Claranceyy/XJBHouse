@@ -4,7 +4,11 @@
 #include "system.hpp"
 
 #include <cctype>
+#include <chrono>
 #include <fstream>
+#ifndef _WIN32
+#include <csignal>
+#endif
 
 namespace xjb::bridge {
 namespace {
@@ -37,7 +41,8 @@ bool IsSpaceCalibProcessName(const std::string& lowerName) {
          lowerName == "openvrspacecalibrator" ||
          lowerName == "openvrspacecalibrator.exe" ||
          lowerName == "openvr-spacecal" ||
-         lowerName == "openvrspacecali";
+         lowerName == "openvrspacecali" ||
+         lowerName.find("spacecalibrator") != std::string::npos;
 }
 
 bool IsSpaceCalibProcessRunning() {
@@ -86,6 +91,124 @@ bool IsSpaceCalibProcessRunning() {
   }
   return false;
 #endif
+}
+
+int StopSpaceCalibProcesses() {
+#ifdef _WIN32
+  auto collectPids = []() {
+    std::vector<DWORD> pids;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return pids;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    for (BOOL ok = Process32FirstW(snap, &entry); ok; ok = Process32NextW(snap, &entry)) {
+      const std::string exeName = ToLowerAscii(lh::platform::ToUtf8(entry.szExeFile));
+      if (IsSpaceCalibProcessName(exeName)) {
+        pids.push_back(entry.th32ProcessID);
+      }
+    }
+    CloseHandle(snap);
+    return pids;
+  };
+
+  std::vector<DWORD> pids = collectPids();
+  if (pids.empty()) return 0;
+
+  struct CloseCtx {
+    const std::vector<DWORD>* pids;
+  } ctx{&pids};
+  EnumWindows(
+      [](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<CloseCtx*>(lp);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid != 0 && std::find(c->pids->begin(), c->pids->end(), pid) != c->pids->end()) {
+          PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&ctx));
+
+  for (int i = 0; i < 12; ++i) {
+    if (!IsSpaceCalibProcessRunning()) return static_cast<int>(pids.size());
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+
+  std::vector<DWORD> remaining = collectPids();
+  int stopped = static_cast<int>(pids.size()) - static_cast<int>(remaining.size());
+  for (DWORD pid : remaining) {
+    HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+    if (!h) continue;
+    if (TerminateProcess(h, 0)) {
+      WaitForSingleObject(h, 1500);
+      ++stopped;
+    }
+    CloseHandle(h);
+  }
+  return stopped;
+#else
+  std::vector<int> pids;
+  std::error_code ec;
+  for (const auto& entry : fs::directory_iterator("/proc", fs::directory_options::skip_permission_denied, ec)) {
+    const std::string pidStr = openhouse::installer::Utf8(entry.path().filename());
+    if (pidStr.empty() || !std::all_of(pidStr.begin(), pidStr.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+      continue;
+    }
+    bool match = false;
+    std::error_code symEc;
+    const fs::path exe = fs::read_symlink(entry.path() / "exe", symEc);
+    if (!symEc && !exe.empty()) {
+      match = IsSpaceCalibProcessName(ToLowerAscii(openhouse::installer::Utf8(exe.filename())));
+    }
+    if (!match) {
+      std::string comm;
+      if (openhouse::installer::ReadFile(entry.path() / "comm", &comm)) {
+        while (!comm.empty() && (comm.back() == '\n' || comm.back() == '\r' || comm.back() == ' ' || comm.back() == '\0')) {
+          comm.pop_back();
+        }
+        match = IsSpaceCalibProcessName(ToLowerAscii(comm));
+      }
+    }
+    if (match) pids.push_back(std::stoi(pidStr));
+  }
+  if (pids.empty()) return 0;
+  for (int pid : pids) ::kill(pid, SIGTERM);
+  for (int i = 0; i < 12; ++i) {
+    if (!IsSpaceCalibProcessRunning()) return static_cast<int>(pids.size());
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  for (int pid : pids) ::kill(pid, SIGKILL);
+  return static_cast<int>(pids.size());
+#endif
+}
+
+std::vector<fs::path> FindSpaceCalibVrAppConfigs(const fs::path& configDir) {
+  std::vector<fs::path> out;
+  std::error_code ec;
+  if (configDir.empty()) return out;
+  const fs::path appDir = configDir / "vrappconfig";
+  if (!fs::is_directory(appDir, ec)) return out;
+  for (const auto& entry : fs::directory_iterator(appDir, ec)) {
+    if (!entry.is_regular_file(ec)) continue;
+    const std::string name = ToLowerAscii(openhouse::installer::Utf8(entry.path().filename()));
+    if (name.size() > 12 && name.substr(name.size() - 12) == ".vrappconfig" &&
+        name.find("spacecalibrator") != std::string::npos) {
+      out.push_back(entry.path());
+    }
+  }
+  return out;
+}
+
+bool AnySpaceCalibAutolaunchEnabled(const fs::path& configDir) {
+  for (const auto& cfgPath : FindSpaceCalibVrAppConfigs(configDir)) {
+    std::string text;
+    if (!openhouse::installer::ReadFile(cfgPath, &text)) continue;
+    const json parsed = json::parse(text, nullptr, false);
+    if (parsed.is_object() && ReadBoolField(parsed, "autolaunch", false)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool IsVrserverProcessRunning() {
@@ -252,14 +375,17 @@ char* ExternalCalibCommand(const std::string& method, const json& params) {
       disabledByXjb = false;
     }
 
+    const bool autolaunchEnabled = AnySpaceCalibAutolaunchEnabled(configDir);
     const bool processRunning = IsSpaceCalibProcessRunning();
+    const bool installed = drvInfo.installed || autolaunchEnabled || processRunning;
     const std::string driverPath = !drvInfo.driverPath.empty()
         ? drvInfo.driverPath
         : (disabledByXjb ? savedDriverPath : std::string{});
 
     return Ok({
-      {"installed", drvInfo.installed},
+      {"installed", installed},
       {"enabled", enabled},
+      {"autolaunchEnabled", autolaunchEnabled},
       {"processRunning", processRunning},
       {"driverPath", driverPath},
       {"disabledByXjb", disabledByXjb}
@@ -315,27 +441,84 @@ char* ExternalCalibCommand(const std::string& method, const json& params) {
     const auto drvInfo = DetectExternalSpaceCalibDriver(params, vrpaths);
     std::string driverPath = drvInfo.driverPath;
     const fs::path markerPath = ExternalSpaceCalibMarkerFile();
-    if (driverPath.empty()) {
+    nlohmann::ordered_json prevAutolaunch = nlohmann::ordered_json::object();
+    {
       std::string prevText;
       if (fs::exists(markerPath, ec) && openhouse::installer::ReadFile(markerPath, &prevText)) {
         const json prev = json::parse(prevText, nullptr, false);
-        if (prev.is_object() && prev.contains("driverPath") && prev["driverPath"].is_string()) {
-          driverPath = prev["driverPath"].get<std::string>();
+        if (prev.is_object()) {
+          if (driverPath.empty() && prev.contains("driverPath") && prev["driverPath"].is_string()) {
+            driverPath = prev["driverPath"].get<std::string>();
+          }
+          if (prev.contains("prevAutolaunch") && prev["prevAutolaunch"].is_object()) {
+            for (auto it = prev["prevAutolaunch"].begin(); it != prev["prevAutolaunch"].end(); ++it) {
+              if (it.value().is_boolean()) prevAutolaunch[it.key()] = it.value().get<bool>();
+            }
+          }
         }
       }
+    }
+
+    // Also toggle SteamVR overlay autolaunch (*.vrappconfig) so SpaceCalibrator.exe stops auto-starting.
+    const auto appConfigs = FindSpaceCalibVrAppConfigs(configDir);
+    if (!enabled) {
+      for (const auto& cfgPath : appConfigs) {
+        std::string text;
+        if (!openhouse::installer::ReadFile(cfgPath, &text)) continue;
+        nlohmann::ordered_json cfg = nlohmann::ordered_json::parse(text, nullptr, false);
+        if (cfg.is_discarded() || !cfg.is_object()) continue;
+        const std::string fname = openhouse::installer::Utf8(cfgPath.filename());
+        const bool wasAuto = ReadBoolField(cfg, "autolaunch", false);
+        if (!prevAutolaunch.contains(fname)) {
+          prevAutolaunch[fname] = wasAuto;
+        }
+        if (wasAuto) {
+          cfg["autolaunch"] = false;
+          const std::string out = cfg.dump(3, ' ', false, nlohmann::ordered_json::error_handler_t::replace) + "\n";
+          openhouse::installer::WriteFileAtomic(cfgPath, out);
+        }
+      }
+    } else {
+      for (const auto& cfgPath : appConfigs) {
+        const std::string fname = openhouse::installer::Utf8(cfgPath.filename());
+        const bool shouldRestore =
+            prevAutolaunch.contains(fname) && prevAutolaunch[fname].is_boolean() && prevAutolaunch[fname].get<bool>();
+        if (!shouldRestore) continue;
+        std::string text;
+        if (!openhouse::installer::ReadFile(cfgPath, &text)) continue;
+        nlohmann::ordered_json cfg = nlohmann::ordered_json::parse(text, nullptr, false);
+        if (cfg.is_discarded() || !cfg.is_object()) continue;
+        cfg["autolaunch"] = true;
+        const std::string out = cfg.dump(3, ' ', false, nlohmann::ordered_json::error_handler_t::replace) + "\n";
+        openhouse::installer::WriteFileAtomic(cfgPath, out);
+      }
+      prevAutolaunch = nlohmann::ordered_json::object();
+    }
+
+    int killedProcesses = 0;
+    if (!enabled) {
+      killedProcesses = StopSpaceCalibProcesses();
     }
 
     nlohmann::ordered_json marker = nlohmann::ordered_json::object();
     marker["disabledByXjb"] = !enabled;
     marker["driverPath"] = driverPath;
+    if (!enabled && !prevAutolaunch.empty()) {
+      marker["prevAutolaunch"] = prevAutolaunch;
+    }
     const std::string markerOut = marker.dump(2, ' ', false, nlohmann::ordered_json::error_handler_t::replace) + "\n";
     if (!openhouse::installer::WriteFileAtomic(markerPath, markerOut)) {
       return Err("SteamVR 配置已更新，但无法写入状态记录: " + openhouse::installer::Utf8(markerPath));
     }
 
     const bool vrserverRunning = IsVrserverProcessRunning();
+    const bool processStillRunning = IsSpaceCalibProcessRunning();
+    const bool autolaunchNow = AnySpaceCalibAutolaunchEnabled(configDir);
     return Ok({
       {"enabled", enabled},
+      {"autolaunchEnabled", autolaunchNow},
+      {"processRunning", processStillRunning},
+      {"killedProcesses", killedProcesses},
       {"disabledByXjb", !enabled},
       {"needsRestart", vrserverRunning}
     });

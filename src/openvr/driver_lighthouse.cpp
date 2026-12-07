@@ -27,12 +27,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -49,7 +52,11 @@
 #include <unistd.h>
 extern char** environ;
 #else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#include <setupapi.h>
 #endif
 
 #include "device_abi.hpp"
@@ -1478,7 +1485,15 @@ class Provider : public IServerTrackedDeviceProvider {
       const nlohmann::json initSettings = ReadSettings();
       if (initSettings.contains("spaceCalibration") && initSettings["spaceCalibration"].is_object()) {
         lastSpaceCalibSettingsJson_ = initSettings["spaceCalibration"];
-        spaceCalib_.LoadFromJson(lastSpaceCalibSettingsJson_);
+        try {
+          spaceCalib_.LoadFromJson(lastSpaceCalibSettingsJson_);
+        } catch (const std::exception& e) {
+          spaceCalib_ = {};
+          Log(lh::LogLevel::Error, std::string("spaceCalibration: failed to load settings, using defaults: ") + e.what());
+        } catch (...) {
+          spaceCalib_ = {};
+          Log(lh::LogLevel::Error, "spaceCalibration: failed to load settings, using defaults");
+        }
       }
     }
     const char* hostFrame = std::getenv("LH_HOST_FRAME");
@@ -1674,83 +1689,125 @@ class Provider : public IServerTrackedDeviceProvider {
 
   void Cleanup() override {
     // SteamVR aborts (a "critical error") when quitting takes over ~11 s: each step's time is logged.
-    const double t0 = SteadyNow();
-    double last = t0;
-    std::string steps;
-    auto step = [&](const char* name) {
-      const double now = SteadyNow();
-      steps += std::string(steps.empty() ? "" : ", ") + name + " " + std::to_string(int((now - last) * 1000)) + " ms";
-      last = now;
-    };
-    PowerOffForExit("SteamVR exiting");  // if EnterStandby didn't already
-    step("power-off");
-    stop_ = true;
-    if (thread_.joinable()) thread_.join();
-    step("main thread");
-    if (baseStations_) {
-      // The room's stations off (2.0: standby, or off as set) by the helper, after we've gone: not waited for.
-      const BaseSettings b = ReadBaseSettings();
-      if (b.manage && b.autoPower) {
-        Log("base stations: turning them " + std::string(b.sleep == "off" ? "off" : "to standby / off"));
-        if (!steamvrHostNow()) DesktopNotify("Base stations standing by...");
+    try {
+      const double t0 = SteadyNow();
+      double last = t0;
+      std::string steps;
+      auto step = [&](const char* name) {
+        try {
+          const double now = SteadyNow();
+          steps += std::string(steps.empty() ? "" : ", ") + name + " " + std::to_string(int((now - last) * 1000)) + " ms";
+          last = now;
+        } catch (...) {
+        }
+      };
+      auto runStep = [&](const char* label, auto&& fn) {
+        try {
+          fn();
+        } catch (const std::exception& e) {
+          try {
+            Log(lh::LogLevel::Error, std::string("cleanup ") + label + " exception: " + e.what());
+          } catch (...) {
+          }
+        } catch (...) {
+          try {
+            Log(lh::LogLevel::Error, std::string("cleanup ") + label + " unknown exception");
+          } catch (...) {
+          }
+        }
+      };
+      runStep("power-off", [&] {
+        PowerOffForExit("SteamVR exiting");  // if EnterStandby didn't already
+      });
+      step("power-off");
+      stop_ = true;
+      StopUsbPresenceThread();
+      runStep("main thread", [&] {
+        if (thread_.joinable()) thread_.join();
+      });
+      step("main thread");
+      if (baseStations_) {
+        // The room's stations off (2.0: standby, or off as set) by the helper, after we've gone: not waited for.
+        BaseSettings b;
+        runStep("base stations settings", [&] {
+          b = ReadBaseSettings();
+          if (b.manage && b.autoPower) {
+            Log("base stations: turning them " + std::string(b.sleep == "off" ? "off" : "to standby / off"));
+            if (!steamvrHostNow()) DesktopNotify("Base stations standing by...");
+          }
+        });
+        runStep("base stations stop", [&] {
+          baseStations_->Stop(b.manage && b.autoPower ? b.sleep : "");
+        });
+        runStep("base stations reset", [&] {
+          baseStations_.reset();
+        });
+        step("base stations");
       }
-      baseStations_->Stop(b.manage && b.autoPower ? b.sleep : "");
-      baseStations_.reset();
-      step("base stations");
+      runStep("report thread", [&] {
+        if (reportThread_.joinable()) reportThread_.join();  // a report being saved finishes first
+      });
+      runStep("telemetry", [&] { g_telemetry.Stop(); });
+      runStep("face tracking", [&] { faceTracking_.Stop(); });
+      step("report, telemetry");
+      runStep("radio session", [&] {
+        std::lock_guard lock(radioMutex_);  // waits for a request being answered
+        radioSession_ = nullptr;
+      });
+      runStep("session stop", [&] {
+        if (session_) session_->Stop();
+      });
+      step("session");
+      runStep("session reset", [&] { session_.reset(); });
+      runStep("recorder", [&] { g_recorder.Close(); });
+      runStep("state", [&] {
+        devices_.clear();
+        snapshot_ = {};
+        alignment_ = {};
+        setUpAlignment_ = {};
+        trimLogged_.clear();
+        setUpUniverses_.clear();
+        roomFrame_ = {};
+        writtenUniverse_.clear();
+        lastUniverseWrite_ = -1e300;
+        roomPublisher_.Close();
+        warnedRoom_.clear();
+        lastSnapshot_ = -1e300;
+        { std::lock_guard lock(eventMutex_); hapticEvents_.clear(); }
+        {
+          std::lock_guard lock(hostPollMutex_);
+          latestHostDevices_ = {};
+          ownDeviceFilter_ = {};
+        }
+        slotCache_ = {};
+        lastHostPosePoll_ = -1e300;
+        hmdStandbyAtom_ = false;
+        hmdActivityCode_ = 0;
+        latestDeviceUpdates_.clear();
+        baseRawFromWorld_ = Eigen::Isometry3d::Identity();
+        lastEffectiveRaw_ = Eigen::Isometry3d::Identity();
+        lastEffectiveScale_ = 1.0;
+        baseUniverse_ = 0;
+        forceBaseRefresh_ = false;
+        secondBuzzSerial_.clear();
+        secondBuzzAt_ = -1e300;
+        spaceCalib_ = {};
+        lastSpaceCalibSettingsJson_ = nlohmann::json{};
+        lastCalibExemptSerials_.clear();
+        nextCalibSaveRetry_ = 0;
+        lastFaceTrackingSettingsJson_ = nlohmann::json{};
+        loggedHaptic_.clear();
+        loggedUnrouted_ = false;
+      });
+      step("state");
+      runStep("stock driver", [&] { stock_.Cleanup(); });
+      step("stock driver");
+      runStep("shutdown log", [&] {
+        Log("shutdown took " + std::to_string(int((SteadyNow() - t0) * 1000)) + " ms (" + steps + ")");
+      });
+      runStep("driver context", [&] { VR_CLEANUP_SERVER_DRIVER_CONTEXT(); });
+    } catch (...) {
     }
-    if (reportThread_.joinable()) reportThread_.join();  // a report being saved finishes first
-    g_telemetry.Stop();
-    faceTracking_.Stop();
-    step("report, telemetry");
-    {
-      std::lock_guard lock(radioMutex_);  // waits for a request being answered
-      radioSession_ = nullptr;
-    }
-    if (session_) session_->Stop();
-    step("session");
-    session_.reset();
-    g_recorder.Close();
-    devices_.clear();
-    snapshot_ = {};
-    alignment_ = {};
-    setUpAlignment_ = {};
-    trimLogged_.clear();
-    setUpUniverses_.clear();
-    roomFrame_ = {};
-    writtenUniverse_.clear();
-    lastUniverseWrite_ = -1e300;
-    roomPublisher_.Close();
-    warnedRoom_.clear();
-    lastSnapshot_ = -1e300;
-    { std::lock_guard lock(eventMutex_); hapticEvents_.clear(); }
-    {
-      std::lock_guard lock(hostPollMutex_);
-      latestHostDevices_ = {};
-      ownDeviceFilter_ = {};
-    }
-    slotCache_ = {};
-    lastHostPosePoll_ = -1e300;
-    hmdStandbyAtom_ = false;
-    hmdActivityCode_ = 0;
-    latestDeviceUpdates_.clear();
-    baseRawFromWorld_ = Eigen::Isometry3d::Identity();
-    lastEffectiveRaw_ = Eigen::Isometry3d::Identity();
-    lastEffectiveScale_ = 1.0;
-    baseUniverse_ = 0;
-    forceBaseRefresh_ = false;
-    secondBuzzSerial_.clear();
-    secondBuzzAt_ = -1e300;
-    spaceCalib_ = {};
-    lastSpaceCalibSettingsJson_ = nlohmann::json{};
-    nextCalibSaveRetry_ = 0;
-    lastFaceTrackingSettingsJson_ = nlohmann::json{};
-    loggedHaptic_.clear();
-    loggedUnrouted_ = false;
-    step("state");
-    stock_.Cleanup();
-    step("stock driver");
-    Log("shutdown took " + std::to_string(int((SteadyNow() - t0) * 1000)) + " ms (" + steps + ")");
-    VR_CLEANUP_SERVER_DRIVER_CONTEXT();
   }
 
   const char* const* GetInterfaceVersions() override { return k_InterfaceVersions; }
@@ -1916,194 +1973,235 @@ class Provider : public IServerTrackedDeviceProvider {
 
  private:
   void Main() {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
+    uint64_t lastUpdateSeq = 0;
+    std::map<std::string, double> lastLoopErrLog;
+    auto logLoopException = [&](const std::string& msg) {
+      try {
+        const double t = SteadyNow();
+        const auto it = lastLoopErrLog.find(msg);
+        if (it == lastLoopErrLog.end() || t - it->second >= 1.0) {
+          if (it == lastLoopErrLog.end() && lastLoopErrLog.size() >= 64) lastLoopErrLog.clear();
+          lastLoopErrLog[msg] = t;
+          Log(lh::LogLevel::Error, msg);
+        }
+      } catch (...) {
+      }
+    };
     while (!stop_) {
-      const double now = session_->HostNow();
-      for (auto& e : session_->PollEvents()) {
-        Log(e.level, e.text, e.serial, now);
-        if (g_recorder.On()) {
-          char t[32];
-          std::snprintf(t, sizeof t, "%.6f", now);
-          g_recorder.Line(std::string("{\"t\":") + t + ",\"level\":\"" + lh::LogLevelName(e.level) + "\",\"event\":" +
-                          Recorder::Quote(e.text) + "}");
+      try {
+        const double now = session_->HostNow();
+        for (auto& e : session_->PollEvents()) {
+          Log(e.level, e.text, e.serial, now);
+          if (g_recorder.On()) {
+            char t[32];
+            std::snprintf(t, sizeof t, "%.6f", now);
+            g_recorder.Line(std::string("{\"t\":") + t + ",\"level\":\"" + lh::LogLevelName(e.level) + "\",\"event\":" +
+                            Recorder::Quote(e.text) + "}");
+          }
         }
-      }
-      std::deque<VREvent_t> haptics;
-      { std::lock_guard lock(eventMutex_); haptics.swap(hapticEvents_); }
-      for (const auto& event : haptics) {
-        bool matched = false;
-        if (g_recorder.On()) {
-          const auto& h = event.data.hapticVibration;
-          std::string target;
-          for (const auto& [serial, d] : devices_) if (d->MatchesHaptic(event)) target = serial;
-          char text[320];
-          std::snprintf(text, sizeof text,
-                        "{\"t\":%.6f,\"haptic\":{\"device\":%u,\"container\":%llu,\"component\":%llu,\"duration\":%.6g,"
-                        "\"frequency\":%.6g,\"amplitude\":%.6g,\"age\":%.4f},\"routed\":%s}",
-                        now, event.trackedDeviceIndex, (unsigned long long)h.containerHandle,
-                        (unsigned long long)h.componentHandle, h.fDurationSeconds, h.fFrequency, h.fAmplitude,
-                        event.eventAgeSeconds, target.empty() ? "null" : Recorder::Quote(target).c_str());
-          g_recorder.Line(text);
-        }
-        for (const auto& [serial, d] : devices_) if (d->MatchesHaptic(event)) {
-          matched = true;
-          const auto& h = event.data.hapticVibration;
-          // Values go to the transport unchanged; HapticReport ports stock 0x3f4e50,
-          // including duration 0 (one pulse, as SteamVR Identify sends every frame).
-          // A zero amplitude is a no-op here (as in Monado's steamvr_lh): forwarding it
-          // as a stop would replace a still-pending pulse in the transport queue.
-          if (!(h.fAmplitude > 0)) continue;
-          if (!loggedHaptic_.count(serial)) {
-            loggedHaptic_.insert(serial);
+        std::deque<VREvent_t> haptics;
+        { std::lock_guard lock(eventMutex_); haptics.swap(hapticEvents_); }
+        for (const auto& event : haptics) {
+          bool matched = false;
+          if (g_recorder.On()) {
+            const auto& h = event.data.hapticVibration;
+            std::string target;
+            for (const auto& [serial, d] : devices_) if (d->MatchesHaptic(event)) target = serial;
+            char text[320];
+            std::snprintf(text, sizeof text,
+                          "{\"t\":%.6f,\"haptic\":{\"device\":%u,\"container\":%llu,\"component\":%llu,\"duration\":%.6g,"
+                          "\"frequency\":%.6g,\"amplitude\":%.6g,\"age\":%.4f},\"routed\":%s}",
+                          now, event.trackedDeviceIndex, (unsigned long long)h.containerHandle,
+                          (unsigned long long)h.componentHandle, h.fDurationSeconds, h.fFrequency, h.fAmplitude,
+                          event.eventAgeSeconds, target.empty() ? "null" : Recorder::Quote(target).c_str());
+            g_recorder.Line(text);
+          }
+          for (const auto& [serial, d] : devices_) if (d->MatchesHaptic(event)) {
+            matched = true;
+            const auto& h = event.data.hapticVibration;
+            // Values go to the transport unchanged; HapticReport ports stock 0x3f4e50,
+            // including duration 0 (one pulse, as SteamVR Identify sends every frame).
+            // A zero amplitude is a no-op here (as in Monado's steamvr_lh): forwarding it
+            // as a stop would replace a still-pending pulse in the transport queue.
+            if (!(h.fAmplitude > 0)) continue;
+            if (!loggedHaptic_.count(serial)) {
+              loggedHaptic_.insert(serial);
+              char details[160];
+              std::snprintf(details, sizeof details, " (first event: duration=%.6g frequency=%.6g amplitude=%.6g)", h.fDurationSeconds, h.fFrequency, h.fAmplitude);
+              Log("haptics routed to " + serial + details);
+            }
+            const bool queued = session_->Haptic(serial, h.fFrequency, h.fAmplitude, h.fDurationSeconds);
             char details[160];
-            std::snprintf(details, sizeof details, " (first event: duration=%.6g frequency=%.6g amplitude=%.6g)", h.fDurationSeconds, h.fFrequency, h.fAmplitude);
-            Log("haptics routed to " + serial + details);
+            std::snprintf(details, sizeof details, " duration=%.6g frequency=%.6g amplitude=%.6g", h.fDurationSeconds, h.fFrequency, h.fAmplitude);
+            Log(lh::LogLevel::Debug, "haptic " + serial + (queued ? " queued" : " ignored (replay/offline/disabled)") + details, serial);
           }
-          const bool queued = session_->Haptic(serial, h.fFrequency, h.fAmplitude, h.fDurationSeconds);
-          char details[160];
-          std::snprintf(details, sizeof details, " duration=%.6g frequency=%.6g amplitude=%.6g", h.fDurationSeconds, h.fFrequency, h.fAmplitude);
-          Log(lh::LogLevel::Debug, "haptic " + serial + (queued ? " queued" : " ignored (replay/offline/disabled)") + details, serial);
-        }
-        if (!matched) {
-          const auto& h = event.data.hapticVibration;
-          Log(loggedUnrouted_.exchange(true) ? lh::LogLevel::Debug : lh::LogLevel::Info, "unrouted haptic: device=" + std::to_string(event.trackedDeviceIndex) + " container=" +
-              std::to_string(h.containerHandle) + " component=" + std::to_string(h.componentHandle));
-        }
-      }
-      for (const auto& [serial, d] : devices_) if (d->TakePowerOffRequest()) {
-        const bool queued = session_->PowerOff(serial);
-        Log("power-off " + serial + (queued ? " queued" : " ignored (replay/offline/disabled)"));
-      }
-      const auto updates = session_->Updates();
-      for (const auto& u : updates) latestDeviceUpdates_[u.serial] = u;
-      // Base stations, configs and the room only change slowly.
-      if (now - lastSnapshot_ > 0.25 || devices_.empty()) {
-        lastSnapshot_ = now;
-        snapshot_ = session_->Snapshot();
-        spaceCalib_.SetRoomId(snapshot_.roomId);
-        for (const auto& d : snapshot_.devices) {
-          if (!d.info.connected) {
-            auto it = latestDeviceUpdates_.find(d.info.serial);
-            if (it != latestDeviceUpdates_.end()) it->second.connected = false;
+          if (!matched) {
+            const auto& h = event.data.hapticVibration;
+            Log(loggedUnrouted_.exchange(true) ? lh::LogLevel::Debug : lh::LogLevel::Info, "unrouted haptic: device=" + std::to_string(event.trackedDeviceIndex) + " container=" +
+                std::to_string(h.containerHandle) + " component=" + std::to_string(h.componentHandle));
           }
         }
-        RegisterNewDevices();
-        for (const auto& d : snapshot_.devices)
-          if (d.info.role == lh::DeviceRole::Hmd && d.info.enabled && d.info.connected) wantStock_ = true;
-        while (const auto hmd = stock_.TakeActivated()) {
-          // The stock driver's headset is up: our tracking drives its pose.
-          DeviceStatic info{hmd->serial, {}, {}, {}, {}, lh::DeviceRole::Hmd, {}};
-          auto device = std::make_unique<Device>(info);
-          // Its GetPose returns what we publish (other drivers ask: Bigscreen's eye tracking).
-          device->AttachExternal(hmd->objectId, hmd->alive, hmd->published);
-          devices_[hmd->serial] = std::move(device);
-          stock_.OwnPose(hmd->objectId);
-          Log("head-mounted display " + hmd->serial + ": pose from our tracking");
+        for (const auto& [serial, d] : devices_) if (d->TakePowerOffRequest()) {
+          const bool queued = session_->PowerOff(serial);
+          Log("power-off " + serial + (queued ? " queued" : " ignored (replay/offline/disabled)"));
         }
-        UpdateOwnDeviceFilter();
-        Eigen::Isometry3d rawFromWorld;
-        uint64_t universe = 0;
-        if (steamRooms_) {
-          SteamRoomFrame(now, &rawFromWorld, &universe);
-        } else {
-          const bool aligned = steamFrame_ ? alignment_.Update(snapshot_) : !snapshot_.roomId.empty();
-          rawFromWorld = steamFrame_ ? alignment_.RawFromWorld() : hostFrame_.Update(snapshot_, now);
-          if (steamFrame_ && !aligned && !snapshot_.roomId.empty() && snapshot_.roomId != warnedRoom_) {
-            warnedRoom_ = snapshot_.roomId;
-            Log("no shared reference base for room " + snapshot_.roomId + "; host room setup is required for a standing origin");
-          }
-          universe = UniverseId(aligned && steamFrame_ ? alignment_.RoomId() : snapshot_.roomId);
+        const auto updates = session_->Updates();
+        for (const auto& u : updates) latestDeviceUpdates_[u.serial] = u;
+
+        // First-priority hot path: push fresh TK/controller/HMD poses to SteamVR BEFORE any
+        // slow 250ms snapshot / 50ms telemetry JSON / 1s settings.json I/O work.
+        HostDevicesSnapshot hostSnap;
+        if (steamvrHost_) {
+          std::lock_guard lock(hostPollMutex_);
+          hostSnap = latestHostDevices_;
         }
-        LogLevelTrim(alignment_);
-        LogLevelTrim(setUpAlignment_);
-        baseRawFromWorld_ = BlendFrame(rawFromWorld, universe, now);
-        baseUniverse_ = universe;
-        {
-          const std::string expected = ExpectedControllerType();
-          std::lock_guard lock(expectedMutex_);
-          expectedControllers_ = expected;
+        if (!devices_.empty()) {
+          const double poseSteadyNow = SteadyNowFor(now);
+          StepSpaceCalibrationAndTransforms(now, poseSteadyNow, hostSnap);
+          for (const auto& u : updates) {
+            auto found = devices_.find(u.serial);
+            if (found != devices_.end()) found->second->Update(u, poseSteadyNow);
+          }
+          AssignWandHands(updates);
         }
-        std::map<std::string, std::string> dongles;  // device -> its receiver
-        std::set<std::string> old;                   // devices whose radio or Doorman Dongle has an update
-        std::string autoUpdating;
-        for (const auto& r : session_->Receivers()) {
-          if (!r.connected.empty()) {
-            dongles[r.connected] = r.serial;
-            if (r.firmwareOld || r.radioOld) old.insert(r.connected);
-          }
-          if (r.radioIncompatible && r.update != "none" && !updaterFor_.count(r.serial)) {
-            updaterFor_.insert(r.serial);
-            if (autoUpdating.empty()) autoUpdating = r.serial;
-          }
-          if (r.firmware && r.firmware < int(DML_DONGLE_MIN)) {
-            const std::string dongle = r.serial.substr(0, r.serial.find('/'));
-            if (!updaterFor_.count(dongle)) {
-              updaterFor_.insert(dongle);
-              if (autoUpdating.empty()) autoUpdating = dongle;
+
+        // Base stations, configs and the room only change slowly.
+        const bool wasEmpty = devices_.empty();
+        if (now - lastSnapshot_ > 0.25 || wasEmpty) {
+          lastSnapshot_ = now;
+          snapshot_ = session_->Snapshot();
+          spaceCalib_.SetRoomId(snapshot_.roomId);
+          for (const auto& d : snapshot_.devices) {
+            if (!d.info.connected) {
+              auto it = latestDeviceUpdates_.find(d.info.serial);
+              if (it != latestDeviceUpdates_.end()) it->second.connected = false;
             }
           }
-        }
-        for (const auto& d : session_->DoormanDongles()) {
-          if (d.role != 0) continue;
-          int mainFw = 0;
-          for (const auto& r : session_->Receivers())
-            if (r.serial.rfind(d.serial, 0) == 0 && r.firmware) mainFw = r.firmware;
-          for (const auto& rep : d.repeaters) {
-            if (rep.serial.empty() || !rep.firmware || rep.firmware >= int(DONGLE_FW_VERSION) || rep.firmware < 0x0035 ||
-                mainFw < 0x0035 || updaterFor_.count("repeater " + rep.serial))
-              continue;
-            updaterFor_.insert("repeater " + rep.serial);
-            char b[160];
-            std::snprintf(b, sizeof b, "Doorman repeater %s: firmware 0x%04X, updating it over the air", rep.serial.c_str(), unsigned(rep.firmware));
-            Log(lh::LogLevel::Info, b);
-            if (autoUpdating.empty()) autoUpdating = "repeater " + rep.serial;
+          RegisterNewDevices();
+          for (const auto& d : snapshot_.devices)
+            if (d.info.role == lh::DeviceRole::Hmd && d.info.enabled && d.info.connected) wantStock_ = true;
+          while (const auto hmd = stock_.TakeActivated()) {
+            // The stock driver's headset is up: our tracking drives its pose.
+            DeviceStatic info{hmd->serial, {}, {}, {}, {}, lh::DeviceRole::Hmd, {}};
+            auto device = std::make_unique<Device>(info);
+            // Its GetPose returns what we publish (other drivers ask: Bigscreen's eye tracking).
+            device->AttachExternal(hmd->objectId, hmd->alive, hmd->published);
+            devices_[hmd->serial] = std::move(device);
+            stock_.OwnPose(hmd->objectId);
+            Log("head-mounted display " + hmd->serial + ": pose from our tracking");
+          }
+          UpdateOwnDeviceFilter();
+          Eigen::Isometry3d rawFromWorld;
+          uint64_t universe = 0;
+          if (steamRooms_) {
+            SteamRoomFrame(now, &rawFromWorld, &universe);
+          } else {
+            const bool aligned = steamFrame_ ? alignment_.Update(snapshot_) : !snapshot_.roomId.empty();
+            rawFromWorld = steamFrame_ ? alignment_.RawFromWorld() : hostFrame_.Update(snapshot_, now);
+            if (steamFrame_ && !aligned && !snapshot_.roomId.empty() && snapshot_.roomId != warnedRoom_) {
+              warnedRoom_ = snapshot_.roomId;
+              Log("no shared reference base for room " + snapshot_.roomId + "; host room setup is required for a standing origin");
+            }
+            universe = UniverseId(aligned && steamFrame_ ? alignment_.RoomId() : snapshot_.roomId);
+          }
+          LogLevelTrim(alignment_);
+          LogLevelTrim(setUpAlignment_);
+          baseRawFromWorld_ = BlendFrame(rawFromWorld, universe, now);
+          baseUniverse_ = universe;
+          {
+            const std::string expected = ExpectedControllerType();
+            std::lock_guard lock(expectedMutex_);
+            expectedControllers_ = expected;
+          }
+          std::map<std::string, std::string> dongles;  // device -> its receiver
+          std::set<std::string> old;                   // devices whose radio or Doorman Dongle has an update
+          std::string autoUpdating;
+          for (const auto& r : session_->Receivers()) {
+            if (!r.connected.empty()) {
+              dongles[r.connected] = r.serial;
+              if (r.firmwareOld || r.radioOld) old.insert(r.connected);
+            }
+            if (r.radioIncompatible && r.update != "none" && !updaterFor_.count(r.serial)) {
+              updaterFor_.insert(r.serial);
+              if (autoUpdating.empty()) autoUpdating = r.serial;
+            }
+            if (r.firmware && r.firmware < int(DML_DONGLE_MIN)) {
+              const std::string dongle = r.serial.substr(0, r.serial.find('/'));
+              if (!updaterFor_.count(dongle)) {
+                updaterFor_.insert(dongle);
+                if (autoUpdating.empty()) autoUpdating = dongle;
+              }
+            }
+          }
+          for (const auto& d : session_->DoormanDongles()) {
+            if (d.role != 0) continue;
+            int mainFw = 0;
+            for (const auto& r : session_->Receivers())
+              if (r.serial.rfind(d.serial, 0) == 0 && r.firmware) mainFw = r.firmware;
+            for (const auto& rep : d.repeaters) {
+              if (rep.serial.empty() || !rep.firmware || rep.firmware >= int(DONGLE_FW_VERSION) || rep.firmware < 0x0035 ||
+                  mainFw < 0x0035 || updaterFor_.count("repeater " + rep.serial))
+                continue;
+              updaterFor_.insert("repeater " + rep.serial);
+              char b[160];
+              std::snprintf(b, sizeof b, "Doorman repeater %s: firmware 0x%04X, updating it over the air", rep.serial.c_str(), unsigned(rep.firmware));
+              Log(lh::LogLevel::Info, b);
+              if (autoUpdating.empty()) autoUpdating = "repeater " + rep.serial;
+            }
+          }
+          if (!autoUpdating.empty() && std::getenv("LH_AUTO_UPDATER_WINDOW") != nullptr &&
+              !std::getenv("LH_NO_UPDATER_WINDOW")) {
+            Log(StartUpdaterApp({"--auto"}) ? "started updater for " + autoUpdating
+                                            : "updater app isn't installed: update runs without its window (" + autoUpdating + ")");
+          }
+          for (auto& [serial, d] : devices_) {
+            const auto r = dongles.find(serial);
+            if (r != dongles.end()) d->SetDongle(r->second);
+            d->SetUpdateWarning(old.count(serial) > 0);
+          }
+          forceBaseRefresh_ = true;
+          if (wasEmpty && !devices_.empty()) {
+            const double poseSteadyNow = SteadyNowFor(now);
+            StepSpaceCalibrationAndTransforms(now, poseSteadyNow, hostSnap);
+            for (const auto& u : updates) {
+              auto found = devices_.find(u.serial);
+              if (found != devices_.end()) found->second->Update(u, poseSteadyNow);
+            }
+            AssignWandHands(updates);
           }
         }
-        if (!autoUpdating.empty() && std::getenv("LH_AUTO_UPDATER_WINDOW") != nullptr &&
-            !std::getenv("LH_NO_UPDATER_WINDOW")) {
-          Log(StartUpdaterApp({"--auto"}) ? "started updater for " + autoUpdating
-                                          : "updater app isn't installed: update runs without its window (" + autoUpdating + ")");
+        HandleCommands();
+        if (now - lastTuning_ >= 1.0) {  // settings.json edits apply while playing
+          lastTuning_ = now;
+          ApplyTuning(false);
         }
-        for (auto& [serial, d] : devices_) {
-          const auto r = dongles.find(serial);
-          if (r != dongles.end()) d->SetDongle(r->second);
-          d->SetUpdateWarning(old.count(serial) > 0);
+        if (now - lastTelemetry_ >= 0.05) {  // viewers: ~20 Hz is plenty to watch
+          lastTelemetry_ = now;
+          if (hostSnap.hmd.present) {
+            faceTracking_.SetHmdContext(hostSnap.hmd.model, hostSnap.hmd.trackingSystem, hostSnap.hmd.activity);
+          }
+          if (g_telemetry.HasClients()) {
+            const lh::openvr::TelemetryExtra extra = BuildTelemetryExtra(updates, hostSnap);
+            g_telemetry.PublishState(now, snapshot_, updates, session_->Receivers(),
+                                     {roomPublisher_.Settled(), roomPublisher_.Epoch(), lh::openvr::RoomSettle::kMaxSigma,
+                                      session_->RoomResets()},
+                                     session_->DoormanDongles(), extra);
+          }
         }
-        forceBaseRefresh_ = true;
-      }
-      HandleCommands();
-      const double steadyNow = SteadyNowFor(now);
-      HostDevicesSnapshot hostSnap;
-      if (steamvrHost_) {
-        std::lock_guard lock(hostPollMutex_);
-        hostSnap = latestHostDevices_;
-      }
-      StepSpaceCalibrationAndTransforms(now, steadyNow, hostSnap);
-      if (now - lastTuning_ >= 1.0) {  // settings.json edits apply while playing
-        lastTuning_ = now;
-        ApplyTuning(false);
-      }
-      if (now - lastTelemetry_ >= 0.05) {  // viewers: ~20 Hz is plenty to watch
-        lastTelemetry_ = now;
-        if (hostSnap.hmd.present) {
-          faceTracking_.SetHmdContext(hostSnap.hmd.model, hostSnap.hmd.trackingSystem, hostSnap.hmd.activity);
+        if (now - lastSettings_ >= 0.25) {
+          lastSettings_ = now;
+          TickBaseStations(now);
+          PublishSettings();
         }
-        const lh::openvr::TelemetryExtra extra = BuildTelemetryExtra(updates, hostSnap);
-        g_telemetry.PublishState(now, snapshot_, updates, session_->Receivers(),
-                                 {roomPublisher_.Settled(), roomPublisher_.Epoch(), lh::openvr::RoomSettle::kMaxSigma,
-                                  session_->RoomResets()},
-                                 session_->DoormanDongles(), extra);
+      } catch (const std::exception& e) {
+        logLoopException(std::string("main loop exception: ") + e.what());
+      } catch (...) {
+        logLoopException("main loop unknown exception");
       }
-      for (const auto& u : updates) {
-        auto found = devices_.find(u.serial);
-        if (found != devices_.end()) found->second->Update(u, steadyNow);
-      }
-      AssignWandHands(updates);
-      if (now - lastSettings_ >= 0.25) {
-        lastSettings_ = now;
-        TickBaseStations(now);
-        PublishSettings();
-      }
-      lh::platform::SleepFor(std::chrono::microseconds(500));
+      lastUpdateSeq = session_->WaitForUpdates(lastUpdateSeq, std::chrono::microseconds(500));
     }
   }
 
@@ -2405,6 +2503,9 @@ class Provider : public IServerTrackedDeviceProvider {
   enum class SettingType { Bool, Number };
   static std::optional<SettingType> OverlaySetting(const std::string& key) {
     static const std::map<std::string, SettingType> keys = {
+        {"predictionLevel", SettingType::Number},
+        {"antiJitterLevel", SettingType::Number},
+        {"antiFlyLevel", SettingType::Number},
         {"smoothingMode", SettingType::Number},
         {"positionSmoothingMs", SettingType::Number}, {"rotationSmoothingMs", SettingType::Number},
         {"fastPosSmoothingMs", SettingType::Number}, {"fastRotSmoothingMs", SettingType::Number},
@@ -2511,12 +2612,24 @@ class Provider : public IServerTrackedDeviceProvider {
     if (baseStations_) {
       const BaseSettings b = baseSettings_;
       nlohmann::json bs = baseStations_->Status();
+      if (!bs.is_object()) bs = nlohmann::json::object();
       bs["manage"] = b.manage;
       bs["autoPower"] = b.autoPower;
       bs["sleep"] = b.sleep;
       j["baseStations"] = bs;
     }
     g_telemetry.SetSettings(j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+  }
+
+  static bool JsonBool(const nlohmann::json& j, const char* key, bool fallback = false) {
+    if (!j.is_object()) return fallback;
+    const auto it = j.find(key);
+    return it != j.end() && it->is_boolean() ? it->get<bool>() : fallback;
+  }
+  static std::string JsonString(const nlohmann::json& j, const char* key, const std::string& fallback = {}) {
+    if (!j.is_object()) return fallback;
+    const auto it = j.find(key);
+    return it != j.end() && it->is_string() ? it->get<std::string>() : fallback;
   }
 
   // ---- base station management (settings.json "baseStations", base_station_service.hpp) ----
@@ -2528,9 +2641,9 @@ class Provider : public IServerTrackedDeviceProvider {
     BaseSettings b;
     const nlohmann::json s = ReadSettings();
     if (const auto it = s.find("baseStations"); it != s.end() && it->is_object()) {
-      b.manage = it->value("manage", false);
-      b.autoPower = it->value("autoPower", false);
-      b.sleep = it->value("sleep", std::string("standby")) == "off" ? "off" : "standby";
+      b.manage = JsonBool(*it, "manage", false);
+      b.autoPower = JsonBool(*it, "autoPower", false);
+      b.sleep = JsonString(*it, "sleep", "standby") == "off" ? "off" : "standby";
     }
     return b;
   }
@@ -2556,26 +2669,34 @@ class Provider : public IServerTrackedDeviceProvider {
     for (const auto& b : snapshot_.bases)
       if (b.serial.rfind("LHB-", 0) == 0 && !listed.count(b.serial)) bases.push_back({{"serial", b.serial}, {"lh2", b.lh2}, {"bluetooth", ""}});
     const nlohmann::json st = baseStations_->Status();
-    bool waking = st.value("waking", false);
-    if (const auto it = st.find("stations"); it != st.end() && it->is_array())
-      for (const auto& x : *it) waking |= x.value("busy", false) && x.value("action", std::string()) == "turned on";
+    bool waking = JsonBool(st, "waking", false);
+    if (st.is_object()) {
+      if (const auto it = st.find("stations"); it != st.end() && it->is_array())
+        for (const auto& x : *it) {
+          if (!x.is_object()) continue;
+          waking |= JsonBool(x, "busy", false) && JsonString(x, "action") == "turned on";
+        }
+    }
     if (waking != wakingShown_) {
       wakingShown_ = waking;
       if (waking && !steamvrHostNow()) DesktopNotify("Base stations waking up...");
     }
-    if (const auto it = st.find("stations"); it != st.end() && it->is_array() && session_)
-      for (const auto& x : *it) {
-        const std::string serial = x.value("serial", std::string()), name = x.value("name", std::string());
-        if (serial.empty() || name.empty()) continue;
-        bool saved = false;
-        for (const auto& b : knownBases_) saved |= b.serial == serial && b.bluetoothName == name;
-        if (saved || savedLinks_[serial] == name) continue;
-        savedLinks_[serial] = name;
-        session_->SetBaseBluetooth(serial, name, x.value("id", std::string()));
-        Log("base stations: " + serial + " is " + name + " over Bluetooth; kept in the room map");
-        lastKnownBases_ = -1e9;
-        for (auto& b : knownBases_) if (b.serial == serial) b.bluetoothName = name;
-      }
+    if (st.is_object()) {
+      if (const auto it = st.find("stations"); it != st.end() && it->is_array() && session_)
+        for (const auto& x : *it) {
+          if (!x.is_object()) continue;
+          const std::string serial = JsonString(x, "serial"), name = JsonString(x, "name");
+          if (serial.empty() || name.empty()) continue;
+          bool saved = false;
+          for (const auto& b : knownBases_) saved |= b.serial == serial && b.bluetoothName == name;
+          if (saved || savedLinks_[serial] == name) continue;
+          savedLinks_[serial] = name;
+          session_->SetBaseBluetooth(serial, name, JsonString(x, "id"));
+          Log("base stations: " + serial + " is " + name + " over Bluetooth; kept in the room map");
+          lastKnownBases_ = -1e9;
+          for (auto& b : knownBases_) if (b.serial == serial) b.bluetoothName = name;
+        }
+    }
     nlohmann::json config = {{"manage", baseSettings_.manage}, {"bases", bases}};
     const bool autoOn = baseSettings_.manage && baseSettings_.autoPower && !baseAutoOnSent_;
     if (autoOn) config["autoOn"] = true;
@@ -2759,7 +2880,7 @@ class Provider : public IServerTrackedDeviceProvider {
       return true;
     }
     if (cmd == "basePower" || cmd == "baseChannel" || cmd == "baseScan") {
-      if (!baseStations_ || !baseStations_->Status().value("running", false)) { *error = "base station management isn't running"; return false; }
+      if (!baseStations_ || !JsonBool(baseStations_->Status(), "running", false)) { *error = "base station management isn't running"; return false; }
       if (cmd != "baseScan" && serial.empty()) { *error = "base station identity required"; return false; }
       bool sent;
       if (cmd == "basePower") {
@@ -2959,46 +3080,27 @@ class Provider : public IServerTrackedDeviceProvider {
       const auto it = j.find(key);
       return it != j.end() && it->is_boolean() ? it->get<bool>() : fallback;
     };
-    lh::OutputTuning tuning;
-    const int modeRaw = int(std::lround(std::clamp(number("smoothingMode", 0), 0.0, 3.0)));
-    tuning.mode = static_cast<lh::OutputSmoothingMode>(modeRaw);
-    tuning.positionSmoothing = std::clamp(number("positionSmoothingMs", 60), 0.0, 1000.0) / 1000.0;
-    tuning.rotationSmoothing = std::clamp(number("rotationSmoothingMs", 60), 0.0, 1000.0) / 1000.0;
-    tuning.fastPosSmoothing = std::clamp(number("fastPosSmoothingMs", 35), 0.0, 1000.0) / 1000.0;
-    tuning.fastRotSmoothing = std::clamp(number("fastRotSmoothingMs", 35), 0.0, 1000.0) / 1000.0;
-    tuning.fastRecovery = std::clamp(number("fastRecoveryMs", 45), 0.0, 1000.0) / 1000.0;
-    tuning.antiOvershootPosSmoothing = std::clamp(number("antiOvershootPosSmoothingMs", 35), 0.0, 1000.0) / 1000.0;
-    tuning.antiOvershootRotSmoothing = std::clamp(number("antiOvershootRotSmoothingMs", 35), 0.0, 1000.0) / 1000.0;
-    tuning.antiOvershootRecovery = std::clamp(number("antiOvershootRecoveryMs", 45), 0.0, 1000.0) / 1000.0;
-    tuning.antiOvershootStrength = std::clamp(number("antiOvershootStrength", 60), 0.0, 100.0) / 100.0;
-    tuning.reportAcceleration = flag(f, "predictWithAcceleration", true);
-    tuning.stockFilter = flag(f, "stockFilter", false);
+    const bool legacyStock = flag(f, "stockFilter", false);
+    const int legacyMode = int(std::lround(std::clamp(number("smoothingMode", 0), 0.0, 3.0)));
+    const double defaultPred = legacyStock ? 100.0 : 50.0;
+    const double defaultJitter = (legacyStock || legacyMode == 3) ? 0.0 : 50.0;
+    const double defaultFly = legacyStock ? 0.0 : 50.0;
+    const double predPct = std::clamp(number("predictionLevel", defaultPred), 0.0, 100.0);
+    const double jitterPct = std::clamp(number("antiJitterLevel", defaultJitter), 0.0, 100.0);
+    const double flyPct = std::clamp(number("antiFlyLevel", defaultFly), 0.0, 100.0);
+    const lh::OutputTuning tuning = lh::OutputTuning::FromSliders(predPct, jitterPct, flyPct);
     session_->SetOutputTuning(tuning);
     applied_ = {
-        {"smoothingMode", modeRaw},
+        {"predictionLevel", int(std::lround(tuning.predictionLevel))},
+        {"antiJitterLevel", int(std::lround(tuning.antiJitterLevel))},
+        {"antiFlyLevel", int(std::lround(tuning.antiFlyLevel))},
         {"positionSmoothingMs", tuning.positionSmoothing * 1000},
         {"rotationSmoothingMs", tuning.rotationSmoothing * 1000},
-        {"fastPosSmoothingMs", tuning.fastPosSmoothing * 1000},
-        {"fastRotSmoothingMs", tuning.fastRotSmoothing * 1000},
-        {"fastRecoveryMs", tuning.fastRecovery * 1000},
-        {"antiOvershootPosSmoothingMs", tuning.antiOvershootPosSmoothing * 1000},
-        {"antiOvershootRotSmoothingMs", tuning.antiOvershootRotSmoothing * 1000},
-        {"antiOvershootRecoveryMs", tuning.antiOvershootRecovery * 1000},
-        {"antiOvershootStrength", tuning.antiOvershootStrength * 100},
         {"predictWithAcceleration", tuning.reportAcceleration},
-        {"stockFilter", tuning.stockFilter},
         {"useSteamVRRooms", flag(f, "useSteamVRRooms", true)},
     };
     if (const auto names = f.find("trackerNames"); names != f.end() && names->is_object())
       applied_["trackerNames"] = *names;
-    // A Doorman Dongle keeps its devices' names (firmware 0x0025+): those go with the dongle, so
-    // they win over this PC's settings.
-    for (const auto& r : session_->Receivers())
-      if (r.kind == "openhouse" && r.keepsName && !r.connected.empty() && !r.name.empty()) {
-        auto& entry = applied_["trackerNames"][r.connected];
-        // A name over the dongle's 59 bytes is kept cut there: the whole one here stays.
-        if (!entry.is_string() || entry.get_ref<const std::string&>().rfind(r.name, 0) != 0) entry = r.name;
-      }
     // 1.0 and 2.0 base stations together (ai/driver/mixed_stations.md): settings.json
     // "mixedLight", true/false or an object (session.cpp LoadSettings has the fields).
     lh::MixedLightOptions mixed = session_->MixedLight();
@@ -3098,6 +3200,7 @@ class Provider : public IServerTrackedDeviceProvider {
     std::string trackingSystem;
     std::string registeredDeviceType;
     std::string driverVersion;
+    std::string resourceRoot;
     int32_t deviceClass = TrackedDeviceClass_Invalid;
     std::optional<int> battery;
     bool charging = false;
@@ -3120,6 +3223,7 @@ class Provider : public IServerTrackedDeviceProvider {
     std::string trackingSystem;
     std::string registeredDeviceType;
     std::string driverVersion;
+    std::string resourceRoot;
     bool nativeLighthouse = false;
     std::optional<int> battery;
     bool charging = false;
@@ -3161,12 +3265,23 @@ class Provider : public IServerTrackedDeviceProvider {
     std::vector<RawExtDeviceRecord> externals;
   };
 
+  struct StandaloneUsbPresence {
+    bool picoUsb = false;
+    bool questUsb = false;
+  };
+
   bool steamvrHost_ = false;
   std::mutex hostPollMutex_;
   OwnDeviceFilter ownDeviceFilter_;
   HostDevicesSnapshot latestHostDevices_;
   std::array<SlotCache, k_unMaxTrackedDeviceCount> slotCache_{};
   double lastHostPosePoll_ = -1e300;
+  std::mutex usbPresenceMutex_;
+  std::condition_variable usbPresenceCv_;
+  std::thread usbPresenceThread_;
+  bool usbPresenceStop_ = false;
+  bool usbPresenceStarted_ = false;
+  std::atomic<uint8_t> usbPresenceMask_{0};  // bit 0: pico USB, bit 1: quest USB
   uint64_t hostPoseSeq_ = 0;
   uint64_t lastCalibHostSeq_ = 0;
   double lastContStepAt_ = -1e300;
@@ -3182,6 +3297,7 @@ class Provider : public IServerTrackedDeviceProvider {
   uint64_t baseUniverse_ = 0;
   bool forceBaseRefresh_ = false;
   nlohmann::json lastSpaceCalibSettingsJson_;
+  std::vector<std::string> lastCalibExemptSerials_;
   double nextCalibSaveRetry_ = 0;
   lh::face::FaceTrackingEngine faceTracking_;
   nlohmann::json lastFaceTrackingSettingsJson_;
@@ -3200,11 +3316,119 @@ class Provider : public IServerTrackedDeviceProvider {
     if (!VRProperties() || c == k_ulInvalidPropertyContainer) return std::nullopt;
     ETrackedPropertyError pErr = TrackedProp_Success;
     const bool provides = VRProperties()->GetBoolProperty(c, Prop_DeviceProvidesBatteryStatus_Bool, &pErr);
-    if (pErr == TrackedProp_Success && !provides) return std::nullopt;
+    if (pErr != TrackedProp_Success || !provides) return std::nullopt;
     ETrackedPropertyError bErr = TrackedProp_Success;
     const float val = VRProperties()->GetFloatProperty(c, Prop_DeviceBatteryPercentage_Float, &bErr);
-    if (bErr != TrackedProp_Success || !std::isfinite(val) || val < 0.0f || val > 1.05f) return std::nullopt;
-    return static_cast<int>(std::clamp(std::lround(val * 100.0f), 0L, 100L));
+    // Active/connected streaming headsets (e.g. Virtual Desktop shim when battery is unsynced)
+    // report 0.0f as a placeholder; reject <= 0% so UI omits battery cleanly instead of showing 0%.
+    if (bErr != TrackedProp_Success || !std::isfinite(val) || val <= 0.0f || val > 1.05f) return std::nullopt;
+    const long pct = std::clamp(std::lround(val * 100.0f), 0L, 100L);
+    if (pct <= 0) return std::nullopt;
+    return static_cast<int>(pct);
+  }
+
+  void StartUsbPresenceThreadIfNeeded() {
+#ifdef _WIN32
+    std::lock_guard lock(usbPresenceMutex_);
+    if (usbPresenceStarted_ || usbPresenceStop_) return;
+    usbPresenceStarted_ = true;
+    usbPresenceThread_ = std::thread([this] {
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+      for (;;) {
+        uint8_t mask = 0;
+        HDEVINFO info = SetupDiGetClassDevsW(nullptr, L"USB", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+        if (info != INVALID_HANDLE_VALUE) {
+          SP_DEVINFO_DATA dev{};
+          dev.cbSize = sizeof(dev);
+          for (DWORD i = 0; SetupDiEnumDeviceInfo(info, i, &dev); ++i) {
+            wchar_t instId[260]{};
+            if (SetupDiGetDeviceInstanceIdW(info, &dev, instId, 260, nullptr)) {
+              for (wchar_t& ch : instId) {
+                if (ch == L'\0') break;
+                if (ch >= L'a' && ch <= L'z') ch = static_cast<wchar_t>(ch - L'a' + L'A');
+              }
+              if (std::wcsstr(instId, L"VID_2D40") != nullptr) mask |= 1u;
+              if (std::wcsstr(instId, L"VID_2833") != nullptr) mask |= 2u;
+              if (mask == 3u) break;
+            }
+          }
+          SetupDiDestroyDeviceInfoList(info);
+        }
+        usbPresenceMask_.store(mask, std::memory_order_relaxed);
+        std::unique_lock ulock(usbPresenceMutex_);
+        if (usbPresenceCv_.wait_for(ulock, std::chrono::seconds(3), [this] { return usbPresenceStop_; })) {
+          break;
+        }
+      }
+    });
+#endif
+  }
+
+  void StopUsbPresenceThread() {
+    std::thread t;
+    {
+      std::lock_guard lock(usbPresenceMutex_);
+      usbPresenceStop_ = true;
+      usbPresenceStarted_ = false;
+      usbPresenceCv_.notify_all();
+      t = std::move(usbPresenceThread_);
+    }
+    if (t.joinable()) t.join();
+    {
+      std::lock_guard lock(usbPresenceMutex_);
+      usbPresenceStop_ = false;
+    }
+    usbPresenceMask_.store(0, std::memory_order_relaxed);
+  }
+
+  StandaloneUsbPresence QueryStandaloneUsbPresence(double /*now*/) {
+    // Never run SetupDiGetClassDevsW on SteamVR's RunFrame() main thread.
+    StartUsbPresenceThreadIfNeeded();
+    const uint8_t mask = usbPresenceMask_.load(std::memory_order_relaxed);
+    return StandaloneUsbPresence{(mask & 1u) != 0, (mask & 2u) != 0};
+  }
+
+  std::optional<bool> InferHmdWireless(const SlotCache& slot, bool isNativeLighthouse, double now) {
+    (void)now;
+    auto toLower = [](std::string s) {
+      for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      return s;
+    };
+    const std::string ts = toLower(slot.trackingSystem);
+    const std::string rr = toLower(slot.resourceRoot);
+    const std::string reg = toLower(slot.registeredDeviceType);
+    const std::string drv = toLower(slot.driverVersion);
+    const std::string mfg = toLower(slot.manufacturer);
+    const std::string sig = ts + " " + rr + " " + reg + " " + drv + " " + mfg;
+
+    if (isNativeLighthouse || ts == "lighthouse") {
+      return slot.battery.has_value() ? std::optional<bool>(true) : std::optional<bool>(false);
+    }
+    if (sig.find("virtualdesktop") != std::string::npos ||
+        sig.find("virtual desktop") != std::string::npos ||
+        sig.find("vrlink") != std::string::npos ||
+        sig.find("steamlink") != std::string::npos ||
+        sig.find("wivrn") != std::string::npos) {
+      return true;
+    }
+    if (sig.find("aapvr") != std::string::npos ||
+        sig.find("pimax") != std::string::npos ||
+        sig.find("varjo") != std::string::npos ||
+        sig.find("holographic") != std::string::npos ||
+        sig.find("wmr") != std::string::npos ||
+        sig.find("psvr2") != std::string::npos) {
+      if (!slot.battery.has_value()) return false;
+    }
+#ifdef _WIN32
+    if (sig.find("pico") != std::string::npos) {
+      return !QueryStandaloneUsbPresence(now).picoUsb;
+    }
+    if ((ts == "oculus" || sig.find("oculus") != std::string::npos) &&
+        sig.find("alvr") == std::string::npos) {
+      return !QueryStandaloneUsbPresence(now).questUsb;
+    }
+#endif
+    return std::nullopt;
   }
 
   void PollSteamVRDevices(double now) {
@@ -3235,6 +3459,7 @@ class Provider : public IServerTrackedDeviceProvider {
         slot.trackingSystem = ReadContainerString(c, Prop_TrackingSystemName_String);
         slot.registeredDeviceType = ReadContainerString(c, Prop_RegisteredDeviceType_String);
         slot.driverVersion = ReadContainerString(c, Prop_DriverVersion_String);
+        slot.resourceRoot = ReadContainerString(c, static_cast<ETrackedDeviceProperty>(1035));  // Prop_ResourceRoot_String
         ETrackedPropertyError clsErr = TrackedProp_Success;
         const int32_t cls = VRProperties()->GetInt32Property(c, Prop_DeviceClass_Int32, &clsErr);
         slot.deviceClass = clsErr == TrackedProp_Success ? cls : (idx == 0 ? int32_t(TrackedDeviceClass_HMD) : int32_t(TrackedDeviceClass_Invalid));
@@ -3251,13 +3476,20 @@ class Provider : public IServerTrackedDeviceProvider {
       const bool isExtTarget = !isHmd && (slot.deviceClass == TrackedDeviceClass_Controller ||
                                           slot.deviceClass == TrackedDeviceClass_GenericTracker);
       if (!isHmd && !isExtTarget) continue;
+      const bool isNativeHmd =
+          isHmd && (filter.nativeHmdIds.count(idx) > 0 ||
+                    (!slot.serial.empty() && filter.nativeHmdSerials.count(slot.serial) > 0));
 
       if (now - slot.lastDynamicRead >= 0.20) {
         slot.lastDynamicRead = now;
         slot.battery = ReadContainerBattery(c);
-        ETrackedPropertyError chgErr = TrackedProp_Success;
-        const bool chg = VRProperties()->GetBoolProperty(c, Prop_DeviceIsCharging_Bool, &chgErr);
-        slot.charging = (chgErr == TrackedProp_Success && chg);
+        if (slot.battery.has_value()) {
+          ETrackedPropertyError chgErr = TrackedProp_Success;
+          const bool chg = VRProperties()->GetBoolProperty(c, Prop_DeviceIsCharging_Bool, &chgErr);
+          slot.charging = (chgErr == TrackedProp_Success && chg);
+        } else {
+          slot.charging = false;
+        }
 
         if (isExtTarget) {
           ETrackedPropertyError roleErr = TrackedProp_Success;
@@ -3291,7 +3523,7 @@ class Provider : public IServerTrackedDeviceProvider {
           if (wlErr == TrackedProp_Success) {
             slot.wireless = wl;
           } else {
-            slot.wireless.reset();
+            slot.wireless = InferHmdWireless(slot, isNativeHmd, now);
           }
 
           ETrackedPropertyError latErr = TrackedProp_Success;
@@ -3350,8 +3582,8 @@ class Provider : public IServerTrackedDeviceProvider {
         out.hmd.trackingSystem = slot.trackingSystem;
         out.hmd.registeredDeviceType = slot.registeredDeviceType;
         out.hmd.driverVersion = slot.driverVersion;
-        out.hmd.nativeLighthouse = filter.nativeHmdIds.count(idx) > 0 ||
-                                   (!slot.serial.empty() && filter.nativeHmdSerials.count(slot.serial) > 0);
+        out.hmd.resourceRoot = slot.resourceRoot;
+        out.hmd.nativeLighthouse = isNativeHmd;
         out.hmd.battery = slot.battery;
         out.hmd.charging = slot.charging;
         out.hmd.activity = actStr;
@@ -3549,6 +3781,14 @@ class Provider : public IServerTrackedDeviceProvider {
       if (!SaveSpaceCalibSettings(spaceCalib_)) nextCalibSaveRetry_ = steadyNow + 5.0;
     }
 
+    if (session_) {
+      auto exemptSerials = spaceCalib_.CalibrationExemptSerials();
+      if (exemptSerials != lastCalibExemptSerials_) {
+        lastCalibExemptSerials_ = exemptSerials;
+        session_->SetCalibrationExemptDevices(exemptSerials);
+      }
+    }
+
     const bool calibActive = spaceCalib_.Active();
     const Eigen::Isometry3d effectiveRaw = spaceCalib_.EffectiveRawFromWorld(baseRawFromWorld_);
     const double effectiveScale = spaceCalib_.EffectiveScale();
@@ -3643,6 +3883,7 @@ class Provider : public IServerTrackedDeviceProvider {
       h.displayLatencyMs = hostSnap.hmd.displayLatencyMs;
       h.registeredDeviceType = hostSnap.hmd.registeredDeviceType;
       h.driverVersion = hostSnap.hmd.driverVersion;
+      h.resourceRoot = hostSnap.hmd.resourceRoot;
 
       if (h.nativeLighthouse && nativeHmdState) {
         const lh::DeviceUpdate* u = nullptr;
@@ -3653,7 +3894,9 @@ class Provider : public IServerTrackedDeviceProvider {
         if (h.model.empty()) h.model = nativeHmdState->info.model;
         if (h.manufacturer.empty()) h.manufacturer = nativeHmdState->info.manufacturer;
         if (h.trackingSystem.empty()) h.trackingSystem = "lighthouse";
-        if (!h.battery && nativeHmdState->info.batteryPercent) h.battery = nativeHmdState->info.batteryPercent;
+        if (!h.battery && nativeHmdState->info.batteryPercent && *nativeHmdState->info.batteryPercent > 0) {
+          h.battery = nativeHmdState->info.batteryPercent;
+        }
         h.valid = pose.valid;
         h.result = LhTrackingResultName(pose.result);
         h.p = pose.worldFromHead.position;
@@ -3678,8 +3921,12 @@ class Provider : public IServerTrackedDeviceProvider {
       h.manufacturer = nativeHmdState->info.manufacturer;
       h.trackingSystem = "lighthouse";
       h.nativeLighthouse = true;
-      h.battery = u ? u->batteryPercent : nativeHmdState->info.batteryPercent;
-      h.charging = u ? u->charging : nativeHmdState->info.charging;
+      const auto rawBat = u ? u->batteryPercent : nativeHmdState->info.batteryPercent;
+      if (rawBat && *rawBat > 0 && *rawBat <= 100) {
+        h.battery = rawBat;
+        h.charging = u ? u->charging : nativeHmdState->info.charging;
+      }
+      h.wireless = h.battery.has_value();
       h.activity = hmdStandbyAtom_.load() ? "standby" : "unknown";
       h.standby = hmdStandbyAtom_.load();
       h.valid = pose.valid;
@@ -3717,6 +3964,19 @@ class Provider : public IServerTrackedDeviceProvider {
     if (action == "cancel") {
       spaceCalib_.Cancel();
       Log("spaceCalib: cancelled");
+      return true;
+    }
+    if (action == "setExternalDriver") {
+      const bool en = j.value("enabled", false);
+      if (VRSettings()) {
+        vr::EVRSettingsError err = vr::VRSettingsError_None;
+        VRSettings()->SetBool("driver_01spacecalibrator", "enable", en, &err);
+        if (en) {
+          VRSettings()->SetBool("driver_01spacecalibrator", "blocked_by_safe_mode", false, &err);
+        }
+        Log(en ? "spaceCalib: VRSettings enabled driver_01spacecalibrator"
+               : "spaceCalib: VRSettings disabled driver_01spacecalibrator");
+      }
       return true;
     }
 

@@ -178,6 +178,18 @@ class SpaceCalibrator {
   }
   bool IsCoastingFrozen() const { return coastingFrozen_; }
   const std::string& ContinuousTrackerSerial() const { return contTrackerSerial_; }
+  // 返回当前需豁免手感滑条平滑/静止锁/抑过冲的追踪器序列号（绑头持续校准 TK，或静态采样中的校准设备）
+  std::vector<std::string> CalibrationExemptSerials() const {
+    std::vector<std::string> out;
+    if (!enabled_) return out;
+    if (continuous_) {
+      if (!contTrackerSerial_.empty()) out.push_back(contTrackerSerial_);
+    } else if (state_ == "sampling") {
+      if (!targetSerial_.empty()) out.push_back(targetSerial_);
+      if (!refSerial_.empty() && refSerial_ != "hmd" && refSerial_ != targetSerial_) out.push_back(refSerial_);
+    }
+    return out;
+  }
 
   // 是否有待写入 settings.json 的持久化变更
   bool TakeDirty();

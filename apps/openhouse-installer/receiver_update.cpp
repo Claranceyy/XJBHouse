@@ -77,14 +77,6 @@ bool EnterReceiverBootloader(bool nordic, const std::string& soc, const std::str
   return false;
 }
 
-bool DfuPortStillConnected(const lh::dfu::BootloaderPort& selected) {
-  if (selected.port.empty()) return false;
-  const auto ports = lh::dfu::FindBootloaderPortsWithIdentity();
-  return std::any_of(ports.begin(), ports.end(), [&](const auto& live) {
-    return selected.port == live.port;
-  });
-}
-
 bool UpdateLegacyReceiver(const std::string& serial, int boardId, bool softDevice, const fs::path& file,
                           const std::function<void(float)>& progress, uint16_t* runningVersion, std::string* error,
                           bool callerHoldsFlashLock) {
@@ -105,7 +97,7 @@ bool UpdateLegacyReceiver(const std::string& serial, int boardId, bool softDevic
   lh::dfu::Image hex;
   std::vector<uint8_t> uf2;
   if (nordic) {
-    if (!lh::dfu::LoadHex(Utf8(file), 0x1000, 0x10000, &hex, error)) return false;
+    if (!lh::dfu::LoadHex(Utf8(file), 0x1000, 0xDA000, &hex, error)) return false;
     if (hex.base != 0x1000) { *error = "incorrect start address for this receiver"; return false; }
   } else {
     std::string bytes;

@@ -1,9 +1,8 @@
-import { DriverMaintenanceBanner, useDriverMaintenance } from './driverMaintenance';
+import { buildDriverNoticeItem, useDriverMaintenance } from './driverMaintenance';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AdjustmentsHorizontalIcon,
-  ArrowDownTrayIcon,
   BookOpenIcon,
   CommandLineIcon,
   ComputerDesktopIcon,
@@ -15,7 +14,6 @@ import {
   SunIcon,
   ViewfinderCircleIcon,
   WrenchScrewdriverIcon,
-  XMarkIcon,
 } from '@heroicons/react/20/solid';
 import {
   callBridge,
@@ -30,6 +28,7 @@ import {
   onMainWindowMaximizedChange,
   setFlashGuard,
   setHudWindowMode,
+  setUiVisible,
   setWindowAlwaysOnTop,
   setWindowTheme,
   showVrKeyboard,
@@ -41,6 +40,7 @@ import {
   type WindowResizeDirection,
 } from './backend';
 import { MiniTarkovWindow } from './components/MiniTarkovWindow';
+import { mergeDonglesWithTelemetry } from './lib/mergeDongleTelemetry';
 import {
   HMD_THEME_SPECS,
   applyHmdThemeVariables,
@@ -56,7 +56,15 @@ import {
 } from './components/PointerEffects';
 import { SetupGuideModal, type GuideStepId } from './components/SetupGuideModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { GlobalNoticeBar, type GlobalNoticeItem } from './components/GlobalNoticeBar';
+import {
+  externalSpaceCalibNoticeTitle,
+  formatExternalSpaceCalibToast,
+  isExternalSpaceCalibConflicting,
+  setExternalSpaceCalibEnabled,
+} from './calibration';
 import { HBadge, HButton, PixelBrandMark } from './components/ui';
+import { sendFaceTrackingUpdate } from './faceTracking';
 import {
   EASE_MORPH,
   EASE_SHIFT,
@@ -73,7 +81,10 @@ import { RfAndTopologyRenderer } from './render_rf';
 import {
   type AppInfo,
   type BridgeDongle,
+  type ExternalSpaceCalibStatus,
+  type JobStatus,
   type OtaCheckResult,
+  type SavedSpaceCalibConfig,
   type TelemetryLog,
   type TelemetryState,
 } from './types';
@@ -94,6 +105,11 @@ import { LogsView } from './views/LogsView';
 import { RfView } from './views/RfView';
 import { RoomView } from './views/RoomView';
 import { VrOverlayView } from './views/VrOverlayView';
+
+const MemoRfView = React.memo(RfView);
+const MemoFirmwareView = React.memo(FirmwareView);
+const MemoLogsView = React.memo(LogsView);
+const MemoVrOverlayView = React.memo(VrOverlayView);
 
 type TabId = 'room' | 'calib' | 'face' | 'rf' | 'devices' | 'bases' | 'firmware' | 'logs';
 type ThemeMode = 'system' | 'light' | 'dark';
@@ -292,10 +308,96 @@ export function App() {
   const navPillAnimRef = useRef<Animation | null>(null);
   const navPillVisibleRef = useRef(false);
   const navPillInitializedRef = useRef(false);
+  const mainScrollRef = useRef<HTMLElement | null>(null);
   const viewStageRef = useRef<HTMLDivElement | null>(null);
   const viewStageAnimRef = useRef<Animation | null>(null);
+  const compositorResyncRafRef = useRef<number | null>(null);
+  const compositorResyncRaf2Ref = useRef<number | null>(null);
+  const compositorResyncLastAtRef = useRef<number>(0);
+  const compositorResyncPendingModeRef = useRef<'soft' | 'hard' | null>(null);
   const prevRenderedTabRef = useRef<TabId>('room');
   const viewMountedRef = useRef(false);
+
+  // Force WebView2/Chromium to rebuild <main>'s GPU scroll compositor layer & hit-test data
+  // after window restore, display/GPU context switch, or focus handoff, preventing the
+  // "header clickable while <main> content is dead / no pointer cursor" desync.
+  const resyncMainCompositor = useCallback((mode: 'soft' | 'hard' = 'soft') => {
+    if (isOverlayModeRef.current || document.hidden) return;
+    const now = performance.now();
+    if (
+      mode === 'soft' &&
+      compositorResyncPendingModeRef.current === 'hard'
+    ) {
+      return;
+    }
+    if (
+      mode === 'soft' &&
+      now - compositorResyncLastAtRef.current < 180
+    ) {
+      return;
+    }
+    compositorResyncLastAtRef.current = now;
+    compositorResyncPendingModeRef.current = mode;
+
+    if (compositorResyncRafRef.current !== null) {
+      window.cancelAnimationFrame(compositorResyncRafRef.current);
+      compositorResyncRafRef.current = null;
+    }
+    if (compositorResyncRaf2Ref.current !== null) {
+      window.cancelAnimationFrame(compositorResyncRaf2Ref.current);
+      compositorResyncRaf2Ref.current = null;
+    }
+
+    const mainEl = mainScrollRef.current;
+    if (mainEl) {
+      mainEl.style.overflowY = '';
+      mainEl.style.transform = '';
+    }
+
+    compositorResyncRafRef.current = window.requestAnimationFrame(() => {
+      compositorResyncRafRef.current = null;
+      const el = mainScrollRef.current;
+      const stage = viewStageRef.current;
+      if (viewStageAnimRef.current) {
+        viewStageAnimRef.current.cancel();
+        viewStageAnimRef.current = null;
+      }
+      if (stage) {
+        stage.style.transform = '';
+        stage.style.opacity = '';
+      }
+      if (!el || document.hidden) {
+        compositorResyncPendingModeRef.current = null;
+        return;
+      }
+
+      const savedTop = el.scrollTop;
+      const savedLeft = el.scrollLeft;
+      const useOverflowTearDown = mode === 'hard' && savedTop === 0 && savedLeft === 0;
+
+      if (useOverflowTearDown) {
+        el.style.overflowY = 'clip';
+      }
+      el.style.transform = 'translateZ(0)';
+      if (mode === 'hard' && savedTop > 0) {
+        el.scrollTop = savedTop > 1 ? savedTop - 1 : savedTop + 1;
+      }
+      // Flush Blink style/layout so frame N commits a distinct compositor layer state.
+      void el.offsetHeight;
+
+      compositorResyncRaf2Ref.current = window.requestAnimationFrame(() => {
+        compositorResyncRaf2Ref.current = null;
+        compositorResyncPendingModeRef.current = null;
+        const el2 = mainScrollRef.current;
+        if (!el2) return;
+        el2.style.overflowY = '';
+        el2.style.transform = '';
+        void el2.offsetHeight;
+        if (el2.scrollTop !== savedTop) el2.scrollTop = savedTop;
+        if (el2.scrollLeft !== savedLeft) el2.scrollLeft = savedLeft;
+      });
+    });
+  }, []);
 
   // Item #7: Top-right 3-state theme switcher sliding pill refs
   const themeGroupRef = useRef<HTMLDivElement | null>(null);
@@ -396,6 +498,10 @@ export function App() {
 
   const [dongles, setDongles] = useState<BridgeDongle[]>([]);
   const [selectedDongleSerial, setSelectedDongleSerial] = useState('');
+  const effectiveDongles = useMemo(
+    () => mergeDonglesWithTelemetry(dongles, liveState),
+    [dongles, liveState],
+  );
   const fastRfPollRef = useRef(false);
   fastRfPollRef.current = activeTab === 'rf' && dongles.some((d) => Boolean(d?.diag?.active));
 
@@ -410,14 +516,30 @@ export function App() {
     guide: false,
     firmware: false,
     deviceType: false,
+    backend: false,
   });
+  const flashVerifyPendingRef = useRef(false);
+  const flashVerifySeqRef = useRef(0);
+  const backendFlashPollTimerRef = useRef<number | null>(null);
+  const backendFlashPollFailCountRef = useRef(0);
+  const appDisposedRef = useRef(false);
+  const toastFnRef = useRef<(msg: string, err?: boolean) => void>(() => {});
+  const pushLocalLogFnRef = useRef<(level: string, text: string) => void>(() => {});
+  const refreshDonglesFnRef = useRef<() => Promise<void>>(async () => {});
   const isFlashingRef = useRef(false);
   const [isFlashing, setIsFlashing] = useState(false);
+  const [bgFlashJob, setBgFlashJob] = useState<JobStatus | null>(null);
   const flashModalOpenRef = useRef(false);
 
   const syncGlobalFlashing = useCallback(() => {
     const s = flashSourcesRef.current;
-    const next = s.modal || s.guide || s.firmware || s.deviceType;
+    const next =
+      s.modal ||
+      s.guide ||
+      s.firmware ||
+      s.deviceType ||
+      s.backend ||
+      flashVerifyPendingRef.current;
     if (next !== isFlashingRef.current) {
       isFlashingRef.current = next;
       setIsFlashing(next);
@@ -425,14 +547,148 @@ export function App() {
     }
   }, []);
 
-  const setFlashSource = useCallback(
-    (source: 'modal' | 'guide' | 'firmware' | 'deviceType', active: boolean) => {
-      if (flashSourcesRef.current[source] === active) return;
-      flashSourcesRef.current[source] = active;
+  const stopBackendFlashPolling = useCallback(() => {
+    if (backendFlashPollTimerRef.current !== null) {
+      window.clearTimeout(backendFlashPollTimerRef.current);
+      backendFlashPollTimerRef.current = null;
+    }
+    backendFlashPollFailCountRef.current = 0;
+  }, []);
+
+  const startBackendFlashPolling = useCallback(
+    (initialJob: JobStatus) => {
+      flashSourcesRef.current.backend = true;
+      flashVerifyPendingRef.current = false;
+      setBgFlashJob(initialJob);
       syncGlobalFlashing();
+      if (backendFlashPollTimerRef.current !== null) return;
+
+      const tick = async () => {
+        backendFlashPollTimerRef.current = null;
+        if (appDisposedRef.current) return;
+        try {
+          const next = await callBridge<JobStatus>('job.status');
+          if (appDisposedRef.current) return;
+          backendFlashPollFailCountRef.current = 0;
+          if (next?.running) {
+            setBgFlashJob(next);
+            backendFlashPollTimerRef.current = window.setTimeout(() => {
+              void tick();
+            }, 400);
+            return;
+          }
+          flashSourcesRef.current.backend = false;
+          setBgFlashJob(null);
+          syncGlobalFlashing();
+          if (next?.finished) {
+            if (next.ok) {
+              const msg = next.statusText || '后台固件刷写已完成';
+              toastFnRef.current(msg, false);
+              pushLocalLogFnRef.current('info', msg);
+            } else if (next.error) {
+              const msg = `后台固件刷写失败：${next.error}`;
+              toastFnRef.current(msg, true);
+              pushLocalLogFnRef.current('error', msg);
+            }
+          }
+          if (activeTabRef.current === 'devices' || activeTabRef.current === 'rf') {
+            void refreshDonglesFnRef.current();
+          }
+        } catch (err) {
+          if (appDisposedRef.current) return;
+          backendFlashPollFailCountRef.current += 1;
+          if (backendFlashPollFailCountRef.current >= 5) {
+            flashSourcesRef.current.backend = false;
+            setBgFlashJob(null);
+            syncGlobalFlashing();
+            pushLocalLogFnRef.current('error', `后台刷写状态查询中断：${String(err)}`);
+            return;
+          }
+          backendFlashPollTimerRef.current = window.setTimeout(() => {
+            void tick();
+          }, 600);
+        }
+      };
+
+      backendFlashPollTimerRef.current = window.setTimeout(() => {
+        void tick();
+      }, 400);
     },
     [syncGlobalFlashing],
   );
+
+  const verifyBackendFlashStatus = useCallback(
+    async (holdGuardDuringCheck: boolean) => {
+      const seq = ++flashVerifySeqRef.current;
+      if (holdGuardDuringCheck) {
+        flashVerifyPendingRef.current = true;
+        syncGlobalFlashing();
+      }
+      try {
+        const st = await callBridge<JobStatus>('job.status');
+        if (appDisposedRef.current || seq !== flashVerifySeqRef.current) return;
+        flashVerifyPendingRef.current = false;
+        const s = flashSourcesRef.current;
+        const anyUiActive = s.modal || s.guide || s.firmware || s.deviceType;
+        if (st?.running && !anyUiActive) {
+          startBackendFlashPolling(st);
+          return;
+        }
+        stopBackendFlashPolling();
+        flashSourcesRef.current.backend = false;
+        setBgFlashJob(null);
+        syncGlobalFlashing();
+      } catch {
+        if (appDisposedRef.current || seq !== flashVerifySeqRef.current) return;
+        flashVerifyPendingRef.current = false;
+        stopBackendFlashPolling();
+        flashSourcesRef.current.backend = false;
+        setBgFlashJob(null);
+        syncGlobalFlashing();
+      }
+    },
+    [startBackendFlashPolling, stopBackendFlashPolling, syncGlobalFlashing],
+  );
+
+  const setFlashSource = useCallback(
+    (source: 'modal' | 'guide' | 'firmware' | 'deviceType', active: boolean) => {
+      if (flashSourcesRef.current[source] === active) return;
+      const prev = flashSourcesRef.current;
+      const wasAnyUiActive = prev.modal || prev.guide || prev.firmware || prev.deviceType;
+      flashSourcesRef.current[source] = active;
+      const cur = flashSourcesRef.current;
+      const isAnyUiActive = cur.modal || cur.guide || cur.firmware || cur.deviceType;
+
+      if (active) {
+        flashVerifySeqRef.current += 1;
+        flashVerifyPendingRef.current = false;
+        syncGlobalFlashing();
+        return;
+      }
+
+      if (wasAnyUiActive && !isAnyUiActive && !flashSourcesRef.current.backend) {
+        void verifyBackendFlashStatus(true);
+        return;
+      }
+
+      syncGlobalFlashing();
+    },
+    [syncGlobalFlashing, verifyBackendFlashStatus],
+  );
+
+  const handleViewErrorBoundary = useCallback(() => {
+    const s = flashSourcesRef.current;
+    const hadViewFlash = s.modal || s.firmware || s.deviceType;
+    s.modal = false;
+    s.firmware = false;
+    s.deviceType = false;
+    flashModalOpenRef.current = false;
+    if (hadViewFlash && !s.guide && !s.backend) {
+      void verifyBackendFlashStatus(true);
+    } else {
+      syncGlobalFlashing();
+    }
+  }, [syncGlobalFlashing, verifyBackendFlashStatus]);
 
   const handleFlashModalStateChange = useCallback(
     (st: { open: boolean; running: boolean }) => {
@@ -455,10 +711,13 @@ export function App() {
   );
 
   useEffect(() => {
+    appDisposedRef.current = false;
     return () => {
+      appDisposedRef.current = true;
+      stopBackendFlashPolling();
       void setFlashGuard(false);
     };
-  }, []);
+  }, [stopBackendFlashPolling]);
 
   useEffect(() => {
     if (!isFlashing) return;
@@ -573,7 +832,7 @@ export function App() {
   );
 
   const toast = useCallback(
-    (msg: string, err = false) => {
+    (msg: string, err = false, durationMs = 4000) => {
       const id = toastSeq.current++;
 
       // Capture surviving active toast rects before insert / overflow eviction
@@ -621,11 +880,12 @@ export function App() {
 
       const autoTimer = window.setTimeout(() => {
         dismissToast(id);
-      }, 4000);
+      }, durationMs);
       toastAutoTimersRef.current.set(id, autoTimer);
     },
     [dismissToast, finalizeRemoveToast],
   );
+  toastFnRef.current = toast;
 
   const pushLocalLog = useCallback((level: string, text: string) => {
     setLiveLogs((prev) => [
@@ -633,6 +893,7 @@ export function App() {
       { type: 'log', t: Date.now() / 1000, level, serial: 'XJBHouse', text },
     ]);
   }, []);
+  pushLocalLogFnRef.current = pushLocalLog;
 
   const pushLocalLogsBatch = useCallback(
     (entries: Array<{ level: string; text: string }>) => {
@@ -667,7 +928,147 @@ export function App() {
     cleanAppVersion,
   } = driver;
 
+  // Global External SpaceCalibrator & Face-Tracking Conflict State (unified into GlobalNoticeBar)
+  const [extSpaceStatus, setExtSpaceStatus] = useState<ExternalSpaceCalibStatus | null>(null);
+  const [savedSpaceEnabled, setSavedSpaceEnabled] = useState(true);
+  const [togglingExtSpace, setTogglingExtSpace] = useState(false);
+  const [extConflictDismissed, setExtConflictDismissed] = useState(false);
+  const prevExtConflictRef = useRef(false);
+  const extSpacePollInFlightRef = useRef<Promise<void> | null>(null);
+
+  const [vrcftConflictDismissed, setVrcftConflictDismissed] = useState(false);
+  const prevVrcftConflictRef = useRef(false);
+  const [dismissedFaceError, setDismissedFaceError] = useState('');
+  const [pausingFaceConflict, setPausingFaceConflict] = useState(false);
+
+  const refreshExtSpaceStatus = useCallback(async () => {
+    if (isOverlayModeRef.current || isFlashingRef.current) return;
+    if (extSpacePollInFlightRef.current) return extSpacePollInFlightRef.current;
+    let task: Promise<void> | null = null;
+    task = (async () => {
+      try {
+        const [extRes, cfgRes] = await Promise.allSettled([
+          callBridge<ExternalSpaceCalibStatus>('spacecalib.external_status'),
+          callBridge<SavedSpaceCalibConfig>('spacecalib.get_saved_config'),
+        ]);
+        if (appDisposedRef.current) return;
+        if (
+          extRes.status === 'fulfilled' &&
+          extRes.value &&
+          typeof extRes.value.installed === 'boolean'
+        ) {
+          setExtSpaceStatus(extRes.value);
+        }
+        if (
+          cfgRes.status === 'fulfilled' &&
+          cfgRes.value &&
+          typeof cfgRes.value.enabled === 'boolean'
+        ) {
+          setSavedSpaceEnabled(cfgRes.value.enabled);
+        }
+      } catch {
+        // Ignore before bridge is ready
+      } finally {
+        if (extSpacePollInFlightRef.current === task) {
+          extSpacePollInFlightRef.current = null;
+        }
+      }
+    })();
+    extSpacePollInFlightRef.current = task;
+    return task;
+  }, []);
+
+  useEffect(() => {
+    if (isOverlayMode || hudWindowMode !== 'normal') return;
+    void refreshExtSpaceStatus();
+    const id = window.setInterval(() => {
+      if (!document.hidden && !isFlashingRef.current) {
+        void refreshExtSpaceStatus();
+      }
+    }, 15000);
+    const onFocus = () => {
+      if (!document.hidden && !isFlashingRef.current) {
+        void refreshExtSpaceStatus();
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [isOverlayMode, hudWindowMode, telemetryConnected, refreshExtSpaceStatus]);
+
+  const handleSetExternalSpaceEnabled = useCallback(
+    async (enable: boolean) => {
+      if (togglingExtSpace) return;
+      setTogglingExtSpace(true);
+      try {
+        const res = await setExternalSpaceCalibEnabled(telemetryConnected, enable);
+        await refreshExtSpaceStatus();
+        const notice = formatExternalSpaceCalibToast(enable, res);
+        toast(notice.message, notice.isError);
+      } catch (e) {
+        toast(`操作外部 SpaceCalibrator 失败: ${String(e)}`, true);
+      } finally {
+        setTogglingExtSpace(false);
+      }
+    },
+    [refreshExtSpaceStatus, telemetryConnected, toast, togglingExtSpace],
+  );
+
+  const effectiveSpaceEnabled =
+    telemetryConnected && liveState?.spaceCalib
+      ? Boolean(liveState.spaceCalib.enabled)
+      : savedSpaceEnabled;
+  const extConflictActive = Boolean(
+    effectiveSpaceEnabled && isExternalSpaceCalibConflicting(extSpaceStatus),
+  );
+
+  useEffect(() => {
+    const prev = prevExtConflictRef.current;
+    prevExtConflictRef.current = extConflictActive;
+    if (!prev && extConflictActive) {
+      setExtConflictDismissed(false);
+    }
+  }, [extConflictActive]);
+
+  const liveFt = telemetryConnected ? liveState?.faceTracking : undefined;
+  const vrcftConflictActive = Boolean(
+    liveFt?.enabled && !liveFt?.paused && !liveFt?.config?.paused && liveFt?.vrcftConflict,
+  );
+  const facePortError =
+    liveFt?.enabled && liveFt?.lastError ? liveFt.lastError.trim() : '';
+
+  useEffect(() => {
+    const prev = prevVrcftConflictRef.current;
+    prevVrcftConflictRef.current = vrcftConflictActive;
+    if (!prev && vrcftConflictActive) {
+      setVrcftConflictDismissed(false);
+    }
+  }, [vrcftConflictActive]);
+
+  const handlePauseFaceForVrcft = useCallback(async () => {
+    if (pausingFaceConflict) return;
+    setPausingFaceConflict(true);
+    try {
+      await sendFaceTrackingUpdate(telemetryConnected, { action: 'set_paused', paused: true });
+      toast('已暂停内置 OSC 表情输出');
+    } catch (e) {
+      toast(`暂停面捕失败: ${String(e)}`, true);
+    } finally {
+      setPausingFaceConflict(false);
+    }
+  }, [pausingFaceConflict, telemetryConnected, toast]);
+
+  const dongleCountRef = useRef(0);
+  dongleCountRef.current = dongles.length;
+  const selectedDongleSerialRef = useRef(selectedDongleSerial);
+  selectedDongleSerialRef.current = selectedDongleSerial;
+
   const refreshDongles = useCallback(async (): Promise<void> => {
+    if (isFlashingRef.current) {
+      return;
+    }
     if (donglePollInFlightRef.current) {
       return donglePollInFlightRef.current;
     }
@@ -676,6 +1077,7 @@ export function App() {
       try {
         const res = await callBridge<{ dongles: BridgeDongle[] }>('dongles.snapshot', {
           ensureActive: true,
+          driverOnline: prevTelemetryConnectedRef.current,
         });
         const list = res.dongles ?? [];
         setDongles(list);
@@ -693,6 +1095,7 @@ export function App() {
     donglePollInFlightRef.current = task;
     return task;
   }, []);
+  refreshDonglesFnRef.current = refreshDongles;
 
   const openGuide = useCallback((triggerEl?: HTMLElement | null, step?: GuideStepId, route?: FirmwareRoute) => {
     if (isFlashingRef.current) {
@@ -801,6 +1204,19 @@ export function App() {
     [switchTab],
   );
 
+  const handleOpenDongleFirmware = useCallback(() => {
+    queueDevicesAction('auto-update', {
+      prefer: 'dongle',
+      targetDevice: selectedDongleSerialRef.current || undefined,
+    });
+    void switchTab('devices');
+  }, [queueDevicesAction, switchTab]);
+
+  const handleClearLogs = useCallback(() => {
+    pendingLogsRef.current = [];
+    setLiveLogs([]);
+  }, []);
+
   useEffect(() => {
     let disposed = false;
     const unsubs: Array<() => void> = [];
@@ -823,6 +1239,17 @@ export function App() {
         postOtaHandledRef.current = Boolean(info.launch.post_ota);
         setAppInfo(info);
         setVrOverlayVisible(info.vr_overlay_visible);
+
+        const rollbackErr = info.launch.ota_rollback_error?.trim();
+        if (rollbackErr && !info.launch.overlay_mode && !isUrlOverlayMode) {
+          const brief = rollbackErr.length > 120 ? `${rollbackErr.slice(0, 120)}…` : rollbackErr;
+          toast(`上次桌面端更新因文件占用或异常已安全回滚至旧版本：${brief}`, true, 8000);
+          pushLocalLog('error', `上次桌面端更新失败，已安全回滚至旧版本：${rollbackErr}`);
+        }
+
+        if (!info.launch.overlay_mode && !isUrlOverlayMode && info.bridge_loaded) {
+          void verifyBackendFlashStatus(false);
+        }
 
         const cliThemeRaw = info.launch.initial_theme?.toLowerCase();
         const cliTheme = cliThemeRaw === 'night' || cliThemeRaw === 'neon' ? 'dark' : cliThemeRaw;
@@ -867,11 +1294,15 @@ export function App() {
               lastCommittedStateRef.current = null;
               setLiveState(null);
               telemetryListenersRef.current.forEach((cb) => cb());
+              if (wasConnected) {
+                resyncMainCompositor('soft');
+              }
               if (!isFlashingRef.current) {
                 void refreshInstallerStatus();
               }
             } else if (!wasConnected) {
               setSteamvrRunning(true);
+              resyncMainCompositor('soft');
               if (!isFlashingRef.current) {
                 void refreshInstallerStatus();
               }
@@ -970,6 +1401,25 @@ export function App() {
         );
 
         registerUnsub(
+          await onEvent<{ visible: boolean }>('xjb://ui-visibility', (payload) => {
+            if (disposed || isOverlayModeRef.current) return;
+            const wasHidden = document.documentElement.dataset.xjbHidden === '1';
+            const nextVisible = Boolean(payload?.visible);
+            document.documentElement.dataset.xjbHidden = nextVisible ? '0' : '1';
+            if (wasHidden && nextVisible) {
+              resyncMainCompositor('hard');
+            }
+          }),
+        );
+
+        registerUnsub(
+          await onEvent<{ reason?: string }>('xjb://compositor-resync', () => {
+            if (disposed || isOverlayModeRef.current) return;
+            resyncMainCompositor('hard');
+          }),
+        );
+
+        registerUnsub(
           await onEvent<TelemetryState>('xjb://telemetry-state', (st) => {
             if (disposed) return;
             latestLiveStateRef.current = st;
@@ -979,10 +1429,12 @@ export function App() {
               setSteamvrRunning(true);
             }
 
-            // Feed 20Hz direct canvas subscribers (RoomView 3D) with zero React tree re-render
+            // Feed 20Hz direct canvas subscribers (RoomView 3D / VrOverlayView / FaceView) with zero React tree re-render
             telemetryListenersRef.current.forEach((cb) => cb());
 
-            if (document.hidden) return;
+            // In --overlay mode VrOverlayView manages its own visibility-gated throttled state;
+            // skipping root setLiveState prevents 5 Hz idle re-renders when Dashboard is closed.
+            if (document.hidden || isOverlayModeRef.current) return;
 
             const now = performance.now();
             const immediate = hasDiscreteTelemetryChange(lastCommittedStateRef.current, st);
@@ -1176,12 +1628,17 @@ export function App() {
           if (page === 'rf:scan') {
             window.setTimeout(async () => {
               if (disposed || isFlashingRef.current) return;
+              if (prevTelemetryConnectedRef.current) {
+                toast('SteamVR 追踪运行中，已跳过 2.4GHz 射频扫描以避免打断游戏追踪', true);
+                return;
+              }
               try {
                 const snap = await callBridge<{ dongles: BridgeDongle[] }>('dongles.snapshot', {
                   ensureActive: true,
+                  driverOnline: prevTelemetryConnectedRef.current,
                 });
                 const first = snap.dongles?.[0];
-                if (first && !disposed) {
+                if (first && !disposed && !prevTelemetryConnectedRef.current) {
                   await callBridge('dongles.scan_rf', { serial: first.serial, passes: 2 });
                   await refreshDongles();
                 }
@@ -1238,15 +1695,23 @@ export function App() {
         return;
       }
       const cur = activeTabRef.current;
+      const driverOnline = prevTelemetryConnectedRef.current;
       if (cur === 'rf' && fastRfPollRef.current) {
         // High-frequency ~5 Hz live RF spectrum + continuous waterfall polling
         void refreshDongles();
-      } else if (tickCount % 6 === 0) {
-        if (
-          !flashModalOpenRef.current &&
-          (cur === 'rf' || cur === 'devices' || hudWindowModeRef.current !== 'normal')
-        ) {
-          void refreshDongles();
+      } else if (!flashModalOpenRef.current) {
+        if (cur === 'rf') {
+          if (tickCount % 6 === 0) void refreshDongles();
+        } else if (cur === 'devices') {
+          // While SteamVR driver is online, live telemetry already updates tracker/receiver state:
+          // relax bridge control-only polling from 1.2 s to 4.0 s to avoid USB contention.
+          if (tickCount % (driverOnline ? 20 : 6) === 0) void refreshDongles();
+        } else if (hudWindowModeRef.current !== 'normal') {
+          // Mini HUD only needs an initial dongle slot list while driver is online; afterwards
+          // live battery/tracking status flows directly from TCP telemetry without touching USB HID.
+          if ((!driverOnline || dongleCountRef.current === 0) && tickCount % 6 === 0) {
+            void refreshDongles();
+          }
         }
       }
       // When 36840 telemetry TCP is connected, vrserver & our driver are demonstrably live:
@@ -1258,8 +1723,20 @@ export function App() {
       }
     }, 200);
 
-    const flushDeferredOnVisible = () => {
+    const flushDeferredOnVisible = (ev?: Event) => {
+      const wasHidden = document.documentElement.dataset.xjbHidden === '1';
+      if (!isOverlayModeRef.current) {
+        document.documentElement.dataset.xjbHidden = document.hidden ? '1' : '0';
+        setUiVisible(!document.hidden);
+      }
       if (document.hidden) return;
+      if (!isOverlayModeRef.current) {
+        if (wasHidden || ev?.type === 'visibilitychange') {
+          resyncMainCompositor('hard');
+        } else if (ev?.type === 'focus') {
+          resyncMainCompositor('soft');
+        }
+      }
       const latest = latestLiveStateRef.current;
       if (latest !== lastCommittedStateRef.current) {
         lastStateCommitAtRef.current = performance.now();
@@ -1288,6 +1765,9 @@ export function App() {
       }
     };
 
+    if (!isOverlayModeRef.current) {
+      setUiVisible(!document.hidden);
+    }
     window.addEventListener('focus', flushDeferredOnVisible);
     document.addEventListener('visibilitychange', flushDeferredOnVisible);
 
@@ -1302,6 +1782,19 @@ export function App() {
         window.clearTimeout(logFlushTimerRef.current);
         logFlushTimerRef.current = null;
       }
+      if (compositorResyncRafRef.current !== null) {
+        window.cancelAnimationFrame(compositorResyncRafRef.current);
+        compositorResyncRafRef.current = null;
+      }
+      if (compositorResyncRaf2Ref.current !== null) {
+        window.cancelAnimationFrame(compositorResyncRaf2Ref.current);
+        compositorResyncRaf2Ref.current = null;
+      }
+      compositorResyncPendingModeRef.current = null;
+      if (mainScrollRef.current) {
+        mainScrollRef.current.style.overflowY = '';
+        mainScrollRef.current.style.transform = '';
+      }
       window.removeEventListener('focus', flushDeferredOnVisible);
       document.removeEventListener('visibilitychange', flushDeferredOnVisible);
       unsubs.forEach((fn) => {
@@ -1312,7 +1805,7 @@ export function App() {
         }
       });
     };
-  }, [isUrlOverlayMode, refreshDongles, refreshInstallerStatus, checkDriverAfterStartup, switchTab, toast, pushLocalLog, queueDevicesAction]);
+  }, [isUrlOverlayMode, refreshDongles, refreshInstallerStatus, checkDriverAfterStartup, switchTab, toast, pushLocalLog, queueDevicesAction, verifyBackendFlashStatus, resyncMainCompositor]);
 
   // Unified alert toast, log & native desktop/VR notification whenever a new OTA version is discovered
   useEffect(() => {
@@ -1419,6 +1912,17 @@ export function App() {
       viewStageAnimRef.current.cancel();
       viewStageAnimRef.current = null;
     }
+    if (mainScrollRef.current && mainScrollRef.current.scrollTop !== 0) {
+      mainScrollRef.current.scrollTop = 0;
+    }
+
+    // Never kick off a translate3d WAAPI animation while hidden/minimized (e.g. deep-link restore),
+    // which can leave Chromium's scroll compositor transform layer stuck after restore.
+    if (document.hidden || document.documentElement.dataset.xjbHidden === '1') {
+      stage.style.transform = '';
+      stage.style.opacity = '';
+      return;
+    }
 
     const reduced = prefersReducedMotion();
     const duration = getMotionDuration(
@@ -1440,6 +1944,8 @@ export function App() {
     viewStageAnimRef.current = viewAnim;
     const clearViewAnim = () => {
       if (viewStageAnimRef.current === viewAnim) viewStageAnimRef.current = null;
+      stage.style.transform = '';
+      stage.style.opacity = '';
     };
     viewAnim.onfinish = clearViewAnim;
     viewAnim.oncancel = clearViewAnim;
@@ -1842,7 +2348,7 @@ export function App() {
 
   if (isOverlayMode) {
     return (
-      <VrOverlayView
+      <MemoVrOverlayView
         telemetryConnected={telemetryConnected}
         initialVisible={vrOverlayVisible}
         isUrlPreview={isUrlOverlayMode}
@@ -1859,7 +2365,7 @@ export function App() {
       <MiniTarkovWindow
         mode={hudWindowMode}
         isDark={isDark}
-        dongles={dongles}
+        dongles={effectiveDongles}
         liveState={liveState}
         alwaysOnTop={miniAlwaysOnTop}
         onSetMode={changeHudWindowMode}
@@ -1939,37 +2445,91 @@ export function App() {
         onMouseDown={handleHeaderMouseDown}
         className="relative z-20 grid shrink-0 grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2 px-6 pt-3 select-none xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] xl:gap-3"
       >
-        {/* Left: Optional Dismissed Status Badges */}
+        {/* Left: Optional Dismissed Status Badges (only shown after user collapses notices) */}
         <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap">
-          {isDriverReplaced && replacedBannerDismissed && (
-            <HBadge
-              tone="amber"
-              dot
-              onClick={() => setReplacedBannerDismissed(false)}
-            >
-              驱动被覆盖
-            </HBadge>
-          )}
+          {(() => {
+            const pills: Array<{
+              key: string;
+              label: string;
+              tone: 'amber' | 'rose' | 'sky';
+              restore: () => void;
+            }> = [];
 
-          {isDriverOutdated && outdatedBannerDismissed && (
-            <HBadge
-              tone="amber"
-              dot
-              onClick={() => setOutdatedBannerDismissed(false)}
-            >
-              驱动待升级
-            </HBadge>
-          )}
+            if (isDriverReplaced && replacedBannerDismissed) {
+              pills.push({
+                key: 'driver-replaced',
+                label: '驱动被覆盖',
+                tone: 'amber',
+                restore: () => setReplacedBannerDismissed(false),
+              });
+            }
+            if (isDriverOutdated && outdatedBannerDismissed) {
+              pills.push({
+                key: 'driver-outdated',
+                label: '驱动待升级',
+                tone: 'amber',
+                restore: () => setOutdatedBannerDismissed(false),
+              });
+            }
+            if (extConflictActive && extConflictDismissed) {
+              pills.push({
+                key: 'ext-spacecalib',
+                label: '校准冲突',
+                tone: 'amber',
+                restore: () => setExtConflictDismissed(false),
+              });
+            }
+            if (vrcftConflictActive && vrcftConflictDismissed) {
+              pills.push({
+                key: 'vrcft-conflict',
+                label: 'VRCFT 冲突',
+                tone: 'amber',
+                restore: () => setVrcftConflictDismissed(false),
+              });
+            }
+            if (facePortError && dismissedFaceError === facePortError) {
+              pills.push({
+                key: 'face-port-error',
+                label: '面捕端口异常',
+                tone: 'rose',
+                restore: () => setDismissedFaceError(''),
+              });
+            }
+            if (otaInfo?.hasUpdate && updateBannerDismissed) {
+              pills.push({
+                key: 'ota-update',
+                label: `新版本 ${otaInfo.latestVersion}`,
+                tone: 'sky',
+                restore: () => setUpdateBannerDismissed(false),
+              });
+            }
 
-          {otaInfo?.hasUpdate && (
-            <HBadge
-              tone="amber"
-              dot
-              onClick={() => void switchTab('firmware')}
-            >
-              发现新版 {otaInfo.latestVersion}
-            </HBadge>
-          )}
+            if (pills.length === 0) return null;
+            if (pills.length === 1) {
+              const p = pills[0];
+              return (
+                <HBadge key={p.key} tone={p.tone} dot onClick={p.restore}>
+                  {p.label}
+                </HBadge>
+              );
+            }
+            const aggTone = pills.some((p) => p.tone === 'rose')
+              ? 'rose'
+              : pills.some((p) => p.tone === 'amber')
+                ? 'amber'
+                : 'sky';
+            return (
+              <HBadge
+                tone={aggTone}
+                dot
+                onClick={() => {
+                  for (const p of pills) p.restore();
+                }}
+              >
+                {pills.length} 项提醒
+              </HBadge>
+            );
+          })()}
         </div>
 
         {/* Center: Airy Spectral Command Navigation */}
@@ -2207,7 +2767,7 @@ export function App() {
               </span>
               <div className="flex items-center gap-1.5">
                 <span className="xjb-val-pill rounded-md px-2 py-0.5 font-mono text-[10.5px] font-semibold">
-                  v{(appInfo?.version || '1.3.5.02').split('-')[0]}
+                  v{(appInfo?.version || '1.3.6').split('-')[0]}
                 </span>
                 <button
                   type="button"
@@ -2237,15 +2797,6 @@ export function App() {
                 <span className="font-mono text-[15px] font-bold text-zinc-900 dark:text-white">
                   {isSteamvrActive || telemetryConnected ? '运行中' : '未启动'}
                 </span>
-                {(telemetryConnected || isSteamvrActive) && (
-                  <HBadge
-                    tone={telemetryConnected ? 'emerald' : 'amber'}
-                    dot={telemetryConnected}
-                    className="px-2 py-0.5 text-[11px]"
-                  >
-                    {telemetryConnected ? '定位在线' : '等待驱动'}
-                  </HBadge>
-                )}
               </div>
             </div>
 
@@ -2265,14 +2816,6 @@ export function App() {
                     ? `${(liveState.room.settleSigma * 1000).toFixed(1)} mm`
                     : '--'}
                 </span>
-                {telemetryConnected && liveState?.room && (
-                  <HBadge
-                    tone={liveState.room.settled ? 'accent' : 'amber'}
-                    className="px-2 py-0.5 text-[11px]"
-                  >
-                    {liveState.room.settled ? '已收敛' : '收敛中'}
-                  </HBadge>
-                )}
               </div>
             </div>
 
@@ -2328,60 +2871,123 @@ export function App() {
         </div>
       </section>
 
-      <DriverMaintenanceBanner driver={driver} openDetails={() => void switchTab('firmware')} />
+      <GlobalNoticeBar
+        items={(() => {
+          const list: GlobalNoticeItem[] = [];
 
-      {/* Global Software OTA Update Banner */}
-      {otaInfo?.hasUpdate && !updateBannerDismissed && (
-        <div
-          role="status"
-          className="relative z-20 mx-4 mt-2.5 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-sky-500/[0.12] px-3.5 py-2 text-xs ring-1 ring-inset ring-sky-600/25 dark:bg-sky-400/[0.12] dark:ring-sky-300/25"
-        >
-          <div className="flex min-w-0 items-center gap-2.5">
-            <ArrowDownTrayIcon className="size-4 shrink-0 text-sky-700 dark:text-sky-300" />
-            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-              <span className="font-semibold text-sky-950 dark:text-sky-100">
-                发现 XJBHouse 新版本 {otaInfo.latestVersion}
-              </span>
-              <span className="text-[11px] text-sky-900/80 dark:text-sky-200/80">
-                当前 v{(appInfo?.version || '1.3.5.02').split('-')[0]} → {otaInfo.latestVersion}
-                {otaInfo.releaseName && otaInfo.releaseName !== otaInfo.latestVersion
+          if (bgFlashJob) {
+            const pct = Math.round(Math.max(0, Math.min(1, bgFlashJob.progress ?? 0)) * 100);
+            list.push({
+              id: 'bg-flash',
+              tone: 'amber',
+              pulse: true,
+              progress: bgFlashJob.progress ?? 0,
+              title: '后台正在刷写固件，请勿拔出 USB 设备或强行退出',
+              detail: `${pct}%${bgFlashJob.statusText ? ` · ${bgFlashJob.statusText}` : ''}`,
+            });
+          }
+
+          const driverItem = buildDriverNoticeItem(driver, () => void switchTab('firmware'));
+          if (driverItem) {
+            list.push(driverItem);
+          }
+
+          if (extConflictActive && !extConflictDismissed) {
+            list.push({
+              id: 'ext-spacecalib',
+              tone: 'amber',
+              title: externalSpaceCalibNoticeTitle(extSpaceStatus),
+              detail: '可能与内置空间校准争抢位姿导致漂移',
+              primaryAction: {
+                label: togglingExtSpace ? '停用中...' : '一键停用',
+                variant: 'amber',
+                disabled: togglingExtSpace,
+                onClick: () => void handleSetExternalSpaceEnabled(false),
+              },
+              onDismiss: () => setExtConflictDismissed(true),
+            });
+          }
+
+          if (vrcftConflictActive && !vrcftConflictDismissed) {
+            list.push({
+              id: 'vrcft-conflict',
+              tone: 'amber',
+              title: '检测到 VRCFaceTracking 正在同时运行',
+              detail: '争抢 VRChat OSC 9000 端口可能导致表情抽搐，建议关闭 VRCFT 或暂停内置输出',
+              primaryAction: {
+                label: pausingFaceConflict ? '暂停中...' : '暂停内置面捕',
+                variant: 'amber',
+                disabled: pausingFaceConflict,
+                onClick: () => void handlePauseFaceForVrcft(),
+              },
+              secondaryAction:
+                activeTab !== 'face'
+                  ? {
+                      label: '前往面捕',
+                      variant: 'secondary',
+                      onClick: () => void switchTab('face'),
+                    }
+                  : undefined,
+              onDismiss: () => setVrcftConflictDismissed(true),
+            });
+          }
+
+          if (facePortError && dismissedFaceError !== facePortError) {
+            list.push({
+              id: 'face-port-error',
+              tone: 'rose',
+              title: `面捕输入端口异常：${facePortError}`,
+              detail: '可在面捕页修改接收端口避免占用冲突',
+              primaryAction:
+                activeTab !== 'face'
+                  ? {
+                      label: '修改端口',
+                      variant: 'danger',
+                      onClick: () => void switchTab('face'),
+                    }
+                  : undefined,
+              onDismiss: () => setDismissedFaceError(facePortError),
+            });
+          }
+
+          if (otaInfo?.hasUpdate && !updateBannerDismissed) {
+            list.push({
+              id: 'ota-update',
+              tone: 'sky',
+              icon: 'update',
+              title: `发现 XJBHouse 新版本 ${otaInfo.latestVersion}`,
+              detail: `当前 v${(appInfo?.version || '1.3.6').split('-')[0]} → ${otaInfo.latestVersion}${
+                otaInfo.releaseName && otaInfo.releaseName !== otaInfo.latestVersion
                   ? ` · ${otaInfo.releaseName}`
-                  : ''}
-              </span>
-            </div>
-          </div>
+                  : ''
+              }`,
+              primaryAction: {
+                label: '立即前往更新',
+                variant: 'primary',
+                onClick: () => void switchTab('firmware'),
+              },
+              onDismiss: () => setUpdateBannerDismissed(true),
+            });
+          }
 
-          <div className="flex shrink-0 items-center gap-2">
-            <HButton
-              variant="primary"
-              size="xs"
-              onClick={() => void switchTab('firmware')}
-            >
-              立即前往更新
-            </HButton>
-            <button
-              type="button"
-              aria-label="暂时收起更新提示"
-              title="暂时收起更新提示"
-              onClick={() => setUpdateBannerDismissed(true)}
-              className="flex size-6 cursor-pointer items-center justify-center rounded-md text-sky-800/75 transition-colors duration-150 hover:bg-sky-500/15 hover:text-sky-950 dark:text-sky-200/75 dark:hover:bg-sky-300/15 dark:hover:text-sky-50"
-            >
-              <XMarkIcon className="size-3.5" />
-            </button>
-          </div>
-        </div>
-      )}
+          return list;
+        })()}
+      />
 
       {/* Main Content Stage */}
-      <main className="relative z-10 min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-6 pt-3 pb-4.5">
+      <main
+        ref={mainScrollRef}
+        className="relative z-10 min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-6 pt-3 pb-4.5"
+      >
         <div
+          key={activeTab}
           ref={viewStageRef}
           id={`tab-panel-${activeTab}`}
           role="tabpanel"
           aria-labelledby={`nav-tab-${activeTab}`}
           className="h-full"
         >
-          <ErrorBoundary scope="view" resetKey={activeTab}>
+          <ErrorBoundary scope="view" resetKey={activeTab} onError={handleViewErrorBoundary}>
           {activeTab === 'room' && (
             <RoomView
               isDark={isDark}
@@ -2399,8 +3005,12 @@ export function App() {
               telemetryConnected={telemetryConnected}
               steamvrRunning={isSteamvrActive}
               liveState={liveState}
-              dongles={dongles}
+              dongles={effectiveDongles}
               toast={toast}
+              externalStatus={extSpaceStatus}
+              togglingExternal={togglingExtSpace}
+              onSetExternalEnabled={handleSetExternalSpaceEnabled}
+              onSavedSpaceEnabledChange={setSavedSpaceEnabled}
             />
           )}
           {activeTab === 'face' && (
@@ -2416,27 +3026,22 @@ export function App() {
             />
           )}
           {activeTab === 'rf' && (
-            <RfView
+            <MemoRfView
               isDark={isDark}
-              dongles={dongles}
+              driverOnline={telemetryConnected}
+              dongles={effectiveDongles}
               selectedSerial={selectedDongleSerial}
               onSelectSerial={setSelectedDongleSerial}
               refreshDongles={refreshDongles}
               rfRenderer={rfRenderer}
               toast={toast}
-              onOpenDongleFirmware={() => {
-                queueDevicesAction('auto-update', {
-                  prefer: 'dongle',
-                  targetDevice: selectedDongleSerial || undefined,
-                });
-                void switchTab('devices');
-              }}
+              onOpenDongleFirmware={handleOpenDongleFirmware}
             />
           )}
           {activeTab === 'devices' && (
             <DevicesView
               isDark={isDark}
-              dongles={dongles}
+              dongles={effectiveDongles}
               selectedSerial={selectedDongleSerial}
               onSelectSerial={setSelectedDongleSerial}
               refreshDongles={refreshDongles}
@@ -2447,7 +3052,7 @@ export function App() {
               installerStatus={installerStatus}
               refreshInstallerStatus={refreshInstallerStatus}
               steamvrRunning={isSteamvrActive}
-              appVersion={appInfo?.version || '1.3.5.02'}
+              appVersion={appInfo?.version || '1.3.6'}
               pushLocalLog={pushLocalLog}
               pushLocalLogsBatch={pushLocalLogsBatch}
               guideOpen={guideOpen}
@@ -2458,10 +3063,10 @@ export function App() {
           )}
           {activeTab === 'bases' && <BasesView liveState={liveState} toast={toast} />}
           {activeTab === 'firmware' && (
-            <FirmwareView
+            <MemoFirmwareView
               installerStatus={installerStatus}
               refreshInstallerStatus={refreshInstallerStatusVoid}
-              dongles={dongles}
+              dongles={effectiveDongles}
               pushLocalLog={pushLocalLog}
               pushLocalLogsBatch={pushLocalLogsBatch}
               toast={toast}
@@ -2469,19 +3074,16 @@ export function App() {
               onRouteHandled={consumeFirmwareRoute}
               otaInfo={otaInfo}
               onOtaInfoChange={setOtaInfo}
-              appVersion={appInfo?.version || '1.3.5.02'}
+              appVersion={appInfo?.version || '1.3.6'}
               onOpenGuide={openGuide}
               onFlashBusyChange={handleFirmwareFlashBusyChange}
               onDeviceTypeBusyChange={handleDeviceTypeFlashBusyChange}
             />
           )}
           {activeTab === 'logs' && (
-            <LogsView
+            <MemoLogsView
               logs={liveLogs}
-              onClearLogs={() => {
-                pendingLogsRef.current = [];
-                setLiveLogs([]);
-              }}
+              onClearLogs={handleClearLogs}
               toast={toast}
             />
           )}
@@ -2498,7 +3100,10 @@ export function App() {
         triggerEl={guideTriggerEl}
         installerStatus={installerStatus}
         refreshInstallerStatus={refreshInstallerStatus}
-        dongles={dongles}
+        steamvrRunning={isSteamvrActive}
+        telemetryConnected={telemetryConnected}
+        appVersion={appInfo?.version || '1.3.6'}
+        dongles={effectiveDongles}
         refreshDongles={refreshDongles}
         pushLocalLog={pushLocalLog}
         pushLocalLogsBatch={pushLocalLogsBatch}

@@ -92,6 +92,7 @@ TEST(RawCapture, RecentCaptureKeepsTheLastSegmentsAndSavesThemAsOne) {
     }
     writer.WriteReport(100.0 + i, i >= 25 && i % 2 ? 2 : 1, true, bytes, sizeof bytes);
   }
+  writer.Flush();
   int files = 0;
   for (const auto& e : std::filesystem::directory_iterator(dir)) files += e.path().filename().string().rfind("recent-", 0) == 0;
   EXPECT_EQ(files, 3);

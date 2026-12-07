@@ -622,6 +622,107 @@ TEST(DeviceTrackerOutput, StockFilterHotToggleDisablesImprovementsAndSmoothingWh
   EXPECT_LT(afterSwitchX, beforeSwitchX + 0.10);
 }
 
+TEST(DeviceTrackerOutput, ThreeSlidersOrthogonalFormulasAndExemptionsForHmdAndCalibTracker) {
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+
+  TrackedObjectModel model;
+  model.points = {{{-0.05, 0.0, 0.0}}, {{0.05, 0.0, 0.0}}, {{0.0, 0.05, 0.0}}, {{0.0, -0.05, 0.0}}};
+  model.normals.assign(4, {0, 0, 1});
+  for (int i = 0; i < 4; ++i) model.channelToIndex[i] = i;
+
+  DeviceTracker limb("LHR-BODY-TK", model, &room);
+  DeviceTracker hmd("LHR-NATIVE-HMD", model, &room);
+  DeviceTracker calibTk("LHR-HEAD-CALIB", model, &room);
+  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) d->OnBaseConfig(Config(1), {});
+  limb.SetHoldStill(true);
+  hmd.SetHoldStill(false);
+  calibTk.SetHoldStill(true);
+  calibTk.SetCalibrationExempt(true);
+
+  auto seedAll = [&](double t, double x, double vx = 0.0) {
+    for (DeviceTracker* d : {&limb, &hmd, &calibTk}) {
+      LighthouseDirect::Seed s;
+      s.base = 1;
+      s.calibrated = true;
+      s.time = t;
+      s.baseFromImu.translation() = Eigen::Vector3d(x, 1.0, -2.0);
+      s.velocity = Eigen::Vector3d(vx, 0.0, 0.0);
+      ASSERT_TRUE(DeviceTrackerTestAccess::Core(*d).SeedPose(s));
+      DeviceTrackerTestAccess::SetNow(*d, t);
+    }
+  };
+
+  // 1. 预测 100% / 防抖 0% / 防飞 0% = 纯正原厂直出（无门控、零平滑、100% 加速度预测）
+  const OutputTuning pureStock = OutputTuning::FromSliders(100.0, 0.0, 0.0);
+  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) d->SetOutputTuning(pureStock);
+  EXPECT_DOUBLE_EQ(DeviceTrackerTestAccess::Core(limb).Filter().gateSigma, 0.0);
+  seedAll(60.00, 0.0);
+  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) DeviceTrackerTestAccess::UpdateOutput(*d);
+  seedAll(60.01, 0.12);
+  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) {
+    DeviceTrackerTestAccess::UpdateOutput(*d);
+    EXPECT_NEAR(d->Output().worldFromImu.translation().x(), 0.12, 1e-9);
+  }
+
+  // 2. 预测 75% / 防抖 50% / 防飞 50% -> 追踪器加速度权重连续为 50%，防飞门控 = 4.0 sigma，而 HMD 与校准 TK 保持 100% 加速度
+  const OutputTuning midPred = OutputTuning::FromSliders(75.0, 50.0, 50.0);
+  EXPECT_NEAR(midPred.accelerationWeight, 0.5, 1e-9);
+  EXPECT_NEAR(midPred.gateSigmaOverride, 4.0, 1e-9);
+  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) d->SetOutputTuning(midPred);
+  EXPECT_NEAR(DeviceTrackerTestAccess::Core(limb).Filter().gateSigma, 4.0, 1e-9);
+  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) {
+    ImuSample imu{};
+    imu.time = 60.014;
+    imu.accel = {20.0, 9.80665, 0.0};
+    d->OnImu(imu);
+    d->Process();
+  }
+  const double fullAccelX = hmd.Output().acceleration.x();
+  EXPECT_GT(fullAccelX, 15.0);
+  EXPECT_NEAR(calibTk.Output().acceleration.x(), fullAccelX, 1e-9);
+  EXPECT_NEAR(limb.Output().acceleration.x(), 0.5 * fullAccelX, 1e-9);
+
+  // 3. 正交解耦测试：预测 0%（强急停防甩）+ 防抖 0%（零平滑）+ 防飞 100%（强反光剔除 2.8 sigma）
+  const OutputTuning ortho = OutputTuning::FromSliders(0.0, 0.0, 100.0);
+  EXPECT_NEAR(ortho.antiOvershootStrength, 0.85, 1e-9);
+  EXPECT_NEAR(ortho.gateSigmaOverride, 2.8, 1e-9);
+  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) d->SetOutputTuning(ortho);
+  EXPECT_NEAR(DeviceTrackerTestAccess::Core(limb).Filter().gateSigma, 2.8, 1e-9);
+  seedAll(60.50, 0.0, 3.0);
+  for (int i = 1; i <= 20; ++i) {
+    for (DeviceTracker* d : {&limb, &hmd, &calibTk}) {
+      ImuSample imu{};
+      imu.time = 60.50 + i * 0.004;
+      imu.accel = {78.0, 9.80665, 0.0};
+      imu.saturated = 0x1;
+      d->OnImu(imu);
+    }
+  }
+  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) d->Process();
+  // 即使防抖=0%，预测=0% 的去程急停软拴绳仍独立压制普通 TK 削波前冲；HMD 与校准 TK 豁免不限幅
+  EXPECT_LT(limb.Output().worldFromImu.translation().x(), hmd.Output().worldFromImu.translation().x() - 0.08);
+  EXPECT_NEAR(calibTk.Output().worldFromImu.translation().x(), hmd.Output().worldFromImu.translation().x(), 1e-6);
+
+  // 4. 防抖 100%：普通 TK 平滑推进，HMD 与校准 TK 严格 0 延迟单帧直达；取消校准豁免后立即恢复平滑
+  const OutputTuning strongJitter = OutputTuning::FromSliders(50.0, 100.0, 50.0);
+  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) d->SetOutputTuning(strongJitter);
+  seedAll(61.00, 0.0);
+  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) DeviceTrackerTestAccess::UpdateOutput(*d);
+  seedAll(61.01, 0.15);
+  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) DeviceTrackerTestAccess::UpdateOutput(*d);
+  EXPECT_LT(limb.Output().worldFromImu.translation().x(), 0.10);
+  EXPECT_NEAR(hmd.Output().worldFromImu.translation().x(), 0.15, 1e-9);
+  EXPECT_NEAR(calibTk.Output().worldFromImu.translation().x(), 0.15, 1e-9);
+
+  calibTk.SetCalibrationExempt(false);
+  seedAll(61.02, 0.30);
+  DeviceTrackerTestAccess::UpdateOutput(calibTk);
+  EXPECT_GT(calibTk.Output().worldFromImu.translation().x(), 0.16);
+  EXPECT_LT(calibTk.Output().worldFromImu.translation().x(), 0.26);
+}
+
 TEST(DeviceRole, ComesFromDeviceClassOnly) {
   EXPECT_EQ(RoleFromConfig(R"({"device_class":"hmd","model_number":"Vive. MV"})"), DeviceRole::Hmd);
   EXPECT_EQ(RoleFromConfig(R"({"device_class":"controller","model_number":"Knuckles Right"})"), DeviceRole::Controller);

@@ -136,6 +136,15 @@ struct DoormanRepeaterStatus {
   int state = -1;           // its LED state (firmware 0x0032+): 0 looking for a main, 1 standby, 2 relaying, 3 weak signal
   std::array<double, 10> heardPerSec{};   // answers (RESPs) per second it hears, per slot of the main (DML_SLOTS)
   std::array<int, 10> heardRssi{};
+  // Live 16-channel adaptive-hopping status (cmd 0x27, XJBHouse read-only RF monitor).
+  bool haveChannelStats = false;
+  uint16_t channelMask = 0xFFFF;
+  uint16_t homeMask = 0xFFFF;
+  int hopAutoDropNow = 0;
+  uint32_t hopAutoDropTotal = 0;
+  std::array<uint8_t, 16> hopLoss{};
+  std::array<uint16_t, 16> hopAutoDropCount{};
+  std::array<uint16_t, 16> hopAutoDropSec{};
 };
 
 }  // namespace lh

@@ -423,6 +423,9 @@ impl VrOverlayController {
                             last_capture = None;
                             consecutive_submit_failures = 0;
                         }
+                        if let Some(st) = app.try_state::<crate::AppState>() {
+                            st.telemetry.set_ui_visible(is_vis, Some(&app));
+                        }
                         let _ = app.emit(
                             "xjb://vr-visibility",
                             json!({ "visible": is_vis, "headless": headless }),

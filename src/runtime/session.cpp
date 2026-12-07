@@ -203,6 +203,20 @@ class SessionImpl final : public Session, public InputSinkBase {
   bool Finished() const override { return finished_; }
   SessionSnapshot Snapshot() const override;
   std::vector<DeviceUpdate> Updates() const override;
+  uint64_t WaitForUpdates(uint64_t lastSeq, std::chrono::microseconds maxWait) const override {
+    uint64_t cur = updateSeq_.load(std::memory_order_acquire);
+    if (cur != lastSeq || stop_.load(std::memory_order_acquire)) return cur;
+    updateWaiters_.fetch_add(1, std::memory_order_acq_rel);
+    {
+      std::unique_lock wlock(updateWakeMutex_);
+      updateWakeCv_.wait_for(wlock, maxWait, [&] {
+        return updateSeq_.load(std::memory_order_acquire) != lastSeq || stop_.load(std::memory_order_acquire);
+      });
+      cur = updateSeq_.load(std::memory_order_acquire);
+    }
+    updateWaiters_.fetch_sub(1, std::memory_order_acq_rel);
+    return cur;
+  }
   double HostNow() const override {
     std::lock_guard lock(mutex_);
     if (options_.replayPath.empty() && running_) now_ = std::max(now_, SteadyNow());
@@ -405,6 +419,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   void SaveSettings();
   void SetOutputTuning(double positionSmoothing, double rotationSmoothing, bool reportAcceleration) override;
   void SetOutputTuning(const OutputTuning& tuning) override;
+  void SetCalibrationExemptDevices(const std::vector<std::string>& serials) override;
   void SetMixedLight(const MixedLightOptions& options) override;
   MixedLightOptions MixedLight() const override {
     std::lock_guard lock(mutex_);
@@ -429,6 +444,13 @@ class SessionImpl final : public Session, public InputSinkBase {
   bool Enabled(const DeviceId& id) const { return !disabled_.count(id); }
   void CollectLogs(Device* d);
   void MaybeSave();
+  void NotifyUpdate() {
+    updateSeq_.fetch_add(1, std::memory_order_release);
+    if (updateWaiters_.load(std::memory_order_acquire) > 0) {
+      std::lock_guard wlock(updateWakeMutex_);
+      updateWakeCv_.notify_all();
+    }
+  }
   void ResetRoomLocked(const std::string& why);
   bool LightMovedLockedBase(const RoomSolveOutput& out);
   std::map<uint32_t, int> lightStrikes_;  // LightMovedLockedBase: solves in a row that moved it
@@ -455,6 +477,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   std::string leftController_, rightController_;
   std::set<std::string> disabled_;
   std::set<std::string> disableImuDevices_;
+  std::set<std::string> calibExemptDevices_;
   OutputTuning outputTuning_{};
   std::map<std::string, std::string> roles_;  // settings.json "roles": serial -> tracked_controller_role
   bool persist_ = false;
@@ -488,6 +511,12 @@ class SessionImpl final : public Session, public InputSinkBase {
   std::string levelSettledRoom_;   // the room whose settled level was logged
   std::condition_variable solverWake_;
   std::thread solver_;
+  bool roomWatchDue_ = false;
+  bool roomSaveDue_ = false;
+  mutable std::mutex updateWakeMutex_;
+  mutable std::condition_variable updateWakeCv_;
+  std::atomic<uint64_t> updateSeq_{0};
+  mutable std::atomic<int> updateWaiters_{0};
 #ifdef LH_RUNTIME_USB
   std::unique_ptr<usb::UsbTransport> usb_;
 #endif
@@ -637,6 +666,7 @@ bool SessionImpl::PowerOff(const std::string& serial) {
 
 void SessionImpl::Stop() {
   stop_ = true;
+  NotifyUpdate();
 #ifdef LH_RUNTIME_USB
   std::unique_ptr<usb::UsbTransport> transport;
   { std::lock_guard lock(mutex_); transport = std::move(usb_); }
@@ -728,6 +758,7 @@ void SessionImpl::Emit(SessionEventType type, const std::string& serial, std::st
   if (events_.size() > 4096) events_.pop_front();
   const LogLevel l = level ? *level : ClassifyLog(text);
   events_.push_back({now_, type, serial, std::move(text), l});
+  NotifyUpdate();
 }
 
 void SessionImpl::OnDeviceAttached(const DeviceId& id, const std::string& configJson) {
@@ -834,8 +865,9 @@ bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
     d.imuFromHead = objectFromImu.inverse() * objectFromHead;
     model.serial = id;
     d.tracker = std::make_unique<DeviceTracker>(id, model, &room_);
-    d.tracker->SetOutputTuning(outputTuning_);
     d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
+    d.tracker->SetCalibrationExempt(calibExemptDevices_.count(id) > 0);
+    d.tracker->SetOutputTuning(outputTuning_);
     if (disableImuDevices_.count(id)) {
       d.tracker->SetImuDisabled(true);
       Emit(SessionEventType::Log, id, id + ": IMU disabled (optical-only mode via disableImuDevices)", LogLevel::Info);
@@ -1310,6 +1342,7 @@ void SessionImpl::Process(const DeviceId& id, Device& d) {
     d.lastState = out.state;
   }
   MaybeSave();
+  NotifyUpdate();
 }
 
 void SessionImpl::ObserveBaseConfig(const DeviceId& id, const BaseConfig& config, const BaseDynamicState& dynamic) {
@@ -1642,9 +1675,53 @@ bool SessionImpl::LightMovedLockedBase(const RoomSolveOutput& out) {
 void SessionImpl::SolverMain() {
   std::unique_lock lock(mutex_);
   while (!stop_) {
-    solverWake_.wait_for(lock, std::chrono::milliseconds(100));
+    solverWake_.wait_for(lock, std::chrono::milliseconds(100), [&] {
+      return stop_.load() || roomWatchDue_ || roomSaveDue_ || (newKeyframes_ && SolveDue());
+    });
     if (stop_) break;
     Tick();
+    if (roomWatchDue_ || roomSaveDue_) {
+      const bool doWatch = roomWatchDue_;
+      const bool doSave = roomSaveDue_ && persist_ && !roomPath_.empty() && room_.Dirty();
+      roomWatchDue_ = false;
+      roomSaveDue_ = false;
+      const std::string path = roomPath_;
+      const bool hadSeen = roomFileSeen_;
+      const uint64_t savedRev = room_.Revision();
+      const uint64_t savedResets = roomResets_;
+      std::string serialized;
+      if (doSave) serialized = room_.Serialize();
+      lock.unlock();
+
+      bool exists = true;
+      bool existsOk = false;
+      if (!path.empty() && (doWatch || doSave)) {
+        std::error_code ec;
+        exists = std::filesystem::exists(path, ec);
+        existsOk = !ec;
+      }
+      bool deleted = existsOk && !exists && hadSeen;
+      bool wrote = false;
+      std::string writeErr;
+      if (doSave && !deleted) {
+        wrote = RoomMap::WriteSerialized(path, serialized, &writeErr);
+      }
+
+      lock.lock();
+      if (stop_) break;
+      if (existsOk && exists) roomFileSeen_ = true;
+      if (deleted) {
+        roomFileSeen_ = false;
+        ResetRoomLocked("room map file deleted");
+      } else if (doSave) {
+        if (wrote) {
+          roomFileSeen_ = true;
+          if (roomResets_ == savedResets && room_.Revision() == savedRev) room_.ClearDirty();
+        } else if (!writeErr.empty()) {
+          Emit(SessionEventType::Log, "", writeErr);
+        }
+      }
+    }
     if (!newKeyframes_ || !SolveDue()) continue;
     newKeyframes_ = false;
     lastSolve_ = now_;
@@ -1708,9 +1785,25 @@ void SessionImpl::CollectLogs(Device* d) {
 }
 
 void SessionImpl::MaybeSave() {
-  WatchRoomFile();
-  if (!persist_ || !room_.Dirty()) return;
+  if (!persist_ || roomPath_.empty()) return;
   const double wall = SteadyNow();
+  if (solver_.joinable()) {
+    bool wake = false;
+    if (wall - lastRoomFileCheck_ >= 1.0) {
+      lastRoomFileCheck_ = wall;
+      roomWatchDue_ = true;
+      wake = true;
+    }
+    if (room_.Dirty() && wall - lastSave_ >= 10.0) {
+      lastSave_ = wall;
+      roomSaveDue_ = true;
+      wake = true;
+    }
+    if (wake) solverWake_.notify_one();
+    return;
+  }
+  WatchRoomFile();
+  if (!room_.Dirty()) return;
   if (wall - lastSave_ < 10.0) return;
   lastSave_ = wall;
   WatchRoomFile(true);  // never write over a deletion before it's seen
@@ -1989,10 +2082,23 @@ void SessionImpl::SetOutputTuning(double positionSmoothing, double rotationSmoot
     std::lock_guard lock(mutex_);
     next = outputTuning_;
   }
+  next.useThreeSliders = false;
   next.positionSmoothing = positionSmoothing;
   next.rotationSmoothing = rotationSmoothing;
   next.reportAcceleration = reportAcceleration;
+  next.accelerationWeight = reportAcceleration ? 1.0 : 0.0;
   SetOutputTuning(next);
+}
+
+void SessionImpl::SetCalibrationExemptDevices(const std::vector<std::string>& serials) {
+  std::lock_guard lock(mutex_);
+  std::set<std::string> next(serials.begin(), serials.end());
+  if (next == calibExemptDevices_) return;
+  calibExemptDevices_ = std::move(next);
+  for (auto& [id, d] : devices_) {
+    if (!d.tracker) continue;
+    d.tracker->SetCalibrationExempt(calibExemptDevices_.count(id) > 0);
+  }
 }
 
 void SessionImpl::SetOutputTuning(const OutputTuning& rawTuning) {
@@ -2009,29 +2115,42 @@ void SessionImpl::SetOutputTuning(const OutputTuning& rawTuning) {
   tuning.antiOvershootRotSmoothing = std::clamp(tuning.antiOvershootRotSmoothing, 0.0, 1.0);
   tuning.antiOvershootRecovery = std::clamp(tuning.antiOvershootRecovery, 0.0, 1.0);
   tuning.antiOvershootStrength = std::clamp(tuning.antiOvershootStrength, 0.0, 1.0);
+  tuning.predictionLevel = std::clamp(tuning.predictionLevel, 0.0, 100.0);
+  tuning.antiJitterLevel = std::clamp(tuning.antiJitterLevel, 0.0, 100.0);
+  tuning.antiFlyLevel = std::clamp(tuning.antiFlyLevel, 0.0, 100.0);
+  tuning.accelerationWeight = std::clamp(tuning.accelerationWeight, 0.0, 1.0);
   if (tuning == outputTuning_) return;
   outputTuning_ = tuning;
   for (auto& [id, d] : devices_) {
     if (!d.tracker) continue;
     d.tracker->SetOutputTuning(outputTuning_);
   }
-  const char* modeName = "classic";
-  switch (outputTuning_.mode) {
-    case OutputSmoothingMode::Classic: modeName = "classic"; break;
-    case OutputSmoothingMode::FastRecovery: modeName = "fast_recovery"; break;
-    case OutputSmoothingMode::AntiOvershoot: modeName = "anti_overshoot"; break;
-    case OutputSmoothingMode::Off: modeName = "off"; break;
+  char text[320];
+  if (outputTuning_.useThreeSliders) {
+    std::snprintf(text, sizeof text,
+                  "output tuning [pred %.0f%% | jitter %.0f%% | fly %.0f%%]: accel %.0f%%, anti %.0f%%, micro %.0f ms, rec %.0f ms, gate %.2f sigma (HMD & calib tracker exempt)",
+                  outputTuning_.predictionLevel, outputTuning_.antiJitterLevel, outputTuning_.antiFlyLevel,
+                  outputTuning_.accelerationWeight * 100, outputTuning_.antiOvershootStrength * 100,
+                  outputTuning_.antiOvershootPosSmoothing * 1000, outputTuning_.antiOvershootRecovery * 1000,
+                  outputTuning_.gateSigmaOverride);
+  } else {
+    const char* modeName = "classic";
+    switch (outputTuning_.mode) {
+      case OutputSmoothingMode::Classic: modeName = "classic"; break;
+      case OutputSmoothingMode::FastRecovery: modeName = "fast_recovery"; break;
+      case OutputSmoothingMode::AntiOvershoot: modeName = "anti_overshoot"; break;
+      case OutputSmoothingMode::Off: modeName = "off"; break;
+    }
+    std::snprintf(text, sizeof text,
+                  "output tuning [%s]: classic %.0f/%.0f ms, fast %.0f/%.0f/%.0f ms, anti %.0f/%.0f/%.0f ms (%.0f%%); acceleration %s; stock_filter %s",
+                  modeName, outputTuning_.positionSmoothing * 1000, outputTuning_.rotationSmoothing * 1000,
+                  outputTuning_.fastPosSmoothing * 1000, outputTuning_.fastRotSmoothing * 1000,
+                  outputTuning_.fastRecovery * 1000, outputTuning_.antiOvershootPosSmoothing * 1000,
+                  outputTuning_.antiOvershootRotSmoothing * 1000, outputTuning_.antiOvershootRecovery * 1000,
+                  outputTuning_.antiOvershootStrength * 100,
+                  outputTuning_.reportAcceleration ? "reported" : "not reported",
+                  outputTuning_.stockFilter ? "on" : "off");
   }
-  char text[280];
-  std::snprintf(text, sizeof text,
-                "output tuning [%s]: classic %.0f/%.0f ms, fast %.0f/%.0f/%.0f ms, anti %.0f/%.0f/%.0f ms (%.0f%%); acceleration %s; stock_filter %s",
-                modeName, outputTuning_.positionSmoothing * 1000, outputTuning_.rotationSmoothing * 1000,
-                outputTuning_.fastPosSmoothing * 1000, outputTuning_.fastRotSmoothing * 1000,
-                outputTuning_.fastRecovery * 1000, outputTuning_.antiOvershootPosSmoothing * 1000,
-                outputTuning_.antiOvershootRotSmoothing * 1000, outputTuning_.antiOvershootRecovery * 1000,
-                outputTuning_.antiOvershootStrength * 100,
-                outputTuning_.reportAcceleration ? "reported" : "not reported",
-                outputTuning_.stockFilter ? "on" : "off");
   Emit(SessionEventType::Log, "", text, LogLevel::Info);
 }
 
@@ -2180,8 +2299,9 @@ void SessionImpl::SetDeviceEnabled(const std::string& serial, bool enabled) {
       ApplyLearnedImu(serial, d.info.configJson, &model);
       model.serial = serial;
       d.tracker = std::make_unique<DeviceTracker>(serial, model, &room_);
-      d.tracker->SetOutputTuning(outputTuning_);
       d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
+      d.tracker->SetCalibrationExempt(calibExemptDevices_.count(serial) > 0);
+      d.tracker->SetOutputTuning(outputTuning_);
       if (disableImuDevices_.count(serial)) {
         d.tracker->SetImuDisabled(true);
         Emit(SessionEventType::Log, serial, serial + ": IMU disabled (optical-only mode via disableImuDevices)", LogLevel::Info);
@@ -2221,8 +2341,9 @@ void SessionImpl::ResetRoomLocked(const std::string& why) {
     ApplyLearnedImu(id, d.info.configJson, &model);
     model.serial = id;
     d.tracker = std::make_unique<DeviceTracker>(id, model, &room_);
-    d.tracker->SetOutputTuning(outputTuning_);
     d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
+    d.tracker->SetCalibrationExempt(calibExemptDevices_.count(id) > 0);
+    d.tracker->SetOutputTuning(outputTuning_);
     if (disableImuDevices_.count(id)) {
       d.tracker->SetImuDisabled(true);
       Emit(SessionEventType::Log, id, id + ": IMU disabled (optical-only mode via disableImuDevices)", LogLevel::Info);

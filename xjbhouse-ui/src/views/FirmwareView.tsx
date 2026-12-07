@@ -1,13 +1,12 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownTrayIcon,
   ArrowPathIcon,
   ArrowTopRightOnSquareIcon,
-  ArrowUturnLeftIcon,
   BoltIcon,
   BookOpenIcon,
   CheckCircleIcon,
-  CpuChipIcon,
+  DocumentTextIcon,
   ExclamationTriangleIcon,
   FolderOpenIcon,
   GlobeAltIcon,
@@ -19,7 +18,7 @@ import {
   callBridge,
   checkAppUpdate,
   downloadAndApplyUpdate,
-  formatBridgeError,
+  fetchAppChangelog,
   onEvent,
   openExternalUrl,
 } from '../backend';
@@ -27,13 +26,18 @@ import {
   HBadge,
   HButton,
   HCard,
+  HCollapse,
   HConfirmDialog,
   HInput,
   HSegmented,
   HSelect,
-  HSwitch,
   PixelBrandMark,
 } from '../components/ui';
+import {
+  mergeChangelogEntries,
+  parseChangelogBlocks,
+  parseInlineRuns,
+} from '../lib/changelog';
 import {
   EASE_MORPH,
   MOTION_DURATIONS,
@@ -45,9 +49,8 @@ import {
   formatVersionTag,
   isInstalledDriverOutdated,
   type BridgeDongle,
-  type FirmwareScanAll,
+  type ChangelogEntry,
   type InstallerStatus,
-  type JobStatus,
   type OtaChannelMode,
   type OtaCheckResult,
   type OtaProgressEvent,
@@ -284,20 +287,15 @@ function GithubMarkIcon({ className = 'size-4' }: { className?: string }) {
   );
 }
 
-const MAX_RESTORE_POLL_ERRORS = 15;
-const MAX_RESTORE_POLL_IDLE = 12;
-
 export function FirmwareView({
   installerStatus,
   refreshInstallerStatus,
   pushLocalLog,
-  pushLocalLogsBatch,
   toast,
   otaInfo,
   onOtaInfoChange,
   appVersion,
   onOpenGuide,
-  onFlashBusyChange,
   onDeviceTypeBusyChange,
   route,
   onRouteHandled,
@@ -318,6 +316,11 @@ export function FirmwareView({
   onDeviceTypeBusyChange?: (busy: boolean) => void;
 }) {
   const [showDeviceTypes, setShowDeviceTypes] = useState(false);
+  const [deviceTypeBusy, setDeviceTypeBusy] = useState(false);
+  const handleDeviceTypeBusyChange = (busy: boolean) => {
+    setDeviceTypeBusy(busy);
+    onDeviceTypeBusyChange?.(busy);
+  };
   useEffect(() => {
     if (!route) return;
     if (route.subTab === 'devicetype') setShowDeviceTypes(true);
@@ -331,42 +334,7 @@ export function FirmwareView({
   const [confirmUninstallOpen, setConfirmUninstallOpen] = useState(false);
   const [uninstallTriggerEl, setUninstallTriggerEl] = useState<HTMLElement | null>(null);
   const [driverActionPrompted, setDriverActionPrompted] = useState(false);
-
-  // Tracker stock firmware restore state (USB wired only)
-  const [fwScan, setFwScan] = useState<FirmwareScanAll | null>(null);
-  const [scanningRestore, setScanningRestore] = useState(false);
-  const [wiredSel, setWiredSel] = useState<Record<string, boolean>>({});
-  const [restoreJob, setRestoreJob] = useState<JobStatus | null>(null);
-  const [closingForRestore, setClosingForRestore] = useState(false);
-  const [restoreActionPrompted, setRestoreActionPrompted] = useState(false);
-  const [confirmRestoreOpen, setConfirmRestoreOpen] = useState(false);
-  const [restoreTriggerEl, setRestoreTriggerEl] = useState<HTMLElement | null>(null);
   const mountedRef = useRef(true);
-  const restoreInFlightRef = useRef(false);
-  const pushLocalLogRef = useRef(pushLocalLog);
-  pushLocalLogRef.current = pushLocalLog;
-  const pushLocalLogsBatchRef = useRef(pushLocalLogsBatch);
-  pushLocalLogsBatchRef.current = pushLocalLogsBatch;
-  const toastRef = useRef(toast);
-  toastRef.current = toast;
-  const onFlashBusyChangeRef = useRef(onFlashBusyChange);
-  onFlashBusyChangeRef.current = onFlashBusyChange;
-
-  const appendLocalLogs = useCallback((level: 'info' | 'warn' | 'error', lines: string[]) => {
-    const entries: Array<{ level: string; text: string }> = [];
-    for (const raw of lines ?? []) {
-      const line = (raw ?? '').trim();
-      if (line) entries.push({ level, text: line });
-    }
-    if (entries.length === 0) return;
-    if (pushLocalLogsBatchRef.current) {
-      pushLocalLogsBatchRef.current(entries);
-    } else {
-      for (const entry of entries) {
-        pushLocalLogRef.current(entry.level, entry.text);
-      }
-    }
-  }, []);
 
   const [locale, setLocale] = useState<UiLocale>(() => loadStoredLocale());
   const [localOtaInfo, setLocalOtaInfo] = useState<OtaCheckResult | null>(null);
@@ -376,6 +344,11 @@ export function FirmwareView({
   const [otaApplying, setOtaApplying] = useState(false);
   const [otaProgress, setOtaProgress] = useState<OtaProgressEvent | null>(null);
   const otaUnlistenRef = useRef<(() => void) | null>(null);
+  const [remoteChangelog, setRemoteChangelog] = useState<ChangelogEntry[]>([]);
+  const [changelogSource, setChangelogSource] = useState<string>('');
+  const [changelogLoading, setChangelogLoading] = useState(false);
+  const [selectedChangelogTag, setSelectedChangelogTag] = useState<string>('');
+  const autoFetchedChangelogRef = useRef(false);
 
   const effectiveOtaInfo = otaInfo !== undefined ? otaInfo : localOtaInfo;
   const updateOtaInfo = (info: OtaCheckResult | null) => {
@@ -388,18 +361,10 @@ export function FirmwareView({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      restoreInFlightRef.current = false;
-      onFlashBusyChangeRef.current?.(false);
       otaUnlistenRef.current?.();
       otaUnlistenRef.current = null;
     };
   }, []);
-
-  useEffect(() => {
-    const active = Boolean(restoreJob?.running) || closingForRestore;
-    if (!active && restoreInFlightRef.current) return;
-    onFlashBusyChangeRef.current?.(active);
-  }, [restoreJob?.running, closingForRestore]);
 
   useEffect(() => {
     if (autoCheckedOtaRef.current || effectiveOtaInfo) return;
@@ -415,247 +380,49 @@ export function FirmwareView({
       .catch(() => {});
   }, [effectiveOtaInfo, otaChannel, customMirror, onOtaInfoChange]);
 
+  const loadChangelog = useCallback(
+    async (forceRefresh = false) => {
+      setChangelogLoading(true);
+      try {
+        const mirrorArg = otaChannel === 'mirror' ? customMirror.trim() : '';
+        const res = await fetchAppChangelog(otaChannel, mirrorArg, forceRefresh);
+        if (!mountedRef.current) return;
+        if (res && !res.error && res.entries.length > 0) {
+          setRemoteChangelog(res.entries);
+          setChangelogSource(res.source || 'GitHub Releases');
+          if (forceRefresh) {
+            toast('更新日志已同步最新发行记录');
+          }
+        } else if (forceRefresh) {
+          toast(
+            res?.error ? `在线同步失败，已显示本地记录（${res.error}）` : '已显示当前内置更新日志',
+            Boolean(res?.error),
+          );
+        }
+      } catch (e) {
+        if (mountedRef.current && forceRefresh) {
+          toast(`同步更新日志失败: ${String(e)}`, true);
+        }
+      } finally {
+        if (mountedRef.current) {
+          setChangelogLoading(false);
+        }
+      }
+    },
+    [otaChannel, customMirror, toast],
+  );
+
+  useEffect(() => {
+    if (autoFetchedChangelogRef.current) return;
+    autoFetchedChangelogRef.current = true;
+    void loadChangelog(false);
+  }, [loadChangelog]);
+
   useEffect(() => {
     if (installerStatus?.steamvrRoot) {
       setSteamvrDraft(installerStatus.steamvrRoot);
     }
   }, [installerStatus?.steamvrRoot]);
-
-  const scanTrackersForRestore = useCallback(
-    async (silent = false) => {
-      if (scanningRestore || restoreJob?.running) return;
-      setScanningRestore(true);
-      try {
-        await callBridge('dongles.set_active', { active: false }).catch(() => {});
-        const curSteamvr = installerStatus?.steamvrRoot ?? steamvrDraft.trim();
-        const res = await callBridge<FirmwareScanAll>('firmware.scan_all', {
-          ...(curSteamvr ? { steamvr: curSteamvr } : {}),
-          includeRadios: true,
-        });
-        if (!mountedRef.current) return;
-        setFwScan(res);
-      } catch (e) {
-        if (!silent) {
-          toast(`扫描追踪器失败: ${formatBridgeError(e)}`, true);
-        }
-      } finally {
-        if (mountedRef.current) {
-          setScanningRestore(false);
-        }
-      }
-    },
-    [scanningRestore, restoreJob?.running, installerStatus?.steamvrRoot, steamvrDraft, toast],
-  );
-
-  const initialRestoreScanRef = useRef(Boolean(route));
-  useEffect(() => {
-    if (initialRestoreScanRef.current) return;
-    initialRestoreScanRef.current = true;
-    void scanTrackersForRestore(true);
-  }, [scanTrackersForRestore]);
-
-  const scanTrackersForRestoreRef = useRef(scanTrackersForRestore);
-  scanTrackersForRestoreRef.current = scanTrackersForRestore;
-
-  // Poll job.status while tracker firmware restore is running
-  useEffect(() => {
-    if (!restoreJob?.running || closingForRestore) return;
-    let cancelled = false;
-    let timerId: number | null = null;
-    let consecutiveErrors = 0;
-    let consecutiveIdle = 0;
-
-    const failRestorePolling = (errMsg: string) => {
-      restoreInFlightRef.current = false;
-      onFlashBusyChangeRef.current?.(false);
-      setRestoreJob({
-        running: false,
-        finished: true,
-        ok: false,
-        progress: 0,
-        statusText: errMsg,
-        error: errMsg,
-        logs: [],
-      });
-      toastRef.current(errMsg, true);
-      pushLocalLogRef.current('error', errMsg);
-    };
-
-    const pollOnce = () => {
-      if (cancelled) return;
-      timerId = window.setTimeout(async () => {
-        timerId = null;
-        if (cancelled) return;
-        try {
-          const next = await callBridge<JobStatus>('job.status');
-          if (cancelled || !mountedRef.current) return;
-          if (!next || typeof next !== 'object') {
-            consecutiveErrors += 1;
-            if (consecutiveErrors >= MAX_RESTORE_POLL_ERRORS) {
-              failRestorePolling('无法获取恢复固件进度（返回数据无效），请检查连接后重试');
-              return;
-            }
-            pollOnce();
-            return;
-          }
-          consecutiveErrors = 0;
-          setRestoreJob(next);
-          if (!next.running && next.finished) {
-            restoreInFlightRef.current = false;
-            onFlashBusyChangeRef.current?.(false);
-            appendLocalLogs(next.ok ? 'info' : 'error', next.logs ?? []);
-            if (next.ok) {
-              toastRef.current(next.statusText || '追踪器原厂固件已恢复');
-              pushLocalLogRef.current('info', next.statusText || '追踪器原厂固件恢复完成');
-            } else if (next.error) {
-              toastRef.current(next.error, true);
-              pushLocalLogRef.current('error', next.error);
-            }
-            void scanTrackersForRestoreRef.current(true);
-            return;
-          }
-          if (!next.running && !next.finished) {
-            consecutiveIdle += 1;
-            if (consecutiveIdle >= MAX_RESTORE_POLL_IDLE) {
-              failRestorePolling('恢复状态异常：后台任务未在运行且未返回完成结果，请检查连接后重试');
-              return;
-            }
-          } else {
-            consecutiveIdle = 0;
-          }
-        } catch (err) {
-          if (cancelled || !mountedRef.current) return;
-          consecutiveErrors += 1;
-          if (consecutiveErrors >= MAX_RESTORE_POLL_ERRORS) {
-            failRestorePolling(`轮询恢复固件状态连续失败：${formatBridgeError(err)}`);
-            return;
-          }
-        }
-        pollOnce();
-      }, 280);
-    };
-
-    pollOnce();
-    return () => {
-      cancelled = true;
-      if (timerId !== null) window.clearTimeout(timerId);
-    };
-  }, [restoreJob?.running, closingForRestore, appendLocalLogs]);
-
-  const executeTrackerRestore = async () => {
-    if (
-      restoreInFlightRef.current ||
-      !fwScan ||
-      restoreJob?.running ||
-      closingForRestore ||
-      otaApplying
-    ) {
-      return;
-    }
-    const curSteamvr = (installerStatus?.steamvrRoot || steamvrDraft).trim();
-    if (!curSteamvr) {
-      toast('恢复原厂固件需要先指定有效的 SteamVR 安装目录', true);
-      return;
-    }
-
-    const selected = (fwScan.wiredDevices ?? []).filter((w) => wiredSel[w.serial] ?? true);
-    if (selected.length === 0) {
-      toast('请至少选择一台有线追踪器', true);
-      return;
-    }
-
-    restoreInFlightRef.current = true;
-    onFlashBusyChangeRef.current?.(true);
-
-    try {
-      const liveSt = await callBridge<InstallerStatus>('installer.status').catch(() => null);
-      if (!mountedRef.current) return;
-      const liveRunning = liveSt?.runningRuntimes ?? installerStatus?.runningRuntimes ?? [];
-      if (liveRunning.length > 0) {
-        setClosingForRestore(true);
-        setRestoreJob({
-          running: true,
-          finished: false,
-          ok: false,
-          progress: 0.05,
-          statusText: '正在强制结束 Steam / SteamVR...',
-          error: '',
-          logs: [`[前置检查] 检测到运行中进程 (${liveRunning.join('、')})，正在强制结束...`],
-        });
-        await callBridge('runtimes.close');
-        await new Promise((resolve) => window.setTimeout(resolve, 350));
-        const afterSt = await callBridge<InstallerStatus>('installer.status').catch(() => null);
-        await refreshInstallerStatus();
-        if (!mountedRef.current) return;
-        const remaining = afterSt?.runningRuntimes ?? [];
-        if (remaining.length > 0) {
-          const errMsg = `无法强制结束以下进程：${remaining.join('、')}，请手动关闭 Steam / SteamVR 后重试`;
-          restoreInFlightRef.current = false;
-          onFlashBusyChangeRef.current?.(false);
-          setRestoreActionPrompted(true);
-          setClosingForRestore(false);
-          setRestoreJob({
-            running: false,
-            finished: true,
-            ok: false,
-            progress: 0,
-            statusText: errMsg,
-            error: errMsg,
-            logs: [`[前置检查] ${errMsg}`],
-          });
-          toast(errMsg, true);
-          pushLocalLog('error', errMsg);
-          return;
-        }
-        pushLocalLog('info', '恢复原厂固件前已强制结束 Steam / SteamVR');
-      }
-      const snap = await callBridge<JobStatus>('firmware.flash_wired', {
-        restore: true,
-        serials: selected.map((w) => w.serial),
-        steamvr: curSteamvr,
-      });
-      if (!mountedRef.current) return;
-      if (!snap || typeof snap !== 'object') {
-        throw new Error('恢复原厂固件启动失败：后台未返回有效状态');
-      }
-      setClosingForRestore(false);
-      setRestoreJob(snap);
-      if (!snap.running) {
-        restoreInFlightRef.current = false;
-        onFlashBusyChangeRef.current?.(false);
-        if (snap.finished) {
-          appendLocalLogs(snap.ok ? 'info' : 'error', snap.logs ?? []);
-          if (snap.ok) {
-            toast(snap.statusText || '追踪器原厂固件已恢复');
-            pushLocalLog('info', snap.statusText || '追踪器原厂固件恢复完成');
-          } else {
-            const errMsg = snap.error || snap.statusText || '恢复原厂固件失败';
-            toast(errMsg, true);
-            pushLocalLog('error', errMsg);
-          }
-          void scanTrackersForRestoreRef.current(true);
-        }
-      }
-    } catch (e) {
-      restoreInFlightRef.current = false;
-      onFlashBusyChangeRef.current?.(false);
-      const msg = formatBridgeError(e);
-      if (mountedRef.current) {
-        setClosingForRestore(false);
-        setRestoreJob({
-          running: false,
-          finished: true,
-          ok: false,
-          progress: 0,
-          statusText: msg,
-          error: msg,
-          logs: [],
-        });
-      }
-      toast(msg, true);
-      pushLocalLog('error', msg);
-    }
-  };
 
   const handleLocaleChange = (next: UiLocale) => {
     setLocale(next);
@@ -725,7 +492,7 @@ export function FirmwareView({
   const stRunningRuntimes = st?.runningRuntimes ?? [];
   const hasRunning = stRunningRuntimes.length > 0;
   const runningRuntimesKey = stRunningRuntimes.join('|');
-  const cleanVersion = (appVersion || st?.version || '1.3.5.02').split('-')[0].replace(/^v/i, '');
+  const cleanVersion = (appVersion || st?.version || '1.3.6').split('-')[0].replace(/^v/i, '');
   const outdated = isInstalledDriverOutdated(st, appVersion);
   const needsDriverInstall = Boolean(
     st?.steamvrValid && (!st.installed || outdated || Boolean(st.replaced)),
@@ -738,7 +505,6 @@ export function FirmwareView({
   useEffect(() => {
     if (!hasRunning) {
       setDriverActionPrompted(false);
-      setRestoreActionPrompted(false);
     }
   }, [hasRunning]);
 
@@ -778,10 +544,12 @@ export function FirmwareView({
         toast(`检查更新失败: ${res.error}`, true);
       } else if (res.hasUpdate) {
         toast(`发现新版本 ${res.latestVersion}`);
+        setSelectedChangelogTag(formatVersionTag(res.latestVersion));
       } else {
         toast('当前已是最新版本');
       }
       setOtaProgress(null);
+      void loadChangelog(false);
     } catch (e) {
       toast(`检查更新失败: ${String(e)}`, true);
       setOtaProgress(null);
@@ -791,7 +559,7 @@ export function FirmwareView({
   };
 
   const handleApplyUpdate = async () => {
-    if (!effectiveOtaInfo?.downloadUrl || otaApplying || otaChecking || restoreJob?.running) return;
+    if (!effectiveOtaInfo?.downloadUrl || otaApplying || otaChecking) return;
     setOtaApplying(true);
     setOtaProgress({
       stage: 'checking',
@@ -937,9 +705,34 @@ export function FirmwareView({
     };
   }, []);
 
-  const releaseDate = formatPublishedDate(effectiveOtaInfo?.publishedAt);
-  const trimmedNotes = (effectiveOtaInfo?.notes ?? '').trim();
   const aboutCopy = ABOUT_COPY_BY_LOCALE[locale];
+
+  const changelogEntries = useMemo(
+    () =>
+      mergeChangelogEntries({
+        currentVersion: cleanVersion,
+        otaInfo: effectiveOtaInfo,
+        remoteEntries: remoteChangelog,
+      }),
+    [cleanVersion, effectiveOtaInfo, remoteChangelog],
+  );
+
+  const activeChangelog = useMemo(() => {
+    if (changelogEntries.length === 0) return null;
+    if (selectedChangelogTag) {
+      const found = changelogEntries.find(
+        (e) => e.normalizedTag.toLowerCase() === selectedChangelogTag.toLowerCase(),
+      );
+      if (found) return found;
+    }
+    return changelogEntries[0];
+  }, [changelogEntries, selectedChangelogTag]);
+
+  const activeChangelogBlocks = useMemo(
+    () => (activeChangelog ? parseChangelogBlocks(activeChangelog.notes) : []),
+    [activeChangelog],
+  );
+  const activeChangelogDate = formatPublishedDate(activeChangelog?.publishedAt);
 
   const driverUpToDate = Boolean(
     st && st.steamvrValid && st.installed && !outdated && !st.replaced,
@@ -954,22 +747,19 @@ export function FirmwareView({
   );
   const appHasUpdate = Boolean(effectiveOtaInfo?.hasUpdate);
 
-  const wiredList = fwScan?.wiredDevices ?? [];
-  const selectedWiredCount = wiredList.filter((w) => wiredSel[w.serial] ?? true).length;
-  const restoreBusy = Boolean(restoreJob?.running) || closingForRestore || otaApplying;
-
   return (
     <div className="grid h-full grid-cols-12 gap-4 overflow-y-auto pr-0.5">
-      {/* LEFT COLUMN: SteamVR Driver Status + Software Update + Tracker Stock Firmware Restore */}
+      {/* LEFT COLUMN: SteamVR Driver Status + Software Update + Changelog */}
       <div className="col-span-12 flex min-h-0 flex-col gap-3.5 lg:col-span-6">
-        {showDeviceTypes && (
-          <DeviceTypePanel
-            steamvr={installerStatus?.steamvrRoot}
-            onFlashBusyChange={onDeviceTypeBusyChange}
-          />
-        )}
-        {/* Card 1: SteamVR Driver Status */}
-        <HCard className="flex flex-col gap-3 p-4">
+        <div className="shrink-0">
+          <HCollapse open={showDeviceTypes} innerClassName="pb-3.5" unmountOnExit>
+            <DeviceTypePanel
+              steamvr={installerStatus?.steamvrRoot}
+              onFlashBusyChange={handleDeviceTypeBusyChange}
+            />
+          </HCollapse>
+          {/* Card 1: SteamVR Driver Status */}
+          <HCard className="flex flex-col gap-3 p-4">
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
             <div className="flex items-center gap-2.5">
               <div className="flex size-8 items-center justify-center rounded-xl bg-zinc-900/[0.05] text-zinc-700 ring-1 ring-inset ring-zinc-900/8 dark:bg-white/[0.06] dark:text-zinc-200 dark:ring-white/10">
@@ -981,7 +771,14 @@ export function FirmwareView({
             </div>
 
             <div className="flex items-center gap-1.5">
-              <HButton size="xs" variant="secondary" onClick={() => setShowDeviceTypes((v) => !v)}>设备类型</HButton>
+              <HButton
+                size="xs"
+                variant="secondary"
+                disabled={deviceTypeBusy}
+                onClick={() => setShowDeviceTypes((v) => !v)}
+              >
+                设备类型
+              </HButton>
               {onOpenGuide && (
                 <HButton variant="soft" size="xs" onClick={(e) => onOpenGuide(e.currentTarget)}>
                   <BookOpenIcon className="size-3.5" />
@@ -999,111 +796,169 @@ export function FirmwareView({
             </div>
           </div>
 
-          {/* 2 Status Tiles: SteamVR Driver + Stock Backup */}
-          <div className="grid shrink-0 grid-cols-2 gap-3">
-            <div
-              className={`rounded-2xl p-3 transition-colors ${
-                driverUpToDate
-                  ? 'bg-emerald-500/[0.08] ring-1 ring-inset ring-emerald-500/32 dark:bg-emerald-400/[0.09] dark:ring-emerald-400/32'
-                  : driverNeedsAction
-                    ? 'bg-amber-500/[0.10] ring-1 ring-inset ring-amber-500/35 dark:bg-amber-400/[0.09] dark:ring-amber-300/30'
-                    : driverInvalid
-                      ? 'bg-rose-500/[0.08] ring-1 ring-inset ring-rose-500/28 dark:bg-rose-400/[0.08] dark:ring-rose-400/28'
-                      : 'glass-well'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-1.5">
-                <span className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                  SteamVR 驱动
-                </span>
-                {driverUpToDate && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300">
-                    <CheckCircleIcon className="size-3.5" />
-                    最新版本
-                  </span>
-                )}
-                {driverNeedsAction && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/18 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-400/18 dark:text-amber-200">
-                    <ExclamationTriangleIcon className="size-3.5" />
-                    {outdated ? '需要更新' : st?.replaced ? '需要修复' : '待注入'}
-                  </span>
-                )}
-              </div>
-
-              <div className="mt-1.5">
-                {!st ? (
-                  <HBadge tone="zinc">读取中</HBadge>
-                ) : !st.steamvrValid ? (
-                  <div className="flex items-center gap-1.5 text-sm font-bold text-rose-700 dark:text-rose-300">
-                    <ExclamationTriangleIcon className="size-4 shrink-0" />
-                    <span>目录无效，请重新指定</span>
-                  </div>
-                ) : driverUpToDate ? (
-                  <div className="flex items-center gap-1.5 font-mono text-base font-bold text-emerald-800 dark:text-emerald-200">
-                    <CheckCircleIcon className="size-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+          {/* Inline Driver Status + Actions Bar */}
+          <div
+            className={`flex shrink-0 flex-wrap items-center justify-between gap-2.5 rounded-2xl px-3.5 py-2.5 transition-colors ${
+              driverUpToDate
+                ? 'bg-emerald-500/[0.08] ring-1 ring-inset ring-emerald-500/32 dark:bg-emerald-400/[0.09] dark:ring-emerald-400/32'
+                : driverNeedsAction
+                  ? 'bg-amber-500/[0.10] ring-1 ring-inset ring-amber-500/35 dark:bg-amber-400/[0.09] dark:ring-amber-300/30'
+                  : driverInvalid
+                    ? 'bg-rose-500/[0.08] ring-1 ring-inset ring-rose-500/28 dark:bg-rose-400/[0.08] dark:ring-rose-400/28'
+                    : 'glass-well'
+            }`}
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              {!st ? (
+                <HBadge tone="zinc">读取中</HBadge>
+              ) : !st.steamvrValid ? (
+                <div className="flex items-center gap-1.5 text-sm font-bold text-rose-700 dark:text-rose-300">
+                  <ExclamationTriangleIcon className="size-4 shrink-0" />
+                  <span>目录无效，请重新指定</span>
+                </div>
+              ) : driverUpToDate ? (
+                <>
+                  <div className="flex items-center gap-1.5 font-mono text-sm font-bold text-emerald-800 dark:text-emerald-200">
+                    <CheckCircleIcon className="size-4.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
                     <span>已注入 {formatVersionTag(st.installedVersion || st.version)}</span>
                   </div>
-                ) : outdated ? (
-                  <div className="space-y-0.5">
-                    <div className="flex items-center gap-1.5 font-mono text-sm font-bold text-amber-900 dark:text-amber-100">
-                      <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-300" />
-                      <span>
-                        {(st.installedVersion ?? '').trim()
-                          ? `${formatVersionTag(st.installedVersion)} → v${cleanVersion}`
-                          : `待升级 → v${cleanVersion}`}
-                      </span>
-                    </div>
-                    <div className="text-[11px] font-medium text-amber-800/85 dark:text-amber-200/80">
-                      请点击下方「同步升级驱动」完成更新
-                    </div>
+                  <span className="inline-flex items-center rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300">
+                    最新版本
+                  </span>
+                </>
+              ) : outdated ? (
+                <>
+                  <div className="flex items-center gap-1.5 font-mono text-sm font-bold text-amber-900 dark:text-amber-100">
+                    <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-300" />
+                    <span>
+                      {(st.installedVersion ?? '').trim()
+                        ? `${formatVersionTag(st.installedVersion)} → v${cleanVersion}`
+                        : `待升级 → v${cleanVersion}`}
+                    </span>
                   </div>
-                ) : st.replaced ? (
-                  <div className="space-y-0.5">
-                    <div className="flex items-center gap-1.5 text-sm font-bold text-amber-900 dark:text-amber-100">
-                      <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-300" />
-                      <span>驱动已被 SteamVR 更新覆盖</span>
-                    </div>
-                    <div className="text-[11px] font-medium text-amber-800/85 dark:text-amber-200/80">
-                      请点击下方「修复驱动」重新注入
-                    </div>
+                  <span className="inline-flex items-center rounded-full bg-amber-500/18 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-400/18 dark:text-amber-200">
+                    需要更新
+                  </span>
+                </>
+              ) : st.replaced ? (
+                <>
+                  <div className="flex items-center gap-1.5 text-sm font-bold text-amber-900 dark:text-amber-100">
+                    <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-300" />
+                    <span>驱动已被覆盖</span>
                   </div>
-                ) : (
-                  <div className="space-y-0.5">
-                    <div className="flex items-center gap-1.5 text-sm font-bold text-amber-900 dark:text-amber-100">
-                      <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-300" />
-                      <span>当前为 SteamVR 原厂驱动</span>
-                    </div>
-                    <div className="text-[11px] font-medium text-amber-800/85 dark:text-amber-200/80">
-                      请点击下方「注入驱动」启用 XJBHouse
-                    </div>
+                  <span className="inline-flex items-center rounded-full bg-amber-500/18 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-400/18 dark:text-amber-200">
+                    需要修复
+                  </span>
+                </>
+              ) : (
+                <>
+                  <div className="flex items-center gap-1.5 text-sm font-bold text-amber-900 dark:text-amber-100">
+                    <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-300" />
+                    <span>SteamVR 原厂驱动</span>
                   </div>
-                )}
-              </div>
+                  <span className="inline-flex items-center rounded-full bg-amber-500/18 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-400/18 dark:text-amber-200">
+                    待注入
+                  </span>
+                </>
+              )}
             </div>
 
-            <div className="glass-well flex flex-col justify-between rounded-2xl p-3">
-              <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                原厂备份
-              </div>
-              <div className="mt-1.5">
-                {st?.hasStockBackup ? (
-                  <div className="flex items-center gap-1.5 text-sm font-bold text-zinc-900 dark:text-white">
-                    <CheckCircleIcon className="size-4 shrink-0 text-sky-500 dark:text-sky-400" />
-                    <span>已安全备份</span>
-                  </div>
-                ) : (
-                  <HBadge tone="zinc">尚未生成备份</HBadge>
-                )}
-              </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <HButton
+                variant="primary"
+                size="xs"
+                disabled={
+                  installerBusy ||
+                  (showRunningBanner && hasRunning) ||
+                  !st?.steamvrValid ||
+                  !st?.packageHasDriver
+                }
+                onClick={() => {
+                  if (hasRunning) {
+                    setDriverActionPrompted(true);
+                    toast('请先关闭运行中的 Steam / SteamVR 再注入驱动');
+                    return;
+                  }
+                  void runInstallerMutation('installer.install');
+                }}
+              >
+                <BoltIcon className="size-3.5" />
+                {st?.installed
+                  ? outdated
+                    ? '同步升级驱动'
+                    : '重新注入'
+                  : st?.replaced
+                    ? '修复驱动'
+                    : '注入驱动'}
+              </HButton>
+
+              <HButton
+                variant="danger"
+                size="xs"
+                disabled={
+                  installerBusy ||
+                  (showRunningBanner && hasRunning) ||
+                  !st?.steamvrValid ||
+                  (!st?.installed && !st?.hasStockBackup)
+                }
+                onClick={(e) => {
+                  if (hasRunning) {
+                    setDriverActionPrompted(true);
+                    toast('请先关闭运行中的 Steam / SteamVR 再卸载驱动');
+                    return;
+                  }
+                  setUninstallTriggerEl(e.currentTarget);
+                  setConfirmUninstallOpen(true);
+                }}
+              >
+                卸载还原原厂
+              </HButton>
             </div>
           </div>
 
-          {/* SteamVR Directory Path */}
-          <div className="shrink-0 space-y-1">
-            <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">
-              SteamVR 安装目录
-            </div>
-            <div className="flex items-center gap-1.5">
+          {/* FLIP Reflow Region: SteamVR Path + Running Warning + Conditional Logs */}
+          <div ref={driverFlipRef} className="-m-1 flex flex-col gap-2.5 overflow-clip p-1">
+            {showRunningBanner && st && (
+              <div
+                ref={runningBannerRef}
+                className="shrink-0 space-y-1.5 rounded-xl bg-amber-500/[0.08] p-3 ring-1 ring-inset ring-amber-500/22 dark:bg-amber-400/[0.07] dark:ring-amber-300/20"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-800 dark:text-amber-200/90">
+                    <ExclamationTriangleIcon className="size-3.5 text-amber-600 dark:text-amber-300/85" />
+                    检测到运行中的进程
+                  </span>
+                  <HButton
+                    variant="amber"
+                    size="xs"
+                    disabled={closingRuntimes}
+                    onClick={async () => {
+                      setClosingRuntimes(true);
+                      try {
+                        await callBridge('runtimes.close');
+                        toast('已关闭 Steam / SteamVR');
+                      } catch (e) {
+                        toast(String(e), true);
+                      } finally {
+                        setClosingRuntimes(false);
+                        await refreshInstallerStatus();
+                      }
+                    }}
+                  >
+                    {closingRuntimes ? '正在关闭...' : '一键关闭 Steam / SteamVR'}
+                  </HButton>
+                </div>
+                <div className="font-mono text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
+                  {stRunningRuntimes.join(' · ')}
+                </div>
+              </div>
+            )}
+
+            {/* SteamVR Directory Path */}
+            <div data-flip-id="driver-path" className="flex shrink-0 items-center gap-2">
+              <span className="shrink-0 text-xs font-semibold text-zinc-600 dark:text-zinc-300">
+                SteamVR 目录
+              </span>
               <HInput
                 mono
                 value={steamvrDraft}
@@ -1150,97 +1005,6 @@ export function FirmwareView({
                 浏览
               </HButton>
             </div>
-          </div>
-
-          {/* FLIP Reflow Region: Running Warning + Driver Actions + Conditional Logs */}
-          <div ref={driverFlipRef} className="-m-1 flex flex-col gap-2.5 overflow-clip p-1">
-            {showRunningBanner && st && (
-              <div
-                ref={runningBannerRef}
-                className="shrink-0 space-y-1.5 rounded-xl bg-amber-500/[0.08] p-3 ring-1 ring-inset ring-amber-500/22 dark:bg-amber-400/[0.07] dark:ring-amber-300/20"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-800 dark:text-amber-200/90">
-                    <ExclamationTriangleIcon className="size-3.5 text-amber-600 dark:text-amber-300/85" />
-                    检测到运行中的进程
-                  </span>
-                  <HButton
-                    variant="amber"
-                    size="xs"
-                    disabled={closingRuntimes}
-                    onClick={async () => {
-                      setClosingRuntimes(true);
-                      try {
-                        await callBridge('runtimes.close');
-                        toast('已关闭 Steam / SteamVR');
-                      } catch (e) {
-                        toast(String(e), true);
-                      } finally {
-                        setClosingRuntimes(false);
-                        await refreshInstallerStatus();
-                      }
-                    }}
-                  >
-                    {closingRuntimes ? '正在关闭...' : '一键关闭 Steam / SteamVR'}
-                  </HButton>
-                </div>
-                <div className="font-mono text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
-                  {stRunningRuntimes.join(' · ')}
-                </div>
-              </div>
-            )}
-
-            <div data-flip-id="driver-actions" className="grid shrink-0 grid-cols-2 gap-2.5">
-              <HButton
-                variant="primary"
-                size="sm"
-                disabled={
-                  installerBusy ||
-                  (showRunningBanner && hasRunning) ||
-                  !st?.steamvrValid ||
-                  !st?.packageHasDriver
-                }
-                onClick={() => {
-                  if (hasRunning) {
-                    setDriverActionPrompted(true);
-                    toast('请先关闭运行中的 Steam / SteamVR 再注入驱动');
-                    return;
-                  }
-                  void runInstallerMutation('installer.install');
-                }}
-              >
-                <BoltIcon className="size-3.5" />
-                {st?.installed
-                  ? outdated
-                    ? '同步升级驱动'
-                    : '重新注入'
-                  : st?.replaced
-                    ? '修复驱动'
-                    : '注入驱动'}
-              </HButton>
-
-              <HButton
-                variant="danger"
-                size="sm"
-                disabled={
-                  installerBusy ||
-                  (showRunningBanner && hasRunning) ||
-                  !st?.steamvrValid ||
-                  (!st?.installed && !st?.hasStockBackup)
-                }
-                onClick={(e) => {
-                  if (hasRunning) {
-                    setDriverActionPrompted(true);
-                    toast('请先关闭运行中的 Steam / SteamVR 再卸载驱动');
-                    return;
-                  }
-                  setUninstallTriggerEl(e.currentTarget);
-                  setConfirmUninstallOpen(true);
-                }}
-              >
-                卸载还原原厂
-              </HButton>
-            </div>
 
             {installerLogs.length > 0 && (
               <div
@@ -1254,9 +1018,10 @@ export function FirmwareView({
             )}
           </div>
         </HCard>
+        </div>
 
         {/* Card 2: Software Version & Online OTA Updates */}
-        <HCard className="flex flex-col gap-3 p-4">
+        <HCard className="shrink-0 space-y-3 p-4">
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
             <div className="flex items-center gap-2.5">
               <div className="flex size-8 items-center justify-center rounded-xl bg-zinc-900/[0.05] text-zinc-700 ring-1 ring-inset ring-zinc-900/8 dark:bg-white/[0.06] dark:text-zinc-200 dark:ring-white/10">
@@ -1285,110 +1050,60 @@ export function FirmwareView({
             )}
           </div>
 
-          {/* Version Overview Strip */}
-          <div className="grid shrink-0 grid-cols-2 gap-3">
-            <div
-              className={`rounded-2xl p-3 transition-colors ${
-                appUpToDate
+          {/* Inline Version + Update Actions Bar */}
+          <div
+            className={`flex shrink-0 flex-wrap items-center justify-between gap-2.5 rounded-2xl px-3.5 py-2.5 transition-colors ${
+              appHasUpdate
+                ? 'bg-amber-500/[0.10] ring-1 ring-inset ring-amber-500/35 dark:bg-amber-400/[0.09] dark:ring-amber-300/30'
+                : appUpToDate
                   ? 'bg-emerald-500/[0.08] ring-1 ring-inset ring-emerald-500/32 dark:bg-emerald-400/[0.09] dark:ring-emerald-400/32'
                   : 'glass-well'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-1.5">
-                <span className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                  当前安装版本
-                </span>
-                {appUpToDate && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300">
-                    <CheckCircleIcon className="size-3.5" />
-                    最新
-                  </span>
-                )}
-              </div>
-              <div
-                className={`mt-1 flex items-center gap-1.5 font-mono text-base font-bold ${
-                  appUpToDate
-                    ? 'text-emerald-800 dark:text-emerald-200'
-                    : 'text-zinc-900 dark:text-white'
-                }`}
-              >
-                {appUpToDate && (
-                  <CheckCircleIcon className="size-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                )}
-                <span>XJBHouse v{cleanVersion}</span>
-              </div>
-            </div>
-
-            <div
-              className={`rounded-2xl p-3 transition-colors ${
-                appHasUpdate
-                  ? 'bg-amber-500/[0.10] ring-1 ring-inset ring-amber-500/35 dark:bg-amber-400/[0.09] dark:ring-amber-300/30'
-                  : 'glass-well'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-1.5">
-                <span className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                  远端最新版本
-                </span>
-                {appHasUpdate && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/18 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-400/18 dark:text-amber-200">
-                    <ExclamationTriangleIcon className="size-3.5" />
+            }`}
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              {appHasUpdate && effectiveOtaInfo ? (
+                <>
+                  <div className="flex items-center gap-1.5 font-mono text-sm font-bold text-amber-900 dark:text-amber-100">
+                    <ExclamationTriangleIcon className="size-4.5 shrink-0 text-amber-600 dark:text-amber-300" />
+                    <span>
+                      v{cleanVersion} → {formatVersionTag(effectiveOtaInfo.latestVersion)}
+                    </span>
+                  </div>
+                  <span className="inline-flex items-center rounded-full bg-amber-500/18 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-400/18 dark:text-amber-200">
                     有可用更新
                   </span>
-                )}
-              </div>
-              <div
-                className={`mt-1 flex items-center gap-1.5 font-mono text-base font-bold ${
-                  appHasUpdate
-                    ? 'text-amber-900 dark:text-amber-100'
-                    : 'text-zinc-900 dark:text-white'
-                }`}
-              >
-                {appHasUpdate ? (
-                  <ExclamationTriangleIcon className="size-5 shrink-0 text-amber-600 dark:text-amber-300" />
-                ) : appUpToDate ? (
-                  <CheckCircleIcon className="size-4 shrink-0 text-emerald-500/85 dark:text-emerald-400/85" />
-                ) : null}
-                <span>
-                  {effectiveOtaInfo && !effectiveOtaInfo.error && effectiveOtaInfo.latestVersion
-                    ? formatVersionTag(effectiveOtaInfo.latestVersion)
-                    : '--'}
-                </span>
-              </div>
-            </div>
-          </div>
-
-          {appHasUpdate && effectiveOtaInfo && (
-            <div className="flex shrink-0 items-center justify-between gap-2 rounded-xl bg-amber-500/[0.10] px-3.5 py-2 text-xs ring-1 ring-inset ring-amber-500/28 dark:bg-amber-400/[0.09] dark:ring-amber-300/25">
-              <span className="inline-flex items-center gap-1.5 font-semibold text-amber-900 dark:text-amber-100">
-                <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-300" />
-                检测到新版软件 {formatVersionTag(effectiveOtaInfo.latestVersion)}，点击下方即可自动下载更新
-              </span>
-            </div>
-          )}
-
-          {/* OTA Channel + Action Row */}
-          <div className="grid shrink-0 grid-cols-1 gap-2 sm:grid-cols-[1fr_auto] sm:items-end">
-            <div className="space-y-1">
-              <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">
-                更新下载通道
-              </div>
-              <HSelect<OtaChannelMode>
-                value={otaChannel}
-                disabled={otaChecking || otaApplying}
-                options={[
-                  { value: 'auto', label: '自动优选（国内友好）' },
-                  { value: 'mirror', label: '国内镜像加速' },
-                  { value: 'direct', label: 'GitHub 直连' },
-                ]}
-                onChange={handleChannelChange}
-                className="w-full"
-              />
+                  {effectiveOtaInfo.assetSize > 0 && (
+                    <span className="font-mono text-[11px] tabular-nums text-amber-800/80 dark:text-amber-200/75">
+                      {formatBytesMB(effectiveOtaInfo.assetSize)}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div
+                    className={`flex items-center gap-1.5 font-mono text-sm font-bold ${
+                      appUpToDate
+                        ? 'text-emerald-800 dark:text-emerald-200'
+                        : 'text-zinc-900 dark:text-white'
+                    }`}
+                  >
+                    {appUpToDate && (
+                      <CheckCircleIcon className="size-4.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    )}
+                    <span>XJBHouse v{cleanVersion}</span>
+                  </div>
+                  {appUpToDate && (
+                    <span className="inline-flex items-center rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300">
+                      最新
+                    </span>
+                  )}
+                </>
+              )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
               <HButton
-                size="sm"
+                size="xs"
                 variant={effectiveOtaInfo?.hasUpdate ? 'secondary' : 'primary'}
                 disabled={otaChecking || otaApplying}
                 onClick={() => void handleCheckUpdate()}
@@ -1403,9 +1118,9 @@ export function FirmwareView({
 
               {effectiveOtaInfo?.hasUpdate && effectiveOtaInfo.downloadUrl && (
                 <HButton
-                  size="sm"
+                  size="xs"
                   variant="primary"
-                  disabled={otaApplying || otaChecking || restoreBusy}
+                  disabled={otaApplying || otaChecking}
                   onClick={() => void handleApplyUpdate()}
                 >
                   <ArrowDownTrayIcon className="size-3.5" />
@@ -1415,7 +1130,7 @@ export function FirmwareView({
 
               {effectiveOtaInfo?.releasePageUrl && (
                 <HButton
-                  size="sm"
+                  size="xs"
                   variant="secondary"
                   onClick={() => void handleOpenUrl(effectiveOtaInfo.releasePageUrl)}
                 >
@@ -1426,211 +1141,264 @@ export function FirmwareView({
             </div>
           </div>
 
-          {otaChannel === 'mirror' && (
-            <HInput
-              mono
-              value={customMirror}
-              onChange={handleMirrorChange}
-              placeholder="默认自动优选国内镜像，或填 https://..."
-              className="w-full"
+          {/* Inline OTA Channel Selector */}
+          <div className="flex shrink-0 items-center gap-2">
+            <span className="shrink-0 text-xs font-semibold text-zinc-600 dark:text-zinc-300">
+              更新下载通道
+            </span>
+            <HSelect<OtaChannelMode>
+              value={otaChannel}
+              disabled={otaChecking || otaApplying}
+              options={[
+                { value: 'auto', label: '自动优选' },
+                { value: 'mirror', label: '国内镜像加速' },
+                { value: 'direct', label: 'GitHub 直连' },
+              ]}
+              onChange={handleChannelChange}
+              className="min-w-0 flex-1"
             />
-          )}
+          </div>
 
-          {otaProgress && (
-            <div className="glass-well shrink-0 space-y-2 rounded-2xl p-3">
-              <div className="flex items-center justify-between gap-2 text-xs">
-                <span
-                  className={`truncate font-medium ${
-                    otaProgress.stage === 'error'
-                      ? 'text-rose-700 dark:text-rose-300/90'
-                      : otaProgress.stage === 'done' || otaProgress.stage === 'applying'
-                        ? 'text-emerald-700 dark:text-emerald-300/90'
-                        : 'text-zinc-700 dark:text-zinc-300'
-                  }`}
-                >
-                  {otaProgress.message || '正在处理更新...'}
-                </span>
-                <span className="shrink-0 font-mono text-xs tabular-nums text-zinc-500 dark:text-zinc-400">
-                  {otaProgress.downloadedBytes > 0
-                    ? otaProgress.totalBytes > 0
-                      ? `${formatBytesMB(otaProgress.downloadedBytes)} / ${formatBytesMB(otaProgress.totalBytes)}`
-                      : formatBytesMB(otaProgress.downloadedBytes)
-                    : `${otaPct}%`}
-                </span>
-              </div>
-              <div className="relative h-2 w-full overflow-hidden rounded-[3px] bg-zinc-900/12 dark:bg-white/10">
-                <div
-                  className="xjb-slider-fill h-full w-full origin-left transition-transform duration-180 ease-in-out motion-reduce:transition-none"
-                  style={{ transform: `scaleX(${otaPct / 100})` }}
-                />
-                <div className="pixel-segment-overlay absolute inset-0" />
-              </div>
+          <HCollapse open={otaChannel === 'mirror'}>
+            <div className="p-0.5 -m-0.5">
+              <HInput
+                mono
+                value={customMirror}
+                onChange={handleMirrorChange}
+                placeholder="默认自动优选国内镜像，或填 https://..."
+                className="w-full"
+              />
             </div>
-          )}
+          </HCollapse>
 
-          {effectiveOtaInfo?.error && (
-            <div className="shrink-0 rounded-xl bg-rose-500/[0.08] px-3.5 py-2 text-xs text-rose-800 ring-1 ring-inset ring-rose-500/20 dark:bg-rose-400/[0.08] dark:text-rose-300 dark:ring-rose-400/22">
-              检查更新异常：{effectiveOtaInfo.error}
-            </div>
-          )}
-
-          {effectiveOtaInfo?.hasUpdate && (
-            <div className="glass-well flex max-h-28 flex-col gap-1.5 rounded-2xl p-3">
-              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-900/[0.07] pb-1 dark:border-white/8">
-                <span className="text-xs font-semibold text-zinc-900 dark:text-white">
-                  {effectiveOtaInfo.releaseName || effectiveOtaInfo.latestVersion}
-                </span>
-                <div className="flex items-center gap-2 font-mono text-xs tabular-nums text-zinc-500 dark:text-zinc-400">
-                  {effectiveOtaInfo.assetSize > 0 && (
-                    <span>{formatBytesMB(effectiveOtaInfo.assetSize)}</span>
-                  )}
-                  {releaseDate && <span>{releaseDate}</span>}
-                </div>
-              </div>
-              <div className="min-h-0 flex-1 overflow-y-auto whitespace-pre-wrap text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">
-                {trimmedNotes ||
-                  '本次发行包含功能改进与问题修复，点击「一键更新并重启」即可自动升级。'}
-              </div>
-            </div>
-          )}
-        </HCard>
-
-        {/* Card 3: Tracker Stock Firmware Restore (USB Wired Only) */}
-        <HCard className="flex flex-1 flex-col justify-between gap-3 p-4">
-          <div className="space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
-              <div className="flex items-center gap-2.5">
-                <div className="flex size-8 items-center justify-center rounded-xl bg-zinc-900/[0.05] text-zinc-700 ring-1 ring-inset ring-zinc-900/8 dark:bg-white/[0.06] dark:text-zinc-200 dark:ring-white/10">
-                  <CpuChipIcon className="size-4" />
-                </div>
-                <span className="text-sm font-semibold text-zinc-900 dark:text-white">
-                  恢复固件
-                </span>
-                <HBadge tone="zinc">USB 有线</HBadge>
-              </div>
-
-              <HButton
-                variant="secondary"
-                size="xs"
-                disabled={scanningRestore || restoreBusy}
-                onClick={() => void scanTrackersForRestore(false)}
-              >
-                <ArrowPathIcon
-                  className={`size-3.5 text-zinc-500 dark:text-zinc-300 ${
-                    scanningRestore ? 'animate-spin' : ''
-                  }`}
-                />
-                扫描
-              </HButton>
-            </div>
-
-            {restoreActionPrompted && hasRunning && st && (
-              <div className="flex items-center justify-between gap-2 rounded-xl bg-amber-500/[0.09] px-3 py-2 text-xs ring-1 ring-inset ring-amber-500/24 dark:bg-amber-400/[0.08] dark:ring-amber-300/22">
-                <span className="inline-flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-200">
-                  <ExclamationTriangleIcon className="size-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
-                  检测到运行中的进程
-                </span>
-                <HButton
-                  variant="amber"
-                  size="xs"
-                  disabled={closingRuntimes}
-                  onClick={async () => {
-                    setClosingRuntimes(true);
-                    try {
-                      await callBridge('runtimes.close');
-                      toast('已关闭 Steam / SteamVR');
-                    } catch (e) {
-                      toast(String(e), true);
-                    } finally {
-                      setClosingRuntimes(false);
-                      await refreshInstallerStatus();
-                    }
-                  }}
-                >
-                  {closingRuntimes ? '关闭中...' : '一键关闭 Steam / SteamVR'}
-                </HButton>
-              </div>
-            )}
-
-            {wiredList.length === 0 ? (
-              <div className="glass-well rounded-xl px-3.5 py-4 text-center text-xs text-zinc-500 dark:text-zinc-400">
-                未检测到 USB 有线连接的追踪器
-              </div>
-            ) : (
-              <div className="max-h-32 space-y-1.5 overflow-y-auto pr-0.5">
-                {wiredList.map((w) => {
-                  const checked = wiredSel[w.serial] ?? true;
-                  return (
-                    <div
-                      key={w.serial}
-                      className="glass-well flex items-center justify-between gap-2 rounded-xl px-3 py-2"
-                    >
-                      <div className="flex min-w-0 items-center gap-2">
-                        <span className="truncate font-mono text-xs font-semibold text-zinc-900 dark:text-white">
-                          {w.modelName} · {w.serial}
-                        </span>
-                        <HBadge tone={w.hasStockImage ? 'emerald' : 'amber'}>
-                          {w.hasStockImage ? '原厂镜像就绪' : '需 SteamVR 目录'}
-                        </HBadge>
-                      </div>
-                      <HSwitch
-                        ariaLabel={`恢复 ${w.modelName} · ${w.serial} 原厂固件`}
-                        checked={checked}
-                        disabled={restoreBusy}
-                        onChange={(v) => setWiredSel((prev) => ({ ...prev, [w.serial]: v }))}
-                      />
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {restoreJob && (restoreJob.running || restoreJob.finished) && (
-              <div className="glass-well space-y-1.5 rounded-xl p-2.5">
+          <HCollapse open={Boolean(otaProgress)} unmountOnExit>
+            {otaProgress && (
+              <div className="glass-well shrink-0 space-y-2 rounded-2xl p-3">
                 <div className="flex items-center justify-between gap-2 text-xs">
                   <span
                     className={`truncate font-medium ${
-                      restoreJob.error
-                        ? 'text-rose-700 dark:text-rose-300'
-                        : restoreJob.finished && restoreJob.ok
-                          ? 'text-emerald-700 dark:text-emerald-300'
-                          : 'text-zinc-700 dark:text-zinc-200'
+                      otaProgress.stage === 'error'
+                        ? 'text-rose-700 dark:text-rose-300/90'
+                        : otaProgress.stage === 'done' || otaProgress.stage === 'applying'
+                          ? 'text-emerald-700 dark:text-emerald-300/90'
+                          : 'text-zinc-700 dark:text-zinc-300'
                     }`}
                   >
-                    {restoreJob.error || restoreJob.statusText || '正在恢复原厂固件...'}
+                    {otaProgress.message || '正在处理更新...'}
                   </span>
-                  <span className="shrink-0 font-mono text-[11px] tabular-nums text-zinc-500 dark:text-zinc-400">
-                    {Math.round(Math.max(0, Math.min(1, Number.isFinite(restoreJob.progress) ? restoreJob.progress : 0)) * 100)}%
+                  <span className="shrink-0 font-mono text-xs tabular-nums text-zinc-500 dark:text-zinc-400">
+                    {otaProgress.downloadedBytes > 0
+                      ? otaProgress.totalBytes > 0
+                        ? `${formatBytesMB(otaProgress.downloadedBytes)} / ${formatBytesMB(otaProgress.totalBytes)}`
+                        : formatBytesMB(otaProgress.downloadedBytes)
+                      : `${otaPct}%`}
                   </span>
                 </div>
-                <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-zinc-900/12 dark:bg-white/10">
+                <div className="relative h-2 w-full overflow-hidden rounded-[3px] bg-zinc-900/12 dark:bg-white/10">
                   <div
-                    className="xjb-slider-fill h-full w-full origin-left transition-transform duration-150"
-                    style={{
-                      transform: `scaleX(${Math.max(0, Math.min(1, Number.isFinite(restoreJob.progress) ? restoreJob.progress : 0))})`,
-                    }}
+                    className="xjb-slider-fill h-full w-full origin-left transition-transform duration-180 ease-in-out motion-reduce:transition-none"
+                    style={{ transform: `scaleX(${otaPct / 100})` }}
                   />
+                  <div className="pixel-segment-overlay absolute inset-0" />
                 </div>
               </div>
             )}
+          </HCollapse>
+
+          <HCollapse open={Boolean(effectiveOtaInfo?.error)} unmountOnExit>
+            <div className="shrink-0 rounded-xl bg-rose-500/[0.08] px-3.5 py-2 text-xs text-rose-800 ring-1 ring-inset ring-rose-500/20 dark:bg-rose-400/[0.08] dark:text-rose-300 dark:ring-rose-400/22">
+              检查更新异常：{effectiveOtaInfo?.error}
+            </div>
+          </HCollapse>
+        </HCard>
+
+        {/* Card 3: Release Changelog */}
+        <HCard className="flex min-h-[240px] flex-1 flex-col gap-2 overflow-hidden p-4">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-900/[0.08] pb-2 dark:border-white/10">
+            <div className="flex items-center gap-2.5">
+              <div className="flex size-8 items-center justify-center rounded-xl bg-zinc-900/[0.05] text-zinc-700 ring-1 ring-inset ring-zinc-900/8 dark:bg-white/[0.06] dark:text-zinc-200 dark:ring-white/10">
+                <DocumentTextIcon className="size-4" />
+              </div>
+              <span className="text-sm font-semibold text-zinc-900 dark:text-white">
+                更新日志
+              </span>
+              {changelogSource ? (
+                <span
+                  title={`同步来源：${changelogSource}`}
+                  className="inline-flex items-center rounded-full bg-sky-500/14 px-2 py-0.5 text-[11px] font-semibold text-sky-700 ring-1 ring-inset ring-sky-500/25 dark:bg-sky-400/14 dark:text-sky-300 dark:ring-sky-400/25"
+                >
+                  在线同步
+                </span>
+              ) : (
+                <HBadge tone="zinc">{changelogLoading ? '同步中...' : '本地内置'}</HBadge>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <HButton
+                size="xs"
+                variant="secondary"
+                disabled={changelogLoading}
+                onClick={() => void loadChangelog(true)}
+              >
+                <ArrowPathIcon
+                  className={`size-3.5 text-zinc-500 dark:text-zinc-300 ${
+                    changelogLoading ? 'animate-spin' : ''
+                  }`}
+                />
+                {changelogLoading ? '同步中' : '刷新'}
+              </HButton>
+            </div>
           </div>
 
-          <div className="flex items-center justify-end pt-0.5">
-            <HButton
-              variant="amber"
-              size="sm"
-              disabled={restoreBusy || !st?.steamvrValid || selectedWiredCount === 0}
-              onClick={(e) => {
-                void refreshInstallerStatus();
-                setRestoreTriggerEl(e.currentTarget);
-                setConfirmRestoreOpen(true);
-              }}
-            >
-              <ArrowUturnLeftIcon className="size-3.5" />
-              {restoreBusy ? '正在恢复固件...' : '恢复原厂固件'}
-            </HButton>
+          {/* Version Pill Switcher */}
+          <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto pb-0.5">
+            {changelogEntries.map((entry) => {
+              const isSelected = activeChangelog?.normalizedTag === entry.normalizedTag;
+              const pillClass = isSelected
+                ? entry.isNewUpdate
+                  ? 'bg-amber-500/18 text-amber-900 ring-1 ring-inset ring-amber-500/38 dark:bg-amber-400/18 dark:text-amber-100 dark:ring-amber-300/38'
+                  : entry.isCurrent
+                    ? 'bg-emerald-500/15 text-emerald-800 ring-1 ring-inset ring-emerald-500/35 dark:bg-emerald-400/16 dark:text-emerald-200 dark:ring-emerald-400/35'
+                    : 'bg-zinc-900/10 text-zinc-950 ring-1 ring-inset ring-zinc-900/20 dark:bg-white/14 dark:text-white dark:ring-white/24'
+                : 'bg-zinc-900/[0.035] text-zinc-600 ring-1 ring-inset ring-zinc-900/[0.06] hover:bg-zinc-900/[0.07] hover:text-zinc-900 dark:bg-white/[0.04] dark:text-zinc-400 dark:ring-white/[0.07] dark:hover:bg-white/[0.08] dark:hover:text-zinc-100';
+
+              return (
+                <button
+                  key={entry.normalizedTag}
+                  type="button"
+                  onClick={() => setSelectedChangelogTag(entry.normalizedTag)}
+                  className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 font-mono text-xs font-semibold transition-colors ${pillClass}`}
+                >
+                  <span>{entry.normalizedTag}</span>
+                  {entry.isNewUpdate && (
+                    <span className="rounded bg-amber-500/22 px-1 py-px font-sans text-[10px] font-bold text-amber-800 dark:bg-amber-400/22 dark:text-amber-200">
+                      新版
+                    </span>
+                  )}
+                  {!entry.isNewUpdate && entry.isCurrent && (
+                    <span className="rounded bg-emerald-500/20 px-1 py-px font-sans text-[10px] font-bold text-emerald-700 dark:bg-emerald-400/20 dark:text-emerald-200">
+                      当前
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
+
+          {/* Selected Version Content Body */}
+          {activeChangelog && (
+            <div className="glass-well flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl">
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-900/[0.07] px-3 py-1.5 dark:border-white/8">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="truncate text-xs font-bold text-zinc-900 dark:text-white">
+                    {activeChangelog.releaseName}
+                  </span>
+                  {activeChangelog.isNewUpdate ? (
+                    <span className="shrink-0 rounded-full bg-amber-500/18 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-400/18 dark:text-amber-200">
+                      发现新版
+                    </span>
+                  ) : activeChangelog.isCurrent ? (
+                    <span className="shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-400/16 dark:text-emerald-300">
+                      当前版本
+                    </span>
+                  ) : null}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-2.5">
+                  {activeChangelogDate && (
+                    <span className="font-mono text-[11px] tabular-nums text-zinc-500 dark:text-zinc-400">
+                      {activeChangelogDate}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenUrl(activeChangelog.releasePageUrl)}
+                    className="inline-flex cursor-pointer items-center gap-1 font-mono text-[11px] font-medium text-zinc-500 transition-colors hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white"
+                  >
+                    <span>GitHub</span>
+                    <ArrowTopRightOnSquareIcon className="size-3" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto px-3 py-2">
+                {activeChangelogBlocks.length > 0 ? (
+                  activeChangelogBlocks.map((block, idx) => {
+                    if (block.kind === 'heading') {
+                      return (
+                        <div
+                          key={idx}
+                          className={`text-[11px] font-semibold tracking-wide text-zinc-500 dark:text-zinc-400 ${
+                            idx > 0 ? 'pt-1' : ''
+                          }`}
+                        >
+                          {block.text}
+                        </div>
+                      );
+                    }
+
+                    const runs = parseInlineRuns(block.text);
+                    const renderedRuns = runs.map((run, rIdx) => {
+                      if (run.kind === 'bold') {
+                        return (
+                          <strong
+                            key={rIdx}
+                            className="font-semibold text-zinc-900 dark:text-zinc-100"
+                          >
+                            {run.text}
+                          </strong>
+                        );
+                      }
+                      if (run.kind === 'code') {
+                        return (
+                          <code
+                            key={rIdx}
+                            className="mx-0.5 rounded bg-zinc-900/[0.06] px-1 py-px font-mono text-[11px] text-zinc-800 dark:bg-white/[0.09] dark:text-zinc-200"
+                          >
+                            {run.text}
+                          </code>
+                        );
+                      }
+                      return <React.Fragment key={rIdx}>{run.text}</React.Fragment>;
+                    });
+
+                    if (block.kind === 'bullet') {
+                      const dotClass = activeChangelog.isNewUpdate
+                        ? 'bg-amber-500 dark:bg-amber-400'
+                        : activeChangelog.isCurrent
+                          ? 'bg-emerald-500 dark:bg-emerald-400'
+                          : 'bg-sky-500/80 dark:bg-sky-400/80';
+                      return (
+                        <div
+                          key={idx}
+                          className="flex items-start gap-2 text-xs leading-relaxed text-zinc-600 dark:text-zinc-300"
+                        >
+                          <span className={`mt-[7px] size-1.5 shrink-0 rounded-full ${dotClass}`} />
+                          <span className="min-w-0 flex-1">{renderedRuns}</span>
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <p
+                        key={idx}
+                        className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300"
+                      >
+                        {renderedRuns}
+                      </p>
+                    );
+                  })
+                ) : (
+                  <p className="text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+                    该版本暂无详细更新说明，可点击右上角前往 GitHub 查看完整发行信息。
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
         </HCard>
+
       </div>
 
       {/* RIGHT COLUMN: About XJBHouse, XJBstudio, GitHub, Open-Source Credits & Multi-Language Switcher */}
@@ -1779,20 +1547,6 @@ export function FirmwareView({
         danger
         onClose={() => setConfirmUninstallOpen(false)}
         onConfirm={() => void runInstallerMutation('installer.uninstall')}
-      />
-
-      <HConfirmDialog
-        open={confirmRestoreOpen}
-        triggerEl={restoreTriggerEl}
-        title="恢复追踪器原厂固件"
-        description={
-          hasRunning && st
-            ? `确定要将已勾选的 USB 有线追踪器刷回 SteamVR 原厂固件吗？写入期间请勿拔掉 USB 数据线。注意：检测到 Steam / SteamVR 正在运行（${stRunningRuntimes.join('、')}），点击确认后将先强制结束 Steam / SteamVR 再开始恢复。`
-            : '确定要将已勾选的 USB 有线追踪器刷回 SteamVR 原厂固件吗？写入期间请勿拔掉 USB 数据线。'
-        }
-        confirmLabel={hasRunning ? '强制结束 SteamVR 并恢复原厂固件' : '确认恢复原厂固件'}
-        onClose={() => setConfirmRestoreOpen(false)}
-        onConfirm={() => void executeTrackerRestore()}
       />
     </div>
   );

@@ -17,7 +17,9 @@
 // str = u32 len + bytes. Little endian.
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
@@ -26,6 +28,7 @@
 #include <mutex>
 #include <functional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace lh::usb {
@@ -58,6 +61,7 @@ class RawCaptureWriter {
   ~RawCaptureWriter();
   bool Open(const std::string& path);
   void Close();
+  void Flush() { FlushWorker(); }
   void WriteEndpoint(const EndpointInfo& e);
   void WriteReport(double hostTime, uint16_t ep, bool last, const uint8_t* data, size_t len);
   bool IsOpen() const;
@@ -76,10 +80,34 @@ class RawCaptureWriter {
     std::string path;
     ~File();
   };
+  struct QueuedItem {
+    enum class Kind : uint8_t { Endpoint, Report } kind = Kind::Report;
+    double hostTime = 0;
+    uint16_t ep = 0;
+    bool last = false;
+    uint16_t len = 0;
+    std::array<uint8_t, 64> inlineData{};
+    std::vector<uint8_t> overflowData;
+    EndpointInfo endpoint;
+  };
+  void EnsureWorkerStarted();
+  void StopWorker();
+  void FlushWorker();
+  void WorkerMain();
   void Put(File& f, const void* data, size_t n);
   void PutEndpoint(File& f, const EndpointInfo& e);
   void Rotate(double hostTime);
-  mutable std::mutex mutex_;  // the USB thread and Doorman dongles write; the driver saves
+  mutable std::mutex mutex_;       // protects files/endpoints/recent state (writer thread + control calls)
+  mutable std::mutex queueMutex_;  // short critical section between USB thread and background writer
+  std::condition_variable queueCv_;
+  std::condition_variable flushCv_;
+  std::vector<QueuedItem> pending_;
+  std::thread worker_;
+  bool workerRunning_ = false;
+  bool stopWorker_ = false;
+  uint64_t flushRequested_ = 0;
+  uint64_t flushCompleted_ = 0;
+  std::atomic<bool> active_{false};
   std::unique_ptr<File> main_, recent_;
   std::map<uint16_t, EndpointInfo> endpoints_;  // every one seen: each recent segment starts with them
   std::string recentDir_;

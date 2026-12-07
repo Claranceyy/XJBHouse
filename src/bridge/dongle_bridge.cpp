@@ -27,7 +27,7 @@ openhouse::dongle::DongleManager& EnsureDongleManager() {
   return *g_dongleManager;
 }
 
-void PauseAllUsbForJob() {
+bool PauseAllUsbForJob(int timeoutMs) {
   {
     std::lock_guard lock(g_dongleMutex);
     if (g_dongleManager) {
@@ -35,8 +35,9 @@ void PauseAllUsbForJob() {
       g_dongleManager->Poll(openhouse::dongle::Now());
     }
   }
-  openhouse::dongle::DongleManager::WaitUntilDropped(2500);
+  const bool dropped = openhouse::dongle::DongleManager::WaitUntilDropped(timeoutMs);
   openhouse::installer::ReleaseAllDeviceHandles();
+  return dropped;
 }
 
 void RequestStopAllDongles() {
@@ -127,11 +128,12 @@ PackagedRadioMeta GetPackagedRadioMeta() {
 
 json SerializeDongleState(const openhouse::dongle::DongleState& s) {
   const auto* boardInfo = lh::doorman_boards::Find(s.board, s.softdeviceVariant);
-  const auto boardMeta = boardInfo ? GetPackagedBoardMeta(boardInfo) : PackagedBoardMeta{};
+  const auto* exactBoard = lh::doorman_boards::FindExact(s.board, s.softdeviceVariant);
+  const auto boardMeta = exactBoard ? GetPackagedBoardMeta(exactBoard) : PackagedBoardMeta{};
   const auto radioMeta = GetPackagedRadioMeta();
   const bool isIndexRadio = s.IndexRadio();
   const std::string updateBlocked = isIndexRadio
-      ? std::string("Index 头显无线电仅支持原厂签名恢复，不支持自定义升级")
+      ? std::string("不支持 Valve Index 头显内置无线电刷机")
       : std::string{};
   const bool dongleUpdateAvailable = !isIndexRadio && s.firmware > 0 && boardMeta.firmware > 0 &&
       (static_cast<uint16_t>(s.firmware) < boardMeta.firmware ||
@@ -399,28 +401,43 @@ char* DongleCommand(const std::string& method, const json& params) {
   // ---- Doorman Dongle Live USB HID Control ----
   if (method == "dongles.set_active") {
     const bool active = params.value("active", true);
-    std::lock_guard lock(g_dongleMutex);
-    auto& mgr = EnsureDongleManager();
-    if (active && !g_job.Running()) {
+    {
+      std::lock_guard lock(g_dongleMutex);
+      auto& mgr = EnsureDongleManager();
+      if (active && !g_job.Running()) {
+        openhouse::installer::ReleaseAllDeviceHandles();
+      }
+      mgr.SetPaused(!active);
+      if (!active) {
+        mgr.Poll(openhouse::dongle::Now());
+      }
+    }
+    bool dropped = true;
+    if (!active) {
+      dropped = openhouse::dongle::DongleManager::WaitUntilDropped(3500);
       openhouse::installer::ReleaseAllDeviceHandles();
     }
-    mgr.SetPaused(!active);
-    if (!active) {
-      mgr.Poll(openhouse::dongle::Now());
-    }
-    return Ok({{"active", active}});
+    return Ok({{"active", active}, {"dropped", dropped}});
   }
 
   if (method == "dongles.snapshot") {
     std::lock_guard lock(g_dongleMutex);
     auto& mgr = EnsureDongleManager();
-    if (!g_job.Running() && params.value("ensureActive", true)) {
+    const bool jobRunning = g_job.Running();
+    if (params.contains("driverOnline") && params["driverOnline"].is_boolean()) {
+      mgr.SetStreamCapture(!params["driverOnline"].get<bool>());
+    }
+    if (!jobRunning && params.value("ensureActive", true)) {
       if (mgr.Paused()) {
         openhouse::installer::ReleaseAllDeviceHandles();
       }
       mgr.SetPaused(false);
     }
-    mgr.Poll(openhouse::dongle::Now());
+    // Never run mgr.Poll() while a flash/OTA job is active: avoids opening newly
+    // attached/rebooting dongles or replacing a briefly-restarting OTA target dongle.
+    if (!jobRunning) {
+      mgr.Poll(openhouse::dongle::Now());
+    }
     json list = json::array();
     for (const auto& d : mgr.Dongles()) {
       list.push_back(SerializeDongleState(d->Snapshot()));
@@ -480,19 +497,33 @@ char* DongleCommand(const std::string& method, const json& params) {
   }
 
   if (method == "dongles.scan_rf") {
+    if (lh::platform::VrserverRunning()) {
+      return Err("检测到 SteamVR 或本地追踪服务仍在运行，请先关闭后再执行 2.4GHz 频谱扫描");
+    }
     const std::string serial = params.value("serial", std::string{});
     const int passes = std::clamp(params.value("passes", 2), 1, 12);
     return RunDongleAction(serial, [=](auto d, auto done) { d->Scan(std::move(done), passes); }, passes >= 6 ? 30 : 15);
   }
 
   if (method == "dongles.set_home_mask") {
+    if (lh::platform::VrserverRunning()) {
+      return Err("检测到 SteamVR 或本地追踪服务仍在运行，请先关闭后再调整接收器信道");
+    }
     const std::string serial = params.value("serial", std::string{});
     const uint16_t mask = static_cast<uint16_t>(params.value("mask", 0xFFFF));
     const bool save = params.value("save", false);
     if (lh::doorman_channels::Popcount16(mask) < lh::doorman_channels::kMinHomeChannels) {
       return Err("至少需要保留 5 个可用跳频信道");
     }
+    lh::platform::FirmwareFlashLock flashGuard;
+    lh::platform::FirmwareActivity activityGuard;
     if (save) {
+      if (!flashGuard.TryAcquire()) {
+        return Err("检测到其他刷写任务正在运行，请等待完成后再固化信道配置");
+      }
+      if (!activityGuard.Acquire()) {
+        return Err("检测到应用正在更新维护中，请等待完成后再固化信道配置");
+      }
       auto policy = lh::doorman_channels::LoadPolicyFromSettings();
       if (!serial.empty()) {
         if (mask == 0xFFFF) {
@@ -509,8 +540,21 @@ char* DongleCommand(const std::string& method, const json& params) {
   }
 
   if (method == "dongles.auto_clean_mask") {
+    if (lh::platform::VrserverRunning()) {
+      return Err("检测到 SteamVR 或本地追踪服务仍在运行，请先关闭后再优选信道");
+    }
     const std::string serial = params.value("serial", std::string{});
     const bool save = params.value("save", false);
+    lh::platform::FirmwareFlashLock flashGuard;
+    lh::platform::FirmwareActivity activityGuard;
+    if (save) {
+      if (!flashGuard.TryAcquire()) {
+        return Err("检测到其他刷写任务正在运行，请等待完成后再固化信道配置");
+      }
+      if (!activityGuard.Acquire()) {
+        return Err("检测到应用正在更新维护中，请等待完成后再固化信道配置");
+      }
+    }
     std::shared_ptr<openhouse::dongle::Dongle> d;
     {
       std::lock_guard lock(g_dongleMutex);
@@ -537,6 +581,9 @@ char* DongleCommand(const std::string& method, const json& params) {
   }
 
   if (method == "dongles.set_hop_tuning") {
+    if (lh::platform::VrserverRunning()) {
+      return Err("检测到 SteamVR 或本地追踪服务仍在运行，请先关闭后再修改跳频策略");
+    }
     const std::string serial = params.value("serial", std::string{});
     const bool save = params.value("save", false);
     lh::DoormanChannelPolicy::HopTuning tuning;
@@ -547,7 +594,15 @@ char* DongleCommand(const std::string& method, const json& params) {
     tuning.lowerQuartile = params.value("lowerQuartile", false);
     tuning.lockManual = params.value("lockManual", false);
 
+    lh::platform::FirmwareFlashLock flashGuard;
+    lh::platform::FirmwareActivity activityGuard;
     if (save) {
+      if (!flashGuard.TryAcquire()) {
+        return Err("检测到其他刷写任务正在运行，请等待完成后再固化跳频策略");
+      }
+      if (!activityGuard.Acquire()) {
+        return Err("检测到应用正在更新维护中，请等待完成后再固化跳频策略");
+      }
       auto policy = lh::doorman_channels::LoadPolicyFromSettings();
       policy.tuning = tuning;
       lh::doorman_channels::SavePolicyToSettings(policy);
@@ -556,6 +611,17 @@ char* DongleCommand(const std::string& method, const json& params) {
   }
 
   if (method == "dongles.commit_rf_flash") {
+    if (lh::platform::VrserverRunning()) {
+      return Err("检测到 SteamVR 或本地追踪服务仍在运行，请先关闭后再固化信道配置到接收器 Flash");
+    }
+    lh::platform::FirmwareFlashLock flashGuard;
+    if (!flashGuard.TryAcquire()) {
+      return Err("检测到其他进程或刷写任务正在访问固件，请等待完成后再固化信道配置");
+    }
+    lh::platform::FirmwareActivity activityGuard;
+    if (!activityGuard.Acquire()) {
+      return Err("检测到应用正在更新维护中，请等待完成后再固化信道配置");
+    }
     const std::string serial = params.value("serial", std::string{});
     std::shared_ptr<openhouse::dongle::Dongle> d;
     {
@@ -612,6 +678,9 @@ char* DongleCommand(const std::string& method, const json& params) {
   }
 
   if (method == "dongles.revert_rf_flash") {
+    if (lh::platform::VrserverRunning()) {
+      return Err("检测到 SteamVR 或本地追踪服务仍在运行，请先关闭后再还原信道配置");
+    }
     const std::string serial = params.value("serial", std::string{});
     std::shared_ptr<openhouse::dongle::Dongle> d;
     {
@@ -655,6 +724,9 @@ char* DongleCommand(const std::string& method, const json& params) {
   }
 
   if (method == "dongles.set_timing_mode") {
+    if (lh::platform::VrserverRunning()) {
+      return Err("检测到 SteamVR 或本地追踪服务仍在运行，请先关闭后再切换无线帧时序模式");
+    }
     const std::string serial = params.value("serial", std::string{});
     const int mode = params.value("mode", 3);
     return RunDongleAction(serial, [=](auto d, auto done) { d->SetTimingMode(mode, std::move(done)); });
@@ -683,11 +755,28 @@ char* DongleCommand(const std::string& method, const json& params) {
 
   if (method == "dongles.update_repeater_ota") {
     if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
+    if (lh::platform::VrserverRunning()) {
+      return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行中继器无线升级");
+    }
     const std::string serial = params.value("serial", std::string{});
     const int satId = params.value("satId", -1);
     if (serial.empty() || satId < 0 || satId >= 2) return Err("请选择目标主接收器和中继器");
+    bool wasPaused = false;
+    {
+      std::lock_guard lock(g_dongleMutex);
+      wasPaused = EnsureDongleManager().Paused();
+    }
+    auto restorePause = [&]() {
+      if (wasPaused) {
+        std::lock_guard lock(g_dongleMutex);
+        if (g_dongleManager) {
+          g_dongleManager->SetPaused(true);
+          g_dongleManager->Poll(openhouse::dongle::Now());
+        }
+      }
+    };
     std::shared_ptr<openhouse::dongle::Dongle> dongle = FindDongleAfterResume(serial, 1500);
-    if (!dongle) return Err("未检测到目标主接收器");
+    if (!dongle) { restorePause(); return Err("未检测到目标主接收器"); }
     // Wait briefly after resume for the dongle worker to finish opening and initial handshake.
     const auto readyDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
     while (dongle->Alive() && std::chrono::steady_clock::now() < readyDeadline) {
@@ -696,6 +785,10 @@ char* DongleCommand(const std::string& method, const json& params) {
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     if (!g_job.Start([dongle, satId, serial](BackgroundJob& job) {
+      if (lh::platform::VrserverRunning()) {
+        job.Fail("检测到 SteamVR 或本地追踪服务仍在运行，已中止中继器无线升级");
+        return false;
+      }
       job.Log("开始通过主接收器 " + serial + " 无线升级中继器 Sat #" + std::to_string(satId) + "...");
       job.Status(0.05f, "正在通过主接收器连接无线中继器...");
       auto prom = std::make_shared<std::promise<std::pair<bool, std::string>>>();
@@ -722,8 +815,14 @@ char* DongleCommand(const std::string& method, const json& params) {
             try { prom->set_value({ok, msg}); } catch (...) {}
           },
           /*callerHoldsFlashLock=*/true);
-      // The dongle completes the promise on success, disconnect or shutdown.
-      // Hold the maintenance lock until the transfer actually finishes.
+      // Bounded wait prevents a wedged HID kernel call from deadlocking g_job & close-guard forever.
+      if (fut.wait_for(std::chrono::seconds(180)) != std::future_status::ready) {
+        dongle->RequestStop();
+        const std::string errText = "无线中继器 OTA 升级超时（180s 无响应），已中止任务；中继器将保留原有效分区";
+        job.Log(errText);
+        job.Fail(errText);
+        return false;
+      }
       const auto [ok, msg] = fut.get();
       if (!ok) {
         const std::string errText = msg.empty() ? "无线中继器 OTA 升级失败" : msg;
@@ -735,6 +834,7 @@ char* DongleCommand(const std::string& method, const json& params) {
       job.Status(1.0f, "无线中继器升级完成，正在重启生效");
       return true;
     }, false)) {
+      restorePause();
       return Err("当前已有另一个刷写任务正在运行");
     }
     return Ok(g_job.Snapshot());
@@ -742,8 +842,27 @@ char* DongleCommand(const std::string& method, const json& params) {
 
   if (method == "dongles.update_radio") {
     if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
+    if (lh::platform::VrserverRunning()) {
+      return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行槽位无线电升级");
+    }
     const std::string serial = params.value("serial", std::string{});
     const int slot = params.value("slot", -1);
+    bool wasPaused = false;
+    {
+      std::lock_guard lock(g_dongleMutex);
+      wasPaused = EnsureDongleManager().Paused();
+    }
+    struct PauseRestoreGuard {
+      bool armed;
+      ~PauseRestoreGuard() {
+        if (!armed) return;
+        std::lock_guard lock(g_dongleMutex);
+        if (g_dongleManager) {
+          g_dongleManager->SetPaused(true);
+          g_dongleManager->Poll(openhouse::dongle::Now());
+        }
+      }
+    } pauseGuard{wasPaused};
     std::shared_ptr<openhouse::dongle::Dongle> dongle = FindDongleAfterResume(serial, 1500);
     if (!dongle) return Err("未检测到目标 Doorman 接收器");
     auto snap = dongle->Snapshot();
@@ -792,6 +911,10 @@ char* DongleCommand(const std::string& method, const json& params) {
     const std::string imgFileName = openhouse::installer::Utf8(imgPath.filename());
 
     if (!g_job.Start([dongle, slot, rImg = std::move(rImg), curRadio, devLabel, dongleSerial, imgFileName](BackgroundJob& job) mutable {
+      if (lh::platform::VrserverRunning()) {
+        job.Fail("检测到 SteamVR 或本地追踪服务仍在运行，已中止槽位无线电升级");
+        return false;
+      }
       const uint32_t targetVer = rImg.version;
       job.Log("开始通过接收器 " + dongleSerial + " 槽位 " + std::to_string(slot + 1) + " (" + devLabel +
               ") 无线升级无线电：" + FormatHex32(curRadio) + " → " + FormatHex32(targetVer) +
@@ -816,6 +939,13 @@ char* DongleCommand(const std::string& method, const json& params) {
             try { prom->set_value({ok, msg}); } catch (...) {}
           },
           /*callerHoldsFlashLock=*/true);
+      if (fut.wait_for(std::chrono::seconds(180)) != std::future_status::ready) {
+        dongle->RequestStop();
+        const std::string errText = "槽位无线电 OTA 升级超时（180s 无响应），已中止任务；设备原有无线电固件不受影响";
+        job.Log(errText);
+        job.Fail(errText);
+        return false;
+      }
       const auto [ok, msg] = fut.get();
       if (!ok) {
         const std::string errText = msg.empty() ? "槽位无线电 OTA 升级失败" : msg;
@@ -839,20 +969,34 @@ char* DongleCommand(const std::string& method, const json& params) {
     }, false)) {
       return Err("当前已有另一个刷写任务正在运行");
     }
+    pauseGuard.armed = false;
     return Ok(g_job.Snapshot());
   }
 
   if (method == "dongles.reset") {
+    if (lh::platform::VrserverRunning()) {
+      return Err("检测到 SteamVR 或本地追踪服务仍在运行，请先关闭后再重启接收器");
+    }
     const std::string serial = params.value("serial", std::string{});
     return RunDongleAction(serial, [](auto d, auto done) { d->Reset(std::move(done)); });
   }
 
   if (method == "dongles.enter_bootloader") {
+    if (lh::platform::VrserverRunning()) {
+      return Err("检测到 SteamVR 或本地追踪服务仍在运行，请先关闭后再切换接收器至 Bootloader");
+    }
+    lh::platform::FirmwareFlashLock flashGuard;
+    if (!flashGuard.TryAcquire()) {
+      return Err("检测到其他刷写任务正在运行，请等待完成后再进入 Bootloader");
+    }
     const std::string serial = params.value("serial", std::string{});
     return RunDongleAction(serial, [](auto d, auto done) { d->EnterBootloader(std::move(done)); });
   }
 
   if (method == "dongles.diag_start") {
+    if (lh::platform::VrserverRunning()) {
+      return Err("检测到 SteamVR 或本地追踪服务仍在运行，请先关闭后再开启连续频谱扫描");
+    }
     const std::string serial = params.value("serial", std::string{});
     const int modeInt = std::clamp(params.value("mode", 1), 0, 2);
     std::lock_guard lock(g_dongleMutex);

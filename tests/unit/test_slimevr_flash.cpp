@@ -122,6 +122,13 @@ TEST(SlimeVrFlashTest, SelectNewUf2DriveAcceptsSingleNewDriveAndDisambiguatesMul
   EXPECT_EQ(SelectNewUf2Drive(before, singleNew, "AAAAAAAAAAAAAAAA", "nrf52833", &idx, &err), PickStatus::Matched);
   EXPECT_EQ(idx, 1u);
 
+  // Single newly appeared UF2 drive with an explicitly conflicting serial must NOT be flashed.
+  const std::vector<Uf2Candidate> singleConflict = {
+      {"D:\\", "0000000000000001", false, true},
+      {"E:\\", "BBBBBBBBBBBBBBBB", true, false},
+  };
+  EXPECT_EQ(SelectNewUf2Drive(before, singleConflict, "AAAAAAAAAAAAAAAA", "nrf52833", &idx, &err), PickStatus::Wait);
+
   // Two simultaneous bootloaders where one matches expected serial: pick ONLY the matching one.
   const std::vector<Uf2Candidate> twoWithMatch = {
       {"D:\\", "0000000000000001", false, true},
@@ -175,6 +182,18 @@ TEST(SlimeVrFlashTest, SelectNewNordicDfuPortAcceptsSingleNewPortAndDisambiguate
   };
   EXPECT_EQ(SelectNewNordicDfuPort(before, singleNoMeta, "1122334455667788", "usb/1", &idx, &err), PickStatus::Matched);
   EXPECT_EQ(idx, 1u);
+
+  // Single new port on a conflicting USB location or with a conflicting same-length serial must wait.
+  const std::vector<SerialCandidate> conflictLoc = {
+      {"COM3", "111111111111"},
+      {"COM11", "E1A2B3C4D5F6", "usb/2"},
+  };
+  EXPECT_EQ(SelectNewNordicDfuPort(before, conflictLoc, "1122334455667788", "usb/1", &idx, &err), PickStatus::Wait);
+  const std::vector<SerialCandidate> conflictSer = {
+      {"COM3", "111111111111"},
+      {"COM12", "BBBBBBBBBBBBBBBB", ""},
+  };
+  EXPECT_EQ(SelectNewNordicDfuPort(before, conflictSer, "AAAAAAAAAAAAAAAA", "", &idx, &err), PickStatus::Wait);
 
   // Two simultaneous new ports without matching metadata: wait.
   const std::vector<SerialCandidate> twoDeviceAddr = {
@@ -259,22 +278,6 @@ TEST(SlimeVrFlashTest, HasVerificationIdentityAllowsFlashingWithoutSerialOrPort)
   EXPECT_TRUE(HasVerificationIdentity("", "   ", *pca, &err));
   EXPECT_TRUE(HasVerificationIdentity("AE7E8D2A14AB5532", "", *sk33, &err));
   EXPECT_TRUE(HasVerificationIdentity("", "", *idx, &err));
-}
-
-TEST(SlimeVrFlashTest, InstallUf2MatchesBoardFamilyLayoutAndCount) {
-  const auto* board = FindExact(0, false);
-  ASSERT_NE(board, nullptr);
-  std::vector<uint8_t> block(512);
-  auto put = [&](size_t at, uint32_t word) {
-    for (int i = 0; i < 4; ++i) block[at+i] = uint8_t(word >> (8*i));
-  };
-  put(0, 0x0A324655); put(4, 0x9E5D5157); put(8, 0x2000); put(12, 0x1000);
-  put(16, 256); put(24, 1); put(28, 0xADA52840); put(508, 0x0AB16F30);
-  EXPECT_TRUE(ValidInstallUf2(block, *board));
-  EXPECT_FALSE(ValidInstallUf2(block, *FindExact(0, true)));
-  EXPECT_FALSE(ValidInstallUf2(block, *FindExact(6, false)));
-  put(24, 2);
-  EXPECT_FALSE(ValidInstallUf2(block, *board));
 }
 
 TEST(BaseStationTargetTest, MatchesBySerialOrMountWithoutBlockingMissingUsbMetadata) {

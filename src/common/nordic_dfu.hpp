@@ -27,18 +27,9 @@ struct BootloaderPort {
 std::vector<BootloaderPort> FindBootloaderPortsWithIdentity();
 std::string DoormanUsbLocation(const std::string& serial);
 
-// Sends the image; the bootloader checks it and starts it. progress: 0..1. initPacket: a signed one
-// (Valve's bootloader); none: the unsigned packet Nordic's open bootloader takes.
-bool Flash(const std::string& port, const Image& image, const std::function<void(float)>& progress, std::string* error,
-           const std::vector<uint8_t>* initPacket = nullptr, const std::function<bool()>& verifyPort = {});
+// Sends the image; the bootloader checks it and starts it. progress: 0..1.
+bool Flash(const std::string& port, const Image& image, const std::function<void(float)>& progress, std::string* error);
 
-// ---- Valve's radio bootloader (Index HMD radio, 28DE:2104): nRF5 SDK 15.2 secure serial DFU ----
-using ValvePort = BootloaderPort;
-std::vector<ValvePort> FindValveBootloaders();
-// What the bootloader holds: the application's version and where the application starts.
-bool ValveBootloaderInfo(const std::string& port, uint32_t* version, uint32_t* appAddress, std::string* error);
-// Validate the application metadata and hash in an original signed Index DFU package.
-bool CheckValvePackage(const std::vector<uint8_t>& dat, const std::vector<uint8_t>& app, uint32_t hwVersion);
 // One file out of a zip (stored or deflated).
 bool ReadZipEntry(const std::string& zip, const std::string& name, std::vector<uint8_t>* out);
 

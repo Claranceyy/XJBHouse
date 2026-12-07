@@ -3,7 +3,9 @@ import {
   ArrowDownTrayIcon,
   ArrowPathIcon,
   ArrowUpTrayIcon,
-  ExclamationTriangleIcon,
+  ArrowUturnLeftIcon,
+  CheckCircleIcon,
+  ChevronDownIcon,
   EyeIcon,
   FolderOpenIcon,
   PauseIcon,
@@ -14,20 +16,39 @@ import {
   TrashIcon,
 } from '@heroicons/react/20/solid';
 import {
-  callBridge,
   configurePicoConnectFaceTracking,
   facePluginId,
+  getPicoConnectFaceTrackingStatus,
   importFacePlugin,
   listFacePlugins,
   openFacePluginsDir,
   removeFacePlugin,
-  sendTelemetryCmd,
+  restorePicoConnectFaceTracking,
   setFacePluginEnabled,
+  type PicoConnectFtStatus,
 } from '../backend';
+import {
+  DEFAULT_FACE_CONFIG,
+  EYE_SOURCE_OPTIONS,
+  FACE_REGION_ITEMS,
+  FACE_SOURCE_OPTIONS,
+  FACE_SOURCE_SELECT_OPTIONS,
+  FACE_TUNING_SLIDER_SPECS,
+  SHAPE_RANGE_ITEMS,
+  buildNextShapeRanges,
+  formatShapeRangeValue,
+  loadSavedFaceConfig,
+  mergeFaceConfig,
+  resolveFaceTuning,
+  sanitizeShapeRanges,
+  sendFaceTrackingUpdate,
+  type ShapeRangeItemDef,
+} from '../faceTracking';
 import {
   HBadge,
   HButton,
   HCard,
+  HCollapse,
   HConfirmDialog,
   HInput,
   HSegmented,
@@ -42,60 +63,11 @@ import type {
   FaceMouthSource,
   FacePluginBundleState,
   FacePreviewValues,
-  FaceSourceMode,
   FaceTrackingConfig,
   FaceTrackingState,
   FaceTuningParams,
   TelemetryState,
 } from '../types';
-
-const DEFAULT_TUNING: FaceTuningParams = {
-  eyeSmoothing: 0.25,
-  faceSmoothing: 0.12,
-  blinkSensitivity: 1.0,
-  gazeScaleX: 1.0,
-  gazeScaleY: 1.0,
-  gazeOffsetY: 0.0,
-  jawGain: 1.0,
-  mouthGain: 1.0,
-  browGain: 1.0,
-  cheekGain: 1.0,
-  tongueGain: 1.0,
-  deadband: 0.005,
-  regionEyeGaze: true,
-  regionEyeLid: true,
-  regionBrow: true,
-  regionCheek: true,
-  regionMouth: true,
-  regionTongue: true,
-};
-
-const DEFAULT_CONFIG: FaceTrackingConfig = {
-  enabled: false,
-  eyeEnabled: true,
-  faceEnabled: true,
-  sourceMode: 'auto',
-  eyeSource: 'auto',
-  faceSource: 'auto',
-  oscOutHost: '127.0.0.1',
-  oscOutPort: 9000,
-  steamLinkPort: 9015,
-  picoPort: 29765,
-  customOscInPort: 9025,
-  liveLinkPort: 11111,
-  meowFacePort: 21412,
-  babblePort: 8888,
-  customOscAllowLan: false,
-  sendVrcNativeEye: true,
-  autoCloseOnOffHead: true,
-  binaryEncoding: true,
-  usePerAvatarConfig: true,
-  paused: false,
-  maxSendHz: 90,
-  globalTuning: { ...DEFAULT_TUNING },
-  avatarOverrides: {},
-  customRules: [],
-};
 
 const EMPTY_PREVIEW: FacePreviewValues = {
   leftEyeX: 0,
@@ -115,70 +87,6 @@ const EMPTY_PREVIEW: FacePreviewValues = {
   browDown: 0,
   tongueOut: 0,
 };
-
-const SOURCE_OPTIONS: Array<{ id: FaceSourceMode; label: string }> = [
-  { id: 'auto', label: '自动识别' },
-  { id: 'vd', label: 'VD' },
-  { id: 'steamlink', label: 'Steam Link' },
-  { id: 'pico', label: 'PICO' },
-  { id: 'mobile', label: '手机面捕' },
-  { id: 'diy', label: 'DIY 混搭' },
-  { id: 'osc', label: 'OSC 插件' },
-];
-
-const EYE_SOURCE_OPTIONS: Array<{ value: FaceEyeSource; label: string }> = [
-  { value: 'auto', label: '自动' },
-  { value: 'vd', label: 'Virtual Desktop' },
-  { value: 'steamlink', label: 'Steam Link' },
-  { value: 'pico', label: 'PICO Connect' },
-  { value: 'mobile', label: '手机' },
-  { value: 'etvr', label: 'EyeTrackVR' },
-  { value: 'osc', label: 'OSC 插件' },
-  { value: 'none', label: '关闭' },
-];
-
-const FACE_SOURCE_OPTIONS: Array<{ value: FaceMouthSource; label: string }> = [
-  { value: 'auto', label: '自动' },
-  { value: 'vd', label: 'Virtual Desktop' },
-  { value: 'steamlink', label: 'Steam Link' },
-  { value: 'pico', label: 'PICO Connect' },
-  { value: 'mobile', label: '手机' },
-  { value: 'babble', label: 'Project Babble' },
-  { value: 'osc', label: 'OSC 插件' },
-  { value: 'none', label: '关闭' },
-];
-
-const SOURCE_LABELS: Record<string, string> = {
-  none: '待机等待数据',
-  vd: 'Virtual Desktop',
-  steamlink: 'Steam Link OSC',
-  pico: 'PICO Connect UDP',
-  livelink: 'iPhone LiveLinkFace',
-  meowface: 'Android MeowFace',
-  babble: 'Project Babble',
-  etvr: 'EyeTrackVR',
-  osc: 'OSC / ETVR 总线',
-};
-
-const SHORT_SOURCE_LABELS: Record<string, string> = {
-  vd: 'VD',
-  steamlink: 'Steam Link',
-  pico: 'PICO',
-  livelink: 'LiveLink',
-  meowface: 'MeowFace',
-  babble: 'Babble',
-  etvr: 'ETVR',
-  osc: 'OSC/ETVR',
-};
-
-function formatActiveSourceLabel(key: string): string {
-  if (!key || key === 'none') return SOURCE_LABELS.none;
-  if (key.includes('+')) {
-    const [e, f] = key.split('+');
-    return `眼:${SHORT_SOURCE_LABELS[e] || e} + 嘴:${SHORT_SOURCE_LABELS[f] || f}`;
-  }
-  return SOURCE_LABELS[key] || key;
-}
 
 const COMMUNITY_PRESET_PACKS = [
   {
@@ -228,14 +136,254 @@ const COMMON_UE_PARAMS = [
   { value: 'TongueOut', label: 'TongueOut（吐舌）' },
 ];
 
-const REGION_ITEMS: Array<{ key: keyof FaceTuningParams; label: string }> = [
-  { key: 'regionEyeGaze', label: '眼动视线' },
-  { key: 'regionEyeLid', label: '眼睑眨眼' },
-  { key: 'regionBrow', label: '眉毛表情' },
-  { key: 'regionCheek', label: '脸颊鼻翼' },
-  { key: 'regionMouth', label: '嘴唇下巴' },
-  { key: 'regionTongue', label: '舌头追踪' },
-];
+function FaceAccordion({
+  title,
+  summary,
+  summaryAccent = false,
+  open,
+  onToggle,
+  children,
+}: {
+  title: string;
+  summary: React.ReactNode;
+  summaryAccent?: boolean;
+  open: boolean;
+  onToggle: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/50 transition-colors dark:border-white/[0.07] dark:bg-white/[0.02]">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={onToggle}
+        className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2.5 text-left transition-colors hover:bg-zinc-100/80 dark:hover:bg-white/[0.04] ${
+          open ? 'rounded-t-xl' : 'rounded-xl'
+        }`}
+      >
+        <span className="truncate font-mono text-[11px] font-bold uppercase tracking-wider text-zinc-600 dark:text-zinc-300">
+          {title}
+        </span>
+        <div className="flex shrink-0 items-center gap-2">
+          <span
+            className={`rounded-md px-1.5 py-0.5 font-mono text-[10.5px] font-semibold ${
+              summaryAccent
+                ? 'xjb-val-pill'
+                : 'bg-zinc-200/75 text-zinc-500 dark:bg-white/[0.07] dark:text-zinc-400'
+            }`}
+          >
+            {summary}
+          </span>
+          <ChevronDownIcon
+            className={`size-4 text-zinc-400 transition-transform duration-200 ${
+              open ? 'rotate-180' : ''
+            }`}
+          />
+        </div>
+      </button>
+      <HCollapse open={open}>
+        <div className="border-t border-zinc-200/70 px-3.5 py-3 dark:border-white/[0.06]">
+          {children}
+        </div>
+      </HCollapse>
+    </div>
+  );
+}
+
+function ShapeRangeRow({
+  item,
+  minVal,
+  maxVal,
+  disabled,
+  onChange,
+  onCommit,
+  onReset,
+}: {
+  item: ShapeRangeItemDef;
+  minVal: number;
+  maxVal: number;
+  disabled: boolean;
+  onChange: (mn: number, mx: number) => void;
+  onCommit: (mn: number, mx: number) => void;
+  onReset: () => void;
+}) {
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const dragHandleRef = useRef<'min' | 'max' | null>(null);
+  const dragPairRef = useRef<[number, number]>([minVal, maxVal]);
+  const signed = item.lo < 0;
+  const span = item.hi - item.lo;
+  const minPct = clamp(((minVal - item.lo) / span) * 100, 0, 100);
+  const maxPct = clamp(((maxVal - item.lo) / span) * 100, 0, 100);
+  const modified = Math.abs(minVal - item.lo) >= 0.005 || Math.abs(maxVal - item.hi) >= 0.005;
+
+  const valueFromClientX = (clientX: number): number => {
+    const el = trackRef.current;
+    if (!el) return item.lo;
+    const rect = el.getBoundingClientRect();
+    const ratio = clamp((clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+    const raw = item.lo + ratio * span;
+    return clamp(Math.round(raw * 100) / 100, item.lo, item.hi);
+  };
+
+  const applyDrag = (handle: 'min' | 'max', rawVal: number) => {
+    const [curMin, curMax] = dragPairRef.current;
+    const nextMin = handle === 'min' ? clamp(rawVal, item.lo, curMax) : curMin;
+    const nextMax = handle === 'max' ? clamp(rawVal, curMin, item.hi) : curMax;
+    dragPairRef.current = [nextMin, nextMax];
+    onChange(nextMin, nextMax);
+  };
+
+  const startDrag = (e: React.PointerEvent<HTMLElement>, forcedHandle?: 'min' | 'max') => {
+    if (disabled || e.button !== 0) return;
+    e.preventDefault();
+    const rawVal = valueFromClientX(e.clientX);
+    let handle: 'min' | 'max';
+    if (forcedHandle) {
+      handle = forcedHandle;
+    } else {
+      const distMin = Math.abs(rawVal - minVal);
+      const distMax = Math.abs(rawVal - maxVal);
+      if (Math.abs(distMin - distMax) < 1e-4) {
+        handle = rawVal < minVal ? 'min' : 'max';
+      } else {
+        handle = distMin < distMax ? 'min' : 'max';
+      }
+    }
+    dragHandleRef.current = handle;
+    dragPairRef.current = [minVal, maxVal];
+    trackRef.current?.setPointerCapture(e.pointerId);
+    applyDrag(handle, rawVal);
+  };
+
+  const handleMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const handle = dragHandleRef.current;
+    if (!handle || disabled) return;
+    applyDrag(handle, valueFromClientX(e.clientX));
+  };
+
+  const finishDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    const handle = dragHandleRef.current;
+    if (!handle) return;
+    dragHandleRef.current = null;
+    if (trackRef.current?.hasPointerCapture(e.pointerId)) {
+      trackRef.current.releasePointerCapture(e.pointerId);
+    }
+    const [mn, mx] = dragPairRef.current;
+    onCommit(mn, mx);
+  };
+
+  const handleThumbKey = (handle: 'min' | 'max', e: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (disabled) return;
+    const delta =
+      e.key === 'ArrowLeft' || e.key === 'ArrowDown'
+        ? -0.05
+        : e.key === 'ArrowRight' || e.key === 'ArrowUp'
+          ? 0.05
+          : 0;
+    if (!delta) return;
+    e.preventDefault();
+    const nextMin = handle === 'min' ? clamp(Math.round((minVal + delta) * 100) / 100, item.lo, maxVal) : minVal;
+    const nextMax = handle === 'max' ? clamp(Math.round((maxVal + delta) * 100) / 100, minVal, item.hi) : maxVal;
+    onChange(nextMin, nextMax);
+    onCommit(nextMin, nextMax);
+  };
+
+  return (
+    <div className={`space-y-1 ${disabled ? 'opacity-40' : ''}`}>
+      <div className="flex items-center justify-between gap-2 text-[12px]">
+        <span className="truncate font-medium text-zinc-700 dark:text-zinc-200">{item.label}</span>
+        <div className="flex shrink-0 items-center gap-1">
+          <span
+            className={`rounded-md px-1.5 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums ${
+              modified
+                ? 'xjb-val-pill'
+                : 'bg-zinc-200/70 text-zinc-500 dark:bg-white/[0.07] dark:text-zinc-400'
+            }`}
+          >
+            {formatShapeRangeValue(minVal, signed)} ~ {formatShapeRangeValue(maxVal, signed)}
+          </span>
+          {modified && (
+            <button
+              type="button"
+              disabled={disabled}
+              title={`重置 ${item.label} 限幅`}
+              aria-label={`重置 ${item.label} 限幅`}
+              onClick={onReset}
+              className="rounded p-0.5 text-zinc-400 transition-colors hover:bg-zinc-200/80 hover:text-zinc-700 dark:hover:bg-white/[0.08] dark:hover:text-zinc-200"
+            >
+              <ArrowUturnLeftIcon className="size-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div
+        ref={trackRef}
+        onPointerDown={(e) => startDrag(e)}
+        onPointerMove={handleMove}
+        onPointerUp={finishDrag}
+        onPointerCancel={finishDrag}
+        className={`relative flex h-5 select-none items-center touch-none ${
+          disabled ? 'cursor-not-allowed' : 'cursor-pointer'
+        }`}
+      >
+        {/* Rail */}
+        <div className="pointer-events-none relative h-[7px] w-full overflow-hidden rounded-[4px] bg-zinc-900/12 dark:bg-white/[0.10]">
+          {/* Active clamped range window */}
+          <div
+            className="xjb-slider-fill absolute inset-y-0"
+            style={{ left: `${minPct}%`, width: `${Math.max(0, maxPct - minPct)}%` }}
+          />
+          <div className="pixel-segment-overlay absolute inset-0" />
+          {/* Center 0% guide mark for signed gaze axes */}
+          {signed && (
+            <div className="absolute inset-y-0 left-1/2 w-[1.5px] -translate-x-1/2 bg-zinc-500/45 dark:bg-white/35" />
+          )}
+        </div>
+
+        {/* Min thumb */}
+        <button
+          type="button"
+          role="slider"
+          disabled={disabled}
+          aria-label={`${item.label} 下限`}
+          aria-valuemin={Math.round(item.lo * 100)}
+          aria-valuemax={Math.round(maxVal * 100)}
+          aria-valuenow={Math.round(minVal * 100)}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            startDrag(e, 'min');
+          }}
+          onKeyDown={(e) => handleThumbKey('min', e)}
+          style={{ left: `calc(${minPct}% - 5px)` }}
+          className={`absolute top-1/2 h-[14px] w-[10px] -translate-y-1/2 rounded-[3px] border border-zinc-400/90 bg-white shadow-sm transition-transform hover:scale-110 focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 dark:border-white/75 dark:bg-zinc-100 ${
+            minPct > 70 ? 'z-30' : 'z-20'
+          }`}
+        />
+
+        {/* Max thumb */}
+        <button
+          type="button"
+          role="slider"
+          disabled={disabled}
+          aria-label={`${item.label} 上限`}
+          aria-valuemin={Math.round(minVal * 100)}
+          aria-valuemax={Math.round(item.hi * 100)}
+          aria-valuenow={Math.round(maxVal * 100)}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            startDrag(e, 'max');
+          }}
+          onKeyDown={(e) => handleThumbKey('max', e)}
+          style={{ left: `calc(${maxPct}% - 5px)` }}
+          className={`absolute top-1/2 h-[14px] w-[10px] -translate-y-1/2 rounded-[3px] border border-zinc-400/90 bg-white shadow-sm transition-transform hover:scale-110 focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 dark:border-white/75 dark:bg-zinc-100 ${
+            minPct > 70 ? 'z-20' : 'z-30'
+          }`}
+        />
+      </div>
+    </div>
+  );
+}
 
 const PLUGIN_TEMPLATE_JSON = JSON.stringify(
   {
@@ -281,31 +429,6 @@ function safeNum(v: unknown, fallback = 0): number {
 function clamp(v: number, lo: number, hi: number): number {
   const n = safeNum(v, lo <= 0 && hi >= 0 ? 0 : lo);
   return n < lo ? lo : n > hi ? hi : n;
-}
-
-function mergeFaceConfig(cfg: Partial<FaceTrackingConfig> | null | undefined): FaceTrackingConfig {
-  if (!cfg || typeof cfg !== 'object') return DEFAULT_CONFIG;
-  const rawOverrides =
-    cfg.avatarOverrides && typeof cfg.avatarOverrides === 'object' ? cfg.avatarOverrides : {};
-  const mergedOverrides: Record<string, FaceTuningParams> = {};
-  for (const [k, v] of Object.entries(rawOverrides)) {
-    if (v && typeof v === 'object') {
-      mergedOverrides[k] = { ...DEFAULT_TUNING, ...v };
-    }
-  }
-  return {
-    ...DEFAULT_CONFIG,
-    ...cfg,
-    globalTuning: {
-      ...DEFAULT_TUNING,
-      ...(cfg.globalTuning && typeof cfg.globalTuning === 'object' ? cfg.globalTuning : {}),
-    },
-    avatarOverrides: {
-      ...DEFAULT_CONFIG.avatarOverrides,
-      ...mergedOverrides,
-    },
-    customRules: Array.isArray(cfg.customRules) ? cfg.customRules : [],
-  };
 }
 
 function drawFaceHud(
@@ -575,7 +698,7 @@ export function FaceView({
   subscribeTelemetry: (cb: () => void) => () => void;
   toast: (msg: string, err?: boolean) => void;
 }) {
-  const [savedConfig, setSavedConfig] = useState<FaceTrackingConfig>(DEFAULT_CONFIG);
+  const [savedConfig, setSavedConfig] = useState<FaceTrackingConfig>(DEFAULT_FACE_CONFIG);
   const [pluginsState, setPluginsState] = useState<FacePluginBundleState>({
     pluginsDir: '',
     plugins: [],
@@ -583,7 +706,20 @@ export function FaceView({
   });
   const [tuningScope, setTuningScope] = useState<'global' | 'avatar'>('global');
   const [draftTuning, setDraftTuning] = useState<FaceTuningParams | null>(null);
+  const [openSections, setOpenSections] = useState<{
+    s01: boolean;
+    s02: boolean;
+    s03: boolean;
+    s04: boolean;
+  }>({ s01: false, s02: false, s03: false, s04: false });
+  const toggleSection = useCallback((key: 's01' | 's02' | 's03' | 's04') => {
+    setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
   const [busy, setBusy] = useState(false);
+  const [picoStatus, setPicoStatus] = useState<PicoConnectFtStatus | null>(null);
+  const [picoBusy, setPicoBusy] = useState(false);
+  const [picoPendingRestart, setPicoPendingRestart] = useState(false);
+  const prevPicoConfiguredRef = useRef<boolean | null>(null);
 
   // Port editor state
   const [oscHostDraft, setOscHostDraft] = useState('127.0.0.1');
@@ -621,6 +757,65 @@ export function FaceView({
   const hasAvatarOverride = Boolean(
     currentAvatarId && activeConfig.avatarOverrides?.[currentAvatarId],
   );
+  const isPicoSourceVisible =
+    activeConfig.sourceMode === 'pico' ||
+    (activeConfig.sourceMode === 'diy' &&
+      ((activeConfig.eyeSource || 'auto') === 'pico' ||
+        (activeConfig.faceSource || 'auto') === 'pico'));
+  const isPicoReceiving =
+    Boolean(liveFt?.enabled) &&
+    (liveFt?.activeEyeSource === 'pico' || liveFt?.activeFaceSource === 'pico');
+
+  const refreshPicoStatus = useCallback(
+    async (warnOnExternalReset = false) => {
+      try {
+        const st = await getPicoConnectFaceTrackingStatus();
+        setPicoStatus(st);
+        if (!st.picoRunning) {
+          setPicoPendingRestart(false);
+        }
+        if (
+          warnOnExternalReset &&
+          prevPicoConfiguredRef.current === true &&
+          !st.configured &&
+          !st.parseError
+        ) {
+          setPicoPendingRestart(false);
+          toast(
+            '检测到 PICO Connect 配置已被外部重置回默认协议，如需使用请先退出 PICO Connect 再点击配置',
+            true,
+          );
+        }
+        prevPicoConfiguredRef.current = st.configured;
+      } catch {
+        // Ignore background status check errors quietly
+      }
+    },
+    [toast],
+  );
+
+  useEffect(() => {
+    if (isPicoReceiving && picoPendingRestart) {
+      setPicoPendingRestart(false);
+    }
+  }, [isPicoReceiving, picoPendingRestart]);
+
+  useEffect(() => {
+    if (!isPicoSourceVisible) return;
+    void refreshPicoStatus(false);
+    const onFocus = () => {
+      void refreshPicoStatus(true);
+    };
+    window.addEventListener('focus', onFocus);
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void refreshPicoStatus(true);
+    }, 3500);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      window.clearInterval(timer);
+    };
+  }, [isPicoSourceVisible, refreshPicoStatus]);
 
   // If user switches away from an avatar or avatar clears, fall back to global scope cleanly
   useEffect(() => {
@@ -629,13 +824,10 @@ export function FaceView({
     }
   }, [tuningScope, currentAvatarId]);
 
-  const resolvedTuning: FaceTuningParams = useMemo(() => {
-    if (draftTuning) return draftTuning;
-    if (tuningScope === 'avatar' && currentAvatarId && activeConfig.avatarOverrides[currentAvatarId]) {
-      return activeConfig.avatarOverrides[currentAvatarId];
-    }
-    return activeConfig.globalTuning;
-  }, [draftTuning, tuningScope, currentAvatarId, activeConfig]);
+  const resolvedTuning: FaceTuningParams = useMemo(
+    () => resolveFaceTuning(activeConfig, tuningScope, currentAvatarId, draftTuning),
+    [draftTuning, tuningScope, currentAvatarId, activeConfig],
+  );
 
   // Sync port inputs when persisted/live config loads
   useEffect(() => {
@@ -664,8 +856,8 @@ export function FaceView({
     if (telemetryConnected) return;
     let mounted = true;
     const epoch = configEpoch.current;
-    void callBridge<FaceTrackingConfig>('facetracking.get_saved_config').then((cfg) => {
-      if (mounted && epoch === configEpoch.current && cfg) setSavedConfig(mergeFaceConfig(cfg));
+    void loadSavedFaceConfig().then((cfg) => {
+      if (mounted && epoch === configEpoch.current) setSavedConfig(cfg);
     }).catch((err) => { if (mounted) toast(String(err), true); });
     return () => { mounted = false; };
   }, [telemetryConnected, toast]);
@@ -681,17 +873,10 @@ export function FaceView({
   const dispatchFaceUpdate = useCallback(
     async (payload: Record<string, unknown>, successMsg?: string) => {
       try {
-        if (telemetryConnected) {
-          await sendTelemetryCmd({ cmd: 'faceTracking', ...payload }, true);
-        } else {
-          const updated = await callBridge<FaceTrackingConfig>(
-            'facetracking.update_saved_config',
-            payload,
-          );
-          if (updated && typeof updated === 'object') {
-            ++configEpoch.current;
-            setSavedConfig(mergeFaceConfig(updated));
-          }
+        const updated = await sendFaceTrackingUpdate(telemetryConnected, payload);
+        if (updated) {
+          ++configEpoch.current;
+          setSavedConfig(updated);
         }
         if (successMsg) toast(successMsg);
         return true;
@@ -745,7 +930,7 @@ export function FaceView({
     }
   }, [telemetryConnected, liveFt, pluginsState.activeRules, pushActiveRulesToDriver]);
 
-  // 20 Hz direct canvas rendering via subscribeTelemetry (zero React tree re-renders)
+  // Direct canvas rendering via subscribeTelemetry + rAF coalescing (zero forced sync layout)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -753,26 +938,40 @@ export function FaceView({
     if (!ctx) return;
 
     const rgbStr = accentRgb ? accentRgb.join(', ') : isDark ? '82, 148, 255' : '24, 24, 27';
+    let cachedW = 0;
+    let cachedH = 0;
+    let rafId = 0;
 
-    const renderFrame = (st: TelemetryState | null) => {
+    const measureCanvas = () => {
       const rect = canvas.getBoundingClientRect();
-      if (rect.width < 10 || rect.height < 10) return;
+      cachedW = rect.width;
+      cachedH = rect.height;
+    };
+
+    const renderNow = () => {
+      rafId = 0;
+      if (document.hidden) return;
+      if (cachedW < 10 || cachedH < 10) {
+        measureCanvas();
+        if (cachedW < 10 || cachedH < 10) return;
+      }
       const dpr = Math.min(2, window.devicePixelRatio || 1);
-      const pw = Math.round(rect.width * dpr);
-      const ph = Math.round(rect.height * dpr);
+      const pw = Math.round(cachedW * dpr);
+      const ph = Math.round(cachedH * dpr);
       if (canvas.width !== pw || canvas.height !== ph) {
         canvas.width = pw;
         canvas.height = ph;
       }
       ctx.save();
       ctx.scale(dpr, dpr);
+      const st = liveStateRef.current;
       const ft = telemetryConnected ? st?.faceTracking : null;
       const preview = ft?.preview ?? EMPTY_PREVIEW;
       const active = Boolean(ft?.enabled && (ft.eyeValid || ft.faceValid));
       drawFaceHud(
         ctx,
-        rect.width,
-        rect.height,
+        cachedW,
+        cachedH,
         preview,
         isDark,
         rgbStr,
@@ -782,14 +981,45 @@ export function FaceView({
       ctx.restore();
     };
 
-    renderFrame(liveStateRef.current);
-    const unsub = subscribeTelemetry(() => renderFrame(liveStateRef.current));
-    const onResize = () => renderFrame(liveStateRef.current);
-    window.addEventListener('resize', onResize);
+    const scheduleRender = () => {
+      if (document.hidden || rafId !== 0) return;
+      rafId = window.requestAnimationFrame(renderNow);
+    };
+
+    measureCanvas();
+    scheduleRender();
+    const unsub = subscribeTelemetry(scheduleRender);
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver((entries) => {
+        const entry = entries[0];
+        if (entry) {
+          cachedW = entry.contentRect.width;
+          cachedH = entry.contentRect.height;
+        } else {
+          measureCanvas();
+        }
+        scheduleRender();
+      });
+      ro.observe(canvas);
+    }
+    const onResize = () => {
+      measureCanvas();
+      scheduleRender();
+    };
+    const onVisibility = () => {
+      if (!document.hidden) scheduleRender();
+    };
+    window.addEventListener('resize', onResize, { passive: true });
+    document.addEventListener('visibilitychange', onVisibility);
 
     return () => {
       unsub();
+      if (rafId !== 0) window.cancelAnimationFrame(rafId);
+      ro?.disconnect();
       window.removeEventListener('resize', onResize);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [isDark, accentRgb, liveStateRef, subscribeTelemetry, telemetryConnected]);
 
@@ -833,14 +1063,30 @@ export function FaceView({
     );
   };
 
-  const handleConfigurePicoConnect = async () => {
+  const handleTogglePicoConnect = async () => {
+    setPicoBusy(true);
     setBusy(true);
+    const shouldRestore = Boolean(picoStatus?.configured);
     try {
-      const res = await configurePicoConnectFaceTracking();
+      const res = shouldRestore
+        ? await restorePicoConnectFaceTracking()
+        : await configurePicoConnectFaceTracking();
+      prevPicoConfiguredRef.current = res.configured;
+      setPicoStatus({
+        installed: res.installed,
+        configured: res.configured,
+        hasBackup: res.hasBackup,
+        picoRunning: res.picoRunning,
+        path: res.path,
+        parseError: res.parseError,
+      });
+      setPicoPendingRestart(res.picoRunning);
       toast(res.message);
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), true);
+      void refreshPicoStatus(false);
     } finally {
+      setPicoBusy(false);
       setBusy(false);
     }
   };
@@ -984,32 +1230,6 @@ export function FaceView({
       <HConfirmDialog open={decision !== null} title={decision?.title ?? ''} description={decision?.description ?? ''}
         confirmLabel={decision?.label ?? '确认'} danger
         onClose={() => setDecision(null)} onConfirm={() => { const pending = decision; setDecision(null); pending?.run(); }} />
-      {/* VRCFT conflict banner */}
-      {liveFt?.vrcftConflict && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/40 bg-amber-500/10 px-4 py-2.5 text-[13px] text-amber-800 dark:border-amber-400/35 dark:bg-amber-500/15 dark:text-amber-200">
-          <div className="flex items-center gap-2">
-            <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-500" />
-            <span>
-              检测到 <strong>VRCFaceTracking.exe</strong> 正在同时运行，可能争抢 VRChat OSC 9000
-              端口导致表情抖动或抽搐。建议关闭 VRCFT，由 XJBHouse 驱动直通接管。
-            </span>
-          </div>
-          <HBadge tone="amber" dot>
-            端口冲突告警
-          </HBadge>
-        </div>
-      )}
-      {liveFt?.lastError && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-400/40 bg-rose-500/10 px-4 py-2.5 text-[13px] text-rose-800 dark:border-rose-400/35 dark:bg-rose-500/15 dark:text-rose-200">
-          <div className="flex items-center gap-2">
-            <ExclamationTriangleIcon className="size-4 shrink-0 text-rose-500" />
-            <span>面捕输入端口异常：{liveFt.lastError}（可在下方修改对应端口避免冲突）</span>
-          </div>
-          <HBadge tone="rose" dot>
-            端口占用
-          </HBadge>
-        </div>
-      )}
 
       {/* Main 12-column workspace */}
       <div className="grid grid-cols-12 items-start gap-4">
@@ -1023,28 +1243,6 @@ export function FaceView({
                 <span className="text-[14px] font-bold tracking-tight text-zinc-900 dark:text-zinc-100">
                   眼追面捕监视器
                 </span>
-                <HBadge
-                  tone={
-                    !activeConfig.enabled || !telemetryConnected
-                      ? 'zinc'
-                      : liveFt?.paused
-                        ? 'amber'
-                        : isStreamingLive
-                          ? 'emerald'
-                          : 'sky'
-                  }
-                  dot
-                >
-                  {!activeConfig.enabled
-                    ? '未启用'
-                    : !telemetryConnected
-                      ? steamvrRunning
-                        ? '等待遥测'
-                        : '离线配置'
-                      : liveFt?.paused
-                        ? '输出已暂停'
-                        : formatActiveSourceLabel(activeSourceKey)}
-                </HBadge>
                 {liveFt?.offHeadMuted && (
                   <HBadge tone="amber">摘头显自动闭眼</HBadge>
                 )}
@@ -1113,9 +1311,6 @@ export function FaceView({
                     <HBadge tone={liveFt.matchedParams > 0 ? 'accent' : 'amber'}>
                       参数匹配 {liveFt.matchedParams}/{liveFt.totalAvatarParams}
                     </HBadge>
-                    {liveFt.binaryParams > 0 && (
-                      <HBadge tone="sky">{liveFt.binaryParams} 二进制</HBadge>
-                    )}
                     {liveFt.enabled && liveFt.matchedParams === 0 && (
                       <HBadge tone="amber">仅原生眼追</HBadge>
                     )}
@@ -1181,7 +1376,7 @@ export function FaceView({
                       </span>
                     </div>
                     {(showOscIn || showPico) && (
-                      <div className="flex items-center gap-3">
+                      <div className="flex flex-wrap items-center gap-2">
                         {showOscIn && (
                           <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] font-medium text-zinc-600 dark:text-zinc-300">
                             <HSwitch
@@ -1199,14 +1394,80 @@ export function FaceView({
                           </label>
                         )}
                         {showPico && (
-                          <HButton
-                            variant="secondary"
-                            size="sm"
-                            disabled={busy}
-                            onClick={handleConfigurePicoConnect}
-                          >
-                            配置 PICO Connect
-                          </HButton>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {picoStatus?.parseError ? (
+                              <HBadge tone="rose" dot title={picoStatus.parseError}>
+                                配置异常
+                              </HBadge>
+                            ) : picoStatus && !picoStatus.installed ? (
+                              <HBadge
+                                tone="zinc"
+                                dot
+                                title="未检测到 %APPDATA%\\PICO Connect 目录，请先安装并运行一次 PICO Connect"
+                              >
+                                未检测到 PICO
+                              </HBadge>
+                            ) : picoStatus?.configured ? (
+                              picoPendingRestart && picoStatus.picoRunning && !isPicoReceiving ? (
+                                <HBadge
+                                  tone="amber"
+                                  dot
+                                  title="已写入并通过磁盘校验，请重启 PICO Connect 加载新配置（若退出时被覆盖请先关闭 PICO Connect 再点配置）"
+                                >
+                                  已写入 · 待重启生效
+                                </HBadge>
+                              ) : (
+                                <HBadge
+                                  tone="emerald"
+                                  dot
+                                  title={`${picoStatus.path || 'PICO Connect'}${
+                                    isPicoReceiving
+                                      ? '（正在接收 UDP 29765 数据）'
+                                      : '（回读校验通过：faceTrackingTransferProtocol=2, faceTrackingMode=1）'
+                                  }`}
+                                >
+                                  {isPicoReceiving ? '兼容协议收包中' : '已配置兼容模式'}
+                                </HBadge>
+                              )
+                            ) : picoStatus ? (
+                              <HBadge
+                                tone="zinc"
+                                dot
+                                title="当前为 PICO Connect 原生默认协议，点击右侧按钮一键开启 UDP 29765 兼容模式"
+                              >
+                                默认协议
+                              </HBadge>
+                            ) : null}
+
+                            <HButton
+                              variant={picoStatus?.configured ? 'amber' : 'secondary'}
+                              size="sm"
+                              disabled={busy || picoBusy}
+                              title={
+                                picoStatus?.configured
+                                  ? '将 PICO Connect 面捕协议还原为默认设置（保留分辨率、码率等其他设置）'
+                                  : '向 PICO Connect 写入面捕兼容协议 (UDP 29765) 并自动回读校验'
+                              }
+                              onClick={handleTogglePicoConnect}
+                            >
+                              {picoBusy ? (
+                                <>
+                                  <ArrowPathIcon className="size-3.5 animate-spin" />
+                                  {picoStatus?.configured ? '恢复校验中…' : '写入校验中…'}
+                                </>
+                              ) : picoStatus?.configured ? (
+                                <>
+                                  <ArrowUturnLeftIcon className="size-3.5" />
+                                  恢复 PICO 默认
+                                </>
+                              ) : (
+                                <>
+                                  <CheckCircleIcon className="size-3.5" />
+                                  配置 PICO Connect
+                                </>
+                              )}
+                            </HButton>
+                          </div>
                         )}
                       </div>
                     )}
@@ -1222,11 +1483,11 @@ export function FaceView({
                         `数据源已切换为 ${nextMode}`,
                       )
                     }
-                    items={SOURCE_OPTIONS}
+                    items={FACE_SOURCE_OPTIONS}
                   />
 
-                  <div className="space-y-2.5 pt-0.5">
-                    {mode === 'diy' && (
+                  <div className="pt-0.5">
+                    <HCollapse open={mode === 'diy'} innerClassName="pb-2.5">
                       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                         <div>
                           <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
@@ -1249,11 +1510,11 @@ export function FaceView({
                             onChange={(v) =>
                               updateConfigPatch({ faceSource: v as FaceMouthSource }, '面捕源已更新')
                             }
-                            options={FACE_SOURCE_OPTIONS}
+                            options={FACE_SOURCE_SELECT_OPTIONS}
                           />
                         </div>
                       </div>
-                    )}
+                    </HCollapse>
 
                     {/* Tab-scoped ports + common VRChat OSC / Hz output */}
                     <div className={`grid gap-2.5 ${gridColsCls}`}>
@@ -1385,7 +1646,6 @@ export function FaceView({
                 <span className="text-[13.5px] font-bold text-zinc-900 dark:text-zinc-100">
                   自定义面捕插件与映射规则包
                 </span>
-                <HBadge tone="accent">{pluginsState.plugins.length} 已安装</HBadge>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 <input
@@ -1451,7 +1711,7 @@ export function FaceView({
             </div>
 
             {/* Quick rule creator */}
-            {showQuickRule && (
+            <HCollapse open={showQuickRule} unmountOnExit>
               <div className="rounded-xl border border-zinc-200/90 bg-zinc-50/80 p-3 space-y-2.5 dark:border-white/[0.08] dark:bg-white/[0.03]">
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <div>
@@ -1477,7 +1737,7 @@ export function FaceView({
                   </div>
                 </div>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
-                  <div className="sm:col-span-7">
+                  <div className="sm:col-span-6">
                     <label htmlFor="face-quickRuleTarget" className="mb-1 block text-[11px] font-medium text-zinc-500">
                       目标 VRChat OSC 地址
                     </label>
@@ -1498,18 +1758,24 @@ export function FaceView({
                       className="w-full"
                     />
                   </div>
-                  <div className="flex items-end justify-between gap-2 sm:col-span-3">
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 pb-1.5 text-[12px] text-zinc-600 dark:text-zinc-300">
+                  <div className="flex items-end justify-between gap-2 sm:col-span-4">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 pb-1.5 text-[12px] whitespace-nowrap text-zinc-600 dark:text-zinc-300">
                       <HSwitch ariaLabel="布尔输出" checked={quickRuleAsBool} onChange={setQuickRuleAsBool} />
                       布尔输出
                     </label>
-                    <HButton variant="primary" size="sm" disabled={busy} onClick={handleQuickRuleSave}>
+                    <HButton
+                      variant="primary"
+                      size="sm"
+                      className="shrink-0 whitespace-nowrap"
+                      disabled={busy}
+                      onClick={handleQuickRuleSave}
+                    >
                       保存
                     </HButton>
                   </div>
                 </div>
               </div>
-            )}
+            </HCollapse>
 
             {/* Plugin list */}
             {pluginsState.plugins.length === 0 ? (
@@ -1568,276 +1834,319 @@ export function FaceView({
           </HCard>
         </div>
 
-        {/* Right 5 columns: Terminal-Craft Tuning & Persistence Inspector */}
+        {/* Right 5 columns: Collapsible Terminal-Craft Tuning & Range Inspector */}
         <div className="col-span-12 flex flex-col gap-4 lg:col-span-5">
-          <HCard className="p-4 space-y-4">
-            {/* Master switches */}
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2 pb-1">
-                <span className="font-mono text-[11px] font-bold uppercase tracking-wider text-zinc-400">
-                  01 · 驱动级开关与输出策略
-                </span>
-                <HBadge tone={activeConfig.enabled ? 'emerald' : 'zinc'} dot>
-                  {activeConfig.enabled ? '已自动持久化' : '待启用'}
-                </HBadge>
-              </div>
+          {(() => {
+            const enabledRegionCount = FACE_REGION_ITEMS.reduce(
+              (acc, item) => acc + (resolvedTuning[item.key] ? 1 : 0),
+              0,
+            );
+            const currentRanges = sanitizeShapeRanges(resolvedTuning.shapeRanges);
+            const customRangeCount = Object.keys(currentRanges).length;
+            const eyeRangeItems = SHAPE_RANGE_ITEMS.filter((i) => i.group === 'eye');
+            const faceRangeItems = SHAPE_RANGE_ITEMS.filter((i) => i.group === 'face');
 
-              <HSwitchRow
-                label="启用内置眼追面捕引擎"
-                accent
-                checked={activeConfig.enabled}
-                onChange={(v) =>
-                  updateConfigPatch(
-                    { enabled: v },
-                    v ? '已启用驱动内置眼追面捕引擎' : '已关闭内置眼追面捕引擎',
-                  )
-                }
-              />
+            const scopeBadgeText =
+              tuningScope === 'avatar' && currentAvatarId
+                ? hasAvatarOverride
+                  ? '当前模型 · 已定制'
+                  : '当前模型'
+                : '全局默认';
 
-              <div className="grid grid-cols-2 gap-x-4 border-y border-zinc-200/70 py-1.5 dark:border-white/[0.06]">
-                <HSwitchRow
-                  label="眼球追踪"
-                  checked={activeConfig.eyeEnabled}
-                  disabled={!activeConfig.enabled}
-                  onChange={(v) => updateConfigPatch({ eyeEnabled: v })}
-                />
-                <HSwitchRow
-                  label="面部表情"
-                  checked={activeConfig.faceEnabled}
-                  disabled={!activeConfig.enabled}
-                  onChange={(v) => updateConfigPatch({ faceEnabled: v })}
-                />
-              </div>
+            const s01Summary = activeConfig.enabled
+              ? activeConfig.eyeEnabled && activeConfig.faceEnabled
+                ? '已启用 · 眼+面'
+                : activeConfig.eyeEnabled
+                  ? '已启用 · 仅眼追'
+                  : activeConfig.faceEnabled
+                    ? '已启用 · 仅面捕'
+                    : '已启用'
+              : '已关闭';
 
-              <HSwitchRow
-                label="摘下头显自动闭眼归零"
-                checked={activeConfig.autoCloseOnOffHead}
-                disabled={!activeConfig.enabled}
-                onChange={(v) => updateConfigPatch({ autoCloseOnOffHead: v })}
-              />
-              <HSwitchRow
-                label="同步 VRChat 原生眼追"
-                checked={activeConfig.sendVrcNativeEye}
-                disabled={!activeConfig.enabled}
-                onChange={(v) => updateConfigPatch({ sendVrcNativeEye: v })}
-              />
-              <HSwitchRow
-                label="UE v2 二进制压缩编码"
-                checked={activeConfig.binaryEncoding}
-                disabled={!activeConfig.enabled}
-                onChange={(v) => updateConfigPatch({ binaryEncoding: v })}
-              />
-              <HSwitchRow
-                label="按当前模型记住独立配置"
-                checked={activeConfig.usePerAvatarConfig}
-                disabled={!activeConfig.enabled}
-                onChange={(v) => updateConfigPatch({ usePerAvatarConfig: v })}
-              />
-            </div>
-
-            {/* Scope switcher + Reset */}
-            <div className="space-y-2.5 border-t border-zinc-200/70 pt-3.5 dark:border-white/[0.07]">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-mono text-[11px] font-bold uppercase tracking-wider text-zinc-400">
-                  02 · 灵敏度与 1€ 平滑调校
-                </span>
-                <div className="flex items-center gap-1.5">
-                  {tuningScope === 'avatar' && hasAvatarOverride && (
-                    <HButton
-                      variant="ghost"
-                      size="sm"
-                      onClick={() =>
-                        void dispatchFaceUpdate(
-                          { action: 'clear_avatar_override', avatarId: currentAvatarId },
-                          '已清除当前模型独立配置，回退全局默认',
-                        )
-                      }
-                    >
-                      清除覆盖
-                    </HButton>
-                  )}
-                  <HButton
-                    variant="ghost"
-                    size="sm"
-                    onClick={() =>
-                      void dispatchFaceUpdate(
-                        {
-                          action: 'reset_tuning',
-                          scope: tuningScope,
-                          avatarId: currentAvatarId,
-                        },
-                        '已恢复默认灵敏度参数',
-                      )
-                    }
-                  >
-                    恢复默认
-                  </HButton>
-                </div>
-              </div>
-
-              <HSegmented
-                value={tuningScope}
-                disabled={!currentAvatarId || !activeConfig.usePerAvatarConfig}
-                onChange={(v) => {
-                  setDraftTuning(null);
-                  setTuningScope(v);
-                }}
-                items={[
-                  { id: 'global', label: '全局默认配置' },
-                  {
-                    id: 'avatar',
-                    label: currentAvatarId
-                      ? `当前模型${hasAvatarOverride ? '（已定制）' : ''}`
-                      : '当前模型（未检测）',
-                  },
-                ]}
-              />
-
-              {/* Sliders (2-column compact precision matrix) */}
-              <div className="grid grid-cols-1 gap-x-4 gap-y-2.5 pt-1 sm:grid-cols-2">
-                <HSlider
-                  label="眼球 1€ 平滑"
-                  value={Math.round(resolvedTuning.eyeSmoothing * 100)}
-                  min={0}
-                  max={100}
-                  step={1}
-                  unit="%"
-                  disabled={!activeConfig.enabled}
-                  onChange={(v) =>
-                    setDraftTuning({ ...resolvedTuning, eyeSmoothing: v / 100 })
-                  }
-                  onCommit={(v) => commitTuningPatch({ eyeSmoothing: v / 100 })}
-                />
-                <HSlider
-                  label="面捕 1€ 平滑"
-                  value={Math.round(resolvedTuning.faceSmoothing * 100)}
-                  min={0}
-                  max={100}
-                  step={1}
-                  unit="%"
-                  disabled={!activeConfig.enabled}
-                  onChange={(v) =>
-                    setDraftTuning({ ...resolvedTuning, faceSmoothing: v / 100 })
-                  }
-                  onCommit={(v) => commitTuningPatch({ faceSmoothing: v / 100 })}
-                />
-                <HSlider
-                  label="眨眼灵敏度"
-                  value={Math.round(resolvedTuning.blinkSensitivity * 100)}
-                  min={50}
-                  max={200}
-                  step={5}
-                  unit="%"
-                  disabled={!activeConfig.enabled}
-                  onChange={(v) =>
-                    setDraftTuning({ ...resolvedTuning, blinkSensitivity: v / 100 })
-                  }
-                  onCommit={(v) => commitTuningPatch({ blinkSensitivity: v / 100 })}
-                />
-                <HSlider
-                  label="视线水平幅度"
-                  value={Math.round(resolvedTuning.gazeScaleX * 100)}
-                  min={50}
-                  max={200}
-                  step={5}
-                  unit="%"
-                  disabled={!activeConfig.enabled}
-                  onChange={(v) =>
-                    setDraftTuning({ ...resolvedTuning, gazeScaleX: v / 100 })
-                  }
-                  onCommit={(v) => commitTuningPatch({ gazeScaleX: v / 100 })}
-                />
-                {([['gazeScaleY', '视线垂直幅度'], ['browGain', '眉部增益'],
-                  ['cheekGain', '脸颊增益'], ['tongueGain', '舌部增益']] as const).map(([key, label]) => (
-                  <HSlider key={key} label={label} value={Math.round(resolvedTuning[key] * 100)}
-                    min={50} max={200} step={5} unit="%" disabled={!activeConfig.enabled}
-                    onChange={(v) => setDraftTuning({ ...resolvedTuning, [key]: v / 100 })}
-                    onCommit={(v) => commitTuningPatch({ [key]: v / 100 })} />
-                ))}
-                <HSlider
-                  label="视线垂直偏移"
-                  value={Math.round(resolvedTuning.gazeOffsetY * 100)}
-                  min={-40}
-                  max={40}
-                  step={2}
-                  unit="%"
-                  disabled={!activeConfig.enabled}
-                  onChange={(v) =>
-                    setDraftTuning({ ...resolvedTuning, gazeOffsetY: v / 100 })
-                  }
-                  onCommit={(v) => commitTuningPatch({ gazeOffsetY: v / 100 })}
-                />
-                <HSlider
-                  label="下巴张嘴增益"
-                  value={Math.round(resolvedTuning.jawGain * 100)}
-                  min={50}
-                  max={200}
-                  step={5}
-                  unit="%"
-                  disabled={!activeConfig.enabled}
-                  onChange={(v) =>
-                    setDraftTuning({ ...resolvedTuning, jawGain: v / 100 })
-                  }
-                  onCommit={(v) => commitTuningPatch({ jawGain: v / 100 })}
-                />
-                <HSlider
-                  label="嘴部微笑增益"
-                  value={Math.round(resolvedTuning.mouthGain * 100)}
-                  min={50}
-                  max={200}
-                  step={5}
-                  unit="%"
-                  disabled={!activeConfig.enabled}
-                  onChange={(v) =>
-                    setDraftTuning({ ...resolvedTuning, mouthGain: v / 100 })
-                  }
-                  onCommit={(v) => commitTuningPatch({ mouthGain: v / 100 })}
-                />
-                <HSlider
-                  label="微表情防抖死区"
-                  value={Math.round(resolvedTuning.deadband * 1000)}
-                  min={0}
-                  max={50}
-                  step={1}
-                  unit="‰"
-                  disabled={!activeConfig.enabled}
-                  onChange={(v) =>
-                    setDraftTuning({ ...resolvedTuning, deadband: v / 1000 })
-                  }
-                  onCommit={(v) => commitTuningPatch({ deadband: v / 1000 })}
-                />
-              </div>
-            </div>
-
-            {/* 6 Anatomical Region Toggles */}
-            <div className="space-y-2 border-t border-zinc-200/70 pt-3.5 dark:border-white/[0.07]">
-              <span className="block font-mono text-[11px] font-bold uppercase tracking-wider text-zinc-400">
-                03 · 分区表情通道开关
-              </span>
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                {REGION_ITEMS.map((item) => {
-                  const on = Boolean(resolvedTuning[item.key]);
+            const renderRangeList = (items: ShapeRangeItemDef[]) => (
+              <div className="space-y-2.5">
+                {items.map((item) => {
+                  const r = currentRanges[item.key];
+                  const mn = r ? r.min : item.lo;
+                  const mx = r ? r.max : item.hi;
                   return (
-                    <button
+                    <ShapeRangeRow
                       key={item.key}
-                      type="button"
+                      item={item}
+                      minVal={mn}
+                      maxVal={mx}
                       disabled={!activeConfig.enabled}
-                      onClick={() =>
-                        commitTuningPatch({ [item.key]: !on } as Partial<FaceTuningParams>)
-                      }
-                      className={`flex items-center justify-center rounded-lg border px-2.5 py-2 text-center transition-all ${
-                        on
-                          ? 'xjb-accent-chip font-semibold'
-                          : 'border-zinc-200/80 bg-zinc-100/60 text-zinc-400 line-through dark:border-white/[0.06] dark:bg-white/[0.02] dark:text-zinc-500'
-                      } ${!activeConfig.enabled ? 'cursor-not-allowed opacity-45' : 'cursor-pointer'}`}
-                    >
-                      <span className="text-[12px]">{item.label}</span>
-                    </button>
+                      onChange={(nextMin, nextMax) => {
+                        const nextRanges = buildNextShapeRanges(
+                          currentRanges,
+                          item.key,
+                          nextMin,
+                          nextMax,
+                          item.lo,
+                          item.hi,
+                        );
+                        setDraftTuning({ ...resolvedTuning, shapeRanges: nextRanges });
+                      }}
+                      onCommit={(nextMin, nextMax) => {
+                        const nextRanges = buildNextShapeRanges(
+                          currentRanges,
+                          item.key,
+                          nextMin,
+                          nextMax,
+                          item.lo,
+                          item.hi,
+                        );
+                        commitTuningPatch({ shapeRanges: nextRanges });
+                      }}
+                      onReset={() => {
+                        const nextRanges = buildNextShapeRanges(
+                          currentRanges,
+                          item.key,
+                          item.lo,
+                          item.hi,
+                          item.lo,
+                          item.hi,
+                        );
+                        commitTuningPatch({ shapeRanges: nextRanges });
+                      }}
+                    />
                   );
                 })}
               </div>
-            </div>
-          </HCard>
+            );
+
+            return (
+              <HCard className="p-3.5 space-y-2.5">
+                {/* 01 · Master switches & output strategy */}
+                <FaceAccordion
+                  title="01 · 驱动级开关与输出策略"
+                  summary={s01Summary}
+                  summaryAccent={activeConfig.enabled}
+                  open={openSections.s01}
+                  onToggle={() => toggleSection('s01')}
+                >
+                  <div className="space-y-1.5">
+                    <HSwitchRow
+                      label="启用内置眼追面捕引擎"
+                      accent
+                      checked={activeConfig.enabled}
+                      onChange={(v) =>
+                        updateConfigPatch(
+                          { enabled: v },
+                          v ? '已启用驱动内置眼追面捕引擎' : '已关闭内置眼追面捕引擎',
+                        )
+                      }
+                    />
+
+                    <div className="grid grid-cols-2 gap-x-4 border-y border-zinc-200/70 py-1.5 dark:border-white/[0.06]">
+                      <HSwitchRow
+                        label="眼球追踪"
+                        checked={activeConfig.eyeEnabled}
+                        disabled={!activeConfig.enabled}
+                        onChange={(v) => updateConfigPatch({ eyeEnabled: v })}
+                      />
+                      <HSwitchRow
+                        label="面部表情"
+                        checked={activeConfig.faceEnabled}
+                        disabled={!activeConfig.enabled}
+                        onChange={(v) => updateConfigPatch({ faceEnabled: v })}
+                      />
+                    </div>
+
+                    <HSwitchRow
+                      label="摘下头显自动闭眼归零"
+                      checked={activeConfig.autoCloseOnOffHead}
+                      disabled={!activeConfig.enabled}
+                      onChange={(v) => updateConfigPatch({ autoCloseOnOffHead: v })}
+                    />
+                    <HSwitchRow
+                      label={
+                        <>
+                          同步 VRChat 原生眼追
+                          <span className="font-normal text-zinc-500 dark:text-zinc-400">
+                            （适用于无面捕模型）
+                          </span>
+                        </>
+                      }
+                      checked={activeConfig.sendVrcNativeEye}
+                      disabled={!activeConfig.enabled}
+                      onChange={(v) => updateConfigPatch({ sendVrcNativeEye: v })}
+                    />
+                    <HSwitchRow
+                      label="UE v2 二进制压缩编码"
+                      checked={activeConfig.binaryEncoding}
+                      disabled={!activeConfig.enabled}
+                      onChange={(v) => updateConfigPatch({ binaryEncoding: v })}
+                    />
+                    <HSwitchRow
+                      label="按当前模型记住独立配置"
+                      checked={activeConfig.usePerAvatarConfig}
+                      disabled={!activeConfig.enabled}
+                      onChange={(v) => updateConfigPatch({ usePerAvatarConfig: v })}
+                    />
+                  </div>
+                </FaceAccordion>
+
+                {/* 02 · Sensitivity & 1€ Smoothing */}
+                <FaceAccordion
+                  title="02 · 灵敏度与 1€ 平滑调校"
+                  summary={scopeBadgeText}
+                  summaryAccent={tuningScope === 'avatar' && hasAvatarOverride}
+                  open={openSections.s02}
+                  onToggle={() => toggleSection('s02')}
+                >
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <HSegmented
+                        value={tuningScope}
+                        disabled={!currentAvatarId || !activeConfig.usePerAvatarConfig}
+                        onChange={(v) => {
+                          setDraftTuning(null);
+                          setTuningScope(v);
+                        }}
+                        items={[
+                          { id: 'global', label: '全局默认配置' },
+                          {
+                            id: 'avatar',
+                            label: currentAvatarId
+                              ? `当前模型${hasAvatarOverride ? '（已定制）' : ''}`
+                              : '当前模型（未检测）',
+                          },
+                        ]}
+                      />
+                      <div className="flex items-center gap-1">
+                        {tuningScope === 'avatar' && hasAvatarOverride && (
+                          <HButton
+                            variant="ghost"
+                            size="sm"
+                            onClick={() =>
+                              void dispatchFaceUpdate(
+                                { action: 'clear_avatar_override', avatarId: currentAvatarId },
+                                '已清除当前模型独立配置，回退全局默认',
+                              )
+                            }
+                          >
+                            清除覆盖
+                          </HButton>
+                        )}
+                        <HButton
+                          variant="ghost"
+                          size="sm"
+                          onClick={() =>
+                            void dispatchFaceUpdate(
+                              {
+                                action: 'reset_tuning',
+                                scope: tuningScope,
+                                avatarId: currentAvatarId,
+                              },
+                              '已恢复默认灵敏度参数',
+                            )
+                          }
+                        >
+                          恢复默认
+                        </HButton>
+                      </div>
+                    </div>
+
+                    {/* Sliders (2-column compact precision matrix, driven by shared FACE_TUNING_SLIDER_SPECS) */}
+                    <div className="grid grid-cols-1 gap-x-4 gap-y-2.5 pt-1 sm:grid-cols-2">
+                      {FACE_TUNING_SLIDER_SPECS.map((spec) => (
+                        <HSlider
+                          key={spec.key}
+                          label={spec.label}
+                          value={Math.round(resolvedTuning[spec.key] * spec.scale)}
+                          min={spec.min}
+                          max={spec.max}
+                          step={spec.step}
+                          unit={spec.unit}
+                          disabled={!activeConfig.enabled}
+                          onChange={(v) =>
+                            setDraftTuning({ ...resolvedTuning, [spec.key]: v / spec.scale })
+                          }
+                          onCommit={(v) => commitTuningPatch({ [spec.key]: v / spec.scale })}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                </FaceAccordion>
+
+                {/* 03 · 6 Anatomical Region Toggles */}
+                <FaceAccordion
+                  title="03 · 分区表情通道开关"
+                  summary={`${enabledRegionCount}/6 开启`}
+                  summaryAccent={enabledRegionCount < 6}
+                  open={openSections.s03}
+                  onToggle={() => toggleSection('s03')}
+                >
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                    {FACE_REGION_ITEMS.map((item) => {
+                      const on = Boolean(resolvedTuning[item.key]);
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          disabled={!activeConfig.enabled}
+                          onClick={() =>
+                            commitTuningPatch({ [item.key]: !on } as Partial<FaceTuningParams>)
+                          }
+                          className={`flex items-center justify-center rounded-lg border px-2.5 py-2 text-center transition-all ${
+                            on
+                              ? 'xjb-accent-chip font-semibold'
+                              : 'border-zinc-200/80 bg-zinc-100/60 text-zinc-400 line-through dark:border-white/[0.06] dark:bg-white/[0.02] dark:text-zinc-500'
+                          } ${!activeConfig.enabled ? 'cursor-not-allowed opacity-45' : 'cursor-pointer'}`}
+                        >
+                          <span className="text-[12px]">{item.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </FaceAccordion>
+
+                {/* 04 · Per-Shape Output Travel Clamp (Min / Max) */}
+                <FaceAccordion
+                  title="04 · 各形态行程范围限幅"
+                  summary={customRangeCount > 0 ? `已限幅 ${customRangeCount} 项` : '默认全行程'}
+                  summaryAccent={customRangeCount > 0}
+                  open={openSections.s04}
+                  onToggle={() => toggleSection('s04')}
+                >
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                        拖动双滑块限制输出下限 / 上限（作用域：{scopeBadgeText}）
+                      </span>
+                      {customRangeCount > 0 && (
+                        <HButton
+                          variant="ghost"
+                          size="sm"
+                          disabled={!activeConfig.enabled}
+                          onClick={() =>
+                            commitTuningPatch({ shapeRanges: {} }, '已重置全部形态行程限幅')
+                          }
+                        >
+                          重置全部限幅
+                        </HButton>
+                      )}
+                    </div>
+
+                    <div className="space-y-2">
+                      <span className="block font-mono text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
+                        眼部行程
+                      </span>
+                      {renderRangeList(eyeRangeItems)}
+                    </div>
+
+                    <div className="space-y-2 border-t border-zinc-200/70 pt-2.5 dark:border-white/[0.06]">
+                      <span className="block font-mono text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
+                        面部表情行程
+                      </span>
+                      {renderRangeList(faceRangeItems)}
+                    </div>
+                  </div>
+                </FaceAccordion>
+              </HCard>
+            );
+          })()}
         </div>
       </div>
     </div>

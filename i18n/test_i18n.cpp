@@ -12,6 +12,13 @@ TEST(I18nTest, BuiltinDictionaryLoadsAndTranslatesCoreStrings) {
   EXPECT_EQ(lh::i18n::Translate("Install Driver"), "安装驱动");
   EXPECT_EQ(lh::i18n::Translate("Base stations"), "基站");
   EXPECT_EQ(lh::i18n::Translate("Overview"), "概览");
+  EXPECT_EQ(lh::i18n::Translate("Tracking parameters"), "驱动定位参数");
+  EXPECT_EQ(lh::i18n::Translate("Pure stock"), "原厂直出");
+  EXPECT_EQ(lh::i18n::Translate("Balanced default"), "均衡默认");
+  EXPECT_EQ(lh::i18n::Translate("Prediction"), "预测");
+  EXPECT_EQ(lh::i18n::Translate("Anti-jitter"), "防抖");
+  EXPECT_EQ(lh::i18n::Translate("Anti-fly"), "防飞");
+  EXPECT_EQ(lh::i18n::Translate("SteamVR room calibration (PCVR headsets only)"), "SteamVR 房间标定（仅PCVR头显）");
   EXPECT_EQ(lh::i18n::Translate("A SteamVR update replaced the openhouse driver."), "SteamVR 更新已覆盖 openhouse 驱动程序。");
 }
 

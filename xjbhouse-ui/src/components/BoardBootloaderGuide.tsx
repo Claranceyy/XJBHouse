@@ -1,4 +1,6 @@
-import React, { useLayoutEffect, useRef } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
+import { Dialog, DialogBackdrop, DialogPanel, DialogTitle } from '@headlessui/react';
+import { MagnifyingGlassPlusIcon, XMarkIcon } from '@heroicons/react/20/solid';
 import {
   EASE_SHIFT,
   STAGGER_MS,
@@ -22,11 +24,12 @@ function HolyiotSvg({ heightClass = 'h-36' }: { heightClass?: string }) {
       {/* Tapered horizontal antenna extending left from bottom hinge */}
       <polygon
         points="20,104 94,99 94,121 20,116"
-        className="fill-zinc-800 stroke-zinc-600 dark:fill-zinc-900 dark:stroke-zinc-600"
+        fill="#27272a"
+        stroke="#71717a"
         strokeWidth="1.2"
       />
-      <circle cx="20" cy="110" r="6" className="fill-zinc-800 dark:fill-zinc-900" />
-      <line x1="25" y1="107" x2="88" y2="104" stroke="rgba(255,255,255,0.16)" strokeWidth="1.4" />
+      <circle cx="20" cy="110" r="6" fill="#27272a" />
+      <line x1="25" y1="107" x2="88" y2="104" stroke="rgba(255,255,255,0.2)" strokeWidth="1.4" />
 
       {/* USB-A Metal Plug on top */}
       <rect
@@ -50,20 +53,22 @@ function HolyiotSvg({ heightClass = 'h-36' }: { heightClass?: string }) {
         width="40"
         height="82"
         rx="7"
-        className="fill-zinc-800 stroke-zinc-500 dark:fill-zinc-900 dark:stroke-zinc-600"
+        fill="#27272a"
+        stroke="#71717a"
         strokeWidth="1.4"
       />
-      <line x1="102" y1="43" x2="102" y2="102" stroke="rgba(255,255,255,0.14)" strokeWidth="1.6" />
+      <line x1="102" y1="43" x2="102" y2="102" stroke="rgba(255,255,255,0.18)" strokeWidth="1.6" />
 
       {/* Bottom circular hinge */}
       <circle
         cx="116"
         cy="112"
         r="18"
-        className="fill-zinc-800 stroke-zinc-500 dark:fill-zinc-900 dark:stroke-zinc-600"
+        fill="#27272a"
+        stroke="#71717a"
         strokeWidth="1.4"
       />
-      <circle cx="116" cy="112" r="7" className="fill-zinc-950/70" />
+      <circle cx="116" cy="112" r="7" fill="#09090b" />
 
       {/* Glowing Ice-Blue LED Window near USB plug (reed switch location) */}
       <rect x="107" y="47" width="18" height="10" rx="3" fill="rgba(56,189,248,0.28)" />
@@ -86,7 +91,7 @@ function HolyiotSvg({ heightClass = 'h-36' }: { heightClass?: string }) {
       <text x="216" y="80" textAnchor="middle" fill="#fbbf24" fontSize="10.5" fontWeight="700">
         磁铁靠近 LED 窗口
       </text>
-      <text x="216" y="95" textAnchor="middle" className="fill-zinc-500 dark:fill-zinc-400" fontSize="9.5">
+      <text x="216" y="95" textAnchor="middle" fill="#cbd5e1" fontSize="9.5">
         触发内部磁簧开关进 DFU
       </text>
     </svg>
@@ -219,7 +224,7 @@ function ProMicroSvg({ heightClass = 'h-36' }: { heightClass?: string }) {
       <text x="178" y="120" fill="#fbbf24" fontSize="9.5" fontWeight="700">
         选焊 31.2mm 天线
       </text>
-      <text x="178" y="133" className="fill-zinc-500 dark:fill-zinc-400" fontSize="8.5">
+      <text x="178" y="133" fill="#cbd5e1" fontSize="8.5">
         陶瓷天线右端焊盘
       </text>
 
@@ -227,7 +232,7 @@ function ProMicroSvg({ heightClass = 'h-36' }: { heightClass?: string }) {
       <line x1="18" y1="148" x2="128" y2="148" stroke="#94a3b8" strokeWidth="1" />
       <line x1="18" y1="145" x2="18" y2="151" stroke="#94a3b8" strokeWidth="1" />
       <line x1="128" y1="145" x2="128" y2="151" stroke="#94a3b8" strokeWidth="1" />
-      <text x="73" y="159" textAnchor="middle" className="fill-zinc-600 dark:fill-zinc-300" fontSize="9" fontFamily="monospace">
+      <text x="73" y="159" textAnchor="middle" fill="#e2e8f0" fontSize="9" fontFamily="monospace">
         31.2 mm
       </text>
     </svg>
@@ -302,13 +307,13 @@ function KuroshinSvg({ heightClass = 'h-36' }: { heightClass?: string }) {
       <text x="154" y="52" fill="#fbbf24" fontSize="10.5" fontWeight="700">
         拆开外壳 · 短接焊盘 1 &amp; 5
       </text>
-      <text x="154" y="69" className="fill-zinc-600 dark:fill-zinc-300" fontSize="9.5">
+      <text x="154" y="69" fill="#e2e8f0" fontSize="9.5">
         芯片面朝上，USB 插头朝下
       </text>
-      <text x="154" y="85" className="fill-zinc-600 dark:fill-zinc-300" fontSize="9.5">
+      <text x="154" y="85" fill="#e2e8f0" fontSize="9.5">
         镊子轻触芯片上方 1、5 号孔
       </text>
-      <text x="154" y="106" fill="#f59e0b" fontSize="9">
+      <text x="154" y="106" fill="#fbbf24" fontSize="9">
         仅二次元图案 PCB 版本经实测
       </text>
     </svg>
@@ -347,10 +352,136 @@ function GenericBoardSvg({
       <text x="216" y="62" fill="#fbbf24" fontSize="10.5" fontWeight="700">
         {isUf2 ? '双击 RESET' : '单击 RESET'}
       </text>
-      <text x="216" y="77" className="fill-zinc-500 dark:fill-zinc-400" fontSize="9.2">
+      <text x="216" y="77" fill="#cbd5e1" fontSize="9.2">
         {isUf2 ? '弹出 UF2 磁盘' : '进入 DFU 串口'}
       </text>
     </svg>
+  );
+}
+
+/* ---- 6. HTC Vive 1.0 Base Station Back Panel ---- */
+function BaseStationSvg({ heightClass = 'h-28' }: { heightClass?: string }) {
+  return (
+    <svg viewBox="0 0 220 124" className={`${heightClass} w-full select-none`} role="img" aria-label="1.0 基站背面进入 CRP 模式图示">
+      {/* Base station back housing */}
+      <rect x="16" y="10" width="188" height="104" rx="14" fill="#23252b" stroke="#71717a" strokeWidth="1.5" />
+      <text x="110" y="29" textAnchor="middle" fill="#cbd5e1" fontSize="9" fontFamily="monospace">
+        BACK PANEL (1.0)
+      </text>
+      {/* Mode button (hold) */}
+      <circle cx="52" cy="64" r="9" fill="#3f3f46" stroke="#fbbf24" strokeWidth="2.2" />
+      <circle cx="52" cy="64" r="14" fill="none" stroke="rgba(251,191,36,0.5)" strokeWidth="1.2" strokeDasharray="3 2" />
+      <text x="52" y="96" textAnchor="middle" fill="#fbbf24" fontSize="9" fontWeight="700">
+        按住模式键
+      </text>
+      {/* Micro-USB port */}
+      <rect x="100" y="59" width="20" height="10" rx="2" fill="#94a3b8" />
+      <text x="110" y="96" textAnchor="middle" fill="#7dd3fc" fontSize="8.5" fontFamily="monospace">
+        Micro-USB
+      </text>
+      {/* DC Power jack */}
+      <circle cx="168" cy="64" r="8" fill="#18181b" stroke="#94a3b8" strokeWidth="1.6" />
+      <circle cx="168" cy="64" r="2.4" fill="#e4e4e7" />
+      <text x="168" y="96" textAnchor="middle" fill="#e4e4e7" fontSize="8.5">
+        12V 电源
+      </text>
+    </svg>
+  );
+}
+
+/* ---- Dark-Canvas Zoom Lightbox Dialog ---- */
+function SchematicZoomDialog({
+  open,
+  onClose,
+  title,
+  badgeText,
+  steps,
+  tip,
+  children,
+}: {
+  open: boolean;
+  onClose: () => void;
+  title: string;
+  badgeText: string;
+  steps: string[];
+  tip?: string | null;
+  children: React.ReactNode;
+}) {
+  return (
+    <Dialog
+      open={open}
+      onClose={onClose}
+      className={`fixed inset-0 z-[80] ${open ? '' : 'pointer-events-none'}`}
+    >
+      <DialogBackdrop
+        className={`fixed inset-0 bg-black/75 backdrop-blur-sm ${
+          open ? '' : 'pointer-events-none'
+        }`}
+      />
+      <div
+        className={`fixed inset-0 z-[80] flex items-center justify-center p-4 sm:p-6 ${
+          open ? '' : 'pointer-events-none'
+        }`}
+      >
+        <DialogPanel className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl bg-[#0e1015] text-zinc-100 ring-1 ring-white/15 shadow-[0_28px_80px_rgba(0,0,0,0.9)]">
+          {/* Header */}
+          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-white/10 px-5 py-3.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+              <DialogTitle className="text-sm font-bold tracking-tight text-white">
+                {title}
+              </DialogTitle>
+              <span className="rounded-md bg-amber-400/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-300 ring-1 ring-inset ring-amber-400/30">
+                {badgeText}
+              </span>
+            </div>
+            <button
+              type="button"
+              aria-label="关闭大图预览"
+              onClick={onClose}
+              className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/10 hover:text-white"
+            >
+              <XMarkIcon className="size-4" />
+            </button>
+          </div>
+
+          {/* Forced Pure-Dark High-Contrast Vector Stage */}
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
+            <div className="flex items-center justify-center rounded-xl bg-[#14171f] px-4 py-6 ring-1 ring-inset ring-white/10">
+              {children}
+            </div>
+
+            <div className="space-y-2.5 rounded-xl bg-white/[0.04] p-4 ring-1 ring-inset ring-white/[0.08]">
+              <ol className="space-y-1.5 text-xs leading-relaxed text-zinc-200">
+                {steps.map((text, idx) => (
+                  <li key={idx} className="flex items-start gap-2.5">
+                    <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-md bg-amber-400/20 font-mono text-[10px] font-bold text-amber-300 ring-1 ring-inset ring-amber-400/35">
+                      {idx + 1}
+                    </span>
+                    <span>{text}</span>
+                  </li>
+                ))}
+              </ol>
+              {tip && (
+                <div className="border-t border-white/10 pt-2 text-[11.5px] text-amber-300/95">
+                  {tip}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Footer */}
+          <div className="flex shrink-0 items-center justify-end border-t border-white/10 px-5 py-2.5">
+            <button
+              type="button"
+              onClick={onClose}
+              className="cursor-pointer rounded-lg bg-white/10 px-3 py-1 text-xs font-medium text-white transition-colors hover:bg-white/15"
+            >
+              关闭预览
+            </button>
+          </div>
+        </DialogPanel>
+      </div>
+    </Dialog>
   );
 }
 
@@ -358,14 +489,17 @@ export function BoardBootloaderGuide({
   board,
   transitionDir = 1,
   compact = false,
+  frameless = false,
 }: {
   board: BoardGuideInfo | null;
   transitionDir?: number;
   compact?: boolean;
+  frameless?: boolean;
 }) {
   const contentRef = useRef<HTMLDivElement | null>(null);
   const prevBoardIdRef = useRef<number | null>(board?.id ?? null);
   const animsRef = useRef<Animation[]>([]);
+  const [zoomOpen, setZoomOpen] = useState(false);
 
   useLayoutEffect(() => {
     const nextId = board?.id ?? null;
@@ -434,7 +568,7 @@ export function BoardBootloaderGuide({
 
   const isUf2 = board.bootloader === 'uf2';
 
-  let badgeText = isUf2 ? 'Adafruit UF2 刷机盘' : 'Nordic Open DFU 串口';
+  let badgeText = isUf2 ? 'UF2 磁盘' : 'DFU 串口';
   let highlightTag: string | null = null;
   let steps: string[] = [];
   let tip: string | null = null;
@@ -442,109 +576,120 @@ export function BoardBootloaderGuide({
   if (board.id === 1) {
     highlightTag = '推荐型号';
     steps = [
-      '将 Holyiot 21017 插入电脑 USB 接口（建议关闭 SteamVR）。',
-      '若未自动识别 DFU 串口，取任意磁铁靠近 USB 插头下方的透明 LED 窗口触发内部磁簧开关。',
-      '指示灯进入呼吸/常亮状态后，点击右上角「扫描硬件」，对出现的串口点击刷入。',
+      '插入电脑 USB 接口',
+      '磁铁靠近透明 LED 窗触发磁簧开关',
+      '灯呈呼吸态后点「扫描」，刷入对应串口',
     ];
-    tip = '无需拆壳或短接，任意冰箱贴、耳机仓或手柄磁铁靠近透明窗口即可触发。';
+    tip = '任意冰箱贴、耳机仓磁铁靠近透明窗即可触发，无需拆壳。';
   } else if (board.id === 2) {
     steps = [
-      '将 Nordic PCA10059 开发棒直接插入电脑 USB 接口。',
-      '若未自动识别，轻按板尾白色圆钮 (SW1) 旁边的方形 RESET 键。',
-      '红色 LED 开始呼吸闪烁即进入 Nordic DFU 模式，点击「扫描硬件」并执行串口刷入。',
+      '插入电脑 USB 接口',
+      '按下侧边方形 RESET 键（勿按白色圆钮 SW1）',
+      '红灯闪烁后点「扫描」，刷入对应串口',
     ];
-    tip = '注意区分：方形侧按/尾按键才是 RESET，旁边的白色圆钮是用户键 SW1。';
+    tip = '注意区分：方形侧按键为 RESET，白色圆钮为用户键 SW1。';
   } else if (board.id === 0) {
-    highlightTag = '需短接进 UF2';
+    highlightTag = '短接进 UF2';
     steps = [
-      '使用带数据传输功能的 Type-C 线将 ProMicro nRF52840 连接电脑。',
-      '用镊子或导线将板子右侧第 3、4 脚（GND 与 RST）连续快速短接两次。',
-      '系统弹出 UF2 可移动磁盘后，点击「扫描硬件」并点击「写入 UF2」。',
+      '用带数据功能的 Type-C 线连接电脑',
+      '镊子连续短接两次右侧 GND 与 RST 脚',
+      '弹出磁盘后点「扫描」，点击「写入 UF2」',
     ];
-    tip = '强烈建议在底部陶瓷天线右端焊盘焊接一根 31.2 mm 铜线，可大幅提升抗干扰与追踪距离。';
+    tip = '建议在底部陶瓷天线右端焊盘焊接一根 31.2 mm 铜线以提升信号。';
   } else if (board.id === 3 || board.dfuByPads) {
-    highlightTag = '需拆壳短接';
+    highlightTag = '拆壳短接';
     steps = [
-      '小心拆开 Kuroshin 外壳，芯片面朝上、USB 插头朝下插入电脑。',
-      '找到芯片右上方横向排列的 5 个金属焊盘（从左到右编号 1 ~ 5）。',
-      '用镊子或导线短暂短接第 1 号与第 5 号焊盘进入 DFU 串口模式，再点击「扫描硬件」刷入。',
+      '拆开外壳，芯片面朝上插入电脑 USB',
+      '短暂短接芯片右上方第 1 与第 5 号焊盘',
+      '进入 DFU 后点「扫描」，刷入对应串口',
     ];
-    tip = '注意：仅带二次元图案 PCB 的 Kuroshin 接收器经过验证，刷机时切勿误触其他元件。';
+    tip = '仅二次元图案 PCB 版本经验证，短接时切勿误触其他元件。';
   } else if (isUf2) {
     steps = [
-      `将 ${board.display} 通过 USB 连接电脑。`,
-      '若未弹出 UF2 刷机盘，快速连续按两次 RESET 按钮（或连续短接 RST 与 GND 两次）。',
-      '等待系统出现可移动磁盘后，点击「扫描硬件」并执行「写入 UF2」。',
+      `将 ${board.display} 连接电脑 USB`,
+      '连续双击 RESET 键（或短接两次 RST 与 GND）',
+      '弹出磁盘后点「扫描」，点击「写入 UF2」',
     ];
-    tip = '刷写完成后接收器会自动重启并重新枚举为 Doorman Dongle。';
+    tip = '刷入完成后接收器会自动重启为 Doorman 接收器。';
   } else {
-    badgeText = 'Nordic Open DFU 串口';
+    badgeText = 'DFU 串口';
     steps = [
-      `将 ${board.display} 插入电脑 USB 接口。`,
-      '若未自动识别出 DFU 串口，单击板上的 RESET 按钮进入 Nordic DFU 模式。',
-      '点击「扫描硬件」，对检测到的串口点击「串口 DFU 刷入」。',
+      `将 ${board.display} 插入电脑 USB`,
+      '单击板上 RESET 键进入 DFU 模式',
+      '点「扫描」，刷入检测到的串口',
     ];
-    tip = '如刷新失败，请确认 SteamVR 已关闭并重新插拔接收器。';
+    tip = '若未识别串口，请确认已关闭 SteamVR 并重新插拔接收器。';
   }
 
   const svgHeightClass = compact ? 'h-32' : 'h-36';
+  const renderBoardSvg = (hCls: string) =>
+    board.id === 1 ? (
+      <HolyiotSvg heightClass={hCls} />
+    ) : board.id === 2 ? (
+      <NordicSvg heightClass={hCls} />
+    ) : board.id === 0 ? (
+      <ProMicroSvg heightClass={hCls} />
+    ) : board.id === 3 || board.dfuByPads ? (
+      <KuroshinSvg heightClass={hCls} />
+    ) : (
+      <GenericBoardSvg isUf2={isUf2} soc={board.soc} heightClass={hCls} />
+    );
 
   return (
     <div
-      className={`overflow-hidden bg-zinc-900/[0.04] ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-black/25 dark:ring-white/10 ${
-        compact ? 'rounded-xl p-3' : 'rounded-2xl p-3.5'
-      }`}
+      className={
+        frameless
+          ? 'overflow-hidden'
+          : `overflow-hidden bg-zinc-900/[0.04] ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-black/25 dark:ring-white/10 ${
+              compact ? 'rounded-xl p-3' : 'rounded-2xl p-3.5'
+            }`
+      }
     >
       <div ref={contentRef}>
         <div
           className={`flex flex-wrap items-center justify-between gap-2 ${
-            compact ? 'mb-2 min-h-[24px]' : 'mb-2.5 min-h-[26px]'
+            compact ? 'mb-2.5 min-h-[22px]' : 'mb-2.5 min-h-[26px]'
           }`}
         >
           <div className="flex items-center gap-2">
-            <span className="text-xs font-bold text-zinc-900 dark:text-white">
-              {compact ? board.display : `${board.display} · 进入刷机模式指南`}
+            <span className="text-xs font-semibold text-zinc-900 dark:text-white">
+              {compact ? board.display : `${board.display} · 刷机引导`}
             </span>
-            <HBadge tone={isUf2 ? 'sky' : 'indigo'}>{badgeText}</HBadge>
+            <HBadge tone="zinc">{badgeText}</HBadge>
             {!compact && highlightTag && <HBadge tone="amber">{highlightTag}</HBadge>}
           </div>
-          {!compact && (
-            <span className="font-mono text-[11px] uppercase text-zinc-500 dark:text-zinc-400">
-              {board.soc}
-            </span>
-          )}
+          <span className="font-mono text-[11px] uppercase text-zinc-400 dark:text-zinc-500">
+            {board.soc}
+          </span>
         </div>
 
         <div
           className={`grid grid-cols-12 items-center ${
-            compact ? 'min-h-[144px] gap-3' : 'min-h-[184px] gap-3.5'
+            compact ? 'min-h-[136px] gap-3.5' : 'min-h-[176px] gap-3.5'
           }`}
         >
-          {/* Vector Hardware Schematic */}
-          <div
-            className={`col-span-5 flex items-center justify-center rounded-xl bg-zinc-950/[0.05] p-2 ring-1 ring-inset ring-zinc-900/[0.06] dark:bg-black/45 dark:ring-white/[0.07] ${
-              compact ? 'h-36' : 'h-40'
+          {/* Forced Dark-Canvas Vector Hardware Schematic (Click to Zoom) */}
+          <button
+            type="button"
+            onClick={() => setZoomOpen(true)}
+            title="点击放大查看高清刷机接线图"
+            className={`group relative col-span-5 flex cursor-zoom-in items-center justify-center rounded-xl bg-[#13161d] p-2 ring-1 ring-inset ring-zinc-950/20 transition-all hover:bg-[#0e1015] hover:ring-amber-400/55 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 dark:bg-[#111319] dark:ring-white/12 ${
+              compact ? 'h-34' : 'h-40'
             }`}
           >
-            {board.id === 1 ? (
-              <HolyiotSvg heightClass={svgHeightClass} />
-            ) : board.id === 2 ? (
-              <NordicSvg heightClass={svgHeightClass} />
-            ) : board.id === 0 ? (
-              <ProMicroSvg heightClass={svgHeightClass} />
-            ) : board.id === 3 || board.dfuByPads ? (
-              <KuroshinSvg heightClass={svgHeightClass} />
-            ) : (
-              <GenericBoardSvg isUf2={isUf2} soc={board.soc} heightClass={svgHeightClass} />
-            )}
-          </div>
+            {renderBoardSvg(svgHeightClass)}
+            <span className="pointer-events-none absolute top-2 right-2 inline-flex items-center gap-1 rounded-md bg-black/60 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200 ring-1 ring-white/15 transition-colors group-hover:bg-amber-400/20 group-hover:text-amber-200 group-hover:ring-amber-400/45">
+              <MagnifyingGlassPlusIcon className="size-3" />
+              放大
+            </span>
+          </button>
 
           {/* Step-by-Step Instructions */}
           <div className="col-span-7 space-y-2">
-            <ol className="space-y-1.5 text-xs leading-relaxed text-zinc-700 dark:text-zinc-300">
+            <ol className="space-y-2 text-xs leading-snug text-zinc-700 dark:text-zinc-300">
               {steps.map((text, idx) => (
-                <li key={idx} data-guide-step={idx} className="flex items-start gap-2">
-                  <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-md bg-zinc-900/[0.08] font-mono text-[10px] font-semibold text-zinc-800 ring-1 ring-inset ring-zinc-900/12 dark:bg-white/[0.08] dark:text-zinc-200 dark:ring-white/12">
+                <li key={idx} data-guide-step={idx} className="flex items-start gap-2.5">
+                  <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded bg-zinc-900/[0.06] font-mono text-[10px] font-semibold text-zinc-700 dark:bg-white/[0.08] dark:text-zinc-200">
                     {idx + 1}
                   </span>
                   <span>{text}</span>
@@ -560,57 +705,63 @@ export function BoardBootloaderGuide({
           </div>
         </div>
       </div>
+
+      <SchematicZoomDialog
+        open={zoomOpen}
+        onClose={() => setZoomOpen(false)}
+        title={`${board.display} · 刷机模式接线图`}
+        badgeText={badgeText}
+        steps={steps}
+        tip={tip}
+      >
+        {renderBoardSvg('h-[260px] sm:h-[320px]')}
+      </SchematicZoomDialog>
     </div>
   );
 }
 
 /* ---- Bonus: HTC Vive 1.0 Base Station CRP DISABLD Entry Guide ---- */
-export function BaseStationCrpGuide() {
+export function BaseStationCrpGuide({ frameless = false }: { frameless?: boolean } = {}) {
+  const [zoomOpen, setZoomOpen] = useState(false);
+  const steps = [
+    '拔掉 1.0 基站背面 12V 电源线',
+    '按住背面「模式键」不放，先插 Micro-USB 再插电源',
+    '松开按键，出现 CRP DISABLD 盘后点「扫描」刷入',
+  ];
+
   return (
-    <div className="rounded-2xl bg-zinc-900/[0.04] p-3.5 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-black/25 dark:ring-white/10">
+    <div
+      className={
+        frameless
+          ? ''
+          : 'rounded-2xl bg-zinc-900/[0.04] p-3.5 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-black/25 dark:ring-white/10'
+      }
+    >
       <div className="mb-2.5 flex items-center justify-between gap-2">
-        <span className="text-xs font-bold text-zinc-900 dark:text-white">
-          HTC Vive 1.0 基站 · 进入 CRP DISABLD 刷机盘步骤
+        <span className="text-xs font-semibold text-zinc-900 dark:text-white">
+          HTC Vive 1.0 基站 · 进入刷机盘
         </span>
-        <HBadge tone="rose">仅限 1.0 平前面板 · 严禁 2.0 曲面基站</HBadge>
+        <HBadge tone="rose">仅限 1.0 平前面板</HBadge>
       </div>
 
       <div className="grid grid-cols-12 items-center gap-3.5">
-        <div className="col-span-4 flex items-center justify-center rounded-xl bg-zinc-950/[0.05] p-2 ring-1 ring-inset ring-zinc-900/[0.06] dark:bg-black/45 dark:ring-white/[0.07]">
-          <svg viewBox="0 0 220 124" className="h-28 w-full select-none" role="img" aria-label="1.0 基站背面进入 CRP 模式图示">
-            {/* Base station back housing */}
-            <rect x="16" y="10" width="188" height="104" rx="14" fill="#18181b" stroke="#52525b" strokeWidth="1.5" />
-            <text x="110" y="29" textAnchor="middle" fill="#a1a1aa" fontSize="9" fontFamily="monospace">
-              BACK PANEL (1.0)
-            </text>
-            {/* Mode button (hold) */}
-            <circle cx="52" cy="64" r="9" fill="#3f3f46" stroke="#fbbf24" strokeWidth="2.2" />
-            <circle cx="52" cy="64" r="14" fill="none" stroke="rgba(251,191,36,0.45)" strokeWidth="1.2" strokeDasharray="3 2" />
-            <text x="52" y="96" textAnchor="middle" fill="#fbbf24" fontSize="9" fontWeight="700">
-              按住模式键
-            </text>
-            {/* Micro-USB port */}
-            <rect x="100" y="59" width="20" height="10" rx="2" fill="#94a3b8" />
-            <text x="110" y="96" textAnchor="middle" fill="#7dd3fc" fontSize="8.5" fontFamily="monospace">
-              Micro-USB
-            </text>
-            {/* DC Power jack */}
-            <circle cx="168" cy="64" r="8" fill="#27272a" stroke="#94a3b8" strokeWidth="1.6" />
-            <circle cx="168" cy="64" r="2.4" fill="#e4e4e7" />
-            <text x="168" y="96" textAnchor="middle" fill="#d4d4d8" fontSize="8.5">
-              12V 电源
-            </text>
-          </svg>
-        </div>
+        <button
+          type="button"
+          onClick={() => setZoomOpen(true)}
+          title="点击放大查看 1.0 基站背面按键与接口图"
+          className="group relative col-span-5 flex h-32 cursor-zoom-in items-center justify-center rounded-xl bg-[#13161d] p-2 ring-1 ring-inset ring-zinc-950/20 transition-all hover:bg-[#0e1015] hover:ring-amber-400/55 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 dark:bg-[#111319] dark:ring-white/12"
+        >
+          <BaseStationSvg heightClass="h-28" />
+          <span className="pointer-events-none absolute top-2 right-2 inline-flex items-center gap-1 rounded-md bg-black/60 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200 ring-1 ring-white/15 transition-colors group-hover:bg-amber-400/20 group-hover:text-amber-200 group-hover:ring-amber-400/45">
+            <MagnifyingGlassPlusIcon className="size-3" />
+            放大
+          </span>
+        </button>
 
-        <ol className="col-span-8 space-y-1.5 text-xs leading-relaxed text-zinc-700 dark:text-zinc-200">
-          {[
-            '先拔掉 1.0 基站的 12V 电源线。',
-            '用手指按住基站背面的「频道/模式」按键不要松开。',
-            '先插入连接电脑的 Micro-USB 数据线，再插回电源线，随后松开按键；电脑出现 CRP DISABLD 磁盘后点击「扫描硬件」刷写。',
-          ].map((text, idx) => (
-            <li key={idx} className="flex items-start gap-2">
-              <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-md bg-zinc-900/[0.08] font-mono text-[10px] font-semibold text-zinc-800 ring-1 ring-inset ring-zinc-900/12 dark:bg-white/[0.08] dark:text-zinc-200 dark:ring-white/12">
+        <ol className="col-span-7 space-y-2 text-xs leading-snug text-zinc-700 dark:text-zinc-300">
+          {steps.map((text, idx) => (
+            <li key={idx} className="flex items-start gap-2.5">
+              <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded bg-zinc-900/[0.06] font-mono text-[10px] font-semibold text-zinc-700 dark:bg-white/[0.08] dark:text-zinc-200">
                 {idx + 1}
               </span>
               <span>{text}</span>
@@ -618,6 +769,17 @@ export function BaseStationCrpGuide() {
           ))}
         </ol>
       </div>
+
+      <SchematicZoomDialog
+        open={zoomOpen}
+        onClose={() => setZoomOpen(false)}
+        title="HTC Vive 1.0 基站 · 进入刷机盘图解"
+        badgeText="仅限 1.0 平前面板"
+        steps={steps}
+        tip="严禁对曲面面板的 2.0 基站执行此操作。"
+      >
+        <BaseStationSvg heightClass="h-[240px] sm:h-[300px]" />
+      </SchematicZoomDialog>
     </div>
   );
 }

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ExclamationTriangleIcon, XMarkIcon } from '@heroicons/react/20/solid';
 import { callBridge, notifyUser } from './backend';
-import { HButton } from './components/ui';
+import type { GlobalNoticeItem } from './components/GlobalNoticeBar';
 import { formatVersionTag, isInstalledDriverOutdated, type AppInfo, type InstallerStatus } from './types';
 
 const STEAMVR_PROCS = new Set([
@@ -120,7 +119,7 @@ export function useDriverMaintenance(
   const isDriverOutdated =
     !isDriverReplaced && isInstalledDriverOutdated(installerStatus, appVersion);
   const runningRuntimesCount = installerStatus?.runningRuntimes?.length ?? 0;
-  const cleanAppVersion = (appVersion || '1.3.5.02').split('-')[0].replace(/^v/i, '');
+  const cleanAppVersion = (appVersion || '1.3.6').split('-')[0].replace(/^v/i, '');
 
   // Immediate alert toast, log & native desktop/VR notification on false -> true driver-overwrite transition
   useEffect(() => {
@@ -245,88 +244,80 @@ export function useDriverMaintenance(
   };
 }
 
-export function DriverMaintenanceBanner({ driver, openDetails }: {
-  driver: ReturnType<typeof useDriverMaintenance>;
-  openDetails: () => void;
-}) {
+export function buildDriverNoticeItem(
+  driver: ReturnType<typeof useDriverMaintenance>,
+  openDetails: () => void,
+): GlobalNoticeItem | null {
   const {
-    installerStatus, isDriverReplaced, isDriverOutdated, replacedBannerDismissed, outdatedBannerDismissed,
-    cleanAppVersion, runningRuntimesCount, repairingDriver, handleQuickSyncDriver,
-    setReplacedBannerDismissed, setOutdatedBannerDismissed,
+    installerStatus,
+    isDriverReplaced,
+    isDriverOutdated,
+    replacedBannerDismissed,
+    outdatedBannerDismissed,
+    cleanAppVersion,
+    runningRuntimesCount,
+    repairingDriver,
+    handleQuickSyncDriver,
+    setReplacedBannerDismissed,
+    setOutdatedBannerDismissed,
   } = driver;
-  if (!installerStatus || !(isDriverReplaced && !replacedBannerDismissed || isDriverOutdated && !outdatedBannerDismissed)) {
-    return null;
-  }
-  return (
-    <div
-      role="alert"
-      className="relative z-20 mx-4 mt-2.5 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-amber-500/[0.13] px-3.5 py-2 text-xs ring-1 ring-inset ring-amber-600/25 dark:bg-amber-400/[0.12] dark:ring-amber-300/25"
-    >
-      <div className="flex min-w-0 items-center gap-2.5">
-        <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-700 dark:text-amber-300" />
-        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-          <span className="font-semibold text-amber-950 dark:text-amber-100">
-            {isDriverReplaced
-              ? '检测到 SteamVR 更新覆盖了 XJBHouse 驱动'
-              : `检测到 SteamVR 内的定位驱动版本较旧（${
-                  installerStatus.installedVersion?.trim()
-                    ? formatVersionTag(installerStatus.installedVersion)
-                    : '旧版'
-                } → v${cleanAppVersion}）`}
-          </span>
-          <span className="text-[11px] text-amber-900/80 dark:text-amber-200/80">
-            {isDriverReplaced
-              ? '当前已回退为原厂驱动'
-              : '桌面端已更新，重新注入后新版定位与校准修复方可生效'}
-            {runningRuntimesCount > 0 ? ' · Steam/SteamVR 运行中' : ''}
-          </span>
-        </div>
-      </div>
 
-      <div className="flex shrink-0 items-center gap-2">
-        <HButton
-          variant="amber"
-          size="xs"
-          disabled={repairingDriver || !installerStatus.packageHasDriver}
-          onClick={() =>
-            void handleQuickSyncDriver(isDriverReplaced ? 'repair' : 'upgrade')
-          }
-        >
-          {isDriverReplaced
-            ? repairingDriver
-              ? '正在修复...'
-              : runningRuntimesCount > 0
-                ? '关闭 SteamVR 并一键修复'
-                : '一键重新注入驱动'
-            : repairingDriver
-              ? '正在升级...'
-              : runningRuntimesCount > 0
-                ? '关闭 SteamVR 并一键升级'
-                : '一键同步升级驱动'}
-        </HButton>
-        <HButton
-          variant="secondary"
-          size="xs"
-          onClick={openDetails}
-        >
-          查看状态
-        </HButton>
-        <button
-          type="button"
-          aria-label="暂时收起提示"
-          title="暂时收起提示"
-          onClick={() => {
-            if (isDriverReplaced) {
-              setReplacedBannerDismissed(true);
-            } else {
-              setOutdatedBannerDismissed(true);
-            }
-          }}
-          className="flex size-6 cursor-pointer items-center justify-center rounded-md text-amber-800/75 transition-colors duration-150 hover:bg-amber-500/15 hover:text-amber-950 dark:text-amber-200/75 dark:hover:bg-amber-300/15 dark:hover:text-amber-50"
-        >
-          <XMarkIcon className="size-3.5" />
-        </button>
-      </div>
-    </div>
-  );
+  if (!installerStatus) return null;
+
+  if (isDriverReplaced && !replacedBannerDismissed) {
+    return {
+      id: 'driver-replaced',
+      tone: 'amber',
+      title: '检测到 SteamVR 更新覆盖了 XJBHouse 驱动',
+      detail: `当前已回退为原厂驱动${runningRuntimesCount > 0 ? ' · Steam/SteamVR 运行中' : ''}`,
+      primaryAction: {
+        label: repairingDriver
+          ? '正在修复...'
+          : runningRuntimesCount > 0
+            ? '关闭 SteamVR 并一键修复'
+            : '一键重新注入驱动',
+        variant: 'amber',
+        disabled: repairingDriver || !installerStatus.packageHasDriver,
+        onClick: () => void handleQuickSyncDriver('repair'),
+      },
+      secondaryAction: {
+        label: '查看状态',
+        variant: 'secondary',
+        onClick: openDetails,
+      },
+      onDismiss: () => setReplacedBannerDismissed(true),
+    };
+  }
+
+  if (isDriverOutdated && !outdatedBannerDismissed) {
+    const fromTag = installerStatus.installedVersion?.trim()
+      ? formatVersionTag(installerStatus.installedVersion)
+      : '旧版';
+    return {
+      id: 'driver-outdated',
+      tone: 'amber',
+      title: `检测到 SteamVR 内的定位驱动版本较旧（${fromTag} → v${cleanAppVersion}）`,
+      detail: `桌面端已更新，重新注入后新版定位与校准修复方可生效${
+        runningRuntimesCount > 0 ? ' · Steam/SteamVR 运行中' : ''
+      }`,
+      primaryAction: {
+        label: repairingDriver
+          ? '正在升级...'
+          : runningRuntimesCount > 0
+            ? '关闭 SteamVR 并一键升级'
+            : '一键同步升级驱动',
+        variant: 'amber',
+        disabled: repairingDriver || !installerStatus.packageHasDriver,
+        onClick: () => void handleQuickSyncDriver('upgrade'),
+      },
+      secondaryAction: {
+        label: '查看状态',
+        variant: 'secondary',
+        onClick: openDetails,
+      },
+      onDismiss: () => setOutdatedBannerDismissed(true),
+    };
+  }
+
+  return null;
 }

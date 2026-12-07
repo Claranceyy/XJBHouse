@@ -115,6 +115,45 @@ struct Uf2Drive : Drive {
   bool is52840 = false;       // INFO_UF2.TXT indicates nRF52840
 };
 std::vector<Uf2Drive> FindUf2Drives();
+
+// Validates UF2 binary structure: non-empty, 512-byte block aligned, valid UF2 block
+// magics (0x0A324655 / 0x9E5D5157 / 0x0AB16F30), valid payload size (<= 476), and
+// consistent block numbering before any bytes are written to a bootloader drive.
+inline bool ValidateUf2Image(const std::vector<uint8_t>& data, std::string* error = nullptr) {
+  auto fail = [&](const std::string& msg) {
+    if (error) *error = msg;
+    return false;
+  };
+  constexpr size_t kBlock = 512;
+  if (data.empty()) return fail("UF2 firmware image is empty");
+  if ((data.size() % kBlock) != 0) {
+    return fail("UF2 firmware image size is not 512-byte aligned (" + std::to_string(data.size()) + " bytes)");
+  }
+  const uint32_t totalBlocks = static_cast<uint32_t>(data.size() / kBlock);
+  auto readU32 = [&](size_t off) -> uint32_t {
+    return uint32_t(data[off]) | (uint32_t(data[off + 1]) << 8) |
+           (uint32_t(data[off + 2]) << 16) | (uint32_t(data[off + 3]) << 24);
+  };
+  for (uint32_t i = 0; i < totalBlocks; ++i) {
+    const size_t base = size_t(i) * kBlock;
+    const uint32_t magic0 = readU32(base + 0);
+    const uint32_t magic1 = readU32(base + 4);
+    const uint32_t payloadSize = readU32(base + 16);
+    const uint32_t blockNo = readU32(base + 20);
+    const uint32_t numBlocks = readU32(base + 24);
+    const uint32_t magicEnd = readU32(base + 508);
+    if (magic0 != 0x0A324655u || magic1 != 0x9E5D5157u || magicEnd != 0x0AB16F30u) {
+      return fail("UF2 firmware image has invalid magic at block " + std::to_string(i));
+    }
+    if (payloadSize > 476u) {
+      return fail("UF2 firmware image has invalid payload size at block " + std::to_string(i));
+    }
+    if (numBlocks != totalBlocks || blockNo >= numBlocks) {
+      return fail("UF2 firmware image has inconsistent block metadata at block " + std::to_string(i));
+    }
+  }
+  return true;
+}
 // Writes UF2 data in 8 KiB chunks up to the final <= 8 KiB tail, then in 512-byte UF2 blocks.
 // `writeChunk(ptr, size, isFinalBlock)` performs the OS write (and optional flush/sync).
 // If it fails ONLY on the final 512-byte block (`off + size >= data.size()`) and

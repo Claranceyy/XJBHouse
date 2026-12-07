@@ -275,31 +275,29 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          printf '## XJBHouse %s (OpenHouse 中文优化版)\n\n' "$TAG" > release-notes.md
+          printf '## XJBHouse %s\n\n' "$TAG" > release-notes.md
           cat <<'EOF' >> release-notes.md
-          面向中文用户与国内网络环境深度优化的 SteamVR Lighthouse 光学定位与 Doorman 2.4GHz 无线控制工作台（由 **XJBstudio** 维护出品）。
-
           ### 本次更新亮点
-          - **修复「设备」页 Doorman 接收器固件升级找不到目标接收器**：统一 `firmware.flash_dongle_existing`、`dongles.*` 与双分区重试路径的序列号归一化匹配（兼容 `OHDG-` 前缀与原始 USB 序列号），并增加强关 SteamVR 后瞬态枚举自动重试，彻底解决点击接收器升级提示「未检测到目标 Doorman 接收器」的问题。
-          - **「设备」页统一固件更新入口与通用刷机弹窗**：接收器、槽位无线电、中继器及全部 USB 待刷写设备（有线 TK/手柄、卡在 Watchman v3 Bootloader `28de:2301` 的设备、UF2/Nordic DFU 首刷接收器、SlimeVR 接收器一键转刷、1.0 基站 `CRP DISABLD`）均直接在「设备」页以徽章呈现，点击即弹出带实时进度与完整日志的刷机弹窗；刷写前自动强制结束 Steam / SteamVR，且在检测到已安装旧版/被覆盖 SteamVR 驱动时自动前置同步更新驱动后再刷机。
-          - **跨进程内核排他刷机锁 & 彻底杜绝后台静默 OTA 并发抢写**：新增跨进程/跨槽位严格不可重入的内核排他锁 `FirmwareFlashLock`（异常退出自动释放），全面覆盖桌面端、独立刷机工具与 SteamVR 驱动；默认关闭 SteamVR 后台静默自动无线电 OTA 与后台拉起更新器，多槽位/多接收器升级强制单设备串行排队，且无线刷机收尾主动确认目标设备彻底离线后再释放锁。
-          - **全栈防卡死、防无响应、防闪退与防误关加固**：刷机期间拦截窗口关闭（X / Alt+F4）、切页、深链及后台 USB 抢占；修复有线刷机子进程无超时挂死、多线程 `hidapi` 并发冲突、退出时序 UAF、`usb_rwlock` 读写饥饿、面捕外置插件主线程阻塞、中文路径启动 panic、以及前端轮询饥饿与白屏风险（新增全局 `ErrorBoundary`、日志截断与置顶 Toast 提示）；同步加固 SteamVR 驱动面捕引擎与 USB 传输生命周期安全。
-          - **修复有线指虎刷写假成功与 Radio 固件 `0x6A00002D` / `0x0A00001E`**：彻底解析 `lighthouse_watchman_update` 真实输出（拦截 `wrong mode` / `Error:` / `Skipping` 并全量写入诊断日志）、自动将中文路径固件拷贝至纯 ASCII 临时目录，并识别/支持一键退出 `28de:2301` Bootloader；Radio 固件升级至 `0x6A00002D` / `0x0A00001E`，放宽暂存提交长度校验并修正非 16 字节对齐尾部哈希，同时移除阻塞中途失败恢复的严格校验，支持同版本直接重刷恢复。
-          - **面捕多源输入与 VR 面板体验增强**：面捕引擎新增 Virtual Desktop / Steam Link / PICO Connect（含一键配置）/ 手机面捕 / EyeTrackVR + Project Babble DIY 混搭及自定义 OSC 独立眼/面源选择，内置 ARKit 52 / SRanipal / VRCFT v1 / Babble 社区参数别名映射与暂停热切换；VR Dashboard 面板新增高帧率交互捕获模式与躯体绑定体验优化。
+          - **定位手感重构与追踪主链路低延迟减负**：定位参数升级为「预测 / 防抖 / 防飞」三维正交滑条（含原厂直出 / 均衡默认预设，头显与校准基准追踪器自动豁免防抖延迟）；位姿线程改为事件唤醒优先提交，房间写盘、增量遥测广播与窗口隐藏态全面解耦减负。
+          - **VR 头显内面板升级与单屏无滚动排布**：右侧重构为「空间校准（含手动微调）| 定位参数 | 眼追面捕」三大独立页，支持头显内直接调参、双滑块行程限幅与防粘连拖拽，全分页适配 `1280 × 800` 单屏一页完整显示。
+          - **全舞台空间校准、双端提示音与外部冲突彻底停用**：桌面与 VR 统一接入校准舞台（准备倒计时、多轴引导与质量结算），提示音自动同步路由至头显串流声卡；一键停用外部 SpaceCalibrator 时同步修改 `vrserver` 内存配置、关闭 `vrappconfig` 自启并结束后台进程。
+          - **眼追面捕行程限幅与 VRCFT v2 本地镜子修复**：新增 13 项眼/面形态 Min/Max 输出行程限幅与折叠调校面板；修复开启二进制编码后 VRChat 本地照镜子无表情及超长 OSC 包截断丢参问题，升级 PICO Connect v10.6+ 兼容配置与一键还原。
+          - **射频链路趋势统计与刷机 / 设备管理加固**：「信道」页新增 90 秒丢包与信号双轴实时曲线、1–16 信道拉黑直方条及运行期写保护锁；根治 SteamVR 运行时 USB 句柄争抢导致的设备列表消失与主收/中继状态异常；新增双分区刷写前向量表硬件校验、软件 OTA 失败自动回滚及统一「管理设备」弹窗（移除 Index 头显内置无线电刷写）。
+          - **全局收敛通知条、丝滑折叠动效与窗口还原修复**：顶栏下方新增可伸缩全局通知条（统一收纳外部冲突、驱动状态、刷机进度与版本更新），全应用展开区接入丝滑折叠动画，「驱动」页新增内嵌更新日志，精简 3D 房间基站地面扇形视野，并修复窗口最小化还原后偶发无法点击的问题。
 
           ### 新手快速使用
           1. 下载下方 `xjbhouse-windows-x64.zip`，解压至不含中文及特殊符号的目录，双击运行 `xjbhouse.exe`。
-          2. 跟随首次配置向导（或进入「驱动固件」页）关闭 SteamVR 后点击「注入驱动」（自动保留原厂 `.stock` 备份，随时可一键无损还原）。
+          2. 跟随首次配置向导（或进入「驱动」页）关闭 SteamVR 后点击「注入驱动」（自动保留原厂 `.stock` 备份，随时可一键无损还原）。
           3. 启动 SteamVR 即可实时监控与校准空间。校验哈希见 `SHA256SUMS.txt`。
           EOF
 
           shopt -s nullglob
           assets=(release-assets/*.zip release-assets/*.tar.gz release-assets/SHA256SUMS.txt release-assets/*.sigstore.json)
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release edit "$TAG" --repo "$REPO" --title "XJBHouse $TAG" --notes-file release-notes.md --latest
+            gh release edit "$TAG" --repo "$REPO" --title "$TAG" --notes-file release-notes.md --latest
             gh release upload "$TAG" "${assets[@]}" --repo "$REPO" --clobber
           else
-            gh release create "$TAG" "${assets[@]}" --repo "$REPO" --title "XJBHouse $TAG" --notes-file release-notes.md --latest
+            gh release create "$TAG" "${assets[@]}" --repo "$REPO" --title "$TAG" --notes-file release-notes.md --latest
           fi
 
   # Code signing through SignPath (signpath.io), for release builds only: a manual run ("Run

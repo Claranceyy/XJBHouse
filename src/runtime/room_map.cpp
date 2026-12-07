@@ -187,48 +187,61 @@ bool RoomMap::Load(const std::string& path, std::string* error) {
   }
 }
 
-bool RoomMap::Save(const std::string& path, std::string* error) const {
+std::string RoomMap::Serialize() const {
+  json rooms = json::array();
+  for (const auto& room : rooms_) {
+    json bases = json::array();
+    for (const auto& [serial, b] : room.bases) {
+      json jb = {{"serial", serial}, {"pose", PoseJson(b.worldFromBase)},
+                 {"positionVariance", b.positionVariance}, {"rotationVariance", b.rotationVariance},
+                 {"observations", b.observations}, {"origin", b.origin}};
+      if (b.origin) jb["levelSamples"] = b.levelSamples;
+      if (b.resetCount) jb["resetCount"] = *b.resetCount;
+      bases.push_back(jb);
+    }
+    rooms.push_back({{"id", room.id}, {"source", room.source}, {"updated", room.updated}, {"modelScale", room.modelScale}, {"bases", bases}});
+  }
+  json configs = json::array();
+  for (const auto& [serial, c] : configs_) {
+    json jc = ConfigJson(c.first, c.second);
+    if (const auto kept = keptGravity_.find(serial); kept != keptGravity_.end()) jc["gravity"] = kept->second;
+    const auto frame = frames_.find(serial);
+    if (frame != frames_.end()) {
+      std::string bits;
+      for (uint8_t b : frame->second) bits.push_back(b == 1 ? '1' : b == 0 ? '0' : '.');
+      jc["ootxFrame"] = bits;
+    }
+    configs.push_back(jc);
+  }
+  json bluetooth = json::array();
+  for (const auto& [serial, b] : bluetooth_) bluetooth.push_back({{"serial", serial}, {"name", b.name}, {"id", b.id}});
+  const json j = {{"version", 1}, {"rooms", rooms}, {"baseStations", configs}, {"bluetooth", bluetooth}};
+  return j.dump(2) + "\n";
+}
+
+bool RoomMap::WriteSerialized(const std::string& path, const std::string& serialized, std::string* error) {
   try {
-    json rooms = json::array();
-    for (const auto& room : rooms_) {
-      json bases = json::array();
-      for (const auto& [serial, b] : room.bases) {
-        json jb = {{"serial", serial}, {"pose", PoseJson(b.worldFromBase)},
-                   {"positionVariance", b.positionVariance}, {"rotationVariance", b.rotationVariance},
-                   {"observations", b.observations}, {"origin", b.origin}};
-        if (b.origin) jb["levelSamples"] = b.levelSamples;
-        if (b.resetCount) jb["resetCount"] = *b.resetCount;
-        bases.push_back(jb);
-      }
-      rooms.push_back({{"id", room.id}, {"source", room.source}, {"updated", room.updated}, {"modelScale", room.modelScale}, {"bases", bases}});
-    }
-    json configs = json::array();
-    for (const auto& [serial, c] : configs_) {
-      json jc = ConfigJson(c.first, c.second);
-      if (const auto kept = keptGravity_.find(serial); kept != keptGravity_.end()) jc["gravity"] = kept->second;
-      const auto frame = frames_.find(serial);
-      if (frame != frames_.end()) {
-        std::string bits;
-        for (uint8_t b : frame->second) bits.push_back(b == 1 ? '1' : b == 0 ? '0' : '.');
-        jc["ootxFrame"] = bits;
-      }
-      configs.push_back(jc);
-    }
-    json bluetooth = json::array();
-    for (const auto& [serial, b] : bluetooth_) bluetooth.push_back({{"serial", serial}, {"name", b.name}, {"id", b.id}});
-    const json j = {{"version", 1}, {"rooms", rooms}, {"baseStations", configs}, {"bluetooth", bluetooth}};
     const std::filesystem::path target(path);
     if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path());
     const std::string temp = path + ".tmp";
     {
       std::ofstream out(platform::FsPath(temp));
-      out << j.dump(2) << "\n";
+      out << serialized;
       out.close();  // a write error can show only when the buffer goes out
       if (!out) throw std::runtime_error("write failed");
     }
     platform::ReplaceFile(temp, target);
     if (error) error->clear();
     return true;
+  } catch (const std::exception& e) {
+    if (error) *error = std::string("saving room map ") + path + ": " + e.what();
+    return false;
+  }
+}
+
+bool RoomMap::Save(const std::string& path, std::string* error) const {
+  try {
+    return WriteSerialized(path, Serialize(), error);
   } catch (const std::exception& e) {
     if (error) *error = std::string("saving room map ") + path + ": " + e.what();
     return false;

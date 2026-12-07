@@ -2,15 +2,27 @@
 
 #include <zlib.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace lh::usb {
 namespace {
 constexpr char kMagic[8] = {'L', 'H', 'R', 'A', 'W', '0', '0', '1'};
+constexpr size_t kMaxQueuedReports = 32768;
 
 gzFile OpenGz(const std::string& path, const char* mode) {
 #ifdef _WIN32
@@ -54,6 +66,96 @@ RawCaptureWriter::File::~File() {
 RawCaptureWriter::~RawCaptureWriter() {
   Close();
   SetRecent("");
+  StopWorker();
+}
+
+void RawCaptureWriter::EnsureWorkerStarted() {
+  std::lock_guard qlock(queueMutex_);
+  if (workerRunning_) return;
+  stopWorker_ = false;
+  pending_.reserve(4096);
+  workerRunning_ = true;
+  worker_ = std::thread([this] { WorkerMain(); });
+}
+
+void RawCaptureWriter::StopWorker() {
+  std::thread t;
+  {
+    std::lock_guard qlock(queueMutex_);
+    if (!workerRunning_ && !worker_.joinable()) return;
+    stopWorker_ = true;
+    queueCv_.notify_all();
+    t = std::move(worker_);
+  }
+  if (t.joinable()) t.join();
+  std::lock_guard qlock(queueMutex_);
+  workerRunning_ = false;
+  pending_.clear();
+  flushCv_.notify_all();
+}
+
+void RawCaptureWriter::FlushWorker() {
+  std::unique_lock qlock(queueMutex_);
+  if (!workerRunning_) return;
+  const uint64_t target = ++flushRequested_;
+  queueCv_.notify_one();
+  flushCv_.wait(qlock, [&] { return flushCompleted_ >= target || !workerRunning_; });
+}
+
+void RawCaptureWriter::WorkerMain() {
+#ifdef _WIN32
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+  std::vector<QueuedItem> batch;
+  batch.reserve(4096);
+  std::string recBuf;
+  recBuf.reserve(256);
+  for (;;) {
+    batch.clear();
+    uint64_t pendingFlush = 0;
+    {
+      std::unique_lock qlock(queueMutex_);
+      queueCv_.wait(qlock, [&] {
+        return !pending_.empty() || flushCompleted_ < flushRequested_ || stopWorker_;
+      });
+      if (pending_.empty() && flushCompleted_ >= flushRequested_ && stopWorker_) break;
+      batch.swap(pending_);
+      pendingFlush = flushRequested_;
+    }
+    if (!batch.empty()) {
+      std::lock_guard lock(mutex_);
+      for (const auto& item : batch) {
+        if (item.kind == QueuedItem::Kind::Endpoint) {
+          endpoints_[item.endpoint.ep] = item.endpoint;
+          if (main_) PutEndpoint(*main_, item.endpoint);
+          if (recent_) PutEndpoint(*recent_, item.endpoint);
+        } else {
+          if (!main_ && recentDir_.empty()) continue;
+          if (!recentDir_.empty() &&
+              (!recent_ || item.hostTime - recentStart_ >= recentSeconds_ || item.hostTime < recentStart_)) {
+            Rotate(item.hostTime);
+          }
+          recBuf.clear();
+          Append<uint8_t>(recBuf, 2);
+          Append(recBuf, item.hostTime);
+          Append(recBuf, item.ep);
+          Append<uint8_t>(recBuf, item.last ? 1 : 0);
+          Append<uint16_t>(recBuf, item.len);
+          const uint8_t* bytes = item.len <= item.inlineData.size()
+                                     ? item.inlineData.data()
+                                     : item.overflowData.data();
+          if (item.len > 0 && bytes) recBuf.append(reinterpret_cast<const char*>(bytes), item.len);
+          if (main_) Put(*main_, recBuf.data(), recBuf.size());
+          if (recent_) Put(*recent_, recBuf.data(), recBuf.size());
+        }
+      }
+    }
+    if (pendingFlush > 0) {
+      std::lock_guard qlock(queueMutex_);
+      if (pendingFlush > flushCompleted_) flushCompleted_ = pendingFlush;
+      flushCv_.notify_all();
+    }
+  }
 }
 
 bool RawCaptureWriter::IsOpen() const {
@@ -73,26 +175,41 @@ void RawCaptureWriter::PutEndpoint(File& f, const EndpointInfo& e) {
 
 bool RawCaptureWriter::Open(const std::string& path) {
   Close();
+  EnsureWorkerStarted();
   std::lock_guard lock(mutex_);
   failed_ = false;
   auto f = std::make_unique<File>();
   f->path = path;
-  f->gz = OpenGz(path, "wb1");  // fast: a few % of one core at the highest rate devices send
+  f->gz = OpenGz(path, "wb1");  // fast: runs on low-priority background thread
   if (!f->gz) { failed_ = true; return false; }
   Put(*f, kMagic, 8);
   if (failed_) return false;
   main_ = std::move(f);
+  active_.store(true, std::memory_order_release);
   return true;
 }
 
 void RawCaptureWriter::Close() {
+  FlushWorker();
   std::lock_guard lock(mutex_);
   if (main_ && main_->gz && gzclose(gzFile(main_->gz)) != Z_OK) failed_ = true;
   if (main_) main_->gz = nullptr;
   main_.reset();
+  active_.store(!recentDir_.empty(), std::memory_order_release);
 }
 
 void RawCaptureWriter::WriteEndpoint(const EndpointInfo& e) {
+  {
+    std::lock_guard qlock(queueMutex_);
+    if (workerRunning_) {
+      QueuedItem item;
+      item.kind = QueuedItem::Kind::Endpoint;
+      item.endpoint = e;
+      pending_.push_back(std::move(item));
+      queueCv_.notify_one();
+      return;
+    }
+  }
   std::lock_guard lock(mutex_);
   endpoints_[e.ep] = e;
   if (main_) PutEndpoint(*main_, e);
@@ -100,17 +217,27 @@ void RawCaptureWriter::WriteEndpoint(const EndpointInfo& e) {
 }
 
 void RawCaptureWriter::WriteReport(double hostTime, uint16_t ep, bool last, const uint8_t* data, size_t len) {
-  std::lock_guard lock(mutex_);
-  if (!main_ && recentDir_.empty()) return;
+  if (!active_.load(std::memory_order_acquire)) return;
   if (len > std::numeric_limits<uint16_t>::max()) { failed_ = true; return; }
-  if (!recentDir_.empty() && (!recent_ || hostTime - recentStart_ >= recentSeconds_ || hostTime < recentStart_)) Rotate(hostTime);
-  std::string r;
-  r.reserve(len + 16);
-  Append<uint8_t>(r, 2);
-  Append(r, hostTime); Append(r, ep); Append<uint8_t>(r, last ? 1 : 0); Append<uint16_t>(r, uint16_t(len));
-  r.append(reinterpret_cast<const char*>(data), len);
-  if (main_) Put(*main_, r.data(), r.size());
-  if (recent_) Put(*recent_, r.data(), r.size());
+  QueuedItem item;
+  item.kind = QueuedItem::Kind::Report;
+  item.hostTime = hostTime;
+  item.ep = ep;
+  item.last = last;
+  item.len = uint16_t(len);
+  if (len > 0 && data) {
+    if (len <= item.inlineData.size()) {
+      std::memcpy(item.inlineData.data(), data, len);
+    } else {
+      item.overflowData.assign(data, data + len);
+    }
+  }
+  std::lock_guard qlock(queueMutex_);
+  if (!workerRunning_) return;
+  if (pending_.size() >= kMaxQueuedReports) return;  // never stall the USB read thread on slow disk
+  pending_.push_back(std::move(item));
+  const size_t sz = pending_.size();
+  if (sz == 1 || (sz & 31) == 0) queueCv_.notify_one();
 }
 
 // The next recent segment, dropping the oldest past recentKeep_ (under mutex_).
@@ -133,6 +260,8 @@ void RawCaptureWriter::Rotate(double hostTime) {
 }
 
 void RawCaptureWriter::SetRecent(const std::string& dir, double seconds, int keep) {
+  FlushWorker();
+  if (!dir.empty()) EnsureWorkerStarted();
   std::lock_guard lock(mutex_);
   recent_.reset();
   std::error_code ec;
@@ -142,6 +271,7 @@ void RawCaptureWriter::SetRecent(const std::string& dir, double seconds, int kee
   recentSeconds_ = seconds;
   recentKeep_ = std::max(keep, 2);
   recentStart_ = -1;
+  active_.store(main_ != nullptr || !recentDir_.empty(), std::memory_order_release);
   if (dir.empty()) return;
   std::filesystem::create_directories(std::filesystem::u8path(dir), ec);
   // Leftovers from an earlier run: an older session, not this one.
@@ -150,6 +280,7 @@ void RawCaptureWriter::SetRecent(const std::string& dir, double seconds, int kee
 }
 
 bool RawCaptureWriter::SaveRecent(const std::string& path, std::string* error) {
+  FlushWorker();
   std::lock_guard lock(mutex_);
   if (recentFiles_.empty()) {
     if (error) *error = "nothing recorded yet";

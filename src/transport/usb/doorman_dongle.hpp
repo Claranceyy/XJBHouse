@@ -473,6 +473,19 @@ class DoormanDongle {
   double xjbNextFlashRead_ = 0;                     // reader thread
   uint16_t xjbFlashHome_ = 0xFFFF;                  // reader thread: flash-saved home mask (0xE0)
   DoormanChannelPolicy::HopTuning xjbFlashTuning_;  // reader thread: flash-saved hop tuning (0xE0)
+  // Live 16-channel adaptive-hopping blacklist counters (reader thread only, populated from cmd 0x27).
+  bool chPrevMaskValid_ = false;
+  uint16_t chPrevMask_ = 0xFFFF;
+  uint16_t chPrevHome_ = 0xFFFF;
+  double chLastSampleT_ = 0.0;
+  bool chStatsValid_ = false;
+  uint16_t chLastMask_ = 0xFFFF;
+  uint16_t chLastHome_ = 0xFFFF;
+  int chAutoDropNow_ = 0;
+  uint32_t chAutoDropTotal_ = 0;
+  std::array<uint8_t, kDoormanChannels> chLastLoss_{};
+  std::array<uint16_t, kDoormanChannels> chAutoDropCount_{};
+  std::array<uint16_t, kDoormanChannels> chAutoDropSec_{};
 };
 
 }  // namespace lh::usb

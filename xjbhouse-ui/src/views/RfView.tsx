@@ -9,11 +9,12 @@ import {
   TrashIcon,
   XMarkIcon,
 } from '@heroicons/react/20/solid';
-import { callBridge } from '../backend';
+import { callBridge, formatBridgeError } from '../backend';
 import {
   HBadge,
   HButton,
   HCard,
+  HCollapse,
   HInput,
   HSegmented,
   HSelect,
@@ -27,8 +28,8 @@ import {
   measureRelativeBox,
   prefersReducedMotion,
 } from '../lib/motion';
-import { RfAndTopologyRenderer } from '../render_rf';
-import type { BridgeDongle } from '../types';
+import { RfAndTopologyRenderer, computeDongleLinkMetrics } from '../render_rf';
+import type { BridgeDongle, InstallerStatus } from '../types';
 
 function popcount16(mask: number): number {
   let m = mask & 0xffff;
@@ -66,6 +67,7 @@ function gradeLabelCn(grade: number): string {
 
 export function RfView({
   isDark,
+  driverOnline = false,
   dongles,
   selectedSerial,
   onSelectSerial,
@@ -75,6 +77,7 @@ export function RfView({
   onOpenDongleFirmware,
 }: {
   isDark: boolean;
+  driverOnline?: boolean;
   dongles: BridgeDongle[];
   selectedSerial: string;
   onSelectSerial: (ser: string) => void;
@@ -83,7 +86,10 @@ export function RfView({
   toast: (msg: string, err?: boolean) => void;
   onOpenDongleFirmware?: () => void;
 }) {
+  const canvasWrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const trendWrapRef = useRef<HTMLDivElement | null>(null);
+  const trendCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const dockRef = useRef<HTMLDivElement | null>(null);
   const hoverFrameRef = useRef<HTMLDivElement | null>(null);
   const hopBtnRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -105,6 +111,7 @@ export function RfView({
   const [committing, setCommitting] = useState(false);
   const [reverting, setReverting] = useState(false);
   const [legacyDirtyMap, setLegacyDirtyMap] = useState<Record<string, boolean>>({});
+  const [dropBaselineBySerial, setDropBaselineBySerial] = useState<Record<string, number[]>>({});
 
   const markLegacyDirty = (ser: string, dirty: boolean) => {
     setLegacyDirtyMap((prev) => {
@@ -132,16 +139,33 @@ export function RfView({
   const drawRef = useRef({ dongle, isDark, hoveredHop });
   drawRef.current = { dongle, isDark, hoveredHop };
   const requestDrawRef = useRef<(() => void) | null>(null);
+  const requestTrendDrawRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const cvs = canvasRef.current;
+    const wrap = canvasWrapRef.current;
     if (!cvs) return;
     let raf = 0;
     let disposed = false;
 
+    const syncBackingSize = (wCss: number, hCss: number): boolean => {
+      const dpr = window.devicePixelRatio || 1;
+      if (wCss <= 0 || hCss <= 0) return false;
+      const tw = Math.max(1, Math.round(wCss * dpr));
+      const th = Math.max(1, Math.round(hCss * dpr));
+      if (cvs.width !== tw || cvs.height !== th) {
+        cvs.width = tw;
+        cvs.height = th;
+        return true;
+      }
+      return false;
+    };
+
     const drawOnce = () => {
       raf = 0;
       if (disposed || document.hidden || !canvasRef.current) return;
+      const box = (canvasWrapRef.current ?? canvasRef.current).getBoundingClientRect();
+      syncBackingSize(box.width, box.height);
       rfRenderer.drawSpectrumWaterfall(
         canvasRef.current,
         drawRef.current.dongle,
@@ -157,20 +181,7 @@ export function RfView({
 
     requestDrawRef.current = requestDraw;
 
-    const syncBackingSize = (wCss: number, hCss: number): boolean => {
-      const dpr = window.devicePixelRatio || 1;
-      if (wCss <= 0 || hCss <= 0) return false;
-      const tw = Math.round(wCss * dpr);
-      const th = Math.round(hCss * dpr);
-      if (cvs.width !== tw || cvs.height !== th) {
-        cvs.width = tw;
-        cvs.height = th;
-        return true;
-      }
-      return false;
-    };
-
-    const initRect = cvs.getBoundingClientRect();
+    const initRect = (wrap ?? cvs).getBoundingClientRect();
     syncBackingSize(initRect.width, initRect.height);
 
     const ro =
@@ -183,7 +194,14 @@ export function RfView({
             }
           })
         : null;
-    ro?.observe(cvs);
+    ro?.observe(wrap ?? cvs);
+
+    const onWindowResize = () => {
+      const r = (canvasWrapRef.current ?? cvs).getBoundingClientRect();
+      if (syncBackingSize(r.width, r.height)) {
+        requestDraw();
+      }
+    };
 
     const onVisibilityChange = () => {
       if (document.hidden) {
@@ -196,6 +214,7 @@ export function RfView({
       }
     };
 
+    window.addEventListener('resize', onWindowResize);
     document.addEventListener('visibilitychange', onVisibilityChange);
     requestDraw();
 
@@ -203,6 +222,7 @@ export function RfView({
       disposed = true;
       requestDrawRef.current = null;
       ro?.disconnect();
+      window.removeEventListener('resize', onWindowResize);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       if (raf !== 0) {
         window.cancelAnimationFrame(raf);
@@ -215,6 +235,110 @@ export function RfView({
   useEffect(() => {
     requestDrawRef.current?.();
   }, [dongle, isDark, hoveredHop]);
+
+  // Continuous link trend canvas (avg RSSI dBm + avg loss %) with ResizeObserver & 1 Hz sampler
+  useEffect(() => {
+    const cvs = trendCanvasRef.current;
+    const wrap = trendWrapRef.current;
+    if (!cvs) return;
+    let raf = 0;
+    let disposed = false;
+
+    const syncSize = (wCss: number, hCss: number): boolean => {
+      const dpr = window.devicePixelRatio || 1;
+      if (wCss <= 0 || hCss <= 0) return false;
+      const tw = Math.max(1, Math.round(wCss * dpr));
+      const th = Math.max(1, Math.round(hCss * dpr));
+      if (cvs.width !== tw || cvs.height !== th) {
+        cvs.width = tw;
+        cvs.height = th;
+        return true;
+      }
+      return false;
+    };
+
+    const drawOnce = () => {
+      raf = 0;
+      if (disposed || document.hidden || !trendCanvasRef.current) return;
+      const box = (trendWrapRef.current ?? trendCanvasRef.current).getBoundingClientRect();
+      syncSize(box.width, box.height);
+      rfRenderer.drawLinkTrend(
+        trendCanvasRef.current,
+        drawRef.current.dongle,
+        drawRef.current.isDark,
+      );
+    };
+
+    const requestDraw = () => {
+      if (disposed || document.hidden || raf !== 0) return;
+      raf = window.requestAnimationFrame(drawOnce);
+    };
+
+    requestTrendDrawRef.current = requestDraw;
+
+    const initRect = (wrap ?? cvs).getBoundingClientRect();
+    syncSize(initRect.width, initRect.height);
+
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver((entries) => {
+            for (const entry of entries) {
+              if (syncSize(entry.contentRect.width, entry.contentRect.height)) {
+                requestDraw();
+              }
+            }
+          })
+        : null;
+    ro?.observe(wrap ?? cvs);
+
+    const onResize = () => {
+      const r = (trendWrapRef.current ?? cvs).getBoundingClientRect();
+      if (syncSize(r.width, r.height)) requestDraw();
+    };
+    const onVis = () => {
+      if (document.hidden) {
+        if (raf !== 0) {
+          window.cancelAnimationFrame(raf);
+          raf = 0;
+        }
+      } else {
+        requestDraw();
+      }
+    };
+
+    window.addEventListener('resize', onResize);
+    document.addEventListener('visibilitychange', onVis);
+    requestDraw();
+
+    return () => {
+      disposed = true;
+      requestTrendDrawRef.current = null;
+      ro?.disconnect();
+      window.removeEventListener('resize', onResize);
+      document.removeEventListener('visibilitychange', onVis);
+      if (raf !== 0) {
+        window.cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    };
+  }, [rfRenderer]);
+
+  useEffect(() => {
+    if (dongleSerial) {
+      rfRenderer.pushLinkSample(drawRef.current.dongle);
+      requestTrendDrawRef.current?.();
+    }
+    const id = window.setInterval(() => {
+      if (document.hidden) return;
+      rfRenderer.pushLinkSample(drawRef.current.dongle);
+      requestTrendDrawRef.current?.();
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [dongleSerial, rfRenderer]);
+
+  useEffect(() => {
+    requestTrendDrawRef.current?.();
+  }, [dongle, isDark]);
 
   // Item #9: Sliding single-frame hover highlight over the 16-channel dock (pure transform/opacity)
   useLayoutEffect(() => {
@@ -416,8 +540,36 @@ export function RfView({
     ? homeUnsaved || tuningUiDirty || tuningRamUnsaved
     : Boolean(dongle && isLegacyFw && (legacyDirtyMap[dongle.serial] || tuningUiDirty));
 
+  const RF_ONLINE_LOCK_MSG = 'SteamVR 追踪运行中已锁定此操作，避免打断游戏内追踪；请先关闭 SteamVR 后再调参';
+  const [closingSteamvr, setClosingSteamvr] = useState(false);
+
+  const handleCloseSteamvrForRf = async () => {
+    if (closingSteamvr) return;
+    setClosingSteamvr(true);
+    try {
+      await callBridge('runtimes.close', {});
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      const st = await callBridge<InstallerStatus>('installer.status', {});
+      const still = st?.runningRuntimes ?? [];
+      if (still.length > 0) {
+        toast(`部分进程未能自动关闭 (${still.join(', ')})，请手动退出 Steam 与 SteamVR`, true);
+      } else {
+        toast('已关闭 Steam / SteamVR，现在可以安全调参并固化至接收器');
+        await refreshDongles();
+      }
+    } catch (e) {
+      toast(formatBridgeError(e), true);
+    } finally {
+      setClosingSteamvr(false);
+    }
+  };
+
   const toggleHopBit = async (idx: number) => {
     if (!dongle) return;
+    if (driverOnline) {
+      toast(RF_ONLINE_LOCK_MSG, true);
+      return;
+    }
     const nextMask = (dongle.homeMask ^ (1 << idx)) & 0xffff;
     if (popcount16(nextMask) < 5) {
       toast('至少需保留 5 个可用跳频信道', true);
@@ -434,6 +586,10 @@ export function RfView({
 
   const handleCommitFlash = async () => {
     if (!dongle || committing || reverting) return;
+    if (driverOnline) {
+      toast(RF_ONLINE_LOCK_MSG, true);
+      return;
+    }
     setCommitting(true);
     try {
       await callBridge('dongles.commit_rf_flash', {
@@ -458,6 +614,10 @@ export function RfView({
 
   const handleRevertFlash = async () => {
     if (!dongle || committing || reverting) return;
+    if (driverOnline) {
+      toast(RF_ONLINE_LOCK_MSG, true);
+      return;
+    }
     setReverting(true);
     try {
       const fallbackTuning = dongle.savedHopTuning ?? dongle.hopTuning;
@@ -494,53 +654,45 @@ export function RfView({
   const hoveredDisabled = Boolean(
     dongle && hoveredInfo && (((dongle.homeMask ?? 0xffff) >> hoveredInfo.index) & 1) === 0,
   );
+  const linkMetrics = computeDongleLinkMetrics(dongle);
+  const channelSlots =
+    hopChannels.length === 16
+      ? hopChannels
+      : Array.from({ length: 16 }, (_, idx) => ({
+          index: idx,
+          freqMHz: 2404 + idx * 5,
+          autoDropCount: 0,
+          autoDropSec: 0,
+        }));
+  const dropBaseline = dongle ? dropBaselineBySerial[dongle.serial] : undefined;
+  const displayDropCounts = channelSlots.map((hc, i) => {
+    const raw = hc.autoDropCount ?? 0;
+    const base = dropBaseline?.[i] ?? 0;
+    return raw >= base ? raw - base : raw;
+  });
+  const maxDisplayDrop = displayDropCounts.reduce((m, c) => (c > m ? c : m), 0);
+  const totalDisplayDrop = displayDropCounts.reduce((s, c) => s + c, 0);
+  const activeDropNow = dongle ? dongle.hopAutoDropNow ?? 0 : 0;
 
   // Compute firmware RF sweep summary directly from dongle cmd 0x22 + cmd 0x27 telemetry
   const rfSummary = (() => {
     if (!dongle) return null;
-    const grades = [0, 0, 0, 0];
-    let hasRf = false;
-    let avgSum = 0;
-    let avgCnt = 0;
-    let worstPeak = -120;
-    for (const hc of hopChannels) {
-      if (hc?.rfValid) {
-        hasRf = true;
-        grades[Math.max(0, Math.min(3, hc.rfGrade ?? 0))] += 1;
-        avgSum += hc.rfAvgDbm ?? -95;
-        avgCnt += 1;
-        if ((hc.rfPeakDbm ?? -120) > worstPeak) worstPeak = hc.rfPeakDbm;
-      }
-    }
     const activeCount = popcount16(dongle.channelMask ?? 0);
     const homeCount = popcount16(dongle.homeMask ?? 0xffff);
     const curFreqMHz =
       dongle.currentChannel && dongle.currentChannel > 0 ? 2400 + dongle.currentChannel : 0;
     const bankLabel = dongle.bank === 1 ? 'Bank A' : dongle.bank === 2 ? 'Bank B' : '单区';
-    const validHops = hopChannels.filter((hc) => hc?.rfValid);
-    const sortedByNoise = [...validHops].sort(
-      (a, b) => b.rfBusyPct - a.rfBusyPct || b.rfPeakDbm - a.rfPeakDbm,
-    );
-    const busiest = sortedByNoise.slice(0, 3);
-    const cleanest = [...validHops]
-      .sort((a, b) => a.rfBusyPct - b.rfBusyPct || a.rfAvgDbm - b.rfAvgDbm)
-      .slice(0, 3);
     return {
-      hasRf,
-      grades,
-      bandAvgDbm: avgCnt > 0 ? Math.round(avgSum / avgCnt) : null,
-      bandPeakDbm: hasRf ? worstPeak : null,
       activeCount,
       homeCount,
       curFreqMHz,
       bankLabel,
-      busiest,
-      cleanest,
     };
   })();
 
   return (
     <div className="flex h-full flex-col gap-3.5">
+      <div className="shrink-0">
       {/* Top Toolbar */}
       <HCard className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 p-3">
         <div className="flex items-center gap-2.5">
@@ -566,9 +718,13 @@ export function RfView({
           <HButton
             variant="primary"
             size="sm"
-            disabled={!dongle || Boolean(dongle.diag?.active)}
+            disabled={!dongle || driverOnline || Boolean(dongle.diag?.active)}
             onClick={async () => {
               if (!dongle) return;
+              if (driverOnline) {
+                toast(RF_ONLINE_LOCK_MSG, true);
+                return;
+              }
               try {
                 toast('正在执行单次 2.4GHz 扫描...');
                 await callBridge('dongles.scan_rf', { serial: dongle.serial, passes: 2 });
@@ -586,9 +742,13 @@ export function RfView({
           <HButton
             variant={dongle?.diag?.active ? 'amber' : 'secondary'}
             size="sm"
-            disabled={!dongle}
+            disabled={!dongle || (driverOnline && !dongle.diag?.active)}
             onClick={async () => {
               if (!dongle) return;
+              if (driverOnline && !dongle.diag?.active) {
+                toast(RF_ONLINE_LOCK_MSG, true);
+                return;
+              }
               try {
                 await callBridge(dongle.diag?.active ? 'dongles.diag_stop' : 'dongles.diag_start', {
                   serial: dongle.serial,
@@ -611,9 +771,13 @@ export function RfView({
           <HButton
             variant="soft"
             size="sm"
-            disabled={!dongle}
+            disabled={!dongle || driverOnline}
             onClick={async () => {
               if (!dongle) return;
+              if (driverOnline) {
+                toast(RF_ONLINE_LOCK_MSG, true);
+                return;
+              }
               try {
                 await callBridge('dongles.auto_clean_mask', { serial: dongle.serial });
                 if (isLegacyFw) markLegacyDirty(dongle.serial, true);
@@ -635,33 +799,27 @@ export function RfView({
           <HButton
             variant="secondary"
             size="sm"
-            disabled={!dongle || dongle.homeMask === 0xffff}
-            onClick={async () => {
-              if (!dongle) return;
-              try {
-                await callBridge('dongles.set_home_mask', {
-                  serial: dongle.serial,
-                  mask: 0xffff,
-                });
-                if (isLegacyFw) markLegacyDirty(dongle.serial, true);
-                await refreshDongles();
-              } catch (e) {
-                toast(String(e), true);
-              }
-            }}
-          >
-            全开信道
-          </HButton>
-
-          <HButton
-            variant="secondary"
-            size="sm"
             disabled={!dongle}
             onClick={async () => {
               if (!dongle) return;
               try {
                 await callBridge('dongles.diag_clear', { serial: dongle.serial });
                 rfRenderer.clearWaterfall();
+                rfRenderer.clearLinkHistory(dongle.serial);
+                if (driverOnline) {
+                  setDropBaselineBySerial((prev) => ({
+                    ...prev,
+                    [dongle.serial]: channelSlots.map((hc) => hc.autoDropCount ?? 0),
+                  }));
+                } else {
+                  setDropBaselineBySerial((prev) => {
+                    if (!(dongle.serial in prev)) return prev;
+                    const next = { ...prev };
+                    delete next[dongle.serial];
+                    return next;
+                  });
+                }
+                requestTrendDrawRef.current?.();
                 await refreshDongles();
               } catch (e) {
                 toast(String(e), true);
@@ -675,9 +833,13 @@ export function RfView({
           <HButton
             variant="danger"
             size="sm"
-            disabled={!dongle}
+            disabled={!dongle || driverOnline}
             onClick={async () => {
               if (!dongle) return;
+              if (driverOnline) {
+                toast(RF_ONLINE_LOCK_MSG, true);
+                return;
+              }
               try {
                 await callBridge('dongles.reset', { serial: dongle.serial });
                 toast('已重启接收器');
@@ -691,8 +853,31 @@ export function RfView({
         </div>
       </HCard>
 
+      <HCollapse open={driverOnline} innerClassName="pt-3.5">
+        <div
+          role="status"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 rounded-xl bg-sky-500/[0.11] px-3.5 py-2 text-xs text-sky-900 ring-1 ring-inset ring-sky-500/30 dark:bg-sky-400/[0.11] dark:text-sky-100 dark:ring-sky-400/30"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <ExclamationTriangleIcon className="size-4 shrink-0 text-sky-600 dark:text-sky-300" />
+            <span>
+              SteamVR 追踪运行中：为避免与驱动抢占接收器控制通道或造成掉帧，已自动锁定射频扫描、信道改写、固件固化与重启；请先关闭 SteamVR 后再调参。
+            </span>
+          </div>
+          <HButton
+            variant="amber"
+            size="xs"
+            disabled={closingSteamvr}
+            onClick={() => void handleCloseSteamvrForRf()}
+          >
+            {closingSteamvr ? '正在关闭 SteamVR...' : '一键关闭 SteamVR'}
+          </HButton>
+        </div>
+      </HCollapse>
+
       {/* Unsaved RAM Preview -> Hardware Flash Commit Banner */}
-      {dongle && hasUnsaved && (
+      <HCollapse open={Boolean(dongle && hasUnsaved)} innerClassName="pt-3.5">
+        {dongle && (
         <div
           role="alert"
           className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-amber-500/[0.15] px-3.5 py-2.5 text-xs ring-1 ring-inset ring-amber-500/40 dark:bg-amber-400/[0.14] dark:ring-amber-400/35"
@@ -724,7 +909,7 @@ export function RfView({
             <HButton
               variant="secondary"
               size="sm"
-              disabled={committing || reverting}
+              disabled={driverOnline || committing || reverting}
               onClick={() => void handleRevertFlash()}
             >
               {reverting ? '还原中...' : '还原'}
@@ -745,7 +930,7 @@ export function RfView({
                 <HButton
                   variant="amber"
                   size="sm"
-                  disabled={committing || reverting}
+                  disabled={driverOnline || committing || reverting}
                   onClick={() => void handleCommitFlash()}
                 >
                   {committing ? '保存中...' : '保存至本机'}
@@ -755,7 +940,7 @@ export function RfView({
               <HButton
                 variant="amber"
                 size="sm"
-                disabled={committing || reverting}
+                disabled={driverOnline || committing || reverting}
                 onClick={() => void handleCommitFlash()}
               >
                 {committing ? '正在固化...' : '写入固件固化'}
@@ -763,15 +948,18 @@ export function RfView({
             )}
           </div>
         </div>
-      )}
+        )}
+      </HCollapse>
+      </div>
 
       {/* Main Split */}
       <div className="grid min-h-0 flex-1 grid-cols-12 gap-3.5">
         {/* LEFT: Unified Vertically-Aligned Spectrum + Waterfall + 16-Channel Control Dock */}
         <HCard className="col-span-8 flex min-h-0 flex-col p-4">
-          <div className="mb-2 flex min-h-[26px] shrink-0 flex-wrap items-center justify-between gap-2">
-            <div className="flex min-w-0 flex-1 items-center overflow-hidden">
-              {hoveredInfo && dongle && (
+          {/* Unified Single-Line Firmware & RF Status Strip */}
+          <div className="glass-well mb-2.5 flex min-h-[38px] shrink-0 flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 rounded-xl px-3 py-1.5 font-mono text-[11px] tabular-nums">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1 text-zinc-600 dark:text-zinc-300">
+              {dongle && hoveredInfo ? (
                 <HBadge
                   tone={
                     hoveredDisabled
@@ -796,120 +984,76 @@ export function RfView({
                     {hoveredInfo.autoDropCount > 0 ? ` · 避让 ${hoveredInfo.autoDropCount}次` : ''}
                   </span>
                 </HBadge>
-              )}
-            </div>
-
-            <div className="flex shrink-0 flex-wrap items-center gap-1.5 font-mono text-xs tabular-nums">
-              {dongle ? (
+              ) : dongle && rfSummary ? (
                 <>
-                  <HBadge tone="sky">
-                    Home 0x{dongle.homeMask.toString(16).toUpperCase().padStart(4, '0')} ({popcount16(dongle.homeMask)}/16)
-                  </HBadge>
-                  {hasUnsaved ? (
-                    <HBadge tone="amber" dot>
-                      待固化
-                    </HBadge>
-                  ) : (
-                    supportsHardwareFlash &&
-                    (dongle.homeMask !== 0xffff ||
-                      badPct !== 8 ||
-                      everywherePct !== 20 ||
-                      minOn !== 0 ||
-                      lowerQuartile ||
-                      lockManual) && (
-                      <HBadge tone="emerald" dot>
-                        已固化 Flash
-                      </HBadge>
-                    )
-                  )}
-                  <HBadge tone="zinc">
-                    {Number.isFinite(dongle.kBytesPerSec) ? dongle.kBytesPerSec.toFixed(1) : '0.0'} KB/s
-                  </HBadge>
-                  <HBadge tone={dongle.hopAutoDropNow > 0 || dongle.hopAutoDropTotal > 0 ? 'amber' : 'zinc'}>
-                    避让 {dongle.hopAutoDropNow}/{dongle.hopAutoDropTotal}
-                  </HBadge>
-                  {dongle.diag?.active && (
-                    <HBadge tone="emerald" dot>
-                      扫频 {dongle.diag.rfPasses ?? 0} 轮 ·{' '}
-                      {Number.isFinite(dongle.diag.elapsedSec)
-                        ? dongle.diag.elapsedSec.toFixed(0)
-                        : '0'}
-                      s
-                    </HBadge>
-                  )}
+                  <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                    固件 {fmtFwHex(dongle.firmware)}
+                  </span>
+                  <span className="text-zinc-500 dark:text-zinc-400">{rfSummary.bankLabel}</span>
+                  <span className="font-medium text-zinc-900 dark:text-zinc-100">
+                    当前跳频 {rfSummary.curFreqMHz ? `${rfSummary.curFreqMHz} MHz` : '--'}
+                  </span>
+                  <span className="text-zinc-600 dark:text-zinc-400">
+                    活跃 {rfSummary.activeCount}/{rfSummary.homeCount} 信道
+                  </span>
+                  <span className="text-zinc-500 dark:text-zinc-500">
+                    运行 {fmtUptime(dongle.uptimeMs)}
+                  </span>
                 </>
               ) : (
                 <HBadge tone="zinc">无接收器</HBadge>
               )}
             </div>
-          </div>
 
-          {/* Firmware RF Sweep Telemetry Strip (Cmd 0x01 / 0x22 / 0x27) */}
-          {dongle && rfSummary && (
-            <div className="glass-well mb-2.5 flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-1.5 rounded-xl px-3 py-2 font-mono text-[11px] tabular-nums">
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-zinc-600 dark:text-zinc-300">
-                <span className="font-semibold text-zinc-900 dark:text-zinc-100">
-                  固件 {fmtFwHex(dongle.firmware)}
-                </span>
-                <span className="text-zinc-500 dark:text-zinc-400">{rfSummary.bankLabel}</span>
-                <span className="font-medium text-zinc-900 dark:text-zinc-100">
-                  当前跳频 {rfSummary.curFreqMHz ? `${rfSummary.curFreqMHz} MHz` : '--'}
-                </span>
-                <span className="text-zinc-600 dark:text-zinc-400">
-                  活跃 {rfSummary.activeCount}/{rfSummary.homeCount} 信道
-                </span>
-                <span className="text-zinc-500 dark:text-zinc-500">
-                  运行 {fmtUptime(dongle.uptimeMs)}
-                </span>
+            {dongle && (
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5 text-xs">
+                {hasUnsaved ? (
+                  <HBadge tone="amber" dot>
+                    待固化
+                  </HBadge>
+                ) : (
+                  supportsHardwareFlash &&
+                  (dongle.homeMask !== 0xffff ||
+                    badPct !== 8 ||
+                    everywherePct !== 20 ||
+                    minOn !== 0 ||
+                    lowerQuartile ||
+                    lockManual) && (
+                    <HBadge tone="emerald" dot>
+                      已固化 Flash
+                    </HBadge>
+                  )
+                )}
+                <HBadge tone="zinc">
+                  {Number.isFinite(dongle.kBytesPerSec) ? dongle.kBytesPerSec.toFixed(1) : '0.0'} KB/s
+                </HBadge>
+                <HBadge tone={dongle.hopAutoDropNow > 0 || dongle.hopAutoDropTotal > 0 ? 'amber' : 'zinc'}>
+                  避让 {dongle.hopAutoDropNow}/{dongle.hopAutoDropTotal}
+                </HBadge>
+                {dongle.scanTotal > 0 && (
+                  <HBadge tone="sky" dot>
+                    扫频 {dongle.scanProgress}/{dongle.scanTotal}
+                  </HBadge>
+                )}
+                {dongle.diag?.active && (
+                  <HBadge tone="emerald" dot>
+                    扫频 {dongle.diag.rfPasses ?? 0} 轮 ·{' '}
+                    {Number.isFinite(dongle.diag.elapsedSec)
+                      ? dongle.diag.elapsedSec.toFixed(0)
+                      : '0'}
+                    s
+                  </HBadge>
+                )}
               </div>
-
-              {(dongle.scanTotal > 0 || rfSummary.hasRf) && (
-                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                  {dongle.scanTotal > 0 ? (
-                    <span className="font-medium text-zinc-800 dark:text-zinc-200">
-                      硬件扫频中 {dongle.scanProgress}/{dongle.scanTotal} 轮...
-                    </span>
-                  ) : (
-                    <>
-                      <span className="text-zinc-500 dark:text-zinc-400">
-                        扫频 {Math.max(1, dongle.scanPasses)} 轮
-                        {typeof dongle.scanAgeSec === 'number' &&
-                        Number.isFinite(dongle.scanAgeSec) &&
-                        dongle.scanAgeSec >= 0 &&
-                        !dongle.diag?.active
-                          ? ` (${Math.round(dongle.scanAgeSec)}s前)`
-                          : ''}
-                      </span>
-                      <span className="text-emerald-700/90 dark:text-emerald-300/80">
-                        纯净 {rfSummary.grades[0]}
-                      </span>
-                      <span className="text-zinc-600 dark:text-zinc-300">
-                        良好 {rfSummary.grades[1]}
-                      </span>
-                      <span className="text-amber-700/90 dark:text-amber-300/85">
-                        繁忙 {rfSummary.grades[2]}
-                      </span>
-                      <span className="text-rose-700/90 dark:text-rose-300/85">
-                        拥堵 {rfSummary.grades[3]}
-                      </span>
-                      {rfSummary.bandAvgDbm !== null && rfSummary.bandPeakDbm !== null && (
-                        <span className="text-zinc-600 dark:text-zinc-400">
-                          均 {rfSummary.bandAvgDbm} / 峰 {rfSummary.bandPeakDbm} dBm
-                        </span>
-                      )}
-                    </>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
+            )}
+          </div>
 
           {/* Unified Pixel-Aligned Column Container: Canvas (top) + 16 Hop Switches (bottom) */}
           <div
             onPointerLeave={() => setHoveredHop(null)}
             className="glass-well relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl"
           >
-            <div className="relative min-h-0 flex-1">
+            <div ref={canvasWrapRef} className="relative min-h-0 flex-1">
               <canvas
                 ref={canvasRef}
                 onPointerMove={(e) => {
@@ -921,7 +1065,7 @@ export function RfView({
                   const idx = hopFromPointerEvent(e);
                   if (idx !== null) void toggleHopBit(idx);
                 }}
-                className={`h-full w-full ${dongle ? 'cursor-pointer' : 'invisible'}`}
+                className={`absolute inset-0 block h-full w-full ${dongle ? 'cursor-pointer' : 'invisible'}`}
               />
               {!dongle && (
                 <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-6 text-center">
@@ -996,6 +1140,7 @@ export function RfView({
                         hopBtnRefs.current[hc.index] = el;
                       }}
                       type="button"
+                      aria-label={`信道 C${hc.index} (${hc.freqMHz} MHz)`}
                       onPointerEnter={() => setHoveredHop(hc.index)}
                       onFocus={() => setHoveredHop(hc.index)}
                       onKeyDown={(e) => {
@@ -1015,25 +1160,14 @@ export function RfView({
                       {/* Top Calibrated LED State Bar */}
                       <span className={`mb-1.5 h-1 w-3/4 rounded-full ${barCls}`} />
 
-                      {/* Channel Label */}
-                      <span
-                        className={`text-[11px] font-semibold leading-none ${
-                          !homeOn
-                            ? 'font-bold text-rose-700 dark:text-rose-300'
-                            : isCurrent
-                              ? 'text-zinc-950 dark:text-white'
-                              : 'text-zinc-800 dark:text-zinc-200'
-                        }`}
-                      >
-                        C{hc.index}
-                      </span>
-
                       {/* Center Frequency MHz */}
                       <span
-                        className={`mt-1 text-[9.5px] leading-none tabular-nums ${
+                        className={`text-[10px] font-semibold leading-none tabular-nums ${
                           !homeOn
-                            ? 'text-rose-700/75 dark:text-rose-300/75'
-                            : 'text-zinc-500 dark:text-zinc-500'
+                            ? 'text-rose-700 dark:text-rose-300'
+                            : isCurrent
+                              ? 'text-zinc-950 dark:text-white'
+                              : 'text-zinc-600 dark:text-zinc-400'
                         }`}
                       >
                         {hc.freqMHz}
@@ -1072,12 +1206,12 @@ export function RfView({
           </div>
         </HCard>
 
-        {/* RIGHT: Adaptive Hop Tuning + Frame Timing */}
+        {/* RIGHT: Adaptive Hop Tuning + Frame Timing + Read-Only Link Trend & Blacklist Monitor */}
         <div className="col-span-4 flex min-h-0 flex-col gap-2.5 overflow-y-auto">
-          <HCard className={`space-y-2 p-3.5 transition-opacity ${!dongle ? 'opacity-60' : ''}`}>
+          <HCard className={`shrink-0 space-y-2 p-3.5 transition-opacity ${!dongle ? 'opacity-60' : ''}`}>
             <div className="flex items-center justify-between border-b border-zinc-900/[0.08] pb-1.5 dark:border-white/10">
               <span className="text-sm font-bold text-zinc-900 dark:text-white">
-                自适应跳频策略 (Cmd 0x30)
+                自适应跳频策略
               </span>
               {!dongle && <HBadge tone="zinc">仅 Doorman</HBadge>}
             </div>
@@ -1135,9 +1269,13 @@ export function RfView({
               variant="primary"
               size="sm"
               className="w-full"
-              disabled={!dongle || (dongle.firmware > 0 && dongle.firmware < 0x0034)}
+              disabled={!dongle || driverOnline || (dongle.firmware > 0 && dongle.firmware < 0x0034)}
               onClick={async () => {
                 if (!dongle) return;
+                if (driverOnline) {
+                  toast(RF_ONLINE_LOCK_MSG, true);
+                  return;
+                }
                 try {
                   await callBridge('dongles.set_hop_tuning', {
                     serial: dongle.serial,
@@ -1169,7 +1307,7 @@ export function RfView({
             )}
           </HCard>
 
-          <HCard className={`space-y-2 p-3.5 transition-opacity ${!dongle ? 'opacity-60' : ''}`}>
+          <HCard className={`shrink-0 space-y-2 p-3.5 transition-opacity ${!dongle ? 'opacity-60' : ''}`}>
             <div className="flex items-center justify-between border-b border-zinc-900/[0.08] pb-1.5 dark:border-white/10">
               <span className="text-sm font-bold text-zinc-900 dark:text-white">无线帧时序模式</span>
               <HBadge tone="zinc">
@@ -1179,13 +1317,17 @@ export function RfView({
 
             <HSegmented
               value={dongle?.timingMode === 1 ? '1' : '3'}
-              disabled={!dongle}
+              disabled={!dongle || driverOnline}
               items={[
                 { id: '3', label: '3 槽标准模式' },
                 { id: '1', label: '单槽独占模式' },
               ]}
               onChange={async (val) => {
                 if (!dongle) return;
+                if (driverOnline) {
+                  toast(RF_ONLINE_LOCK_MSG, true);
+                  return;
+                }
                 try {
                   await callBridge('dongles.set_timing_mode', {
                     serial: dongle.serial,
@@ -1197,6 +1339,178 @@ export function RfView({
                 }
               }}
             />
+          </HCard>
+
+          {/* Read-Only Link Quality Trend Curve + 1-16 Channel Blacklist Count Monitor */}
+          <HCard
+            className={`flex min-h-[234px] flex-1 flex-col gap-1.5 p-3 transition-opacity ${
+              !dongle ? 'opacity-60' : ''
+            }`}
+          >
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-900/[0.08] pb-1.5 dark:border-white/10">
+              <span className="truncate text-sm font-bold text-zinc-900 dark:text-white">
+                链路趋势与信道拉黑
+              </span>
+              <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] font-semibold tabular-nums">
+                <span className="inline-flex items-center gap-1 rounded-md bg-teal-500/12 px-1.5 py-0.5 text-teal-700 dark:bg-teal-400/12 dark:text-teal-300">
+                  <span className="size-1.5 rounded-full bg-teal-500 dark:bg-teal-300" />
+                  {linkMetrics.avgRssi !== null ? `${Math.round(linkMetrics.avgRssi)} dBm` : '-- dBm'}
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 ${
+                    linkMetrics.avgLoss !== null && linkMetrics.avgLoss >= 8
+                      ? 'bg-rose-500/15 text-rose-700 dark:bg-rose-400/15 dark:text-rose-300'
+                      : linkMetrics.avgLoss !== null && linkMetrics.avgLoss > 0
+                        ? 'bg-amber-500/15 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300'
+                        : 'bg-zinc-900/[0.06] text-zinc-600 dark:bg-white/[0.07] dark:text-zinc-300'
+                  }`}
+                >
+                  <span
+                    className={`size-1.5 rounded-full ${
+                      linkMetrics.avgLoss !== null && linkMetrics.avgLoss >= 8
+                        ? 'bg-rose-500 dark:bg-rose-400'
+                        : linkMetrics.avgLoss !== null && linkMetrics.avgLoss > 0
+                          ? 'bg-amber-500 dark:bg-amber-400'
+                          : 'bg-zinc-400 dark:bg-zinc-500'
+                    }`}
+                  />
+                  {linkMetrics.avgLoss !== null ? `${linkMetrics.avgLoss.toFixed(1)}%` : '--%'}
+                </span>
+              </div>
+            </div>
+
+            <div
+              ref={trendWrapRef}
+              className="glass-well relative min-h-[84px] flex-1 overflow-hidden rounded-xl"
+            >
+              <canvas
+                ref={trendCanvasRef}
+                aria-label="平均信号与平均丢包实时曲线"
+                className="absolute inset-0 block h-full w-full"
+              />
+            </div>
+
+            <div className="shrink-0 space-y-1">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="font-semibold text-zinc-700 dark:text-zinc-300">
+                  信道拉黑次数
+                </span>
+                <span
+                  className={`font-mono text-[10.5px] font-semibold tabular-nums ${
+                    activeDropNow > 0 || totalDisplayDrop > 0
+                      ? 'text-amber-700 dark:text-amber-300'
+                      : 'text-zinc-500 dark:text-zinc-400'
+                  }`}
+                >
+                  当前 {activeDropNow} · 累计 {totalDisplayDrop} 次
+                </span>
+              </div>
+
+              <div
+                onPointerLeave={() => setHoveredHop(null)}
+                onBlur={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setHoveredHop(null);
+                  }
+                }}
+                aria-label="信道拉黑次数统计"
+                className="glass-well grid grid-cols-16 gap-[2px] rounded-xl px-1.5 py-1.5"
+              >
+                {channelSlots.map((hc, i) => {
+                  const count = displayDropCounts[i] ?? 0;
+                  const homeOn = !dongle || (((dongle.homeMask ?? 0xffff) >> i) & 1) !== 0;
+                  const activeOn = !dongle || (((dongle.channelMask ?? 0xffff) >> i) & 1) !== 0;
+                  const droppedNow = Boolean(dongle && homeOn && !activeOn);
+                  const isHovered = hoveredHop === i;
+                  const ratio =
+                    maxDisplayDrop > 0 && count > 0
+                      ? Math.max(0.22, count / maxDisplayDrop)
+                      : 0;
+                  const isHeavy =
+                    count > 0 &&
+                    (count >= 3 || (maxDisplayDrop > 0 && count / maxDisplayDrop >= 0.65));
+                  const barCls = !homeOn
+                    ? 'bg-rose-500/45 dark:bg-rose-400/40'
+                    : droppedNow
+                      ? 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.65)]'
+                      : isHeavy
+                        ? 'bg-rose-500/85 dark:bg-rose-400/85'
+                        : count > 0
+                          ? 'bg-amber-500/80 dark:bg-amber-400/80'
+                          : 'bg-transparent';
+
+                  return (
+                    <button
+                      key={i}
+                      type="button"
+                      disabled={!dongle}
+                      aria-pressed={!homeOn}
+                      aria-label={`信道 ${i + 1} (C${i}) 拉黑 ${count} 次，点击${homeOn ? '手动拉黑' : '恢复启用'}`}
+                      onPointerEnter={() => dongle && setHoveredHop(i)}
+                      onFocus={() => dongle && setHoveredHop(i)}
+                      onClick={() => void toggleHopBit(i)}
+                      title={`信道 ${i + 1} (C${i} · ${hc.freqMHz} MHz)${
+                        !homeOn ? ' · 已手动拉黑' : droppedNow ? ' · 当前自动避让中' : ''
+                      } · 累计拉黑 ${count} 次${hc.autoDropSec ? `（${hc.autoDropSec}s）` : ''} · 点击${
+                        homeOn ? '手动拉黑' : '恢复启用'
+                      }`}
+                      className={`flex cursor-pointer flex-col items-center rounded-[4px] py-0.5 font-mono transition-colors disabled:pointer-events-none ${
+                        !homeOn
+                          ? isHovered
+                            ? 'bg-rose-500/[0.22] ring-1 ring-inset ring-rose-500/55 dark:bg-rose-500/[0.24] dark:ring-rose-400/55'
+                            : 'bg-rose-500/[0.14] ring-1 ring-inset ring-rose-500/35 dark:bg-rose-500/[0.15] dark:ring-rose-400/35'
+                          : isHovered
+                            ? 'bg-zinc-900/[0.08] ring-1 ring-inset ring-zinc-900/25 dark:bg-white/[0.09] dark:ring-white/30'
+                            : droppedNow
+                              ? 'bg-amber-500/[0.10] dark:bg-amber-400/[0.10]'
+                              : ''
+                      }`}
+                    >
+                      <span
+                        className={`text-[9px] font-bold leading-none tabular-nums ${
+                          !homeOn
+                            ? 'text-rose-600 dark:text-rose-300'
+                            : droppedNow
+                              ? 'text-amber-600 dark:text-amber-300'
+                              : isHeavy
+                                ? 'text-rose-600 dark:text-rose-300'
+                                : count > 0
+                                  ? 'text-amber-700 dark:text-amber-300'
+                                  : 'text-zinc-400 dark:text-zinc-600'
+                        }`}
+                      >
+                        {!homeOn ? '✕' : count > 0 ? count : '0'}
+                      </span>
+                      <div
+                        className={`my-1 flex h-[28px] w-[74%] items-end overflow-hidden rounded-[2px] ${
+                          !homeOn
+                            ? 'bg-rose-500/[0.14] dark:bg-rose-400/[0.14]'
+                            : 'bg-zinc-900/[0.07] dark:bg-white/[0.05]'
+                        }`}
+                      >
+                        <div
+                          className={`w-full rounded-t-[2px] transition-all duration-200 ${barCls}`}
+                          style={{ height: count > 0 ? `${Math.round(ratio * 100)}%` : '0%' }}
+                        />
+                      </div>
+                      <span
+                        className={`text-[8.5px] leading-none tabular-nums ${
+                          !homeOn
+                            ? 'font-bold text-rose-600 dark:text-rose-300'
+                            : isHovered
+                              ? 'font-bold text-zinc-950 dark:text-white'
+                              : droppedNow
+                                ? 'font-bold text-amber-600 dark:text-amber-300'
+                                : 'text-zinc-500 dark:text-zinc-400'
+                        }`}
+                      >
+                        {i + 1}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </HCard>
         </div>
       </div>

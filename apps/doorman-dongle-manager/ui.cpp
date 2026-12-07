@@ -3790,7 +3790,7 @@ void Ui::Firmware(const DongleState& d) {
   ImGui::Spacing();
   ImGui::SeparatorText("Update");
   if (d.IndexRadio()) {
-    ImGui::TextWrapped("Update it from openhouse-installer: Update Dongles");
+    ImGui::TextWrapped("Valve Index HMD radio firmware flashing is not supported.");
   } else if (d.Banked()) {
     // Updates itself: the packaged firmware (its board's zip) for the bank that isn't running.
     const auto* board = lh::doorman_boards::Find(d.board, d.softdeviceVariant);

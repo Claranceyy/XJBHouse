@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -561,9 +562,9 @@ bool AvatarOscTable::LoadFromJson(const nlohmann::json& j) {
     }
   }
   for (auto& [key, entry] : floatMap) {
-    // Only emit float if there isn't already a binary encoding for the same param,
-    // or keep both? Keeping binary preferred when binary exists saves bandwidth while
-    // falling back to float if binary is disabled by config.
+    // Keep both float and binary entries for the same UE param: VRChat VRCFT v2 avatars
+    // drive local full-precision animation (IsLocal == true) from the non-synced Float parameter
+    // while driving remote network sync (IsLocal == false) from synced Binary Bool parameters.
     CompiledFloatParam fp;
     fp.param = static_cast<UeParam>(key);
     fp.address = std::move(entry.second);
@@ -577,98 +578,117 @@ bool AvatarOscTable::LoadFromJson(const nlohmann::json& j) {
 bool AvatarOscTable::LoadFromVrchatDir(
     const std::string& avatarId,
     const std::string& overrideOscRoot) {
-  if (avatarId.size() > 128 || avatarId.find_first_not_of(
-      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos) return false;
-  const std::string rootUtf8 = overrideOscRoot.empty() ? DefaultVrchatOscRoot() : overrideOscRoot;
-  if (rootUtf8.empty()) return false;
+  try {
+    namespace fs = std::filesystem;
+    if (avatarId.size() > 128 || avatarId.find_first_not_of(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos) return false;
+    const std::string rootUtf8 = overrideOscRoot.empty() ? DefaultVrchatOscRoot() : overrideOscRoot;
+    if (rootUtf8.empty()) return false;
 
-  std::error_code ec;
-  const auto root = lh::platform::FsPath(rootUtf8);
-  if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) {
-    return false;
-  }
-
-  auto parseAvatarFile = [&](const std::filesystem::path& filePath, nlohmann::json& outJson) -> bool {
-    if (std::filesystem::file_size(filePath, ec) > 4 * 1024 * 1024 || ec) return false;
-    std::ifstream in(filePath, std::ios::binary);
-    if (!in.is_open()) return false;
-    // Skip UTF-8 BOM if present (VRChat writes UTF-8 with BOM on Windows!)
-    char bom[3] = {};
-    in.read(bom, 3);
-    if (!(in.gcount() == 3 &&
-          static_cast<unsigned char>(bom[0]) == 0xEF &&
-          static_cast<unsigned char>(bom[1]) == 0xBB &&
-          static_cast<unsigned char>(bom[2]) == 0xBF)) {
-      in.clear();
-      in.seekg(0);
+    std::error_code ec;
+    const auto root = lh::platform::FsPath(rootUtf8);
+    if (!fs::exists(root, ec) || ec || !fs::is_directory(root, ec) || ec) {
+      return false;
     }
-    auto parsed = nlohmann::json::parse(in, nullptr, false);
-    if (!parsed.is_object()) return false;
-    if (!avatarId.empty() && (!parsed.contains("id") || parsed["id"] != avatarId)) return false;
-    outJson = std::move(parsed);
-    return true;
-  };
 
-  if (!avatarId.empty()) {
-    std::filesystem::path exactPath;
-    bool found = false;
-    for (const auto& userEntry : std::filesystem::directory_iterator(root, ec)) {
-      if (!userEntry.is_directory(ec)) continue;
-      const auto avatarsDir = userEntry.path() / "Avatars";
-      if (!std::filesystem::is_directory(avatarsDir, ec)) continue;
-      const auto exact = avatarsDir / lh::platform::FsPath(avatarId + ".json");
-      if (std::filesystem::is_regular_file(exact, ec)) {
-        exactPath = exact;
-        found = true;
-        break;
+    auto parseAvatarFile = [&](const fs::path& filePath, nlohmann::json& outJson) -> bool {
+      std::error_code fileEc;
+      if (fs::file_size(filePath, fileEc) > 4 * 1024 * 1024 || fileEc) return false;
+      std::ifstream in(filePath, std::ios::binary);
+      if (!in.is_open()) return false;
+      // Skip UTF-8 BOM if present (VRChat writes UTF-8 with BOM on Windows!)
+      char bom[3] = {};
+      in.read(bom, 3);
+      if (!(in.gcount() == 3 &&
+            static_cast<unsigned char>(bom[0]) == 0xEF &&
+            static_cast<unsigned char>(bom[1]) == 0xBB &&
+            static_cast<unsigned char>(bom[2]) == 0xBF)) {
+        in.clear();
+        in.seekg(0);
+      }
+      auto parsed = nlohmann::json::parse(in, nullptr, false);
+      if (!parsed.is_object()) return false;
+      if (!avatarId.empty() && (!parsed.contains("id") || parsed["id"] != avatarId)) return false;
+      outJson = std::move(parsed);
+      return true;
+    };
+
+    const auto iterOpts = fs::directory_options::skip_permission_denied;
+
+    if (!avatarId.empty()) {
+      fs::path exactPath;
+      bool found = false;
+      std::error_code iterEc;
+      for (fs::directory_iterator it(root, iterOpts, iterEc), end; !iterEc && it != end; it.increment(iterEc)) {
+        std::error_code entryEc;
+        if (!it->is_directory(entryEc) || entryEc) continue;
+        const auto avatarsDir = it->path() / "Avatars";
+        if (!fs::is_directory(avatarsDir, entryEc) || entryEc) continue;
+        const auto exact = avatarsDir / lh::platform::FsPath(avatarId + ".json");
+        if (fs::is_regular_file(exact, entryEc) && !entryEc) {
+          exactPath = exact;
+          found = true;
+          break;
+        }
+      }
+      if (!found) return false;
+      nlohmann::json parsed;
+      if (!parseAvatarFile(exactPath, parsed)) return false;
+      return LoadFromJson(parsed);
+    }
+
+    // Fallback scan (when no /avatar/change received yet):
+    // collect recent avatar JSONs sorted newest-first, preferring the newest one with matched FT params.
+    struct Candidate {
+      fs::path path;
+      fs::file_time_type mtime{};
+    };
+    std::vector<Candidate> candidates;
+    std::error_code userIterEc;
+    for (fs::directory_iterator userIt(root, iterOpts, userIterEc), end; !userIterEc && userIt != end; userIt.increment(userIterEc)) {
+      std::error_code entryEc;
+      if (!userIt->is_directory(entryEc) || entryEc) continue;
+      const auto avatarsDir = userIt->path() / "Avatars";
+      if (!fs::is_directory(avatarsDir, entryEc) || entryEc) continue;
+      std::error_code fileIterEc;
+      for (fs::directory_iterator fileIt(avatarsDir, iterOpts, fileIterEc), fileEnd;
+           !fileIterEc && fileIt != fileEnd;
+           fileIt.increment(fileIterEc)) {
+        std::error_code fEc;
+        if (!fileIt->is_regular_file(fEc) || fEc) continue;
+        if (fileIt->path().extension() != ".json") continue;
+        const auto mtime = fileIt->last_write_time(fEc);
+        candidates.push_back({fileIt->path(), fEc ? fs::file_time_type{} : mtime});
       }
     }
-    if (!found) return false;
-    nlohmann::json parsed;
-    if (!parseAvatarFile(exactPath, parsed)) return false;
-    return LoadFromJson(parsed);
-  }
+    if (candidates.empty()) return false;
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+      return a.mtime > b.mtime;
+    });
 
-  // Fallback scan (when no /avatar/change received yet):
-  // collect recent avatar JSONs sorted newest-first, preferring the newest one with matched FT params.
-  struct Candidate {
-    std::filesystem::path path;
-    std::filesystem::file_time_type mtime{};
-  };
-  std::vector<Candidate> candidates;
-  for (const auto& userEntry : std::filesystem::directory_iterator(root, ec)) {
-    if (!userEntry.is_directory(ec)) continue;
-    const auto avatarsDir = userEntry.path() / "Avatars";
-    if (!std::filesystem::is_directory(avatarsDir, ec)) continue;
-    for (const auto& fileEntry : std::filesystem::directory_iterator(avatarsDir, ec)) {
-      if (!fileEntry.is_regular_file(ec)) continue;
-      if (fileEntry.path().extension() != ".json") continue;
-      candidates.push_back({fileEntry.path(), fileEntry.last_write_time(ec)});
+    nlohmann::json newestValid;
+    bool hasNewestValid = false;
+    const size_t limit = std::min<size_t>(candidates.size(), 24);
+    for (size_t i = 0; i < limit; ++i) {
+      nlohmann::json parsed;
+      if (!parseAvatarFile(candidates[i].path, parsed)) continue;
+      if (!hasNewestValid) {
+        newestValid = parsed;
+        hasNewestValid = true;
+      }
+      if (LoadFromJson(parsed) && MatchedParams() > 0) {
+        return true;
+      }
     }
-  }
-  if (candidates.empty()) return false;
-  std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
-    return a.mtime > b.mtime;
-  });
-
-  nlohmann::json newestValid;
-  bool hasNewestValid = false;
-  const size_t limit = std::min<size_t>(candidates.size(), 24);
-  for (size_t i = 0; i < limit; ++i) {
-    nlohmann::json parsed;
-    if (!parseAvatarFile(candidates[i].path, parsed)) continue;
-    if (!hasNewestValid) {
-      newestValid = parsed;
-      hasNewestValid = true;
+    if (hasNewestValid) {
+      return LoadFromJson(newestValid);
     }
-    if (LoadFromJson(parsed) && MatchedParams() > 0) {
-      return true;
-    }
+    return false;
+  } catch (const std::exception&) {
+    return false;
+  } catch (...) {
+    return false;
   }
-  if (hasNewestValid) {
-    return LoadFromJson(newestValid);
-  }
-  return false;
 }
 
 void AvatarOscTable::EmitFrame(
@@ -676,9 +696,41 @@ void AvatarOscTable::EmitFrame(
     float deadband,
     bool allowBinary,
     const std::vector<FaceCustomRule>& customRules,
-    OscBundleWriter& writer) {
-  std::array<bool, kUeCount> emittedAsBinary{};
+    OscBundleWriter& writer,
+    const std::function<void(OscBundleWriter&)>& onFlush) {
+  auto writeFloatChecked = [&](std::string_view address, float value) -> bool {
+    if (writer.WriteFloat(address, value)) return true;
+    if (onFlush && !writer.Empty()) {
+      onFlush(writer);
+      return writer.WriteFloat(address, value);
+    }
+    return false;
+  };
+  auto writeBoolChecked = [&](std::string_view address, bool value) -> bool {
+    if (writer.WriteBool(address, value)) return true;
+    if (onFlush && !writer.Empty()) {
+      onFlush(writer);
+      return writer.WriteBool(address, value);
+    }
+    return false;
+  };
 
+  // 1) Always emit Float parameters even when binaryEncoding is enabled:
+  //    standard VRChat VRCFT UE v2 templates (Jerry's / ADJB) drive the local avatar/mirror
+  //    from non-synced Float parameters while remote players decode the synced Binary Bool bits.
+  for (auto& fp : floatParams_) {
+    const size_t idx = static_cast<size_t>(fp.param);
+    const float v = values[idx];
+    if (!std::isfinite(v)) continue;
+    if (!fp.hasSent || std::fabs(v - fp.lastSent) >= deadband) {
+      if (writeFloatChecked(fp.address, v)) {
+        fp.lastSent = v;
+        fp.hasSent = true;
+      }
+    }
+  }
+
+  // 2) Emit synced UE v2 Binary Bool parameters (1/2/4/8/16/Negative) for remote network sync.
   if (allowBinary) {
     for (auto& bp : binaryParams_) {
       const size_t idx = static_cast<size_t>(bp.param);
@@ -691,42 +743,35 @@ void AvatarOscTable::EmitFrame(
       const float mag = ClampF(bp.isSigned ? std::fabs(raw) : raw, 0.0f, 1.0f);
       const int quant = static_cast<int>(std::lround(mag * static_cast<float>(maxSum)));
 
-      emittedAsBinary[idx] = true;
-
+      bool allOk = true;
       if (!bp.hasSent || quant != bp.lastQuantized) {
+        bool bitsOk = true;
         for (int i = 0; i < bp.bitCount; ++i) {
           const int w = bp.bitWeights[i];
           const bool bitOn = (quant & w) != 0;
           const bool prevOn = (bp.lastQuantized & w) != 0;
           if (!bp.hasSent || bitOn != prevOn) {
-            writer.WriteBool(bp.bitAddresses[i], bitOn);
+            if (!writeBoolChecked(bp.bitAddresses[i], bitOn)) {
+              bitsOk = false;
+              allOk = false;
+            }
           }
         }
-        bp.lastQuantized = quant;
+        if (bitsOk) bp.lastQuantized = quant;
       }
 
       if (!bp.negativeAddress.empty() && (!bp.hasSent || neg != bp.lastNegative)) {
-        writer.WriteBool(bp.negativeAddress, neg);
-        bp.lastNegative = neg;
+        if (writeBoolChecked(bp.negativeAddress, neg)) {
+          bp.lastNegative = neg;
+        } else {
+          allOk = false;
+        }
       }
-      bp.hasSent = true;
+      if (allOk) bp.hasSent = true;
     }
   }
 
-  for (auto& fp : floatParams_) {
-    const size_t idx = static_cast<size_t>(fp.param);
-    if (emittedAsBinary[idx]) continue;
-    const float v = values[idx];
-    if (!std::isfinite(v)) continue;
-    if (!fp.hasSent || std::fabs(v - fp.lastSent) >= deadband) {
-      if (writer.WriteFloat(fp.address, v)) {
-        fp.lastSent = v;
-        fp.hasSent = true;
-      }
-    }
-  }
-
-  // Declarative custom mapping rules (always evaluated safely with zero crash risk)
+  // 3) Declarative custom mapping rules (always evaluated safely with zero crash risk)
   for (const auto& rule : customRules) {
     if (!rule.enabled || rule.targetAddress.empty()) continue;
     UeParam ue{};
@@ -741,14 +786,14 @@ void AvatarOscTable::EmitFrame(
     if (rule.asBool) {
       const bool b = v >= rule.boolThreshold;
       if (!st.hasSent || b != st.lastBool) {
-        if (writer.WriteBool(rule.targetAddress, b)) {
+        if (writeBoolChecked(rule.targetAddress, b)) {
           st.lastBool = b;
           st.hasSent = true;
         }
       }
     } else {
       if (!st.hasSent || std::fabs(v - st.lastFloat) >= deadband) {
-        if (writer.WriteFloat(rule.targetAddress, v)) {
+        if (writeFloatChecked(rule.targetAddress, v)) {
           st.lastFloat = v;
           st.hasSent = true;
         }

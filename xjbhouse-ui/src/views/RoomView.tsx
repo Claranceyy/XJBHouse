@@ -6,58 +6,56 @@ import {
   VideoCameraIcon,
 } from '@heroicons/react/20/solid';
 import { sendTelemetryCmd } from '../backend';
-import { HBadge, HBetaBadge, HButton, HCard, HSlider, HSwitchRow } from '../components/ui';
+import { HBetaBadge, HButton, HCard, HSlider, HSwitchRow } from '../components/ui';
 import { useBaseNames } from '../lib/baseNames';
 import { HolographicRoomRenderer } from '../render3d';
+import {
+  MIXED_LIGHT_KEY,
+  MIXED_LIGHT_LABEL,
+  MIXED_LIGHT_SUB_ITEMS,
+  STEAMVR_ROOMS_KEY,
+  STEAMVR_ROOMS_LABEL,
+  TRACKING_DIMENSIONS,
+  TRACKING_PRESETS,
+  applyDriverTrackingPreset,
+  clampTrackingPercent,
+  driverSupportsThreeSliders as checkSupportsThreeSliders,
+  matchesTrackingPreset,
+  setDriverTrackingSetting,
+  type TrackingDimensionSpec,
+} from '../trackingParams';
 import type { TelemetryState } from '../types';
 
-interface SmoothingSliderSpec {
-  key: string;
-  label: string;
-  initial: number;
-  max: number;
-  unit?: string;
-}
-
-const smoothingSliders: readonly SmoothingSliderSpec[][] = [
-  [
-    { key: 'positionSmoothingMs', label: '位置平滑', initial: 60, max: 150 },
-    { key: 'rotationSmoothingMs', label: '旋转平滑', initial: 60, max: 150 },
-  ],
-  [
-    { key: 'fastPosSmoothingMs', label: '位置微抖', initial: 35, max: 100 },
-    { key: 'fastRotSmoothingMs', label: '旋转微抖', initial: 35, max: 100 },
-    { key: 'fastRecoveryMs', label: '归位收口', initial: 45, max: 100 },
-  ],
-  [
-    { key: 'antiOvershootPosSmoothingMs', label: '位置微抖', initial: 35, max: 100 },
-    { key: 'antiOvershootRotSmoothingMs', label: '旋转微抖', initial: 35, max: 100 },
-    { key: 'antiOvershootRecoveryMs', label: '归位收口', initial: 45, max: 100 },
-    { key: 'antiOvershootStrength', label: '抑制强度', initial: 60, max: 100, unit: '%' },
-  ],
-  [],
-];
-
-function SmoothingSlider({ spec, reported, disabled, save }: {
-  spec: SmoothingSliderSpec;
+function DimensionSliderRow({
+  spec,
+  reported,
+  disabled,
+  save,
+}: {
+  spec: TrackingDimensionSpec;
   reported: unknown;
   disabled: boolean;
-  save: (key: string, value: number) => Promise<void>;
+  save: (key: TrackingDimensionSpec['key'], value: number) => Promise<void>;
 }) {
   const [draft, setDraft] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
-  const confirmed = typeof reported === 'number' && Number.isFinite(reported)
-    ? Math.round(reported) : spec.initial;
+  const confirmed =
+    typeof reported === 'number' && Number.isFinite(reported)
+      ? clampTrackingPercent(reported)
+      : 50;
+  const displayValue = disabled ? confirmed : draft ?? confirmed;
 
   useEffect(() => {
     if (disabled) setDraft(null);
   }, [disabled]);
 
   const commit = async (value: number) => {
-    if (disabled || saving || draft === null) return;
+    const clamped = clampTrackingPercent(value);
+    if (disabled || saving) return;
+    setDraft(clamped);
     setSaving(true);
     try {
-      await save(spec.key, value);
+      await save(spec.key, clamped);
     } finally {
       setDraft(null);
       setSaving(false);
@@ -68,14 +66,14 @@ function SmoothingSlider({ spec, reported, disabled, save }: {
     <div onPointerCancel={() => setDraft(null)}>
       <HSlider
         label={spec.label}
-        value={disabled ? confirmed : draft ?? confirmed}
+        value={displayValue}
         min={0}
-        max={spec.max}
+        max={100}
         step={5}
-        unit={spec.unit ?? ' ms'}
+        unit="%"
         disabled={disabled || saving}
         onChange={setDraft}
-        onCommit={commit}
+        onCommit={(v) => void commit(v)}
       />
     </div>
   );
@@ -101,13 +99,9 @@ export function RoomView({
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [showCones, setShowCones] = useState(true);
-  const [showRays, setShowRays] = useState(true);
-  const [showTrails, setShowTrails] = useState(true);
-  const [coordText, setCoordText] = useState('未连接');
 
-  const [floorCountdown, setFloorCountdown] = useState(0);
+  const [presetBusy, setPresetBusy] = useState(false);
 
-  const [tuningPending, setTuningPending] = useState(false);
   const lastTuningSettings = useRef<TelemetryState['settings']>(undefined);
   const [optimistic, setOptimistic] = useState<Record<string, boolean>>({});
   const optimisticTimersRef = useRef<Record<string, number>>({});
@@ -149,8 +143,6 @@ export function RoomView({
     liveState,
     liveStateRef,
     showCones,
-    showRays,
-    showTrails,
     baseNames,
   });
   stateRef.current = {
@@ -160,8 +152,6 @@ export function RoomView({
     liveState,
     liveStateRef,
     showCones,
-    showRays,
-    showTrails,
     baseNames,
   };
   const requestDrawRef = useRef<(() => void) | null>(null);
@@ -172,34 +162,6 @@ export function RoomView({
 
     let raf = 0;
     let disposed = false;
-    let lastLabel = '';
-    let lastCoordUpdateAt = 0;
-    let coordTrailingTimer: number | null = null;
-
-    const commitCoordLabel = (lbl: string, nowMs: number) => {
-      if (lbl === lastLabel) return;
-      const immediate = lbl === '未连接' || lastLabel === '未连接' || lastLabel === '';
-      if (immediate || nowMs - lastCoordUpdateAt >= 250) {
-        if (coordTrailingTimer !== null) {
-          window.clearTimeout(coordTrailingTimer);
-          coordTrailingTimer = null;
-        }
-        lastLabel = lbl;
-        lastCoordUpdateAt = nowMs;
-        setCoordText(lbl);
-      } else {
-        const pending = lbl;
-        if (coordTrailingTimer !== null) window.clearTimeout(coordTrailingTimer);
-        coordTrailingTimer = window.setTimeout(() => {
-          coordTrailingTimer = null;
-          if (!disposed && pending !== lastLabel) {
-            lastLabel = pending;
-            lastCoordUpdateAt = performance.now();
-            setCoordText(pending);
-          }
-        }, 250 - (nowMs - lastCoordUpdateAt));
-      }
-    };
 
     let renderer: HolographicRoomRenderer | null = null;
 
@@ -208,15 +170,12 @@ export function RoomView({
       if (disposed || document.hidden || !renderer) return;
       const cur = stateRef.current;
       const latest = cur.liveStateRef ? cur.liveStateRef.current : cur.liveState;
-      const lbl = renderer.draw(nowMs * 0.001, cur.telemetryConnected ? latest : null, {
+      renderer.draw(nowMs * 0.001, cur.telemetryConnected ? latest : null, {
         showCones: cur.showCones,
-        showRays: cur.showRays,
-        showTrails: cur.showTrails,
         isDark: cur.isDark,
         accentRgb: cur.accentRgb,
         baseNames: cur.baseNames,
       });
-      commitCoordLabel(lbl, nowMs);
     };
 
     const requestDraw = () => {
@@ -252,9 +211,6 @@ export function RoomView({
         window.cancelAnimationFrame(raf);
         raf = 0;
       }
-      if (coordTrailingTimer !== null) {
-        window.clearTimeout(coordTrailingTimer);
-      }
       renderer?.dispose();
     };
   }, [subscribeTelemetry]);
@@ -268,28 +224,8 @@ export function RoomView({
     telemetryConnected,
     liveState,
     showCones,
-    showRays,
-    showTrails,
     baseNames,
   ]);
-
-  useEffect(() => {
-    if (floorCountdown <= 0) return;
-    const id = window.setTimeout(async () => {
-      if (floorCountdown === 1) {
-        setFloorCountdown(0);
-        try {
-          await sendTelemetryCmd({ cmd: 'calibrate', action: 'floorControllers' }, true);
-          toast('已发送地板高度校准指令');
-        } catch (e) {
-          toast(String(e), true);
-        }
-      } else {
-        setFloorCountdown((c) => c - 1);
-      }
-    }, 1000);
-    return () => window.clearTimeout(id);
-  }, [floorCountdown, toast]);
 
   const applySetting = async (key: string, value: unknown) => {
     if (!telemetryConnected) {
@@ -311,8 +247,8 @@ export function RoomView({
       }, 1500);
     }
     try {
-      await sendTelemetryCmd({ cmd: 'set', key, value }, true);
-      if (key === 'useSteamVRRooms') {
+      await setDriverTrackingSetting(key, value);
+      if (key === STEAMVR_ROOMS_KEY) {
         toast('已保存房间标定模式，重启 SteamVR 后生效');
       }
     } catch (e) {
@@ -334,41 +270,26 @@ export function RoomView({
   };
   const isRecording = Boolean(settings.recording);
   const isSteamvrHost = Boolean(settings.steamvr);
-  const mixedLightOn = boolVal('mixedLight', false);
-  const stockFilterOn = settings.stockFilter === true;
-  const calObj = settings.calibration as { available?: boolean } | undefined;
-  const calAvailable = Boolean(calObj?.available);
+  const mixedLightOn = boolVal(MIXED_LIGHT_KEY, false);
   const tuning = telemetryConnected ? liveState?.settings : lastTuningSettings.current;
-  const reportedMode = tuning?.smoothingMode;
-  const driverSupportsModes = typeof reportedMode === 'number' && Number.isInteger(reportedMode)
-    && reportedMode >= 0 && reportedMode < smoothingSliders.length;
-  const driverSupportsStockFilter = !telemetryConnected || typeof settings.stockFilter === 'boolean';
-  const activeMode = driverSupportsModes ? reportedMode : 0;
-  const switchBaseNum = smoothingSliders[activeMode].length + 1;
+  const driverSupportsThreeSliders = checkSupportsThreeSliders(telemetryConnected, settings);
+  const isPureStockPreset = matchesTrackingPreset(tuning, TRACKING_PRESETS.pureStock);
+  const isBalancedPreset = matchesTrackingPreset(tuning, TRACKING_PRESETS.balanced);
   const fmtGutter = (n: number) => String(n).padStart(2, '0');
 
-  const writeTuning = async (key: 'smoothingMode' | 'stockFilter', value: number | boolean) => {
+  const applyTriplePreset = async (preset: (typeof TRACKING_PRESETS)[keyof typeof TRACKING_PRESETS]) => {
     if (!telemetryConnected) {
       toast('SteamVR 定位驱动未连接', true);
       return;
     }
-    if (key === 'smoothingMode' && !driverSupportsModes) {
-      toast('当前运行的驱动版本尚未包含新平滑模式，请更新驱动后生效', true);
-      return;
-    }
-    if (key === 'stockFilter' && !driverSupportsStockFilter) {
-      toast('当前运行的驱动版本尚未包含「原版滤波模式」，请更新驱动后生效', true);
-      return;
-    }
-    if (tuningPending || (key === 'smoothingMode' && (stockFilterOn || value === activeMode))) return;
-    setTuningPending(true);
+    if (!driverSupportsThreeSliders || presetBusy) return;
+    setPresetBusy(true);
     try {
-      await sendTelemetryCmd({ cmd: 'set', key, value }, true);
+      await applyDriverTrackingPreset(preset);
     } catch (e) {
-      const action = key === 'stockFilter' ? '切换原版滤波模式' : '切换平滑模式';
-      toast(`${action}失败: ${String(e)}`, true);
+      toast(`应用预设失败: ${String(e)}`, true);
     } finally {
-      setTuningPending(false);
+      setPresetBusy(false);
     }
   };
 
@@ -382,70 +303,39 @@ export function RoomView({
               <span className="text-[13.5px] font-bold text-zinc-900 dark:text-white">
                 三维房间视口
               </span>
-              {coordText && coordText !== '未连接' && (
-                <HBadge tone="zinc" className="font-mono text-[11px] tabular-nums">
-                  {coordText}
-                </HBadge>
-              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              <div className="glass-well flex items-center gap-1 rounded-lg p-0.5">
-                {[
-                  { label: '光域', on: showCones, toggle: () => setShowCones((v) => !v) },
-                  { label: '光路', on: showRays, toggle: () => setShowRays((v) => !v) },
-                  { label: '轨迹', on: showTrails, toggle: () => setShowTrails((v) => !v) },
-                ].map((chip) => (
-                  <button
-                    key={chip.label}
-                    type="button"
-                    onClick={chip.toggle}
-                    className={`cursor-pointer rounded-md border px-2.5 py-1 text-xs font-semibold transition-all duration-150 ${
-                      chip.on
-                        ? 'xjb-chip-active'
-                        : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
-                    }`}
-                  >
-                    {chip.label}
-                  </button>
-                ))}
+              <div className="glass-well flex items-center rounded-lg p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setShowCones((v) => !v)}
+                  className={`cursor-pointer rounded-md border px-2.5 py-1 text-xs font-semibold transition-all duration-150 ${
+                    showCones
+                      ? 'xjb-chip-active'
+                      : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
+                  }`}
+                >
+                  光域
+                </button>
               </div>
-
-              <HButton
-                variant={floorCountdown > 0 ? 'amber' : 'primary'}
-                size="sm"
-                disabled={!telemetryConnected}
-                title={
-                  calAvailable
-                    ? '将手柄放在地板上，5 秒后校准房间地面高度'
-                    : 'SteamVR 环境下由 SteamVR 房间设置接管地面高度'
-                }
-                onClick={() => {
-                  if (!calAvailable) {
-                    toast('SteamVR 环境请使用 SteamVR 自带的「房间设置」校准地板');
-                    return;
-                  }
-                  setFloorCountdown((c) => (c > 0 ? 0 : 5));
-                }}
-              >
-                {floorCountdown > 0 ? `放置手柄 ${floorCountdown}s` : '校准地板 (5s)'}
-              </HButton>
 
               <HButton
                 variant="secondary"
                 size="sm"
                 disabled={!telemetryConnected}
+                title="挪动基站位置或跨基站追踪跳变时，点击重新解算多基站相对位置"
                 onClick={async () => {
                   try {
                     await sendTelemetryCmd({ cmd: 'resetRoom' }, true);
-                    toast('已重置房间几何');
+                    toast('已重置基站布局');
                   } catch (e) {
                     toast(String(e), true);
                   }
                 }}
               >
                 <ArrowPathIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
-                重置房间
+                重置基站布局
               </HButton>
 
               <HButton
@@ -494,88 +384,61 @@ export function RoomView({
           </div>
         </HCard>
 
-        {/* Right: Driver Tracking Parameters (Terminal Line-Gutter Craft, Exact Existing Copy) */}
+        {/* Right: Driver Tracking Parameters */}
         <HCard className="col-span-4 flex flex-col overflow-hidden">
-          <div className="glass-panel-header flex shrink-0 items-center justify-between px-4 py-2.5">
+          <div className="glass-panel-header flex shrink-0 items-center justify-between gap-2 px-4 py-2.5">
             <span className="text-[13.5px] font-bold text-zinc-900 dark:text-white">
               驱动定位参数
             </span>
+            <div className="glass-well flex items-center gap-1 rounded-lg p-0.5">
+              <button
+                type="button"
+                disabled={!telemetryConnected || !driverSupportsThreeSliders || presetBusy}
+                title={TRACKING_PRESETS.pureStock.title}
+                onClick={() => void applyTriplePreset(TRACKING_PRESETS.pureStock)}
+                className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-semibold transition-all duration-150 disabled:pointer-events-none disabled:opacity-40 ${
+                  isPureStockPreset
+                    ? 'xjb-chip-active'
+                    : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
+                }`}
+              >
+                {TRACKING_PRESETS.pureStock.label}
+              </button>
+              <button
+                type="button"
+                disabled={!telemetryConnected || !driverSupportsThreeSliders || presetBusy}
+                title={TRACKING_PRESETS.balanced.title}
+                onClick={() => void applyTriplePreset(TRACKING_PRESETS.balanced)}
+                className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-semibold transition-all duration-150 disabled:pointer-events-none disabled:opacity-40 ${
+                  isBalancedPreset
+                    ? 'xjb-chip-active'
+                    : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
+                }`}
+              >
+                {TRACKING_PRESETS.balanced.label}
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-1 flex-col gap-3 overflow-y-auto py-3.5 pr-4 pl-1.5">
-            {/* 四模式热切换标签栏（经典 / 快回 BETA / 抑过冲 BETA / 关闭） */}
-            <div className="pl-2">
-              <div
-                role="tablist"
-                aria-label="输出平滑与抑过冲模式"
-                aria-busy={tuningPending}
-                className={`glass-well grid grid-cols-4 gap-1 rounded-xl p-1 transition-opacity ${
-                  stockFilterOn ? 'pointer-events-none opacity-45' : ''
-                }`}
-              >
-                {[
-                  { id: 0, label: '经典', beta: false, title: '原版指数平滑算法（默认对照基准）' },
-                  { id: 1, label: '快回', beta: true, title: 'Beta：解耦静止微抖与有限时间快速归位，消除慢飘长尾' },
-                  { id: 2, label: '抑过冲', beta: true, title: 'Beta：非 HMD 去程削波限幅 + Coasting IMU 刹车 + 快速归位' },
-                  { id: 3, label: '关闭', beta: false, title: '关闭输出平滑、遮挡滑行与静止锁定，完全原始输出' },
-                ].map((tab) => {
-                  const selected = activeMode === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={selected}
-                      disabled={stockFilterOn || tuningPending}
-                      title={tab.title}
-                      onClick={() => void writeTuning('smoothingMode', tab.id)}
-                      className={`flex min-w-0 cursor-pointer items-center justify-center gap-0.5 rounded-lg border px-1 py-1.5 text-[11.5px] leading-none font-semibold whitespace-nowrap transition-all duration-150 ${
-                        selected
-                          ? 'xjb-chip-active'
-                          : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
-                      }`}
-                    >
-                      <span className="truncate">{tab.label}</span>
-                      {tab.beta && (
-                        <span className="shrink-0 rounded bg-amber-500/15 px-1 py-[1.5px] font-mono text-[8px] leading-none font-bold tracking-tight uppercase text-amber-800 ring-1 ring-inset ring-amber-600/25 dark:bg-amber-400/16 dark:text-amber-300 dark:ring-amber-300/25">
-                          BETA
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-              {telemetryConnected && liveState?.settings && !driverSupportsModes && !stockFilterOn && (
-                <div className="mt-2 rounded-lg bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-800 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-400/10 dark:text-amber-200 dark:ring-amber-300/20">
-                  当前运行的驱动尚未更新，安装新驱动后即可热切换生效。
+            <div className="space-y-3">
+              {TRACKING_DIMENSIONS.map((spec, index) => (
+                <div key={spec.key} className="grid grid-cols-[28px_minmax(0,1fr)] items-start gap-2">
+                  <span
+                    aria-hidden="true"
+                    className="pt-0.5 text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
+                  >
+                    {fmtGutter(index + 1)}
+                  </span>
+                  <DimensionSliderRow
+                    spec={spec}
+                    reported={tuning?.[spec.key]}
+                    disabled={!telemetryConnected || !liveState?.settings || !driverSupportsThreeSliders || presetBusy}
+                    save={(k, v) => applySetting(k, v)}
+                  />
                 </div>
-              )}
+              ))}
             </div>
-
-            {smoothingSliders[activeMode].length > 0 && (
-              <div
-                className={`space-y-3 transition-opacity ${
-                  stockFilterOn ? 'pointer-events-none opacity-45' : ''
-                }`}
-              >
-                {smoothingSliders[activeMode].map((spec, index) => (
-                  <div key={spec.key} className="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
-                    <span
-                      aria-hidden="true"
-                      className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
-                    >
-                      {fmtGutter(index + 1)}
-                    </span>
-                    <SmoothingSlider
-                      spec={spec}
-                      reported={tuning?.[spec.key]}
-                      disabled={!telemetryConnected || !liveState?.settings || stockFilterOn || tuningPending}
-                      save={applySetting}
-                    />
-                  </div>
-                ))}
-              </div>
-            )}
 
             <div className="ml-9 h-px bg-zinc-900/[0.08] dark:bg-white/[0.08]" />
 
@@ -585,51 +448,13 @@ export function RoomView({
                   aria-hidden="true"
                   className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
                 >
-                  {fmtGutter(switchBaseNum)}
+                  {fmtGutter(4)}
                 </span>
                 <HSwitchRow
-                  label="加速度预测"
-                  badge={
-                    <span
-                      title="仅适用于高速弧线挥动场景；VRChat 不需要打开，开启后追踪器急停时更容易产生额外过冲"
-                      className="inline-flex shrink-0 items-center rounded-md bg-zinc-900/[0.05] px-1.5 py-0.5 text-[10.5px] leading-none font-medium whitespace-nowrap text-zinc-500 ring-1 ring-inset ring-zinc-900/10 dark:bg-white/[0.06] dark:text-zinc-400 dark:ring-white/10"
-                    >
-                      VRC 不需要打开
-                    </span>
-                  }
-                  checked={boolVal('predictWithAcceleration', false)}
-                  disabled={!telemetryConnected || stockFilterOn || tuningPending}
-                  onChange={(v) => void applySetting('predictWithAcceleration', v)}
-                />
-              </div>
-
-              <div className="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
-                <span
-                  aria-hidden="true"
-                  className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
-                >
-                  {fmtGutter(switchBaseNum + 1)}
-                </span>
-                <HSwitchRow
-                  label="原版滤波模式"
-                  checked={stockFilterOn}
-                  disabled={!telemetryConnected || tuningPending}
-                  onChange={(v) => void writeTuning('stockFilter', v)}
-                />
-              </div>
-
-              <div className="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
-                <span
-                  aria-hidden="true"
-                  className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
-                >
-                  {fmtGutter(switchBaseNum + 2)}
-                </span>
-                <HSwitchRow
-                  label="使用 SteamVR 房间标定"
-                  checked={boolVal('useSteamVRRooms', true)}
+                  label={STEAMVR_ROOMS_LABEL}
+                  checked={boolVal(STEAMVR_ROOMS_KEY, true)}
                   disabled={!telemetryConnected || !isSteamvrHost}
-                  onChange={(v) => void applySetting('useSteamVRRooms', v)}
+                  onChange={(v) => void applySetting(STEAMVR_ROOMS_KEY, v)}
                 />
               </div>
             </div>
@@ -642,15 +467,15 @@ export function RoomView({
                   aria-hidden="true"
                   className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
                 >
-                  {fmtGutter(switchBaseNum + 3)}
+                  {fmtGutter(5)}
                 </span>
                 <HSwitchRow
-                  label="1.0 + 2.0 混光追踪"
+                  label={MIXED_LIGHT_LABEL}
                   badge={<HBetaBadge />}
                   accent
                   checked={mixedLightOn}
                   disabled={!telemetryConnected}
-                  onChange={(v) => void applySetting('mixedLight', v)}
+                  onChange={(v) => void applySetting(MIXED_LIGHT_KEY, v)}
                 />
               </div>
 
@@ -659,68 +484,29 @@ export function RoomView({
                   aria-hidden="true"
                   className="pt-3 text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
                 >
-                  {fmtGutter(switchBaseNum + 4)}
+                  {fmtGutter(6)}
                 </span>
                 <div
                   className={`glass-well space-y-1.5 rounded-xl p-3 transition-opacity ${
                     !telemetryConnected || !mixedLightOn ? 'opacity-45' : ''
                   }`}
                 >
-                  <HSwitchRow
-                    label={
-                      <span className="inline-flex items-center gap-2">
-                        <span className="font-mono text-xs text-zinc-400 dark:text-zinc-500">├</span>
-                        <span>手柄混光解算</span>
-                      </span>
-                    }
-                    checked={boolVal('mixedLightControllers', true)}
-                    disabled={!telemetryConnected || !mixedLightOn}
-                    onChange={(v) => void applySetting('mixedLightControllers', v)}
-                  />
-                  <HSwitchRow
-                    label={
-                      <span className="inline-flex items-center gap-2">
-                        <span className="font-mono text-xs text-zinc-400 dark:text-zinc-500">├</span>
-                        <span>追踪器混光解算</span>
-                      </span>
-                    }
-                    checked={boolVal('mixedLightTrackers', true)}
-                    disabled={!telemetryConnected || !mixedLightOn}
-                    onChange={(v) => void applySetting('mixedLightTrackers', v)}
-                  />
-                  <HSwitchRow
-                    label={
-                      <span className="inline-flex items-center gap-2">
-                        <span className="font-mono text-xs text-zinc-400 dark:text-zinc-500">├</span>
-                        <span>混光侦察 (Scout)</span>
-                      </span>
-                    }
-                    checked={boolVal('mixedLightScout', true)}
-                    disabled={!telemetryConnected || !mixedLightOn}
-                    onChange={(v) => void applySetting('mixedLightScout', v)}
-                  />
-                  <HSwitchRow
-                    label={
-                      <span className="inline-flex items-center gap-2">
-                        <span className="font-mono text-xs text-zinc-400 dark:text-zinc-500">├</span>
-                        <span>转子相位参考</span>
-                      </span>
-                    }
-                    checked={boolVal('mixedLightRotorReference', true)}
-                    disabled={!telemetryConnected || !mixedLightOn}
-                    onChange={(v) => void applySetting('mixedLightRotorReference', v)}
-                  />
-                  <HSwitchRow
-                    label={
-                      <span className="inline-flex items-center gap-2">
-                        <span className="font-mono text-xs text-zinc-400 dark:text-zinc-500">└</span>
-                        <span>优先采信 2.0 基站</span>
-                      </span>
-                    }
-                    checked={boolVal('mixedLightPreferLh2', false)}
-                    disabled={!telemetryConnected || !mixedLightOn}
-                    onChange={(v) => void applySetting('mixedLightPreferLh2', v)}
-                  />
+                  {MIXED_LIGHT_SUB_ITEMS.map((sub) => (
+                    <HSwitchRow
+                      key={sub.key}
+                      label={
+                        <span className="inline-flex items-center gap-2">
+                          <span className="font-mono text-xs text-zinc-400 dark:text-zinc-500">
+                            {sub.branch}
+                          </span>
+                          <span>{sub.label}</span>
+                        </span>
+                      }
+                      checked={boolVal(sub.key, sub.defaultChecked)}
+                      disabled={!telemetryConnected || !mixedLightOn}
+                      onChange={(v) => void applySetting(sub.key, v)}
+                    />
+                  ))}
                 </div>
               </div>
             </div>

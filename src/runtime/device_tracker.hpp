@@ -60,6 +60,7 @@ class DeviceTracker {
   void SetReportAcceleration(bool on) {
     reportAcceleration_ = on;
     tuning_.reportAcceleration = on;
+    tuning_.accelerationWeight = on ? 1.0 : 0.0;
   }
   // Disable IMU integration for this device (optical-only tracking for a defective IMU).
   void SetImuDisabled(bool on);
@@ -69,9 +70,23 @@ class DeviceTracker {
   // test most of the time, so the view froze to the head and caught up 0.1-0.65 deg
   // whenever a small movement released it, every ~0.5-7 s (22.9 s of 30 s frozen).
   void SetHoldStill(bool on) {
+    if (allowHold_ == on) {
+      if (!on) heldPose_.reset();
+      return;
+    }
     allowHold_ = on;
     if (!on) heldPose_.reset();
+    ApplyFilterMode();
   }
+  // 空间校准基准追踪器（绑头持续校准 TK / 静态校准采样中 TK）动态豁免手感滑条平滑、静止锁与抑过冲。
+  void SetCalibrationExempt(bool exempt) {
+    if (calibExempt_ == exempt) return;
+    calibExempt_ = exempt;
+    ApplyFilterMode();
+  }
+  bool CalibrationExempt() const { return calibExempt_; }
+  bool IsHmdDevice() const { return !allowHold_ || model_.deviceClass == "hmd"; }
+  bool IsStyleExempt() const { return IsHmdDevice() || calibExempt_; }
   void SetSmoothing(double position, double rotation) {
     smoothPosition_ = std::max(0.0, position);
     smoothRotation_ = std::max(0.0, rotation);
@@ -80,7 +95,6 @@ class DeviceTracker {
   }
   void SetOutputTuning(const OutputTuning& tuning) {
     const auto prevMode = tuning_.mode;
-    const bool prevStock = tuning_.stockFilter;
     tuning_ = tuning;
     tuning_.positionSmoothing = std::clamp(tuning_.positionSmoothing, 0.0, 1.0);
     tuning_.rotationSmoothing = std::clamp(tuning_.rotationSmoothing, 0.0, 1.0);
@@ -91,11 +105,15 @@ class DeviceTracker {
     tuning_.antiOvershootRotSmoothing = std::clamp(tuning_.antiOvershootRotSmoothing, 0.0, 1.0);
     tuning_.antiOvershootRecovery = std::clamp(tuning_.antiOvershootRecovery, 0.0, 1.0);
     tuning_.antiOvershootStrength = std::clamp(tuning_.antiOvershootStrength, 0.0, 1.0);
+    tuning_.predictionLevel = std::clamp(tuning_.predictionLevel, 0.0, 100.0);
+    tuning_.antiJitterLevel = std::clamp(tuning_.antiJitterLevel, 0.0, 100.0);
+    tuning_.antiFlyLevel = std::clamp(tuning_.antiFlyLevel, 0.0, 100.0);
+    tuning_.accelerationWeight = std::clamp(tuning_.accelerationWeight, 0.0, 1.0);
     smoothPosition_ = tuning_.positionSmoothing;
     smoothRotation_ = tuning_.rotationSmoothing;
     reportAcceleration_ = tuning_.reportAcceleration;
-    if (prevStock != tuning_.stockFilter) ApplyFilterMode();
-    if (tuning_.mode == OutputSmoothingMode::Off || tuning_.stockFilter) {
+    ApplyFilterMode();
+    if (!smoothOutput_ || tuning_.mode == OutputSmoothingMode::Off) {
       haveSmooth_ = false;
       offsetP_.setZero();
       offsetQ_.setIdentity();
@@ -109,8 +127,9 @@ class DeviceTracker {
     }
   }
   void SetStockFilter(bool on) {
-    if (tuning_.stockFilter == on) return;
+    if (tuning_.stockFilter == on && !tuning_.useThreeSliders) return;
     tuning_.stockFilter = on;
+    if (tuning_.useThreeSliders && on) tuning_.antiFlyLevel = 0.0;
     ApplyFilterMode();
   }
   const OutputTuning& CurrentOutputTuning() const { return tuning_; }
@@ -307,7 +326,8 @@ class DeviceTracker {
   // next beam word, then frames are held to merge channels), which read as darkness.
   double lastOpticalTaken_ = -1e300, lastOpticalSeen_ = -1e300;
   bool holdStill_ = true, still_ = false, haveAccelMean_ = false;
-  bool allowHold_ = true;  // SetHoldStill
+  bool allowHold_ = true;    // SetHoldStill (false for HMD)
+  bool calibExempt_ = false; // SetCalibrationExempt (true for active calibration head/sampling tracker)
   Eigen::Vector3d accelMean_ = Eigen::Vector3d::Zero();
   std::optional<double> quietSince_;
   std::optional<Eigen::Isometry3d> heldPose_;

@@ -33,6 +33,72 @@ constexpr uint8_t kKeep = 0xFF;   // 0x2D, 0x3F: read, change nothing
 hid_device* H(void* p) { return static_cast<hid_device*>(p); }
 uint32_t Rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 
+uint32_t ExpectedTargetBankAddress(const lh::doorman_boards::Board* board, int runningBank) {
+  if (!board || !board->soc || board->indexRadio) return 0;
+  if (runningBank != 1 && runningBank != 2) return 0;
+  const bool is52833 = std::strcmp(board->soc, "nrf52833") == 0;
+  const bool is52840 = std::strcmp(board->soc, "nrf52840") == 0;
+  if (!is52833 && !is52840) return 0;
+  uint32_t bankA = 0, bankB = 0;
+  if (is52833) {
+    bankA = board->softdevice ? 0x00032000u : 0x00010000u;
+    bankB = board->softdevice ? 0x00048000u : 0x00030000u;
+  } else {
+    bankA = board->softdevice ? 0x00030000u : 0x00010000u;
+    bankB = board->softdevice ? 0x0008E000u : 0x00070000u;
+  }
+  return runningBank == 1 ? bankB : bankA;
+}
+
+bool ValidateBankImageVectorTable(const std::vector<uint8_t>& image, uint32_t targetBank,
+                                  const lh::doorman_boards::Board* board, std::string* error) {
+  auto setError = [&](const std::string& msg) {
+    if (error) *error = msg;
+  };
+  if (image.size() < 8) {
+    setError("firmware image is too small for vector table");
+    return false;
+  }
+  if (targetBank == 0 || (targetBank & 0xFFFu) != 0) {
+    setError("invalid target bank address returned by dongle");
+    return false;
+  }
+  const uint32_t initialSp = Rd32(image.data());
+  const uint32_t resetWord = Rd32(image.data() + 4);
+  if ((resetWord & 1u) == 0) {
+    setError("firmware image Reset_Handler missing Thumb bit");
+    return false;
+  }
+  const uint32_t resetAddr = resetWord & ~1u;
+  const uint64_t imageBase = uint64_t(targetBank) + 0x1000u;
+  const uint64_t imageEnd = imageBase + image.size();
+  if (resetAddr < imageBase || resetAddr >= imageEnd) {
+    char buf[192];
+    std::snprintf(buf, sizeof buf,
+                  "Reset_Handler (0x%08X) outside target bank 0x%08X image range [0x%08X, 0x%08X)",
+                  resetAddr, targetBank, uint32_t(imageBase), uint32_t(imageEnd));
+    setError(buf);
+    return false;
+  }
+  const bool is52833 = board && board->soc && std::strcmp(board->soc, "nrf52833") == 0;
+  const bool is52840 = board && board->soc && std::strcmp(board->soc, "nrf52840") == 0;
+  if (!is52833 && !is52840) {
+    setError("unknown target board SoC for bank update");
+    return false;
+  }
+  const uint32_t ramMin = 0x20000400u;
+  const uint32_t ramMax = is52833 ? 0x20020000u : 0x20040000u;
+  if (initialSp < ramMin || initialSp > ramMax || (initialSp & 3u) != 0) {
+    char buf[160];
+    std::snprintf(buf, sizeof buf,
+                  "initial SP (0x%08X) outside %s SRAM [0x%08X, 0x%08X]",
+                  initialSp, board->soc, ramMin, ramMax);
+    setError(buf);
+    return false;
+  }
+  return true;
+}
+
 std::string Hex(const uint8_t* p, int n) {
   static const char* d = "0123456789abcdef";
   std::string s;
@@ -130,8 +196,8 @@ void ApplyXjbRfFlashReply(DongleState& st, const uint8_t* d) {
 double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 // ---------------------------------------------------------------------------------------------
-Dongle::Dongle(std::array<std::string, kInterfaces> paths, std::string serial)
-    : paths_(std::move(paths)), serial_(std::move(serial)) {
+Dongle::Dongle(std::array<std::string, kInterfaces> paths, std::string serial, bool streamCapture)
+    : paths_(std::move(paths)), serial_(std::move(serial)), streamCapture_(streamCapture) {
   state_.serial = serial_;
   state_.path = paths_[0];
   packSeq_.fill(-1);
@@ -222,9 +288,20 @@ void Dongle::OpenNextStream() {
   if (devs_[i]) hid_set_nonblocking(H(devs_[i]), 1);
 }
 
+void Dongle::CloseStreams() {
+  for (int i = 1; i < kInterfaces; ++i) {
+    if (devs_[i]) {
+      hid_close(H(devs_[i]));
+      devs_[i] = nullptr;
+    }
+  }
+  nextStreamToOpen_ = 1;
+}
+
 void Dongle::Close() {
   for (auto& d : devs_) { if (d) hid_close(H(d)); d = nullptr; }
   dev0_ = nullptr;
+  nextStreamToOpen_ = 1;
 }
 
 // One command and its reply; stream reports read meanwhile are handled as they come.
@@ -364,6 +441,59 @@ void Dongle::Ident(int slot) {
 }
 
 void Dongle::Poll(double now) {
+  const bool passive = !streamCapture_.load(std::memory_order_relaxed) && !diagActive_;
+  if (passive) {
+    wasPassive_ = true;
+    // SteamVR's driver_lighthouse.dll owns iface 0 (which shares a single 64B reply[64] buffer
+    // and Slot 0 / Slot 5 stream frames). Read firmware/board/XJB-ext metadata ONCE per
+    // connection for update badges, then stay completely silent on iface 0 while SteamVR runs.
+    bool haveBasic = false;
+    {
+      std::lock_guard lock(mutex_);
+      haveBasic = state_.firmware > 0 && state_.xjbFlashProbed;
+    }
+    if (haveBasic || now < nextSlow_) return;
+    nextSlow_ = now + 5.0;
+    Reply r;
+    int fwNow = 0;
+    if (Command(kInfo, nullptr, 0, &r) && std::memcmp(r.data.data(), "OHDG", 4) == 0) {
+      const uint8_t* d = r.data.data();
+      std::lock_guard lock(mutex_);
+      state_.firmware = d[4] | d[5] << 8;
+      state_.ReadBoardInfo(r.data);
+      state_.slotCount = d[60] >= 1 && d[60] <= kSlots ? d[60] : 8;
+      fwNow = state_.firmware;
+    }
+    if (fwNow >= DML_DONGLE_MIN && !xjbFlashProbed_) {
+      const uint8_t sub = XJB_RF_SUB_GET;
+      Reply xr;
+      Command(XJB_CMD_RF_FLASH, &sub, 1, &xr);
+      if (xr.status >= 0) {
+        std::lock_guard lock(mutex_);
+        if (xr.status == 0 && xr.data[0] >= 1) {
+          ApplyXjbRfFlashReply(state_, xr.data.data());
+        } else {
+          state_.xjbExtension = 0;
+          state_.xjbFlashSupported = false;
+          state_.haveSavedHome = false;
+        }
+        state_.xjbFlashProbed = true;
+        xjbFlashProbed_ = true;
+      }
+    } else if (fwNow > 0 && !xjbFlashProbed_) {
+      std::lock_guard lock(mutex_);
+      state_.xjbExtension = 0;
+      state_.xjbFlashSupported = false;
+      state_.xjbFlashProbed = true;
+      state_.haveSavedHome = false;
+      xjbFlashProbed_ = true;
+    }
+    return;
+  }
+  if (wasPassive_) {
+    wasPassive_ = false;
+    nextLive_ = nextSlow_ = nextStats_ = nextRepeater_ = 0;
+  }
   Reply r;
   if (now >= nextLive_) {
     nextLive_ = now + 0.25;
@@ -994,9 +1124,19 @@ void Dongle::RepeaterBankUpdate(int satId, std::function<std::vector<uint8_t>(in
     // its info: board [3+57], softdevice build [3+6], running bank [3+59]
     auto info = RepeaterCommand(satId, {0x01, 0x80}, 3);
     if (info.size() < 3 + 60 || info[2] != 0 || std::memcmp(info.data() + 3, "OHDG", 4) != 0) return fail("the repeater didn't answer (update its firmware by cable once)");
-    std::vector<uint8_t> img = image(info[3 + 57], info[3 + 6] != 0, info[3 + 59]);
+    const int repBoardId = int(info[3 + 57]);
+    const bool repSoftDevice = info[3 + 6] != 0;
+    const int repRunningBank = int(info[3 + 59]);
+    const auto* repBoard = lh::doorman_boards::FindExact(repBoardId, repSoftDevice);
+    if (!repBoard) return fail("unsupported repeater board or SoftDevice variant");
+    std::vector<uint8_t> img = image(repBoardId, repSoftDevice, repRunningBank);
     if (img.size() < 1024) return fail("its firmware is missing next to the app");
     img.resize((img.size() + 3) & ~size_t(3), 0xFF);
+    const uint32_t expectedTargetBank = ExpectedTargetBankAddress(repBoard, repRunningBank);
+    std::string vecErr;
+    if (expectedTargetBank != 0 && !ValidateBankImageVectorTable(img, expectedTargetBank, repBoard, &vecErr)) {
+      return fail("镜像向量表与目标中继器分区不匹配，已中止写入（未擦除闪存）: " + vecErr);
+    }
     const uint32_t size = uint32_t(img.size()), crc = lh::dongle_bank::Crc32(img);
     std::vector<uint8_t> begin = {lh::dongle_bank::kBegin, 0x81};
     for (int b = 0; b < 4; ++b) begin.push_back(uint8_t(size >> (8 * b)));
@@ -1004,6 +1144,11 @@ void Dongle::RepeaterBankUpdate(int satId, std::function<std::vector<uint8_t>(in
     // it erases first, its radio stopped for seconds: it comes back and answers then
     auto r = RepeaterCommand(satId, begin, 30);
     if (r.size() < 3 || r[2] != 0) return fail("the repeater didn't start the update");
+    if (r.size() < 7) return fail("repeater bank begin reply missing target bank address");
+    const uint32_t targetBank = Rd32(r.data() + 3);
+    if (!ValidateBankImageVectorTable(img, targetBank, repBoard, &vecErr)) {
+      return fail("镜像向量表与目标中继器分区不匹配，已中止写入（原固件分区未受影响）: " + vecErr);
+    }
     constexpr uint32_t kChunk = 48;   // [0x41][seq][offset u32][n][n bytes] fits a relayed command
     for (uint32_t off = 0; off < size; off += kChunk) {
       const uint8_t n = uint8_t(std::min(kChunk, size - off));
@@ -1088,8 +1233,13 @@ void Dongle::Run() {
       const double now = Now();
       Poll(now);
       PollDiag(now);
-      if (nextStreamToOpen_ < kInterfaces && !stop_) OpenNextStream();
-      ReadPending(5);
+      const bool captureStreams = streamCapture_.load(std::memory_order_relaxed);
+      if (captureStreams) {
+        if (nextStreamToOpen_ < kInterfaces && !stop_) OpenNextStream();
+      } else if (nextStreamToOpen_ > 1) {
+        CloseStreams();
+      }
+      ReadPending(captureStreams || diagActive_ ? 5 : 20);
     }
     if (diagActive_) FinishDiag(Now());
   } catch (const std::exception& e) {
@@ -1631,13 +1781,41 @@ void Dongle::BankUpdate(std::vector<uint8_t> image, std::function<void(float)> p
       if (done) done(ok, msg);
     };
     if (!activity.Acquire()) return finish(false, "desktop update in progress");
+    const lh::doorman_boards::Board* board = nullptr;
+    int runningBank = 0;
+    {
+      std::lock_guard lock(mutex_);
+      board = state_.FirmwareBoard();
+      runningBank = state_.bank;
+    }
+    if (!board || (runningBank != 1 && runningBank != 2)) {
+      Reply infoReply;
+      if (Command(kInfo, nullptr, 0, &infoReply) && infoReply.status == 0 &&
+          std::memcmp(infoReply.data.data(), "OHDG", 4) == 0) {
+        if (!board) board = lh::doorman_boards::FindExact(int(infoReply.data[57]), infoReply.data[6] != 0);
+        if (runningBank != 1 && runningBank != 2) runningBank = int(infoReply.data[59]);
+      }
+    }
+    if (!board) return finish(false, "无法精确识别接收器板型或 SoftDevice 布局，已中止双分区写入");
+    if (image.size() < 1024 || image.size() > 0x60000 - 0x1000) {
+      return finish(false, "firmware image size invalid");
+    }
     image.resize((image.size() + 3) & ~size_t(3), 0xFF);
+    const uint32_t expectedTargetBank = ExpectedTargetBankAddress(board, runningBank);
+    std::string vecErr;
+    if (expectedTargetBank != 0 && !ValidateBankImageVectorTable(image, expectedTargetBank, board, &vecErr)) {
+      return finish(false, "镜像向量表与目标分区不匹配，已中止写入（未擦除闪存）: " + vecErr);
+    }
     const uint32_t crc = lh::dongle_bank::Crc32(image);
     uint8_t args[61];
     const uint32_t size = uint32_t(image.size());
     std::memcpy(args, &size, 4); std::memcpy(args + 4, &crc, 4);
     Reply r;
     if (!Command(lh::dongle_bank::kBegin, args, 8, &r, 15000) || r.status) return finish(false, "the dongle didn't start the update");  // erases first
+    const uint32_t targetBank = Rd32(r.data.data());
+    if (!ValidateBankImageVectorTable(image, targetBank, board, &vecErr)) {
+      return finish(false, "镜像向量表与目标分区不匹配，已中止写入（原固件分区未受影响）: " + vecErr);
+    }
     for (uint32_t off = 0; off < size; off += lh::dongle_bank::kChunk) {
       const uint8_t n = uint8_t(std::min<uint32_t>(lh::dongle_bank::kChunk, size - off));
       std::memcpy(args, &off, 4); args[4] = n; std::memcpy(args + 5, image.data() + off, n);
@@ -1651,6 +1829,9 @@ void Dongle::BankUpdate(std::vector<uint8_t> image, std::function<void(float)> p
 
 std::vector<uint8_t> Dongle::AirRequest(int slot, char sub, const std::string& payload,
                                         std::function<bool(const std::vector<uint8_t>&)> want, int tries) {
+  // Ensure every HID stream interface (devs_[1..4]) is opened before sending slot air packets;
+  // otherwise slots mapped to interface 2/3/4 (slots 2,3,4,7,8,9,...) miss all uplink replies right after resume.
+  while (nextStreamToOpen_ < kInterfaces && alive_ && !stop_) OpenNextStream();
   std::string f = std::string("\xF0", 1) + sub + payload;
   uint8_t args[62] = {uint8_t(slot), uint8_t(std::min<size_t>(f.size(), 60))};
   std::memcpy(args + 2, f.data(), args[1]);
@@ -1688,13 +1869,15 @@ void Dongle::UpdateRadio(int slot, std::string image, uint32_t version, std::fun
       if (done) done(ok, msg);
     };
     if (!activity.Acquire()) return finish(false, "desktop update in progress");
-    const auto samePair = [&] {
+    const auto readSlotPair = [&](bool requireActive) {
       const uint8_t first = uint8_t(slot / 6 * 6);
       Reply page;
       if (!Command(kSlotsCmd, &first, 1, &page)) return false;
       const uint8_t* entry = page.data.data() + (slot - first) * 10;
-      return entry[0] && entry[1] && Hex(entry + 2, 8) == pair;
+      return entry[0] && (!requireActive || entry[1]) && Hex(entry + 2, 8) == pair;
     };
+    const auto samePair = [&] { return readSlotPair(true); };
+    const auto sameSlotPair = [&] { return readSlotPair(false); };
     if (!samePair()) return finish(false, "the selected slot's pairing changed");
     lh::radio::Image parsed;
     if (!lh::radio::Parse(image, &parsed, nullptr) || parsed.data.size() != image.size() || parsed.version != version) {
@@ -1739,14 +1922,17 @@ void Dongle::UpdateRadio(int slot, std::string image, uint32_t version, std::fun
       const uint8_t reboot[] = {uint8_t(slot), 3, 'P', 0x95, 0};
       Command(kDown, reboot, sizeof reboot, nullptr);
       double again = Now() + 5;
-      const double until = Now() + 20;
+      const double until = Now() + 25;
       while (Now() < until && alive_ && !stop_) {
         if (Now() > again) {
-          if (!samePair()) return finish(false, "the selected device disconnected");
-          Command(kDown, reboot, sizeof reboot, nullptr); again = Now() + 5;
+          if (!sameSlotPair()) return finish(false, "the selected slot's pairing changed");
+          // Only re-send reboot if the device is still online (active); while rebooting into its
+          // bootloader active is naturally 0 and must not be mistaken for a permanent disconnect.
+          if (samePair()) Command(kDown, reboot, sizeof reboot, nullptr);
+          again = Now() + 5;
         }
         r = AirRequest(slot, 'X', "", nullptr, 1);
-        if (r.size() >= 6 && Rd32(r.data() + 2) == version && samePair()) {
+        if (r.size() >= 6 && Rd32(r.data() + 2) == version && sameSlotPair()) {
           remember();
           radioTries_[size_t(slot)] = 0;
           return finish(true, "restarting");
@@ -1853,6 +2039,13 @@ void DongleManager::SetPaused(bool paused) {
   if (was && !paused) rescanNow_ = true;
 }
 
+void DongleManager::SetStreamCapture(bool on) {
+  streamCapture_.store(on, std::memory_order_relaxed);
+  for (auto& d : dongles_) {
+    if (d) d->SetStreamCapture(on);
+  }
+}
+
 void DongleManager::Scan() {
   try {
     while (!stop_) {
@@ -1905,6 +2098,7 @@ void DongleManager::Poll(double) {
     foundFresh_ = false;
     found = found_;
   }
+  const bool captureStreams = streamCapture_.load(std::memory_order_relaxed);
   for (const auto& f : found) {
     bool have = false;
     for (auto& x : dongles_)
@@ -1912,10 +2106,12 @@ void DongleManager::Poll(double) {
         have = true;
         if (!x->Alive()) {  // retry one that failed to open
           DropLater(std::move(x));
-          x = std::make_shared<Dongle>(f.paths, f.serial);
+          x = std::make_shared<Dongle>(f.paths, f.serial, captureStreams);
         }
       }
-    if (!have) dongles_.push_back(std::make_shared<Dongle>(f.paths, f.serial));
+    if (!have) {
+      dongles_.push_back(std::make_shared<Dongle>(f.paths, f.serial, captureStreams));
+    }
   }
 }
 

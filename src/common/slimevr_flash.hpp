@@ -87,27 +87,6 @@ inline bool ValidateUf2Layout(int boardId, const std::string& description,
   return true;
 }
 
-// The installer accepts the contiguous, application-only UF2 produced by boards.py.
-inline bool ValidInstallUf2(const std::vector<uint8_t>& data, const doorman_boards::Board& board) {
-  if (std::strcmp(board.bootloader, "uf2") != 0 || data.empty() || data.size() % 512) return false;
-  const bool small = std::strcmp(board.soc, "nrf52833") == 0;
-  const uint32_t base = !board.softdevice ? 0x1000u : small ? 0x27000u : 0x26000u;
-  const uint32_t limit = !board.softdevice ? 0x10000u : small ? 0x32000u : 0x30000u;
-  const uint32_t family = small ? 0x621E937Au : 0xADA52840u;
-  const size_t count = data.size() / 512;
-  if (count > (limit - base) / 256) return false;
-  for (size_t i = 0; i < count; ++i) {
-    const uint8_t* p = data.data() + i * 512;
-    auto word = [p](int j) {
-      return uint32_t(p[j]) | (uint32_t(p[j+1]) << 8) | (uint32_t(p[j+2]) << 16) | (uint32_t(p[j+3]) << 24);
-    };
-    if (word(0) != 0x0A324655 || word(4) != 0x9E5D5157 || word(8) != 0x2000 ||
-        word(12) != base + i * 256 || word(16) != 256 || word(20) != i ||
-        word(24) != count || word(28) != family || word(508) != 0x0AB16F30) return false;
-  }
-  return true;
-}
-
 enum class PickStatus { Wait, Matched, Error };
 
 struct Uf2Candidate {
@@ -141,6 +120,11 @@ inline PickStatus SelectNewUf2Drive(const std::vector<Uf2Candidate>& before, con
     if (error) *error = "multiple UF2 bootloaders appeared at once; disconnect other dongles and try again";
     return PickStatus::Error;
   } else if (added.size() == 1) {
+    const auto& cand = now[added.front()];
+    const std::string wantSer = NormalizeSerial(expectedSerial);
+    const std::string gotSer = NormalizeSerial(cand.usbSerial);
+    // Refuse to flash another board if both sides expose explicit, non-matching USB serials.
+    if (!wantSer.empty() && !gotSer.empty()) return PickStatus::Wait;
     idx = added.front();
   } else {
     return PickStatus::Wait;
@@ -195,6 +179,12 @@ inline PickStatus SelectNewNordicDfuPort(const std::vector<SerialCandidate>& bef
     return PickStatus::Error;
   }
   if (added.size() == 1) {
+    const auto& cand = now[added.front()];
+    // Refuse to flash another board if physical USB locations or same-length serials explicitly conflict.
+    if (!location.empty() && !cand.location.empty() && location != cand.location) return PickStatus::Wait;
+    const std::string wantSer = NormalizeSerial(expectedSerial);
+    const std::string gotSer = NormalizeSerial(cand.usbSerial);
+    if (!wantSer.empty() && !gotSer.empty() && wantSer.size() == gotSer.size()) return PickStatus::Wait;
     if (chosenIdx) *chosenIdx = added.front();
     return PickStatus::Matched;
   }

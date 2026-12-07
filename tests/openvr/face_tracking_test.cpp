@@ -171,6 +171,78 @@ TEST(FaceTrackingOscTest, AvatarTableBinaryFloatAndCustomRules) {
   EXPECT_FALSE(writer.Empty());
 }
 
+TEST(FaceTrackingOscTest, BinaryEncodingEmitsBothLocalFloatAndRemoteBitsAndChunksLargeFrames) {
+  // Standard VRChat VRCFT UE v2 avatar defines BOTH Float (local IsLocal==true)
+  // AND Binary Bool bits (remote synced IsLocal==false) for the same parameter.
+  nlohmann::json params = nlohmann::json::array();
+  for (size_t i = 0; i < 50 && i < kUeCount; ++i) {
+    const std::string name(kUeMeta[i].name);
+    params.push_back({{"name", "FT/v2/" + name}, {"input", {{"address", "/avatar/parameters/FT/v2/" + name}, {"type", "Float"}}}});
+    for (const char* bit : {"1", "2", "4", "8"}) {
+      params.push_back({{"name", "FT/v2/" + name + bit}, {"input", {{"address", "/avatar/parameters/FT/v2/" + name + bit}, {"type", "Bool"}}}});
+    }
+    if (kUeMeta[i].isSigned) {
+      params.push_back({{"name", "FT/v2/" + name + "Negative"}, {"input", {{"address", "/avatar/parameters/FT/v2/" + name + "Negative"}, {"type", "Bool"}}}});
+    }
+  }
+  const nlohmann::json avatarJson = {
+      {"id", "avtr_dual_local_remote"},
+      {"name", "DualSyncAvatar"},
+      {"parameters", std::move(params)},
+  };
+
+  AvatarOscTable table;
+  ASSERT_TRUE(table.LoadFromJson(avatarJson));
+
+  std::array<float, kUeCount> ue{};
+  ue.fill(0.0f);
+  ue[static_cast<size_t>(UeParam::EyeX)] = -0.6f;     // Negative=T, quant=round(0.6*15)=9 (bits 1 and 8)
+  ue[static_cast<size_t>(UeParam::JawOpen)] = 0.8f;   // quant=round(0.8*15)=12 (bits 4 and 8)
+
+  // 1) binaryEncoding=true: MUST emit BOTH local Float AND remote Binary Bools, chunking safely <= kCapacity.
+  OscBundleWriter writer;
+  std::unordered_map<std::string, std::pair<char, float>> sent;
+  int packetCount = 0;
+  auto flush = [&](OscBundleWriter& w) {
+    if (w.Empty()) return;
+    EXPECT_LE(w.Size(), OscBundleWriter::kCapacity);
+    ++packetCount;
+    ASSERT_TRUE(ParseOscPacket(w.Data(), w.Size(), [&](const OscMessageView& m) {
+      if (m.argCount >= 1) sent[std::string(m.address)] = {m.args[0].tag, m.args[0].f};
+    }));
+    w.Reset();
+  };
+  table.EmitFrame(ue, 0.005f, true, {}, writer, flush);
+  flush(writer);
+
+  EXPECT_GE(packetCount, 2);  // 40 floats + ~180 bools cleanly chunked across multiple <4KB datagrams
+  ASSERT_TRUE(sent.count("/avatar/parameters/FT/v2/EyeX") > 0);
+  EXPECT_EQ(sent["/avatar/parameters/FT/v2/EyeX"].first, 'f');
+  EXPECT_NEAR(sent["/avatar/parameters/FT/v2/EyeX"].second, -0.6f, 1e-4f);
+  EXPECT_EQ(sent["/avatar/parameters/FT/v2/EyeXNegative"].first, 'T');
+  EXPECT_EQ(sent["/avatar/parameters/FT/v2/EyeX1"].first, 'T');
+  EXPECT_EQ(sent["/avatar/parameters/FT/v2/EyeX2"].first, 'F');
+  EXPECT_EQ(sent["/avatar/parameters/FT/v2/EyeX4"].first, 'F');
+  EXPECT_EQ(sent["/avatar/parameters/FT/v2/EyeX8"].first, 'T');
+
+  ASSERT_TRUE(sent.count("/avatar/parameters/FT/v2/JawOpen") > 0);
+  EXPECT_EQ(sent["/avatar/parameters/FT/v2/JawOpen"].first, 'f');
+  EXPECT_NEAR(sent["/avatar/parameters/FT/v2/JawOpen"].second, 0.8f, 1e-4f);
+  EXPECT_EQ(sent["/avatar/parameters/FT/v2/JawOpen1"].first, 'F');
+  EXPECT_EQ(sent["/avatar/parameters/FT/v2/JawOpen2"].first, 'F');
+  EXPECT_EQ(sent["/avatar/parameters/FT/v2/JawOpen4"].first, 'T');
+  EXPECT_EQ(sent["/avatar/parameters/FT/v2/JawOpen8"].first, 'T');
+
+  // 2) binaryEncoding=false: emits ONLY Float, zero Binary Bool bits.
+  table.InvalidateDelta();
+  sent.clear();
+  table.EmitFrame(ue, 0.005f, false, {}, writer, flush);
+  flush(writer);
+  ASSERT_TRUE(sent.count("/avatar/parameters/FT/v2/JawOpen") > 0);
+  EXPECT_EQ(sent.count("/avatar/parameters/FT/v2/JawOpen1"), 0u);
+  EXPECT_EQ(sent.count("/avatar/parameters/FT/v2/EyeXNegative"), 0u);
+}
+
 TEST(FaceTrackingOscTest, LoadsVrchatAvatarJsonWithUtf8Bom) {
   const auto tmpRoot = std::filesystem::temp_directory_path() / "xjb_face_osc_bom_test";
   std::filesystem::remove_all(tmpRoot);
@@ -548,6 +620,75 @@ TEST(FaceTrackingEngineTest, StartStopCycleSafetyAndOscQueryRestart) {
   }
   // Idempotent extra Stop()
   engine.Stop();
+}
+
+TEST(FaceTrackingTypesTest, ShapeRangesJsonRoundtripAndClamping) {
+  FaceTuningParams t{};
+  TuningFromJson(nlohmann::json{
+      {"shapeRanges", {
+          {"eyeGazeX", {{"min", -0.60}, {"max", 0.65}}},
+          {"eyeGazeY", {{"min", 0.50}, {"max", -0.40}}},   // reversed bounds auto-normalized
+          {"eyeOpenness", {{"min", 0.15}, {"max", 0.85}}},
+          {"jawOpen", {{"min", 0.0}, {"max", 0.70}}},
+          {"mouthSmile", {{"min", 0.0}, {"max", 1.0}}},    // full default stripped cleanly
+          {"unknownBogusKey", {{"min", 0.2}, {"max", 0.5}}}
+      }}
+  }, t);
+
+  ASSERT_EQ(t.shapeRanges.size(), 4u);
+  EXPECT_EQ(t.shapeRanges.count("mouthSmile"), 0u);
+  EXPECT_EQ(t.shapeRanges.count("unknownBogusKey"), 0u);
+  EXPECT_NEAR(t.shapeRanges["eyeGazeX"].min, -0.60f, 1e-5f);
+  EXPECT_NEAR(t.shapeRanges["eyeGazeX"].max, 0.65f, 1e-5f);
+  EXPECT_NEAR(t.shapeRanges["eyeGazeY"].min, -0.40f, 1e-5f);
+  EXPECT_NEAR(t.shapeRanges["eyeGazeY"].max, 0.50f, 1e-5f);
+  EXPECT_NEAR(t.shapeRanges["eyeOpenness"].min, 0.15f, 1e-5f);
+  EXPECT_NEAR(t.shapeRanges["eyeOpenness"].max, 0.85f, 1e-5f);
+
+  // Round-trip through TuningToJson -> TuningFromJson
+  const auto serialized = TuningToJson(t);
+  ASSERT_TRUE(serialized.contains("shapeRanges"));
+  FaceTuningParams restored{};
+  TuningFromJson(serialized, restored);
+  ASSERT_EQ(restored.shapeRanges.size(), 4u);
+  EXPECT_NEAR(restored.shapeRanges["jawOpen"].max, 0.70f, 1e-5f);
+
+  // Patching another tuning field preserves shapeRanges; empty shapeRanges clears them.
+  TuningFromJson(nlohmann::json{{"jawGain", 1.3}}, restored);
+  EXPECT_EQ(restored.shapeRanges.size(), 4u);
+  TuningFromJson(nlohmann::json{{"shapeRanges", nlohmann::json::object()}}, restored);
+  EXPECT_TRUE(restored.shapeRanges.empty());
+
+  // ApplyShapeRanges clamps primary channels & propagates cleanly through FinalizeDerivedUeParams.
+  std::array<float, kUeCount> ue{};
+  ue.fill(0.0f);
+  ue[static_cast<size_t>(UeParam::EyeLeftX)] = -0.95f;
+  ue[static_cast<size_t>(UeParam::EyeRightX)] = 0.90f;
+  ue[static_cast<size_t>(UeParam::EyeLeftY)] = 0.85f;
+  ue[static_cast<size_t>(UeParam::EyeRightY)] = -0.80f;
+  ue[static_cast<size_t>(UeParam::EyeOpennessLeft)] = 1.0f;
+  ue[static_cast<size_t>(UeParam::EyeOpennessRight)] = 0.02f;
+  ue[static_cast<size_t>(UeParam::JawOpen)] = 0.95f;
+
+  ApplyShapeRanges(t, ue, /*eyeEnabled=*/true, /*faceEnabled=*/true);
+  FinalizeDerivedUeParams(ue);
+
+  EXPECT_NEAR(ue[static_cast<size_t>(UeParam::EyeLeftX)], -0.60f, 1e-5f);
+  EXPECT_NEAR(ue[static_cast<size_t>(UeParam::EyeRightX)], 0.65f, 1e-5f);
+  EXPECT_NEAR(ue[static_cast<size_t>(UeParam::EyeX)], 0.025f, 1e-5f);
+  EXPECT_NEAR(ue[static_cast<size_t>(UeParam::EyeLeftY)], 0.50f, 1e-5f);
+  EXPECT_NEAR(ue[static_cast<size_t>(UeParam::EyeRightY)], -0.40f, 1e-5f);
+  EXPECT_NEAR(ue[static_cast<size_t>(UeParam::EyeOpennessLeft)], 0.85f, 1e-5f);
+  EXPECT_NEAR(ue[static_cast<size_t>(UeParam::EyeClosedLeft)], 0.15f, 1e-5f);
+  EXPECT_NEAR(ue[static_cast<size_t>(UeParam::EyeOpennessRight)], 0.15f, 1e-5f);
+  EXPECT_NEAR(ue[static_cast<size_t>(UeParam::EyeClosedRight)], 0.85f, 1e-5f);
+  EXPECT_NEAR(ue[static_cast<size_t>(UeParam::JawOpen)], 0.70f, 1e-5f);
+
+  // Disabled region must NOT be lifted to min by ApplyShapeRanges.
+  t.regionEyeLid = false;
+  ue[static_cast<size_t>(UeParam::EyeOpennessLeft)] = 0.0f;
+  ApplyShapeRanges(t, ue, /*eyeEnabled=*/true, /*faceEnabled=*/true);
+  EXPECT_NEAR(ue[static_cast<size_t>(UeParam::EyeOpennessLeft)], 0.0f, 1e-5f);
 }
 
 }  // namespace

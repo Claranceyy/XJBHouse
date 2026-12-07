@@ -86,9 +86,10 @@ class Watchdog final : public IVRWatchdogProvider {
     bool first = true;
     while (!stop_) {
       bool polled = false;
-      if (!lh::platform::VrserverRunning()) {
+      if (!lh::platform::VrserverRunning() && !lh::platform::FirmwareFlashLock::IsLocked()) {
         lh::platform::DongleQueryLock lock;   // the driver starting in vrserver waits for it
-        if (lock.Acquire(std::chrono::milliseconds(0)) && !lh::platform::VrserverRunning()) {
+        if (lock.Acquire(std::chrono::milliseconds(0)) && !lh::platform::VrserverRunning() &&
+            !lh::platform::FirmwareFlashLock::IsLocked()) {
           Poll(first);
           polled = true;
         }

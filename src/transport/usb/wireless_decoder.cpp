@@ -96,6 +96,7 @@ bool LegacyDecoder::DecodeLightcap(const uint8_t* p, int n, WirelessPacket* out)
 bool LegacyDecoder::Decode(uint8_t msb, const uint8_t* p, int n, WirelessPacket* out) const {
   // 0x3fdec0
   out->Clear();
+  if (p == nullptr || n < 1) return false;
   const uint8_t* end = p + n;
   const uint8_t* q = p + 1;
   if (end == q) return true;
@@ -105,40 +106,50 @@ bool LegacyDecoder::Decode(uint8_t msb, const uint8_t* p, int n, WirelessPacket*
     if ((b1 & 1) == 0) {
       q = p + 2;
     } else {
+      if (p + 3 > end) return false;
       out->hasBattery = true;
       out->battery = p[2];
       q = p + 3;
     }
     if (b1 & 2) {
+      if (q + 1 > end) return false;
       out->versionChange = true;
       out->newVersion = *q;
       q++;
     }
-    q += (b1 & 4) != 0;
+    if (b1 & 4) {
+      if (q + 1 > end) return false;
+      q++;
+    }
     if (q == end) return true;
   }
+  if (q >= end) return false;
   const uint8_t b = *q;
   const int t = b >> 3;
   const uint8_t* r = q;
   bool imu = false;
   if (t == 0x1e || t == 0x1f) {  // input event (0x1f: followed by IMU)
     if ((b & 7) == 0) {
+      if (q + 9 > end) return false;
       out->hasInput8 = true;
       out->input8 = Rd<uint64_t>(q + 1);
       r = q + 9;
     } else {
       r = q + 1;
       if (b & 1) {
+        if (r + 1 > end) return false;
         out->hasButtons = true;
-        out->buttons = q[1];
-        r = q + 2;
+        out->buttons = *r;
+        r++;
       }
       if (b & 4) {
+        if (r + 1 > end) return false;
         out->hasTrigger = true;
         out->trigger = *r;
         r++;
       }
       if (b & 2) {
+        if (r + 4 > end) return false;
         out->hasTouchpad = true;
         out->touchpad = Rd<uint32_t>(r);
         r += 4;
@@ -152,12 +163,14 @@ bool LegacyDecoder::Decode(uint8_t msb, const uint8_t* p, int n, WirelessPacket*
     imu = true;
   }
   if (imu) {
+    if (r + 0xd > end) return false;
     out->imuTs = uint32_t(msb) << 24 | uint32_t(lsb) << 16 | uint32_t(*r) << 8;
     std::memcpy(out->imuRaw, r + 1, 12);
     out->hasImu = true;
     r += 0xd;
   }
-  if (!DecodeLightcap(r, int(n - (r - p)), out)) return false;
+  if (r > end) return false;
+  if (!DecodeLightcap(r, int(end - r), out)) return false;
   const uint32_t ref = ((uint32_t(msb) << 24) | (uint32_t(lsb) << 16)) - 0x744800u;
   for (auto& pl : out->pulses) pl.ts = ReconstructTs(msb, ref, pl.ts);
   return true;
@@ -253,7 +266,7 @@ bool Wv2Decoder::Decode(uint8_t msb, const uint8_t* p, int n, WirelessPacket* ou
     } else if (controllerSub < 3) {
       if (controllerSub == 0) {
         if (len >= 0x1c) return false;
-        uint8_t buf[0x20];
+        uint8_t buf[0x20]{};
         buf[0] = lsb;
         std::memcpy(buf + 1, q, size_t(len));
         WirelessPacket tmp;
@@ -313,7 +326,7 @@ bool Wv2Decoder::Decode(uint8_t msb, const uint8_t* p, int n, WirelessPacket* ou
   if (opticalSub == 0) {
     const int ll = n - int(q - p);
     if (ll < 0 || ll >= 0x1c) return false;
-    uint8_t buf[0x20];
+    uint8_t buf[0x20]{};
     buf[0] = lsb;
     std::memcpy(buf + 1, q, size_t(ll));
     WirelessPacket tmp;

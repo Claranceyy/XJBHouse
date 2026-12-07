@@ -595,9 +595,13 @@ bool UsbTransport::Start() {
     // Steam's watchdog (this driver, loaded in Steam) may be mid-query on a dongle: two
     // processes' device-info requests at once wedge it, and the next HID read here then
     // hangs until SteamVR aborts the driver. Its poll is short; it then sees vrserver and stops.
-    lh::platform::DongleQueryLock lock;
-    if (!lock.Acquire(std::chrono::seconds(3))) Log(LogLevel::Warn, "Steam's watchdog still busy with the dongles; going ahead\n");
-    Enumerate(true);
+    if (lh::platform::FirmwareFlashLock::IsLocked()) {
+      Log(LogLevel::Warn, "firmware flash lock is held by another process; deferring initial USB open\n");
+    } else {
+      lh::platform::DongleQueryLock lock;
+      if (!lock.Acquire(std::chrono::seconds(3))) Log(LogLevel::Warn, "Steam's watchdog still busy with the dongles; going ahead\n");
+      if (!lh::platform::FirmwareFlashLock::IsLocked()) Enumerate(true);
+    }
   }
   bool unopenable = false;
   {
@@ -1137,6 +1141,11 @@ void UsbTransport::ProbeMain() {
     RunDeviceChecks();
   };
   while (!stop_) {
+    if (lh::platform::FirmwareFlashLock::IsLocked()) {
+      // Yield new USB enumeration/opening while another process holds the exclusive flash lock.
+      for (int k = 0; k < 5 && !stop_; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      continue;
+    }
     ScanDoorman();   // Doorman Dongles: listed here, opened by the reader thread (also with LH_DOORMAN_ONLY)
     TakeLateOpens();
     Enumerate(false);

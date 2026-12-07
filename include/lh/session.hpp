@@ -12,7 +12,10 @@
 // Snapshot() returns a consistent copy; PollEvents() drains the event queue.
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -308,8 +311,79 @@ struct OutputTuning {
   double antiOvershootRecovery = 0.045;     // AntiOvershoot: s
   double antiOvershootStrength = 0.60;      // AntiOvershoot: 0..1
   bool reportAcceleration = true;
-  // 原版滤波热开关：关闭非原版 EKF 补丁（剧烈运动/震动/饱和/门控）与输出平滑，但保留 120 ms 2.0 收光等待。
+  // 原版滤波热开关（旧接口兼容）：关闭非原版 EKF 补丁与输出平滑，保留 120 ms 2.0 收光等待。
   bool stockFilter = false;
+
+  // 三维正交滑条模式（预测 / 防抖 / 防飞，各 0..100%）：
+  // 启用后 HMD 与空间校准基准追踪器自动豁免防抖平滑/静止锁/急停限幅并保持 100% 二阶加速度预测。
+  bool useThreeSliders = false;
+  double predictionLevel = 50.0;      // 0% 急停防甩 <-> 50% 均衡标准 <-> 100% 满预测跟手
+  double antiJitterLevel = 50.0;      // 0% 关闭直出 <-> 50% 均衡推荐 <-> 100% 强力稳态
+  double antiFlyLevel = 50.0;         // 0% 关闭原版 <-> 50% 标准抗反光 <-> 100% 强力防飞
+  double accelerationWeight = 1.0;    // 0..1 (连续缩放线性加速度上报)
+  double gateSigmaOverride = 4.0;     // >0 时单行野值剔除门限 (sigma)
+  double frameRejectMove = 0.10;      // m: 单帧异常跳变整帧拒绝门限
+  double blindMaxSpeed = 6.0;         // m/s: 失光 >100ms 盲飞速度上限
+  double blindFade = 0.20;            // s: 失光盲飞衰减时间常数
+  double refusedLightReset = 0.50;    // s: 连续拒光快速重捕阈值
+
+  static OutputTuning FromSliders(double predictionPct, double antiJitterPct, double antiFlyPct) {
+    const auto clampPct = [](double v) { return std::clamp(std::isfinite(v) ? v : 50.0, 0.0, 100.0); };
+    const double predPct = clampPct(predictionPct);
+    const double jitterPct = clampPct(antiJitterPct);
+    const double flyPct = clampPct(antiFlyPct);
+    const double p = predPct / 100.0;
+    const double j = jitterPct / 100.0;
+    const double f = flyPct / 100.0;
+
+    OutputTuning t;
+    t.useThreeSliders = true;
+    t.predictionLevel = predPct;
+    t.antiJitterLevel = jitterPct;
+    t.antiFlyLevel = flyPct;
+
+    // 1. 预测滑条：50% 为标准一阶预测；往右平滑拉满二阶加速度预测；往左平滑拉起急停软拴绳与遮挡刹车
+    const double wAccel = std::clamp(2.0 * p - 1.0, 0.0, 1.0);
+    const double kAnti = 0.85 * std::clamp(1.0 - 2.0 * p, 0.0, 1.0);
+    t.accelerationWeight = wAccel;
+    t.reportAcceleration = (wAccel > 1e-6);
+    t.antiOvershootStrength = kAnti;
+
+    // 2. 防抖滑条：0% 彻底关闭平滑直出；>0% 连续调节微抖平滑与归位收口
+    if (j <= 1e-4) {
+      t.mode = OutputSmoothingMode::Off;
+      t.positionSmoothing = t.rotationSmoothing = 0.0;
+      t.fastPosSmoothing = t.fastRotSmoothing = t.fastRecovery = 0.0;
+      t.antiOvershootPosSmoothing = t.antiOvershootRotSmoothing = t.antiOvershootRecovery = 0.0;
+    } else {
+      const double tauSmooth = 0.055 * std::pow(j, 1.2);
+      const double tRecover = 0.065 * j;
+      t.mode = OutputSmoothingMode::AntiOvershoot;
+      t.positionSmoothing = t.rotationSmoothing = tauSmooth;
+      t.fastPosSmoothing = t.fastRotSmoothing = tauSmooth;
+      t.fastRecovery = tRecover;
+      t.antiOvershootPosSmoothing = t.antiOvershootRotSmoothing = tauSmooth;
+      t.antiOvershootRecovery = tRecover;
+    }
+
+    // 3. 防飞滑条：0% 纯原版 EKF；>0% 连续收紧反光剔除 sigma、整帧突变门限、盲飞限速与拒光重捕速度（50% 对齐黄金基准）
+    if (f <= 1e-4) {
+      t.stockFilter = true;
+      t.gateSigmaOverride = 0.0;
+      t.frameRejectMove = 0.10;
+      t.blindMaxSpeed = 6.0;
+      t.blindFade = 0.20;
+      t.refusedLightReset = 2.0;
+    } else {
+      t.stockFilter = false;
+      t.gateSigmaOverride = (f <= 0.5) ? (7.0 - 6.0 * f) : (4.0 - 2.4 * (f - 0.5));
+      t.frameRejectMove = (f <= 0.5) ? (0.22 - 0.24 * f) : (0.10 - 0.07 * (f - 0.5));
+      t.blindMaxSpeed = 9.5 - 7.0 * f;
+      t.blindFade = 0.30 - 0.20 * f;
+      t.refusedLightReset = (f <= 0.5) ? (1.20 - 1.40 * f) : (0.50 - 0.30 * (f - 0.5));
+    }
+    return t;
+  }
 
   bool operator==(const OutputTuning& o) const = default;
 };
@@ -327,6 +401,12 @@ class Session {
 
   virtual SessionSnapshot Snapshot() const = 0;
   virtual std::vector<DeviceUpdate> Updates() const = 0;
+  // Blocks until a new pose/event update arrives (seq != lastSeq), Stop() is called, or maxWait elapses.
+  virtual uint64_t WaitForUpdates(uint64_t lastSeq, std::chrono::microseconds maxWait) const {
+    (void)lastSeq;
+    (void)maxWait;
+    return 0;
+  }
   // Monotonic host time the poses refer to (steady clock seconds for live sessions).
   virtual double HostNow() const = 0;
   virtual std::vector<SessionEvent> PollEvents() = 0;
@@ -344,6 +424,9 @@ class Session {
   virtual void SetOutputTuning(const OutputTuning& tuning) {
     SetOutputTuning(tuning.positionSmoothing, tuning.rotationSmoothing, tuning.reportAcceleration);
   }
+  // 标记当前作为空间校准基准的追踪器序列号（如绑头持续校准 TK、静态采样目标 TK）：
+  // 这些设备与 HMD 一样自动豁免手感滑条的平滑、静止锁与抑过冲限幅，避免相位滞后或静止锁污染对齐解算。
+  virtual void SetCalibrationExemptDevices(const std::vector<std::string>& serials) { (void)serials; }
   // Applied at once: devices that stop reading both kinds of base station go back to the
   // usual choice of light mode, and those that start go to LH2 mode to time the 2.0 stations.
   virtual void SetMixedLight(const MixedLightOptions& options) = 0;

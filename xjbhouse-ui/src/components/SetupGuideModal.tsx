@@ -23,17 +23,20 @@ import {
   saveActiveFocus,
   snapSlidingPill,
 } from '../lib/motion';
-import type {
-  BridgeDongle,
-  FirmwareScanAll,
-  InstallerStatus,
-  JobStatus,
+import {
+  formatVersionTag,
+  isInstalledDriverOutdated,
+  type BridgeDongle,
+  type FirmwareScanAll,
+  type InstallerStatus,
+  type JobStatus,
 } from '../types';
 import type { FirmwareRoute, FwSubTab } from '../firmwareRoute';
 import { BaseStationCrpGuide, BoardBootloaderGuide, type BoardGuideInfo } from './BoardBootloaderGuide';
 import {
   HBadge,
   HButton,
+  HCollapse,
   HConfirmDialog,
   HInput,
   HSegmented,
@@ -53,11 +56,16 @@ export type GuideStepId =
   | 'pair'
   | 'done';
 
+type ActiveStepId = Exclude<GuideStepId, 'welcome'>;
+
 export interface SetupGuideModalProps {
   open: boolean;
   triggerEl?: HTMLElement | null;
   installerStatus: InstallerStatus | null;
   refreshInstallerStatus: (customPath?: string) => Promise<InstallerStatus | null>;
+  steamvrRunning?: boolean;
+  telemetryConnected?: boolean;
+  appVersion?: string;
   dongles: BridgeDongle[];
   refreshDongles: () => Promise<void>;
   pushLocalLog: (level: string, text: string) => void;
@@ -79,10 +87,9 @@ const MAX_GUIDE_POLL_IDLE = 12;
 
 type WirelessMode = 'stock' | 'doorman';
 
-const STOCK_STEPS: readonly GuideStepId[] = ['hello', 'welcome', 'driver', 'mode', 'done'];
-const DOORMAN_STEPS: readonly GuideStepId[] = [
+const STOCK_STEPS: readonly ActiveStepId[] = ['hello', 'driver', 'mode', 'done'];
+const DOORMAN_STEPS: readonly ActiveStepId[] = [
   'hello',
-  'welcome',
   'driver',
   'mode',
   'dongle',
@@ -91,22 +98,42 @@ const DOORMAN_STEPS: readonly GuideStepId[] = [
   'done',
 ];
 
-const STEP_LABELS: Record<GuideStepId, string> = {
-  hello: '欢迎',
-  welcome: '体检',
-  driver: '装驱动',
-  mode: '选方案',
-  dongle: '刷接收器',
-  radio: '刷设备',
-  pair: '配对',
-  done: '完成',
+const STEP_META: Record<ActiveStepId, { navLabel: string; title: string }> = {
+  hello: {
+    navLabel: '欢迎',
+    title: '欢迎使用 XJBHouse',
+  },
+  driver: {
+    navLabel: '驱动部署',
+    title: '部署 SteamVR 定位驱动',
+  },
+  mode: {
+    navLabel: '无线方案',
+    title: '选择无线连接方案',
+  },
+  dongle: {
+    navLabel: '刷接收器',
+    title: '刷写 Doorman 接收器',
+  },
+  radio: {
+    navLabel: '刷设备',
+    title: '刷写设备固件',
+  },
+  pair: {
+    navLabel: '无线配对',
+    title: '配对无线设备',
+  },
+  done: {
+    navLabel: '配置完成',
+    title: '配置已完成',
+  },
 };
 
 const QUICK_BOARD_META: ReadonlyArray<BoardGuideInfo & { pillLabel: string }> = [
   {
     id: 1,
     display: 'Holyiot 21017',
-    pillLabel: 'Holyiot 21017 ★',
+    pillLabel: 'Holyiot 21017',
     soc: 'nRF52840',
     bootloader: 'dfu',
     dfuByPads: false,
@@ -139,6 +166,11 @@ const QUICK_BOARD_META: ReadonlyArray<BoardGuideInfo & { pillLabel: string }> = 
 
 const QUICK_BOARD_IDS = [1, 2, 0, 3] as const;
 
+function normalizeStep(step: GuideStepId | undefined): ActiveStepId {
+  if (!step) return 'hello';
+  return step === 'welcome' ? 'driver' : step;
+}
+
 function isDoormanOnlyStep(step: GuideStepId | undefined): boolean {
   return step === 'dongle' || step === 'radio' || step === 'pair';
 }
@@ -159,7 +191,7 @@ function getBoardOrderIndex(boardId: number): number {
   return idx === -1 ? 0 : idx;
 }
 
-/* ---- FLIP Dialog Helpers (Matched to HConfirmDialog) ---- */
+/* ---- FLIP Dialog Helpers ---- */
 function getDialogTriggerRect(el: HTMLElement | null | undefined): DOMRect | null {
   if (!el || !el.isConnected) return null;
   if (el === document.body || el === document.documentElement) return null;
@@ -302,12 +334,12 @@ function GuideBoardPillSelector({
       ref={containerRef}
       role="group"
       aria-label="接收器型号"
-      className="relative grid grid-cols-4 gap-1 rounded-xl bg-zinc-900/[0.045] p-1 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-white/[0.04] dark:ring-white/10"
+      className="relative grid grid-cols-4 gap-1 rounded-lg bg-zinc-900/[0.045] p-1 ring-1 ring-inset ring-zinc-900/[0.06] dark:bg-white/[0.04] dark:ring-white/[0.08]"
     >
       <div
         ref={pillRef}
         aria-hidden="true"
-        className="xjb-sliding-pill xjb-accent-pill rounded-lg"
+        className="xjb-sliding-pill xjb-accent-pill rounded-md"
         style={{ opacity: 0 }}
       />
       {QUICK_BOARD_META.map((m, idx) => {
@@ -323,7 +355,7 @@ function GuideBoardPillSelector({
             aria-pressed={active}
             onClick={() => onSelect(m.id)}
             onKeyDown={(e) => handleKeyDown(e, idx)}
-            className={`relative z-1 cursor-pointer truncate rounded-lg px-3 py-1.5 text-center text-xs font-semibold transition-colors duration-150 ${
+            className={`relative z-1 cursor-pointer truncate rounded-md px-2.5 py-1.5 text-center text-xs font-semibold transition-colors duration-150 ${
               active
                 ? 'xjb-accent-fg'
                 : 'text-zinc-600 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white'
@@ -339,70 +371,99 @@ function GuideBoardPillSelector({
 
 /* ---- Pure-GPU scaleX Job Progress Bar (Shown Only While Running or Finished) ---- */
 function GuideJobProgress({ jobStatus }: { jobStatus: JobStatus | null }) {
-  if (!jobStatus || (!jobStatus.running && !jobStatus.finished)) {
-    return null;
+  const active = Boolean(jobStatus && (jobStatus.running || jobStatus.finished));
+  const lastJobRef = useRef<JobStatus | null>(jobStatus);
+  if (active && jobStatus) {
+    lastJobRef.current = jobStatus;
   }
+  const displayJob = (active ? jobStatus : lastJobRef.current) ?? null;
 
-  const rawProgress = Number.isFinite(jobStatus.progress) ? jobStatus.progress : 0;
+  const rawProgress = displayJob && Number.isFinite(displayJob.progress) ? displayJob.progress : 0;
   const pct = Math.max(0, Math.min(100, Math.round(rawProgress * 100)));
-  const allLogs = Array.isArray(jobStatus.logs) ? jobStatus.logs : [];
+  const allLogs = displayJob && Array.isArray(displayJob.logs) ? displayJob.logs : [];
   const truncated = allLogs.length > MAX_GUIDE_LOG_LINES;
   const displayedLogs = truncated ? allLogs.slice(-MAX_GUIDE_LOG_LINES) : allLogs;
 
   return (
-    <div className="space-y-2 rounded-xl bg-zinc-50 p-3 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
-      <div className="flex items-center justify-between gap-2 text-xs">
-        <span
-          className={`truncate font-medium ${
-            jobStatus.running
-              ? 'text-zinc-900 dark:text-zinc-100'
-              : !jobStatus.ok
-                ? 'text-rose-700 dark:text-rose-300/90'
-                : 'text-emerald-700 dark:text-emerald-300/90'
-          }`}
-        >
-          {jobStatus.running
-            ? jobStatus.statusText || '正在刷写固件...'
-            : !jobStatus.ok
-              ? `刷写失败: ${jobStatus.error || jobStatus.statusText}`
-              : jobStatus.statusText || '刷写已完成'}
-        </span>
-        <span className="shrink-0 font-mono text-xs font-semibold tabular-nums text-zinc-600 dark:text-zinc-300">
-          {pct}%
-        </span>
-      </div>
-
-      <div className="relative h-2 w-full overflow-hidden rounded-[3px] bg-zinc-900/12 dark:bg-white/10">
-        <div
-          className="xjb-progress-fill h-full w-full origin-left motion-reduce:transition-none"
-          style={{ transform: `scaleX(${pct / 100})` }}
-        />
-        <div className="pixel-segment-overlay absolute inset-0" />
-      </div>
-
-      {allLogs.length > 0 && (
-        <div className="space-y-1 pt-0.5">
-          {truncated && (
-            <div className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
-              仅显示最新 {MAX_GUIDE_LOG_LINES} 条日志（共 {allLogs.length} 条）
-            </div>
-          )}
-          <div className="max-h-20 overflow-y-auto font-mono text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">
-            {displayedLogs.map((line, idx) => (
-              <div key={idx}>{line}</div>
-            ))}
+    <HCollapse open={active} unmountOnExit>
+      {displayJob && (
+        <div className="space-y-2 rounded-xl border border-zinc-900/[0.08] bg-zinc-50/90 p-3.5 dark:border-white/10 dark:bg-white/[0.025]">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span
+              className={`truncate font-medium ${
+                displayJob.running
+                  ? 'text-zinc-900 dark:text-zinc-100'
+                  : !displayJob.ok
+                    ? 'text-rose-700 dark:text-rose-300'
+                    : 'text-emerald-700 dark:text-emerald-300'
+              }`}
+            >
+              {displayJob.running
+                ? displayJob.statusText || '正在刷写固件...'
+                : !displayJob.ok
+                  ? `刷写失败：${displayJob.error || displayJob.statusText}`
+                  : displayJob.statusText || '刷写已完成'}
+            </span>
+            <span className="shrink-0 font-mono text-xs font-semibold tabular-nums text-zinc-500 dark:text-zinc-400">
+              {pct}%
+            </span>
           </div>
+
+          <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-zinc-900/10 dark:bg-white/10">
+            <div
+              className="xjb-progress-fill h-full w-full origin-left motion-reduce:transition-none"
+              style={{ transform: `scaleX(${pct / 100})` }}
+            />
+          </div>
+
+          <HCollapse open={allLogs.length > 0}>
+            <div className="space-y-1 pt-0.5">
+              {truncated && (
+                <div className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+                  仅显示最新 {MAX_GUIDE_LOG_LINES} 条日志（共 {allLogs.length} 条）
+                </div>
+              )}
+              <div className="max-h-20 overflow-y-auto font-mono text-[11.5px] leading-relaxed text-zinc-600 dark:text-zinc-300">
+                {displayedLogs.map((line, idx) => (
+                  <div key={idx}>{line}</div>
+                ))}
+              </div>
+            </div>
+          </HCollapse>
         </div>
       )}
-    </div>
+    </HCollapse>
   );
 }
 
-export function SetupGuideModal({
+export const SetupGuideModal = React.memo(function SetupGuideModal(props: SetupGuideModalProps) {
+  const [mounted, setMounted] = useState(props.open);
+
+  useEffect(() => {
+    if (props.open) {
+      setMounted(true);
+    }
+  }, [props.open]);
+
+  const handleFullyClosed = useCallback(() => {
+    setMounted(false);
+  }, []);
+
+  if (!props.open && !mounted) {
+    return null;
+  }
+
+  return <SetupGuideModalInner {...props} onFullyClosed={handleFullyClosed} />;
+});
+
+function SetupGuideModalInner({
   open,
   triggerEl,
   installerStatus,
   refreshInstallerStatus,
+  steamvrRunning = false,
+  telemetryConnected = false,
+  appVersion = '1.3.6',
   dongles,
   refreshDongles,
   pushLocalLog,
@@ -412,14 +473,21 @@ export function SetupGuideModal({
   onFlashBusyChange,
   initialStep,
   initialRoute,
-}: SetupGuideModalProps) {
+  onFullyClosed,
+}: SetupGuideModalProps & { onFullyClosed: () => void }) {
   const [rendered, setRendered] = useState(open);
+
+  useEffect(() => {
+    if (!rendered && !open) {
+      onFullyClosed();
+    }
+  }, [rendered, open, onFullyClosed]);
   const [openSettleTick, setOpenSettleTick] = useState(0);
 
   const [wirelessMode, setWirelessMode] = useState<WirelessMode>(() =>
     resolveInitialMode(initialStep, dongles.length),
   );
-  const [step, setStep] = useState<GuideStepId>(() => initialStep ?? 'hello');
+  const [step, setStep] = useState<ActiveStepId>(() => normalizeStep(initialStep));
 
   // Driver step state
   const [steamvrDraft, setSteamvrDraft] = useState(installerStatus?.steamvrRoot ?? '');
@@ -437,21 +505,21 @@ export function SetupGuideModal({
     method: string;
     params: Record<string, unknown>;
     runtimes: string[];
+    willSyncDriver: boolean;
   } | null>(null);
   const [selectedBoardId, setSelectedBoardId] = useState<number>(1);
   const boardPicker = useRef<HTMLDivElement>(null);
   const [boardDir, setBoardDir] = useState<number>(1);
-  const [radioSubTab, setRadioSubTab] = useState<'tk' | 'index' | 'basestation'>('tk');
+  const [radioSubTab, setRadioSubTab] = useState<'tk' | 'basestation'>('tk');
   const [wiredSel, setWiredSel] = useState<Record<string, boolean>>({});
-  const [wirelessSel, setWirelessSel] = useState<Record<string, boolean>>({});
-  const [idxConfirm, setIdxConfirm] = useState(false);
   const [bsConfirm, setBsConfirm] = useState(false);
+  const [dfuBoardConfirm, setDfuBoardConfirm] = useState(false);
 
   // Pair state
   const [pairDongleSerial, setPairDongleSerial] = useState('');
   const [pairingBusy, setPairingBusy] = useState(false);
 
-  // State-backed Portal callback refs (triggers FLIP lifecycle the exact frame Portal mounts)
+  // State-backed Portal callback refs
   const [panelEl, setPanelEl] = useState<HTMLElement | null>(null);
   const [contentEl, setContentEl] = useState<HTMLDivElement | null>(null);
 
@@ -473,7 +541,7 @@ export function SetupGuideModal({
   const stepAnimRef = useRef<Animation | null>(null);
 
   const stepDirRef = useRef<number>(1);
-  const prevAnimatedStepRef = useRef<GuideStepId>(step);
+  const prevAnimatedStepRef = useRef<ActiveStepId>(step);
   const wasOpenForStepRef = useRef<boolean>(false);
   const prevInitialStepRef = useRef<GuideStepId | undefined>(initialStep);
 
@@ -498,6 +566,15 @@ export function SetupGuideModal({
   toastRef.current = toast;
   const onFlashBusyChangeRef = useRef(onFlashBusyChange);
   onFlashBusyChangeRef.current = onFlashBusyChange;
+  const steamvrRunningRef = useRef(steamvrRunning);
+  steamvrRunningRef.current = steamvrRunning;
+  const telemetryConnectedRef = useRef(telemetryConnected);
+  telemetryConnectedRef.current = telemetryConnected;
+  const appVersionRef = useRef(appVersion);
+  appVersionRef.current = appVersion;
+  const installerStatusRef = useRef(installerStatus);
+  installerStatusRef.current = installerStatus;
+  const preflightLogsRef = useRef<string[]>([]);
 
   const jobBusy = Boolean(jobStatus?.running);
   const flashBusy = jobBusy || closingForFlash;
@@ -548,13 +625,13 @@ export function SetupGuideModal({
       originElRef.current = resolved;
       originRectRef.current = getDialogTriggerRect(resolved);
 
-      const targetStep = initialStep ?? 'hello';
+      const targetStep = normalizeStep(initialStep);
       prevInitialStepRef.current = initialStep;
       setStep(targetStep);
       setWirelessMode(resolveInitialMode(initialStep, donglesCountRef.current));
       setRadioSubTab('tk');
-      setIdxConfirm(false);
       setBsConfirm(false);
+      setDfuBoardConfirm(false);
       setInstallerLogs([]);
       setDriverPrompted(false);
       setJobStatus(null);
@@ -579,7 +656,10 @@ export function SetupGuideModal({
     if (appliedRoute.current === initialRoute || jobStatus?.running) return;
     appliedRoute.current = initialRoute;
     setRadioSubTab(initialRoute.subTab === 'basestation' ? 'basestation' : 'tk');
-    if (initialRoute.boardId !== undefined) setSelectedBoardId(initialRoute.boardId);
+    if (initialRoute.boardId !== undefined) {
+      setSelectedBoardId(initialRoute.boardId);
+      setDfuBoardConfirm(false);
+    }
   }, [open, initialRoute, jobStatus?.running]);
 
   useEffect(() => {
@@ -597,7 +677,7 @@ export function SetupGuideModal({
     }
     if (initialStep && initialStep !== prevInitialStepRef.current) {
       prevInitialStepRef.current = initialStep;
-      setStep(initialStep);
+      setStep(normalizeStep(initialStep));
       if (isDoormanOnlyStep(initialStep)) {
         setWirelessMode('doorman');
       }
@@ -612,12 +692,12 @@ export function SetupGuideModal({
 
   const activeSteps = wirelessMode === 'doorman' ? DOORMAN_STEPS : STOCK_STEPS;
   const currentStepIdx = Math.max(0, activeSteps.indexOf(step));
-  const progressRatio = (currentStepIdx + 1) / activeSteps.length;
+  const stepMeta = STEP_META[step];
 
-  // Smooth WAAPI sliding pill for the guide step navigation bar
+  // Smooth WAAPI sliding pill for the vertical sidebar navigation
   const stepNavListRef = useRef<HTMLDivElement | null>(null);
   const stepNavPillRef = useRef<HTMLDivElement | null>(null);
-  const stepNavBtnRefs = useRef<Partial<Record<GuideStepId, HTMLButtonElement | null>>>({});
+  const stepNavBtnRefs = useRef<Partial<Record<ActiveStepId, HTMLButtonElement | null>>>({});
   const stepNavPillAnimRef = useRef<Animation | null>(null);
   const stepNavPillVisibleRef = useRef(false);
   const stepNavPillInitializedRef = useRef(false);
@@ -664,8 +744,19 @@ export function SetupGuideModal({
       anim.onfinish = clear;
       anim.oncancel = clear;
     }
-    activeBtn.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
   }, [step, wirelessMode, open, rendered, panelEl]);
+
+  useLayoutEffect(() => {
+    if (openSettleTick === 0 || !rendered || !open) return;
+    const activeBtn = stepNavBtnRefs.current[stepRef.current] ?? null;
+    stepNavPillVisibleRef.current = snapSlidingPill(
+      stepNavListRef.current,
+      stepNavPillRef.current,
+      activeBtn,
+      stepNavPillAnimRef.current,
+    );
+    stepNavPillAnimRef.current = null;
+  }, [openSettleTick, rendered, open]);
 
   useEffect(() => {
     if (!rendered || !open) return;
@@ -730,7 +821,6 @@ export function SetupGuideModal({
     };
   }, [cancelAllDialogAnims]);
 
-  // Restore focus AFTER Dialog unmounts and releases inert / FocusTrap
   useEffect(() => {
     if (!rendered && restoreOnCloseRef.current) {
       restoreOnCloseRef.current = false;
@@ -738,7 +828,7 @@ export function SetupGuideModal({
     }
   }, [rendered]);
 
-  // Dialog FLIP open / shrink-back close WAAPI lifecycle (Portal-safe & deadlock-proof)
+  // Dialog FLIP open / shrink-back close WAAPI lifecycle
   useLayoutEffect(() => {
     if (!rendered) {
       phaseRef.current = 'closed';
@@ -841,7 +931,6 @@ export function SetupGuideModal({
       };
       panelAnimRef.current = pAnim;
 
-      // Inner content fades in at 48%–100% progress so text never distorts during growth
       const cAnim = contentEl.animate(
         wasClosing
           ? [{ opacity: liveContentOpacity }, { opacity: 1 }]
@@ -862,7 +951,6 @@ export function SetupGuideModal({
       return;
     }
 
-    // Closing transition (!open && rendered): NEVER deadlock behind inert
     if (!panelEl || !contentEl) {
       cancelAllDialogAnims();
       phaseRef.current = 'closed';
@@ -989,7 +1077,7 @@ export function SetupGuideModal({
     closeTimerRef.current = window.setTimeout(finishClose, closeMs + 120);
   }, [open, rendered, panelEl, contentEl, triggerEl, cancelAllDialogAnims]);
 
-  // Directional horizontal step content glide (260/190ms EASE_MORPH; reduced-motion 150ms fade)
+  // Subtle vertical step content glide matching left-rail navigation
   useLayoutEffect(() => {
     if (!rendered || !open || !panelEl) {
       wasOpenForStepRef.current = false;
@@ -1016,13 +1104,13 @@ export function SetupGuideModal({
     stepAnimRef.current?.cancel();
     const dir = stepDirRef.current < 0 ? -1 : 1;
     const reduced = prefersReducedMotion();
-    const duration = getMotionDuration(260, 190);
+    const duration = getMotionDuration(240, 175);
 
     const anim = el.animate(
       reduced
         ? [{ opacity: 0 }, { opacity: 1 }]
         : [
-            { opacity: 0, transform: `translate3d(${dir * 22}px, 0, 0)` },
+            { opacity: 0, transform: `translate3d(0, ${dir * 12}px, 0)` },
             { opacity: 1, transform: 'translate3d(0, 0, 0)' },
           ],
       {
@@ -1081,7 +1169,7 @@ export function SetupGuideModal({
   // Step-triggered refresh
   useEffect(() => {
     if (!open || flashBusyRef.current) return;
-    if (step === 'welcome' || step === 'driver') {
+    if (step === 'driver') {
       void refreshInstallerStatus();
     } else if (step === 'dongle') {
       void refreshInstallerStatus();
@@ -1100,7 +1188,7 @@ export function SetupGuideModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, step]);
 
-  // Sequential chained polling while on the pair step (no overlapping HID calls)
+  // Sequential chained polling while on the pair step
   useEffect(() => {
     if (!open || step !== 'pair' || flashBusy) return;
     let cancelled = false;
@@ -1129,7 +1217,7 @@ export function SetupGuideModal({
     };
   }, [open, step, flashBusy, refreshDongles]);
 
-  // Sequential chained job.status polling (280ms after previous response resolves)
+  // Sequential chained job.status polling
   useEffect(() => {
     if (!open || !jobStatus?.running || closingForFlash) return;
     let cancelled = false;
@@ -1172,7 +1260,23 @@ export function SetupGuideModal({
             return;
           }
           consecutiveErrors = 0;
-          setJobStatus(next);
+          if (!next.running && !next.finished) {
+            // Do NOT overwrite jobStatus.running with false while tolerating transient idle replies;
+            // otherwise the effect cleanup stops polling while jobStartLockRef stays locked forever.
+            consecutiveIdle += 1;
+            if (consecutiveIdle >= MAX_GUIDE_POLL_IDLE) {
+              failPolling('刷写状态异常：后台任务未在运行且未返回完成结果，请检查连接后重试');
+              return;
+            }
+            pollOnce();
+            return;
+          }
+          consecutiveIdle = 0;
+          setJobStatus(
+            preflightLogsRef.current.length > 0
+              ? { ...next, logs: [...preflightLogsRef.current, ...(next.logs ?? [])] }
+              : next,
+          );
           if (!next.running && next.finished) {
             jobStartLockRef.current = false;
             flashBusyRef.current = false;
@@ -1185,17 +1289,12 @@ export function SetupGuideModal({
               toastRef.current(next.error, true);
               pushLocalLogRef.current('error', next.error);
             }
-            void scanHardware(stepRef.current === 'radio');
+            void scanHardware(stepRef.current === 'radio').finally(() => {
+              if (mountedRef.current && !flashBusyRef.current) {
+                void refreshDongles();
+              }
+            });
             return;
-          }
-          if (!next.running && !next.finished) {
-            consecutiveIdle += 1;
-            if (consecutiveIdle >= MAX_GUIDE_POLL_IDLE) {
-              failPolling('刷写状态异常：后台任务未在运行且未返回完成结果，请检查连接后重试');
-              return;
-            }
-          } else {
-            consecutiveIdle = 0;
           }
         } catch (err) {
           if (cancelled || !mountedRef.current) return;
@@ -1229,52 +1328,189 @@ export function SetupGuideModal({
     }
     flashBusyRef.current = true;
     onFlashBusyChangeRef.current?.(true);
+
+    const preflightLogs: string[] = [];
+    preflightLogsRef.current = [];
+    const pushPreLog = (line: string, level: 'info' | 'error' = 'info') => {
+      preflightLogs.push(line);
+      preflightLogsRef.current = [...preflightLogs];
+      pushLocalLogRef.current(level, line);
+    };
+    const failPreflight = (msg: string) => {
+      jobStartLockRef.current = false;
+      flashBusyRef.current = false;
+      onFlashBusyChangeRef.current?.(false);
+      setClosingForFlash(false);
+      setJobStatus({
+        running: false,
+        finished: true,
+        ok: false,
+        progress: 0,
+        statusText: msg,
+        error: msg,
+        logs: [...preflightLogs, `[前置检查] ${msg}`],
+      });
+      toastRef.current(msg, true);
+      pushLocalLogRef.current('error', msg);
+    };
+
     try {
-      if (forceCloseSteamvr) {
+      let liveSt: InstallerStatus | null = null;
+      if (method.startsWith('firmware.')) {
         setClosingForFlash(true);
         setJobStatus({
           running: true,
           finished: false,
           ok: false,
-          progress: 0.05,
-          statusText: '正在强制结束 Steam / SteamVR...',
+          progress: 0.04,
+          statusText: '正在检查 Steam / SteamVR 运行状态...',
           error: '',
-          logs: ['[前置检查] 正在强制结束 Steam / SteamVR 进程...'],
+          logs: [...preflightLogs],
         });
-        await callBridge('runtimes.close');
-        await new Promise((resolve) => window.setTimeout(resolve, 350));
-        const afterSt = await callBridge<InstallerStatus>('installer.status').catch(() => null);
-        await refreshInstallerStatus();
-        if (!mountedRef.current) return;
-        const remaining = afterSt?.runningRuntimes ?? [];
-        if (remaining.length > 0) {
-          const msg = `无法强制结束以下进程：${remaining.join('、')}，请手动关闭 Steam / SteamVR 后重试`;
-          jobStartLockRef.current = false;
-          flashBusyRef.current = false;
-          onFlashBusyChangeRef.current?.(false);
-          setClosingForFlash(false);
-          setJobStatus({
-            running: false,
-            finished: true,
-            ok: false,
-            progress: 0,
-            statusText: msg,
-            error: msg,
-            logs: [`[前置检查] ${msg}`],
-          });
-          toastRef.current(msg, true);
-          pushLocalLogRef.current('error', msg);
+
+        try {
+          liveSt = await callBridge<InstallerStatus>('installer.status');
+        } catch (err) {
+          failPreflight(`无法校验 Steam / SteamVR 运行状态：${formatBridgeError(err)}`);
           return;
         }
-        pushLocalLogRef.current('info', '向导刷写前已强制结束 Steam / SteamVR');
+        if (!mountedRef.current) return;
+
+        const activeRuntimes = liveSt?.runningRuntimes ?? [];
+        const needsClose =
+          forceCloseSteamvr ||
+          activeRuntimes.length > 0 ||
+          steamvrRunningRef.current ||
+          telemetryConnectedRef.current;
+
+        if (needsClose) {
+          const procLabel = activeRuntimes.length > 0 ? activeRuntimes.join('、') : 'SteamVR';
+          pushPreLog(`[前置检查] 检测到 ${procLabel} 正在运行，正在强制结束...`);
+          setJobStatus({
+            running: true,
+            finished: false,
+            ok: false,
+            progress: 0.06,
+            statusText: '正在强制结束 Steam / SteamVR...',
+            error: '',
+            logs: [...preflightLogs],
+          });
+
+          try {
+            await callBridge('runtimes.close');
+          } catch (err) {
+            failPreflight(`强制结束 Steam / SteamVR 失败：${formatBridgeError(err)}`);
+            return;
+          }
+
+          await new Promise((resolve) => window.setTimeout(resolve, 350));
+          if (!mountedRef.current) return;
+
+          let afterSt: InstallerStatus | null = null;
+          try {
+            afterSt = await callBridge<InstallerStatus>('installer.status');
+          } catch (err) {
+            failPreflight(`关闭后复查 SteamVR 进程状态失败：${formatBridgeError(err)}`);
+            return;
+          }
+          await refreshInstallerStatus();
+          if (!mountedRef.current) return;
+
+          const remaining = afterSt?.runningRuntimes ?? [];
+          if (remaining.length > 0) {
+            failPreflight(
+              `以下进程未能强制结束：${remaining.join('、')}。请手动完全退出 Steam / SteamVR（或以管理员身份运行 XJBHouse）后重试`,
+            );
+            return;
+          }
+          liveSt = afterSt;
+          pushPreLog('[前置检查] Steam / SteamVR 已强制结束');
+        }
+
+        // Pre-flash driver sync
+        const st = liveSt ?? installerStatusRef.current;
+        if (st && (st.installed || st.replaced)) {
+          const curAppVer = appVersionRef.current || st.version || '1.3.6';
+          const replaced = Boolean(st.replaced);
+          const outdated = !replaced && isInstalledDriverOutdated(st, curAppVer);
+          if (replaced || outdated) {
+            if (!st.steamvrValid || !st.steamvrRoot?.trim()) {
+              failPreflight(
+                '检测到 SteamVR 定位驱动需要同步更新，但未找到有效的 SteamVR 安装目录。请先在「驱动部署」步骤确认目录后重试',
+              );
+              return;
+            }
+            if (!st.packageHasDriver) {
+              failPreflight(
+                '检测到 SteamVR 定位驱动为旧版或已被覆盖，但当前安装包未包含驱动文件，已中止固件刷写',
+              );
+              return;
+            }
+            const targetVerTag = formatVersionTag(curAppVer);
+            const fromTag = st.installedVersion?.trim()
+              ? formatVersionTag(st.installedVersion)
+              : '旧版';
+            const reasonText = replaced
+              ? `驱动已被覆盖 → ${targetVerTag}`
+              : `${fromTag} → ${targetVerTag}`;
+            pushPreLog(`[前置检查] 检测到 SteamVR 定位驱动需同步（${reasonText}），正在更新驱动...`);
+            setJobStatus({
+              running: true,
+              finished: false,
+              ok: false,
+              progress: 0.08,
+              statusText: '正在同步更新 SteamVR 定位驱动...',
+              error: '',
+              logs: [...preflightLogs],
+            });
+
+            const installRes = await callBridge<{ logs?: string[]; status?: InstallerStatus }>(
+              'installer.install',
+              { steamvr: st.steamvrRoot },
+            );
+            if (!mountedRef.current) return;
+            if (Array.isArray(installRes?.logs)) {
+              const cleanLines = installRes.logs.map((l) => (l ?? '').trim()).filter(Boolean);
+              preflightLogs.push(...cleanLines);
+              preflightLogsRef.current = [...preflightLogs];
+              appendLocalLogs('info', cleanLines);
+            }
+
+            const verifiedSt =
+              (await refreshInstallerStatus()) ?? installRes?.status ?? null;
+            if (!mountedRef.current) return;
+            if (
+              verifiedSt &&
+              (verifiedSt.replaced ||
+                !verifiedSt.installed ||
+                isInstalledDriverOutdated(verifiedSt, curAppVer))
+            ) {
+              failPreflight(
+                `SteamVR 定位驱动同步后校验未通过（期望 ${targetVerTag}），已中止硬件刷写`,
+              );
+              return;
+            }
+            pushPreLog(`[前置检查] SteamVR 定位驱动已同步至 ${targetVerTag}`);
+          }
+        }
       }
-      const snap = await callBridge<JobStatus>(method, params);
+
+      const effectiveParams =
+        liveSt?.steamvrRoot && 'steamvr' in params && !params.steamvr
+          ? { ...params, steamvr: liveSt.steamvrRoot }
+          : params;
+
+      const snap = await callBridge<JobStatus>(method, effectiveParams);
       if (!mountedRef.current) return;
       setClosingForFlash(false);
       if (!snap || typeof snap !== 'object') {
         throw new Error('刷写任务启动失败：后台未返回有效状态');
       }
-      setJobStatus(snap);
+      const mergedSnap: JobStatus =
+        preflightLogs.length > 0
+          ? { ...snap, logs: [...preflightLogs, ...(snap.logs ?? [])] }
+          : snap;
+      setJobStatus(mergedSnap);
       if (!snap.running) {
         jobStartLockRef.current = false;
         flashBusyRef.current = false;
@@ -1289,7 +1525,11 @@ export function SetupGuideModal({
             toastRef.current(msg, true);
             pushLocalLogRef.current('error', msg);
           }
-          void scanHardware(stepRef.current === 'radio');
+          void scanHardware(stepRef.current === 'radio').finally(() => {
+            if (mountedRef.current && !flashBusyRef.current) {
+              void refreshDongles();
+            }
+          });
         }
       }
     } catch (e) {
@@ -1306,7 +1546,7 @@ export function SetupGuideModal({
         progress: 0,
         statusText: msg,
         error: msg,
-        logs: [`错误: ${msg}`],
+        logs: [...preflightLogs, `错误: ${msg}`],
       });
       toastRef.current(msg, true);
       pushLocalLogRef.current('error', msg);
@@ -1316,16 +1556,38 @@ export function SetupGuideModal({
   const startJob = async (method: string, params: Record<string, unknown>) => {
     if (jobStartLockRef.current || flashBusyRef.current) return;
     jobStartLockRef.current = true;
-    if (method.startsWith('firmware.flash_')) {
-      const liveSt = await callBridge<InstallerStatus>('installer.status').catch(() => null);
+    if (method.startsWith('firmware.')) {
+      let liveSt: InstallerStatus | null = null;
+      try {
+        liveSt = await callBridge<InstallerStatus>('installer.status');
+      } catch (e) {
+        jobStartLockRef.current = false;
+        const msg = `无法检查 SteamVR 状态：${formatBridgeError(e)}`;
+        toastRef.current(msg, true);
+        pushLocalLogRef.current('error', msg);
+        return;
+      }
       if (!mountedRef.current || !openRef.current) {
         jobStartLockRef.current = false;
         return;
       }
       const liveRunning = liveSt?.runningRuntimes ?? installerStatus?.runningRuntimes ?? [];
-      if (liveRunning.length > 0) {
+      const needsClose =
+        liveRunning.length > 0 || steamvrRunningRef.current || telemetryConnectedRef.current;
+      if (needsClose) {
+        const curAppVer = appVersionRef.current || liveSt?.version || '1.3.6';
+        const willSyncDriver = Boolean(
+          liveSt &&
+            (liveSt.replaced ||
+              (liveSt.installed && isInstalledDriverOutdated(liveSt, curAppVer))),
+        );
         jobStartLockRef.current = false;
-        setPendingSteamvrJob({ method, params, runtimes: liveRunning });
+        setPendingSteamvrJob({
+          method,
+          params,
+          runtimes: liveRunning.length > 0 ? liveRunning : ['SteamVR'],
+          willSyncDriver,
+        });
         return;
       }
     }
@@ -1383,11 +1645,18 @@ export function SetupGuideModal({
     }
   };
 
-  const goToStep = (target: GuideStepId) => {
+  const resetStepTransientState = () => {
+    setJobStatus(null);
+    setDfuBoardConfirm(false);
+    setBsConfirm(false);
+  };
+
+  const goToStep = (target: ActiveStepId) => {
     if (flashBusyRef.current) return;
     const targetIdx = activeSteps.indexOf(target);
     if (targetIdx === -1 || target === step) return;
     stepDirRef.current = targetIdx >= currentStepIdx ? 1 : -1;
+    resetStepTransientState();
     setStep(target);
   };
 
@@ -1396,6 +1665,7 @@ export function SetupGuideModal({
     const next = activeSteps[currentStepIdx + 1];
     if (next) {
       stepDirRef.current = 1;
+      resetStepTransientState();
       setStep(next);
     }
   };
@@ -1405,6 +1675,7 @@ export function SetupGuideModal({
     const prev = activeSteps[currentStepIdx - 1];
     if (prev) {
       stepDirRef.current = -1;
+      resetStepTransientState();
       setStep(prev);
     }
   };
@@ -1413,6 +1684,7 @@ export function SetupGuideModal({
     if (nextId === selectedBoardId) return;
     setBoardDir(getBoardOrderIndex(nextId) >= getBoardOrderIndex(selectedBoardId) ? 1 : -1);
     setSelectedBoardId(nextId);
+    setDfuBoardConfirm(false);
   };
 
   const selectedBoardInfo: BoardGuideInfo | undefined = useMemo(() => {
@@ -1426,8 +1698,7 @@ export function SetupGuideModal({
         dfuByPads: live.dfuByPads,
       };
     }
-    const fallback =
-      QUICK_BOARD_META.find((m) => m.id === selectedBoardId);
+    const fallback = QUICK_BOARD_META.find((m) => m.id === selectedBoardId);
     if (!fallback) return undefined;
     return {
       id: fallback.id,
@@ -1450,17 +1721,22 @@ export function SetupGuideModal({
   const st = installerStatus;
   const stRunningRuntimes = st?.runningRuntimes ?? [];
   const hasRunning = stRunningRuntimes.length > 0;
-  const guideNeedsDriverInstall = Boolean(st?.steamvrValid && (!st.installed || Boolean(st.replaced)));
-  const showGuideRunningBanner = Boolean(hasRunning && (guideNeedsDriverInstall || driverPrompted));
+  const guideNeedsDriverInstall = Boolean(
+    st?.steamvrValid && (!st.installed || Boolean(st.replaced)),
+  );
+  const showDriverRunningWarning = Boolean(hasRunning && (guideNeedsDriverInstall || driverPrompted));
 
   useEffect(() => {
     if (!hasRunning) {
       setDriverPrompted(false);
     }
   }, [hasRunning]);
+
   const totalPaired = dongles.reduce((acc, d) => acc + (d.paired ?? 0), 0);
   const totalJoined = dongles.reduce((acc, d) => acc + (d.joined ?? 0), 0);
-  const pathEdited = Boolean(steamvrDraft.trim() && steamvrDraft.trim() !== (st?.steamvrRoot ?? ''));
+  const pathEdited = Boolean(
+    steamvrDraft.trim() && steamvrDraft.trim() !== (st?.steamvrRoot ?? ''),
+  );
 
   const handleRequestDismiss = useCallback(() => {
     if (!open) return;
@@ -1470,6 +1746,10 @@ export function SetupGuideModal({
     }
     onClose('dismissed');
   }, [open, onClose]);
+
+  if (!rendered) {
+    return null;
+  }
 
   return (
     <Dialog open={rendered} onClose={handleRequestDismiss} className="fixed inset-0 z-50">
@@ -1487,1132 +1767,1131 @@ export function SetupGuideModal({
       >
         <DialogPanel
           ref={setPanelEl}
-          className="glass-modal flex h-[min(640px,84vh)] w-full max-w-3xl flex-col overflow-hidden rounded-2xl shadow-2xl will-change-transform dark:shadow-[0_24px_64px_rgba(0,0,0,0.85)]"
+          className="glass-modal flex h-[min(640px,88vh)] w-full max-w-[820px] flex-col overflow-hidden rounded-2xl shadow-2xl will-change-transform dark:shadow-[0_24px_64px_rgba(0,0,0,0.85)]"
         >
-          <div ref={setContentEl} className="flex min-h-0 flex-1 flex-col">
-            {/* Pure GPU scaleX Top Progress Bar with Smooth Spring-Like Glide */}
-            <div className="h-[3px] w-full shrink-0 overflow-hidden bg-zinc-900/[0.06] dark:bg-white/[0.07]">
-              <div
-                className="xjb-progress-fill h-full w-full origin-left will-change-transform motion-reduce:transition-none"
-                style={{ transform: `scaleX(${progressRatio})` }}
-              />
-            </div>
-
-            {/* Minimal Header + Sliding Step Pills */}
-            <div className="shrink-0 border-b border-zinc-900/[0.08] px-6 py-4 dark:border-white/10">
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <PixelBrandMark className="size-8 shrink-0 drop-shadow-xs" />
-                  <DialogTitle className="text-[15px] font-bold tracking-tight text-zinc-900 dark:text-white">
+          <div ref={setContentEl} className="flex min-h-0 flex-1 flex-row">
+            {/* ==================== LEFT SIDEBAR ==================== */}
+            <aside className="flex w-52 shrink-0 flex-col justify-between border-r border-zinc-900/[0.07] bg-zinc-900/[0.02] dark:border-white/[0.07] dark:bg-white/[0.015]">
+              <div>
+                <div className="flex items-center gap-2.5 px-5 pt-5 pb-4">
+                  <PixelBrandMark className="size-6 shrink-0" />
+                  <DialogTitle className="text-[14px] font-bold tracking-tight text-zinc-900 dark:text-white">
                     首次配置向导
                   </DialogTitle>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <span className="font-mono text-xs font-medium tabular-nums text-zinc-500 dark:text-zinc-400">
-                    {currentStepIdx + 1} / {activeSteps.length}
-                  </span>
+                <nav aria-label="引导步骤" className="px-3">
+                  <div ref={stepNavListRef} className="relative flex flex-col gap-1">
+                    <div
+                      ref={stepNavPillRef}
+                      aria-hidden="true"
+                      className="xjb-sliding-pill xjb-nav-pill rounded-xl after:hidden"
+                      style={{ opacity: 0 }}
+                    />
+                    {activeSteps.map((sid, idx) => {
+                      const isCurrent = sid === step;
+                      const isPassed = idx < currentStepIdx;
+                      return (
+                        <button
+                          key={sid}
+                          ref={(el) => {
+                            stepNavBtnRefs.current[sid] = el;
+                          }}
+                          type="button"
+                          aria-current={isCurrent ? 'step' : undefined}
+                          disabled={flashBusy && !isCurrent}
+                          onClick={() => goToStep(sid)}
+                          className={`relative z-1 flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] transition-colors duration-150 disabled:pointer-events-none disabled:opacity-45 ${
+                            isCurrent
+                              ? 'xjb-nav-tab-selected font-semibold'
+                              : isPassed
+                                ? 'font-medium text-zinc-800 hover:bg-zinc-900/[0.045] dark:text-zinc-200 dark:hover:bg-white/[0.05]'
+                                : 'font-medium text-zinc-500 hover:bg-zinc-900/[0.04] hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-white/[0.04] dark:hover:text-zinc-200'
+                          }`}
+                        >
+                          <span
+                            className={`flex size-5 shrink-0 items-center justify-center rounded-md font-mono text-[11px] font-semibold transition-colors ${
+                              isCurrent
+                                ? 'bg-white/20 text-current dark:bg-white/15 dark:xjb-accent-text'
+                                : isPassed
+                                  ? 'bg-emerald-500/12 text-emerald-700 dark:bg-emerald-400/16 dark:text-emerald-300'
+                                  : 'bg-zinc-900/[0.05] text-zinc-500 dark:bg-white/[0.06] dark:text-zinc-400'
+                            }`}
+                          >
+                            {isPassed ? <CheckIcon className="size-3.5" /> : idx + 1}
+                          </span>
+                          <span className="truncate">{STEP_META[sid].navLabel}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </nav>
+              </div>
+
+              <div className="border-t border-zinc-900/[0.06] px-4 py-3.5 dark:border-white/[0.06]">
+                <button
+                  type="button"
+                  disabled={flashBusy}
+                  onClick={handleRequestDismiss}
+                  className="w-full cursor-pointer rounded-lg px-2 py-1.5 text-left text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-900/[0.05] hover:text-zinc-800 disabled:pointer-events-none disabled:opacity-40 dark:text-zinc-400 dark:hover:bg-white/[0.06] dark:hover:text-zinc-200"
+                >
+                  跳过向导，不再弹出
+                </button>
+              </div>
+            </aside>
+
+            {/* ==================== RIGHT WORKSPACE ==================== */}
+            <div className="flex min-w-0 flex-1 flex-col">
+              {/* Consistent Step Header */}
+              <header
+                className={`flex shrink-0 items-center justify-between gap-4 px-6 ${
+                  step === 'hello'
+                    ? 'pt-4 pb-1'
+                    : 'border-b border-zinc-900/[0.07] pt-5 pb-3.5 dark:border-white/[0.07]'
+                }`}
+              >
+                <div className="min-w-0">
+                  {step !== 'hello' && (
+                    <h2 className="text-[15px] font-bold tracking-tight text-zinc-900 dark:text-white">
+                      {stepMeta.title}
+                    </h2>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-2">
+                  {step === 'driver' && (
+                    <HButton
+                      variant="secondary"
+                      size="xs"
+                      disabled={installerBusy}
+                      onClick={() => void refreshInstallerStatus()}
+                    >
+                      <ArrowPathIcon className="size-3.5 text-zinc-500 dark:text-zinc-300" />
+                      重新检测
+                    </HButton>
+                  )}
+
+                  {(step === 'dongle' || step === 'radio') && (
+                    <>
+                      {hasRunning && (
+                        <HButton
+                          variant="amber"
+                          size="xs"
+                          disabled={closingRuntimes || flashBusy}
+                          onClick={() => void handleCloseRuntimes()}
+                        >
+                          {closingRuntimes ? '关闭中...' : '关闭 SteamVR'}
+                        </HButton>
+                      )}
+                      <HButton
+                        variant="secondary"
+                        size="xs"
+                        disabled={scanningHw || flashBusy}
+                        onClick={() => void scanHardware(step === 'radio')}
+                      >
+                        <ArrowPathIcon
+                          className={`size-3.5 text-zinc-500 dark:text-zinc-300 ${
+                            scanningHw ? 'animate-spin' : ''
+                          }`}
+                        />
+                        扫描
+                      </HButton>
+                    </>
+                  )}
+
+                  {step === 'pair' && (
+                    <HButton
+                      variant="secondary"
+                      size="xs"
+                      disabled={pairingBusy}
+                      onClick={() => void refreshDongles()}
+                    >
+                      <ArrowPathIcon className="size-3.5 text-zinc-500 dark:text-zinc-300" />
+                      刷新
+                    </HButton>
+                  )}
+
                   <button
                     type="button"
                     aria-label="关闭向导"
                     title={flashBusy ? '刷写进行中，禁止关闭' : '关闭向导'}
                     disabled={flashBusy}
                     onClick={handleRequestDismiss}
-                    className="flex size-7 cursor-pointer items-center justify-center rounded-lg text-zinc-500 transition-colors hover:bg-zinc-900/[0.06] hover:text-zinc-900 disabled:pointer-events-none disabled:opacity-30 dark:text-zinc-400 dark:hover:bg-white/[0.08] dark:hover:text-white"
+                    className="flex size-7 cursor-pointer items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-zinc-900/[0.06] hover:text-zinc-900 disabled:pointer-events-none disabled:opacity-30 dark:text-zinc-400 dark:hover:bg-white/[0.08] dark:hover:text-white"
                   >
                     <XMarkIcon className="size-4" />
                   </button>
                 </div>
-              </div>
+              </header>
 
-              <nav aria-label="引导步骤" className="mt-3 overflow-x-auto pb-0.5">
-                <div ref={stepNavListRef} className="relative inline-flex items-center gap-1">
-                  <div
-                    ref={stepNavPillRef}
-                    aria-hidden="true"
-                    className="xjb-sliding-pill xjb-nav-pill rounded-lg"
-                    style={{ opacity: 0 }}
-                  />
-                  {activeSteps.map((sid, idx) => {
-                    const isCurrent = sid === step;
-                    const isPassed = idx < currentStepIdx;
-                    return (
-                      <button
-                        key={sid}
-                        ref={(el) => {
-                          stepNavBtnRefs.current[sid] = el;
-                        }}
-                        type="button"
-                        aria-current={isCurrent ? 'step' : undefined}
-                        disabled={flashBusy && !isCurrent}
-                        onClick={() => goToStep(sid)}
-                        className={`relative z-1 inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors duration-200 disabled:pointer-events-none disabled:opacity-45 ${
-                          isCurrent
-                            ? 'xjb-nav-tab-selected font-semibold'
-                            : isPassed
-                              ? 'bg-zinc-900/[0.05] text-zinc-800 hover:bg-zinc-900/[0.09] dark:bg-white/[0.05] dark:text-zinc-200 dark:hover:bg-white/[0.10]'
-                              : 'text-zinc-500 hover:bg-zinc-900/[0.04] hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-white/[0.05] dark:hover:text-zinc-200'
-                        }`}
-                      >
-                        <span
-                          className={`flex size-4 items-center justify-center rounded font-mono text-[10px] font-semibold transition-colors duration-200 ${
-                            isCurrent
-                              ? 'bg-white/20 text-current dark:bg-white/12 dark:xjb-accent-text'
-                              : isPassed
-                                ? 'bg-emerald-600/15 text-emerald-700 dark:bg-emerald-400/18 dark:text-emerald-300'
-                                : 'bg-zinc-900/[0.06] text-zinc-500 dark:bg-white/[0.08] dark:text-zinc-400'
-                          }`}
-                        >
-                          {isPassed ? <CheckIcon className="size-3" /> : idx + 1}
-                        </span>
-                        <span>{STEP_LABELS[sid]}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </nav>
-            </div>
-
-            {/* Airy Step Body */}
-            <div
-              ref={scrollBodyRef}
-              className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-6 py-6"
-            >
-              <div ref={stepContentRef} className="space-y-5">
-                {/* ==================== STEP 1: HELLO (欢迎) ==================== */}
-                {step === 'hello' && (
-                  <div className="space-y-5 py-1">
-                    <div className="space-y-2.5">
-                      <h2 className="text-4xl font-bold tracking-tight text-zinc-900 dark:text-white">
+              {/* Step Content Canvas */}
+              <div
+                ref={scrollBodyRef}
+                className={`min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-6 py-4 ${
+                  step === 'hello' ? 'flex flex-col' : ''
+                }`}
+              >
+                <div
+                  ref={stepContentRef}
+                  className={
+                    step === 'hello'
+                      ? 'flex flex-1 flex-col items-center justify-center pb-4'
+                      : 'space-y-4'
+                  }
+                >
+                  {/* ==================== 1. HELLO ==================== */}
+                  {step === 'hello' && (
+                    <div className="flex max-w-md flex-col items-center text-center">
+                      <PixelBrandMark className="size-16 shrink-0" />
+                      <div className="mt-4 text-xs font-medium tracking-widest text-zinc-500 dark:text-zinc-400">
                         你好
-                      </h2>
-                      <p className="text-sm leading-relaxed text-zinc-600 dark:text-zinc-300">
-                        欢迎使用 XJBHouse。本向导将带你依次完成 SteamVR 驱动部署、无线方案选择与硬件配置，全程离线运行。
-                      </p>
-                    </div>
-
-                    <div className="space-y-2.5 rounded-xl bg-zinc-50 p-4 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
-                      <div className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-                        免责声明
                       </div>
-                      <ul className="space-y-1.5 text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
-                        <li className="flex items-start gap-2">
-                          <span className="mt-1.5 size-1 shrink-0 rounded-full bg-zinc-400 dark:bg-zinc-500" />
-                          <span>
-                            XJBHouse 为社区开源免费工具（MIT 协议），与 Valve Corporation 及 HTC Corporation 无任何关联。
-                          </span>
-                        </li>
-                        <li className="flex items-start gap-2">
-                          <span className="mt-1.5 size-1 shrink-0 rounded-full bg-zinc-400 dark:bg-zinc-500" />
-                          <span>
-                            驱动注入会自动备份原厂文件（.stock），随时可一键还原；固件刷写涉及硬件底层写入，请仔细核对型号，刷写期间切勿断电或拔线。
-                          </span>
-                        </li>
-                        <li className="flex items-start gap-2">
-                          <span className="mt-1.5 size-1 shrink-0 rounded-full bg-zinc-400 dark:bg-zinc-500" />
-                          <span>
-                            请在充分了解相关操作的前提下使用本软件，因误操作、硬件差异或意外中断引发的设备异常需由使用者自行承担风险。
-                          </span>
-                        </li>
+                      <h2 className="mt-1.5 text-2xl font-bold tracking-tight text-zinc-900 dark:text-white">
+                        欢迎使用 XJBHouse
+                      </h2>
+
+                      <div className="my-6 h-px w-12 bg-zinc-900/12 dark:bg-white/15" />
+
+                      <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                        使用须知
+                      </div>
+                      <ul className="mt-3 space-y-2 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+                        <li>社区开源免费工具（MIT 协议），与 Valve 及 HTC 官方无关联。</li>
+                        <li>驱动注入会自动保存原厂备份（.stock），随时可在驱动页一键还原。</li>
+                        <li>刷写固件时请核对硬件型号并保持供电稳定，切勿中途拔线或断电。</li>
                       </ul>
                     </div>
-                  </div>
-                )}
+                  )}
 
-                {/* ==================== STEP 2: WELCOME (体检) ==================== */}
-                {step === 'welcome' && (
-                  <>
-                    <div className="flex items-center justify-between gap-3">
-                      <h3 className="text-base font-bold text-zinc-900 dark:text-white">
-                        本机环境检查
-                      </h3>
-                      <HButton
-                        variant="secondary"
-                        size="xs"
-                        onClick={() => void refreshInstallerStatus()}
-                      >
-                        <ArrowPathIcon className="size-3.5 text-zinc-500 dark:text-zinc-300" />
-                        重新检测
-                      </HButton>
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-3.5">
-                      <div className="rounded-xl bg-zinc-50 p-4 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
-                        <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">
-                          SteamVR
-                        </div>
-                        <div className="mt-2.5">
-                          {!st ? (
-                            <HBadge tone="zinc">检测中</HBadge>
-                          ) : st.steamvrValid ? (
-                            <HBadge tone="emerald" dot>
-                              已定位
-                            </HBadge>
-                          ) : (
-                            <HBadge tone="rose" dot>
-                              未找到
-                            </HBadge>
-                          )}
-                        </div>
-                        <p
-                          title={st?.steamvrRoot || ''}
-                          className="mt-2.5 truncate font-mono text-xs text-zinc-500 dark:text-zinc-400"
-                        >
-                          {st?.steamvrRoot || '下一步手动选择'}
-                        </p>
-                      </div>
-
-                      <div className="rounded-xl bg-zinc-50 p-4 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
-                        <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">
-                          驱动
-                        </div>
-                        <div className="mt-2.5">
-                          {!st ? (
-                            <HBadge tone="zinc">检测中</HBadge>
-                          ) : st.installed ? (
-                            <HBadge tone="emerald" dot>
-                              已注入
-                            </HBadge>
-                          ) : st.replaced ? (
-                            <HBadge tone="amber" dot>
-                              需重新注入
-                            </HBadge>
-                          ) : (
-                            <HBadge tone="zinc">待安装</HBadge>
-                          )}
-                        </div>
-                        <p className="mt-2.5 truncate text-xs text-zinc-500 dark:text-zinc-400">
-                          {st?.installed
-                            ? st.installedVersion || st.version
-                            : st?.hasStockBackup
-                              ? '已有原厂备份'
-                              : '注入自动备份原厂'}
-                        </p>
-                      </div>
-
-                      <div className="rounded-xl bg-zinc-50 p-4 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
-                        <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">
-                          Steam 进程
-                        </div>
-                        <div className="mt-2.5">
-                          {!st ? (
-                            <HBadge tone="zinc">检测中</HBadge>
-                          ) : st.installed && !st.replaced ? (
-                            <HBadge tone="emerald" dot>
-                              无需操作
-                            </HBadge>
-                          ) : stRunningRuntimes.length === 0 ? (
-                            <HBadge tone="emerald" dot>
-                              已关闭
-                            </HBadge>
-                          ) : (
-                            <HBadge tone="amber" dot>
-                              运行中
-                            </HBadge>
-                          )}
-                        </div>
-                        <p className="mt-2.5 truncate font-mono text-xs text-zinc-500 dark:text-zinc-400">
-                          {st?.installed && !st?.replaced
-                            ? '驱动已注入就绪'
-                            : stRunningRuntimes.length > 0
-                              ? stRunningRuntimes.join(' · ')
-                              : '可直接操作'}
-                        </p>
-                      </div>
-                    </div>
-
-                    {st?.installed && (
-                      <div className="flex items-center justify-between gap-3 rounded-xl bg-emerald-500/[0.08] px-4 py-3 ring-1 ring-inset ring-emerald-600/22 dark:bg-emerald-400/[0.08] dark:ring-emerald-400/22">
-                        <div className="flex items-center gap-2 text-xs font-semibold text-emerald-900 dark:text-emerald-200">
-                          <CheckCircleIcon className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                          <span>驱动已就绪</span>
-                        </div>
-                        <HButton variant="secondary" size="xs" onClick={() => goToStep('mode')}>
-                          直达选方案
-                        </HButton>
-                      </div>
-                    )}
-                  </>
-                )}
-
-                {/* ==================== STEP 2: DRIVER (装驱动) ==================== */}
-                {step === 'driver' && (
-                  <>
-                    <div>
-                      <h3 className="text-base font-bold text-zinc-900 dark:text-white">
-                        安装 SteamVR 驱动
-                      </h3>
-                      <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-                        自动备份原厂驱动，随时可还原
-                      </p>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <HInput
-                        mono
-                        value={steamvrDraft}
-                        onChange={setSteamvrDraft}
-                        placeholder="SteamVR 安装路径"
-                        className="min-w-0 flex-1"
-                      />
-                      {pathEdited && (
-                        <HButton
-                          variant="secondary"
-                          size="sm"
-                          disabled={installerBusy}
-                          onClick={() => void handleApplySteamvrPath()}
-                        >
-                          应用
-                        </HButton>
-                      )}
-                      <HButton
-                        variant="secondary"
-                        size="sm"
-                        disabled={installerBusy}
-                        onClick={async () => {
-                          try {
-                            const res = await callBridge<InstallerStatus & { cancelled?: boolean }>(
-                              'installer.pick_steamvr',
-                            );
-                            if (!res.cancelled) {
-                              await refreshInstallerStatus();
-                            }
-                          } catch (e) {
-                            toast(String(e), true);
-                          }
-                        }}
-                      >
-                        <FolderOpenIcon className="size-3.5 text-zinc-500 dark:text-zinc-300" />
-                        浏览
-                      </HButton>
-                    </div>
-
-                    {showGuideRunningBanner && (
-                      <div className="flex items-center justify-between gap-3 rounded-xl bg-amber-500/[0.08] px-4 py-3 ring-1 ring-inset ring-amber-500/25 dark:bg-amber-400/[0.07] dark:ring-amber-300/20">
-                        <span className="inline-flex items-center gap-2 text-xs font-semibold text-amber-900 dark:text-amber-200">
-                          <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-300" />
-                          Steam / SteamVR 运行中
-                        </span>
-                        <HButton
-                          variant="amber"
-                          size="xs"
-                          disabled={closingRuntimes}
-                          onClick={() => void handleCloseRuntimes()}
-                        >
-                          {closingRuntimes ? '关闭中...' : '一键关闭'}
-                        </HButton>
-                      </div>
-                    )}
-
-                    <div className="flex flex-wrap items-center gap-3">
-                      <HButton
-                        variant="primary"
-                        disabled={
-                          installerBusy ||
-                          (showGuideRunningBanner && hasRunning) ||
-                          !st?.steamvrValid ||
-                          !st?.packageHasDriver
-                        }
-                        onClick={() => {
-                          if (hasRunning) {
-                            setDriverPrompted(true);
-                            toast('请先关闭运行中的 Steam / SteamVR 再注入驱动');
-                            return;
-                          }
-                          void handleInstallDriver();
-                        }}
-                        className="min-w-[140px]"
-                      >
-                        <BoltIcon className="size-4" />
-                        {installerBusy ? '正在注入...' : st?.installed ? '重新注入驱动' : '注入驱动'}
-                      </HButton>
-
-                      {st?.installed && (
-                        <HBadge tone="emerald" dot>
-                          已就绪
-                        </HBadge>
-                      )}
-                    </div>
-
-                    {installerLogs.length > 0 && (
-                      <div className="max-h-28 overflow-y-auto rounded-xl bg-zinc-50 p-3 font-mono text-xs leading-relaxed text-zinc-700 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:text-zinc-300 dark:ring-white/10">
-                        {installerLogs.map((line, idx) => (
-                          <div key={idx}>{line}</div>
-                        ))}
-                      </div>
-                    )}
-                  </>
-                )}
-
-                {/* ==================== STEP 3: MODE (选方案) ==================== */}
-                {step === 'mode' && (
-                  <>
-                    <h3 className="text-base font-bold text-zinc-900 dark:text-white">
-                      选择无线方案
-                    </h3>
-
-                    <div role="radiogroup" aria-label="无线方案" className="grid grid-cols-2 gap-4">
-                      {/* Stock Card */}
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={wirelessMode === 'stock'}
-                        onClick={() => {
-                          setWirelessMode('stock');
-                        }}
-                        className={`flex cursor-pointer flex-col rounded-2xl p-5 text-left transition-colors duration-150 ${
-                          wirelessMode === 'stock'
-                            ? 'bg-zinc-900/[0.045] ring-2 ring-zinc-900 dark:bg-white/[0.06] dark:ring-zinc-100'
-                            : 'bg-zinc-50 ring-1 ring-inset ring-zinc-900/10 hover:bg-zinc-100/80 hover:ring-zinc-900/22 dark:bg-zinc-900/70 dark:ring-white/10 dark:hover:bg-zinc-900 dark:hover:ring-white/22'
-                        }`}
-                      >
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={`flex size-5 shrink-0 items-center justify-center rounded-full ring-1 ring-inset transition-colors ${
-                              wirelessMode === 'stock'
-                                ? 'bg-zinc-900 text-white ring-zinc-900 dark:bg-zinc-100 dark:text-zinc-950 dark:ring-zinc-100'
-                                : 'bg-white text-transparent ring-zinc-900/20 dark:bg-zinc-950 dark:ring-white/20'
-                            }`}
-                          >
-                            <CheckIcon className="size-3" />
-                          </span>
-                          <span className="whitespace-nowrap text-sm font-bold text-zinc-900 dark:text-white">
-                            原装接收器
-                          </span>
-                        </div>
-
-                        <ul className="mt-4 space-y-2 text-xs text-zinc-600 dark:text-zinc-300">
-                          <li className="flex items-center gap-2">
-                            <CheckIcon className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                            <span>Valve Index 内置 / HTC 原装棒</span>
-                          </li>
-                          <li className="flex items-center gap-2">
-                            <CheckIcon className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                            <span>不改固件，装完驱动直接用</span>
-                          </li>
-                        </ul>
-                      </button>
-
-                      {/* Doorman Card */}
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={wirelessMode === 'doorman'}
-                        onClick={() => {
-                          setWirelessMode('doorman');
-                        }}
-                        className={`flex cursor-pointer flex-col rounded-2xl p-5 text-left transition-colors duration-150 ${
-                          wirelessMode === 'doorman'
-                            ? 'bg-zinc-900/[0.045] ring-2 ring-zinc-900 dark:bg-white/[0.06] dark:ring-zinc-100'
-                            : 'bg-zinc-50 ring-1 ring-inset ring-zinc-900/10 hover:bg-zinc-100/80 hover:ring-zinc-900/22 dark:bg-zinc-900/70 dark:ring-white/10 dark:hover:bg-zinc-900 dark:hover:ring-white/22'
-                        }`}
-                      >
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={`flex size-5 shrink-0 items-center justify-center rounded-full ring-1 ring-inset transition-colors ${
-                              wirelessMode === 'doorman'
-                                ? 'bg-zinc-900 text-white ring-zinc-900 dark:bg-zinc-100 dark:text-zinc-950 dark:ring-zinc-100'
-                                : 'bg-white text-transparent ring-zinc-900/20 dark:bg-zinc-950 dark:ring-white/20'
-                            }`}
-                          >
-                            <CheckIcon className="size-3" />
-                          </span>
-                          <span className="whitespace-nowrap text-sm font-bold text-zinc-900 dark:text-white">
-                            Doorman 方案
-                          </span>
-                        </div>
-
-                        <ul className="mt-4 space-y-2 text-xs text-zinc-600 dark:text-zinc-300">
-                          <li className="flex items-center gap-2">
-                            <CheckIcon className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                            <span>支持 Holyiot / ProMicro 等第三方棒</span>
-                          </li>
-                          <li className="flex items-center gap-2">
-                            <CheckIcon className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                            <span>接收器与 TK / 手柄需同步刷入，可还原</span>
-                          </li>
-                        </ul>
-                      </button>
-                    </div>
-                  </>
-                )}
-
-                {/* ==================== STEP 4: DONGLE (刷接收器) ==================== */}
-                {step === 'dongle' && (
-                  <>
-                    <div className="flex items-center justify-between gap-3">
-                      <h3 className="text-base font-bold text-zinc-900 dark:text-white">
-                        刷写 Doorman 接收器
-                      </h3>
-                      <HButton
-                        variant="secondary"
-                        size="xs"
-                        disabled={scanningHw || flashBusy}
-                        onClick={() => void scanHardware(false)}
-                      >
-                        <ArrowPathIcon
-                          className={`size-3.5 text-zinc-500 dark:text-zinc-300 ${
-                            scanningHw ? 'animate-spin' : ''
-                          }`}
-                        />
-                        扫描
-                      </HButton>
-                    </div>
-
-                    {(fwScan?.doormanDongles?.length ?? 0) > 0 && (
-                      <div className="space-y-1.5">
-                        {(fwScan?.doormanDongles ?? []).map((d) => (
-                          <div
-                            key={d.serial}
-                            className="flex items-center justify-between gap-2 rounded-xl bg-emerald-500/[0.08] px-3.5 py-2.5 ring-1 ring-inset ring-emerald-600/22 dark:bg-emerald-400/[0.08] dark:ring-emerald-400/22"
-                          >
-                            <div className="flex min-w-0 items-center gap-2 text-xs font-semibold text-emerald-900 dark:text-emerald-200">
-                              <CheckCircleIcon className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                              <span className="truncate font-mono">
-                                已就绪：{d.label} · {fmtFwHex(d.firmware)}
-                              </span>
+                  {/* ==================== 2. DRIVER (Merged Check + Install) ==================== */}
+                  {step === 'driver' && (
+                    <div className="space-y-3.5">
+                      <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
+                        {/* Row 1: 3-item inline environment check */}
+                        <div className="grid grid-cols-3 divide-x divide-zinc-900/[0.06] dark:divide-white/[0.07]">
+                          <div className="px-4 py-3">
+                            <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                              SteamVR 目录
                             </div>
-                            {d.needsUpdate && (
-                              <HButton
-                                variant="primary"
-                                size="xs"
-                                disabled={flashBusy}
-                                onClick={() =>
-                                  void startJob('firmware.flash_dongle_existing', {
-                                    serial: d.serial,
-                                    updateRadios: true,
-                                    force: true,
-                                    steamvr,
-                                  })
-                                }
-                              >
-                                升级
-                              </HButton>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    {fwScan && fwScan.slimevrReceivers && fwScan.slimevrReceivers.length > 0 && (
-                      <div className="space-y-1.5">
-                        <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">
-                          检测到 SlimeVR nRF 接收器（支持一键转刷 Doorman）
-                        </div>
-                        {fwScan.slimevrReceivers.map((sv) => (
-                          <div
-                            key={`${sv.port}-${sv.serial}`}
-                            className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-sky-500/[0.08] px-3.5 py-2.5 ring-1 ring-inset ring-sky-600/22 dark:bg-sky-400/[0.08] dark:ring-sky-400/22"
-                          >
-                            <div className="min-w-0 flex-1 space-y-0.5">
-                              <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-sky-950 dark:text-sky-100">
-                                <span className="truncate font-mono">
-                                  {sv.boardDisplay || sv.board} · {sv.port}
-                                </span>
-                                {sv.soc && (
-                                  <HBadge tone="sky" className="font-mono text-[10px]">
-                                    {sv.soc}
-                                  </HBadge>
-                                )}
-                              </div>
-                              {!sv.supported && sv.unsupportedReason && (
-                                <div className="text-[11px] text-amber-700 dark:text-amber-300">
-                                  {sv.unsupportedReason}
-                                </div>
+                            <div className="mt-1.5">
+                              {!st ? (
+                                <HBadge tone="zinc">检测中</HBadge>
+                              ) : st.steamvrValid ? (
+                                <HBadge tone="emerald" dot>
+                                  已定位
+                                </HBadge>
+                              ) : (
+                                <HBadge tone="rose" dot>
+                                  未找到
+                                </HBadge>
                               )}
                             </div>
-                            {sv.supported ? (
+                          </div>
+
+                          <div className="px-4 py-3">
+                            <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                              定位驱动
+                            </div>
+                            <div className="mt-1.5 flex items-center gap-1.5">
+                              {!st ? (
+                                <HBadge tone="zinc">检测中</HBadge>
+                              ) : st.installed && !st.replaced ? (
+                                <HBadge tone="emerald" dot>
+                                  已就绪
+                                </HBadge>
+                              ) : st.replaced ? (
+                                <HBadge tone="amber" dot>
+                                  需重装
+                                </HBadge>
+                              ) : (
+                                <HBadge tone="zinc">待注入</HBadge>
+                              )}
+                              {st?.installed && (
+                                <span className="truncate font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+                                  {formatVersionTag(st.installedVersion || st.version)}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="px-4 py-3">
+                            <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                              Steam 进程
+                            </div>
+                            <div className="mt-1.5 flex items-center justify-between gap-1.5">
+                              {!st ? (
+                                <HBadge tone="zinc">检测中</HBadge>
+                              ) : stRunningRuntimes.length === 0 ? (
+                                <HBadge tone="emerald" dot>
+                                  已关闭
+                                </HBadge>
+                              ) : (
+                                <HBadge tone="amber" dot>
+                                  运行中
+                                </HBadge>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Row 2: SteamVR directory picker */}
+                        <div className="space-y-1.5 px-4 py-3.5">
+                          <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                            SteamVR 安装路径
+                          </label>
+                          <div className="flex items-center gap-2">
+                            <HInput
+                              mono
+                              value={steamvrDraft}
+                              onChange={setSteamvrDraft}
+                              placeholder="请选择或输入 SteamVR 目录"
+                              className="min-w-0 flex-1"
+                            />
+                            {pathEdited && (
                               <HButton
-                                variant="primary"
-                                size="xs"
-                                disabled={flashBusy}
-                                onClick={() =>
-                                  void startJob('firmware.flash_slimevr', {
-                                    port: sv.port,
-                                  })
+                                variant="secondary"
+                                size="sm"
+                                disabled={installerBusy}
+                                onClick={() => void handleApplySteamvrPath()}
+                              >
+                                应用
+                              </HButton>
+                            )}
+                            <HButton
+                              variant="secondary"
+                              size="sm"
+                              disabled={installerBusy}
+                              onClick={async () => {
+                                try {
+                                  const res = await callBridge<
+                                    InstallerStatus & { cancelled?: boolean }
+                                  >('installer.pick_steamvr');
+                                  if (!res.cancelled) {
+                                    await refreshInstallerStatus();
+                                  }
+                                } catch (e) {
+                                  toast(String(e), true);
                                 }
-                              >
-                                一键转为 Doorman
-                              </HButton>
-                            ) : (
-                              <HBadge tone="amber">暂不支持</HBadge>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    <div ref={boardPicker} tabIndex={-1}>
-                    <GuideBoardPillSelector
-                      selectedBoardId={selectedBoardId}
-                      onSelect={selectBoard}
-                      settleTick={openSettleTick}
-                    />
-                    </div>
-
-                    {(fwScan?.boards ?? []).filter((b) => b && !b.indexRadio).length >
-                        QUICK_BOARD_META.length && (
-                        <div className="flex items-center gap-2">
-                          <span className="shrink-0 text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                            全部支持板型
-                          </span>
-                          <HSelect
-                            value={selectedBoardId}
-                            options={(fwScan?.boards ?? [])
-                              .filter((b) => b && !b.indexRadio)
-                              .map((b) => ({
-                                value: b.id,
-                                label: b.display,
-                                sublabel: `${b.soc ?? ''} · ${b.bootloader === 'nordic_dfu' ? 'Nordic DFU' : 'UF2'}`,
-                              }))}
-                            onChange={selectBoard}
-                            className="min-w-0 flex-1"
-                          />
-                        </div>
-                      )}
-
-                    {selectedBoardInfo ? <BoardBootloaderGuide
-                      board={selectedBoardInfo}
-                      transitionDir={boardDir}
-                      compact
-                    /> : <p role="status" className="text-xs">板型 #{selectedBoardId} 尚未识别，请扫描或选择支持的板型。</p>}
-
-                    {((fwScan?.uf2Drives?.length ?? 0) > 0 || (fwScan?.dfuDevices?.length ?? 0) > 0 || (fwScan?.dfuPorts?.length ?? 0) > 0) ? (
-                      <div className="space-y-2">
-                        {(fwScan?.uf2Drives ?? []).map((u) => (
-                          <div
-                            key={u.mount}
-                            className="flex items-center justify-between gap-2 rounded-xl bg-zinc-50 px-3.5 py-2.5 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10"
-                          >
-                            <div className="flex min-w-0 items-center gap-2">
-                              <span className="truncate font-mono text-xs text-zinc-800 dark:text-zinc-100">
-                                {u.name} ({u.mount})
-                              </span>
-                              <HBadge tone={u.softDevice ? 'sky' : 'zinc'} className="shrink-0 text-[10px]">
-                                {u.softDeviceText || (u.softDevice ? 'SoftDevice' : '无 SoftDevice')}
-                              </HBadge>
-                            </div>
-                            <HButton
-                              variant="primary"
-                              size="xs"
-                              disabled={flashBusy || !selectedBoardInfo}
-                              onClick={() =>
-                                void startJob('firmware.flash_dongle_uf2', {
-                                  board: selectedBoardId,
-                                  driveMount: u.mount,
-                                })
-                              }
+                              }}
                             >
-                              写入 UF2
+                              <FolderOpenIcon className="size-3.5 text-zinc-500 dark:text-zinc-300" />
+                              浏览
                             </HButton>
                           </div>
-                        ))}
+                        </div>
 
-                        {((fwScan?.dfuDevices?.length ?? 0) > 0
-                          ? (fwScan?.dfuDevices ?? []).map((d) => d.port)
-                          : (fwScan?.dfuPorts ?? [])
-                        ).map((port) => (
-                          <div
-                            key={port}
-                            className="flex items-center justify-between gap-2 rounded-xl bg-zinc-50 px-3.5 py-2.5 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10"
-                          >
-                            <span className="font-mono text-xs text-zinc-800 dark:text-zinc-100">
-                              {port}
-                            </span>
+                        {/* Row 3: Action bar */}
+                        <div className="flex items-center justify-between gap-3 bg-zinc-900/[0.02] px-4 py-3 dark:bg-white/[0.015]">
+                          <div className="min-w-0 text-xs">
+                            {showDriverRunningWarning ? (
+                              <span className="inline-flex items-center gap-1.5 font-medium text-amber-800 dark:text-amber-300">
+                                <ExclamationTriangleIcon className="size-4 shrink-0" />
+                                <span>请先关闭运行中的 Steam / SteamVR 后再注入</span>
+                              </span>
+                            ) : st?.installed && !st?.replaced ? (
+                              <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-300">
+                                <CheckCircleIcon className="size-4 shrink-0" />
+                                <span>驱动已就绪，可直接点击「下一步」</span>
+                              </span>
+                            ) : (
+                              <span className="text-zinc-500 dark:text-zinc-400">
+                                {st?.hasStockBackup ? '已检测到原厂驱动备份' : '注入时自动备份原厂文件'}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-2">
+                            {hasRunning && (
+                              <HButton
+                                variant="amber"
+                                size="xs"
+                                disabled={closingRuntimes}
+                                onClick={() => void handleCloseRuntimes()}
+                              >
+                                {closingRuntimes ? '关闭中...' : '关闭 SteamVR'}
+                              </HButton>
+                            )}
                             <HButton
                               variant="primary"
-                              size="xs"
-                              disabled={flashBusy || !selectedBoardInfo}
-                              onClick={() =>
-                                void startJob('firmware.flash_dongle_dfu', {
-                                  board: selectedBoardId,
-                                  port,
-                                })
+                              size="sm"
+                              disabled={
+                                installerBusy ||
+                                (showDriverRunningWarning && hasRunning) ||
+                                !st?.steamvrValid ||
+                                !st?.packageHasDriver
                               }
+                              onClick={() => {
+                                if (hasRunning) {
+                                  setDriverPrompted(true);
+                                  toast('请先关闭运行中的 Steam / SteamVR 再注入驱动');
+                                  return;
+                                }
+                                void handleInstallDriver();
+                              }}
                             >
-                              DFU 刷入
+                              <BoltIcon className="size-3.5" />
+                              {installerBusy
+                                ? '正在注入...'
+                                : st?.installed
+                                  ? '重新注入'
+                                  : '注入驱动'}
                             </HButton>
                           </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <div className="rounded-xl bg-zinc-50 px-3.5 py-2.5 text-xs text-zinc-500 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:text-zinc-400 dark:ring-white/10">
-                        按图示进刷机模式后点「扫描」
-                      </div>
-                    )}
-
-                    <GuideJobProgress jobStatus={jobStatus} />
-                  </>
-                )}
-
-                {/* ==================== STEP 5: RADIO (刷设备) ==================== */}
-                {step === 'radio' && (
-                  <>
-                    <div className="flex items-center justify-between gap-3">
-                      <h3 className="text-base font-bold text-zinc-900 dark:text-white">
-                        刷写设备无线电
-                      </h3>
-                      <HButton
-                        variant="secondary"
-                        size="xs"
-                        disabled={scanningHw || flashBusy}
-                        onClick={() => void scanHardware(true)}
-                      >
-                        <ArrowPathIcon
-                          className={`size-3.5 text-zinc-500 dark:text-zinc-300 ${
-                            scanningHw ? 'animate-spin' : ''
-                          }`}
-                        />
-                        扫描
-                      </HButton>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-3">
-                      <HSegmented<'tk' | 'index' | 'basestation'>
-                        value={radioSubTab}
-                        items={[
-                          { id: 'tk', label: 'TK / 手柄' },
-                          { id: 'index', label: 'Index 头显' },
-                          { id: 'basestation', label: '1.0 基站' },
-                        ]}
-                        onChange={setRadioSubTab}
-                      />
-
-                      {hasRunning && (
-                        <HButton
-                          variant="amber"
-                          size="xs"
-                          disabled={closingRuntimes}
-                          onClick={() => void handleCloseRuntimes()}
-                        >
-                          {closingRuntimes ? '关闭中...' : '一键关闭 SteamVR'}
-                        </HButton>
-                      )}
-                    </div>
-
-                    {radioSubTab === 'tk' ? (
-                      <div className="space-y-3">
-                        <p className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                          关闭 SteamVR → 数据线接设备 → 勾选刷入
-                        </p>
-
-                        <div className="grid grid-cols-2 gap-3.5">
-                          {/* Wired Devices */}
-                          <div className="space-y-2.5 rounded-xl bg-zinc-50 p-3.5 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-xs font-bold text-zinc-900 dark:text-white">
-                                有线设备
-                              </span>
-                              <HButton
-                                variant="primary"
-                                size="xs"
-                                disabled={flashBusy || (fwScan?.wiredDevices?.length ?? 0) === 0}
-                                onClick={() => {
-                                  const wiredDevices = fwScan?.wiredDevices ?? [];
-                                  const selected = wiredDevices.filter(
-                                    (w) => wiredSel[w.serial] ?? true,
-                                  );
-                                  const serials = selected.map((w) => w.serial);
-                                  if (serials.length === 0) {
-                                    toast('请至少选择一台有线设备', true);
-                                    return;
-                                  }
-                                  void startJob('firmware.flash_wired', {
-                                    restore: false,
-                                    serials,
-                                    steamvr,
-                                  });
-                                }}
-                              >
-                                刷入选中
-                              </HButton>
-                            </div>
-
-                            {(fwScan?.wiredDevices?.length ?? 0) === 0 ? (
-                              <div className="py-3 text-center text-xs text-zinc-500 dark:text-zinc-400">
-                                未检测到有线设备
-                              </div>
-                            ) : (
-                              <div className="max-h-36 space-y-1.5 overflow-y-auto">
-                                {(fwScan?.wiredDevices ?? []).map((w) => {
-                                  const on = wiredSel[w.serial] ?? true;
-                                  return (
-                                    <div
-                                      key={w.serial}
-                                      className="flex items-center justify-between gap-2 rounded-lg bg-white px-3 py-2 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-950/80 dark:ring-white/10"
-                                    >
-                                      <span className="truncate font-mono text-xs text-zinc-800 dark:text-zinc-100">
-                                        {w.modelName} · {w.serial}
-                                      </span>
-                                      <HSwitch
-                                        ariaLabel={`刷写有线设备 ${w.serial}`}
-                                        checked={on}
-                                        onChange={(v) =>
-                                          setWiredSel((prev) => ({ ...prev, [w.serial]: v }))
-                                        }
-                                      />
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            )}
-                          </div>
-
-                          {/* Wireless Devices */}
-                          <div className="space-y-2.5 rounded-xl bg-zinc-50 p-3.5 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-xs font-bold text-zinc-900 dark:text-white">
-                                无线设备
-                              </span>
-                              <HButton
-                                variant="primary"
-                                size="xs"
-                                disabled={flashBusy || (fwScan?.wirelessDevices?.length ?? 0) === 0}
-                                onClick={() => {
-                                  const wirelessDevices = fwScan?.wirelessDevices ?? [];
-                                  const selected = wirelessDevices.filter(
-                                    (w) => wirelessSel[w.key] ?? true,
-                                  );
-                                  const keys = selected.map((w) => w.key);
-                                  if (keys.length === 0) {
-                                    toast('请至少选择一台无线设备', true);
-                                    return;
-                                  }
-                                  void startJob('firmware.flash_wireless', {
-                                    restore: false,
-                                    keys,
-                                    stockModelIndex: -1,
-                                    steamvr,
-                                  });
-                                }}
-                              >
-                                刷入选中
-                              </HButton>
-                            </div>
-
-                            {(fwScan?.wirelessDevices?.length ?? 0) === 0 ? (
-                              <div className="py-3 text-center text-xs text-zinc-500 dark:text-zinc-400">
-                                未检测到无线设备
-                              </div>
-                            ) : (
-                              <div className="max-h-36 space-y-1.5 overflow-y-auto">
-                                {(fwScan?.wirelessDevices ?? []).map((w) => {
-                                  const on = wirelessSel[w.key] ?? true;
-                                  return (
-                                    <div
-                                      key={w.key}
-                                      className="flex items-center justify-between gap-2 rounded-lg bg-white px-3 py-2 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-950/80 dark:ring-white/10"
-                                    >
-                                      <span className="truncate font-mono text-xs text-zinc-800 dark:text-zinc-100">
-                                        {w.modelName} · {w.serial}
-                                      </span>
-                                      <HSwitch
-                                        ariaLabel={`刷写无线设备 ${w.serial || w.key}`}
-                                        checked={on}
-                                        onChange={(v) =>
-                                          setWirelessSel((prev) => ({ ...prev, [w.key]: v }))
-                                        }
-                                      />
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            )}
-                          </div>
                         </div>
                       </div>
-                    ) : radioSubTab === 'index' ? (
-                      <div className="space-y-3 rounded-xl bg-zinc-50 p-4 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
-                        <div className="flex items-center gap-2 rounded-lg bg-amber-500/[0.09] px-3 py-2 text-xs font-semibold text-amber-900 ring-1 ring-inset ring-amber-500/25 dark:bg-amber-400/[0.08] dark:text-amber-200 dark:ring-amber-300/20">
-                          <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-300" />
-                          <span>仅支持 Valve Index 原厂签名恢复。自定义镜像缺少匹配的厂商签名。</span>
-                        </div>
 
-                        {(() => {
-                          const idxBootloaders = fwScan?.indexBootloaders ?? [];
-                          const hasBoot = idxBootloaders.length === 1;
-                          const target = hasBoot
-                            ? (idxBootloaders[0]?.serial ?? '')
-                            : (fwScan?.pickedIndexRadio ?? '');
-                          return (
-                            <>
-                              <div className="flex items-center justify-between gap-2 text-xs">
-                                <span className="text-zinc-500 dark:text-zinc-400">检测目标</span>
-                                <span className="font-mono font-semibold text-zinc-900 dark:text-white">
-                                  {target || '未检测到 Index 无线电'}
+                      <HCollapse open={installerLogs.length > 0} unmountOnExit>
+                        <div className="max-h-24 overflow-y-auto rounded-xl border border-zinc-900/[0.08] bg-zinc-50/90 p-3 font-mono text-[11.5px] leading-relaxed text-zinc-600 dark:border-white/10 dark:bg-white/[0.02] dark:text-zinc-300">
+                          {installerLogs.map((line, idx) => (
+                            <div key={idx}>{line}</div>
+                          ))}
+                        </div>
+                      </HCollapse>
+                    </div>
+                  )}
+
+                  {/* ==================== 3. MODE ==================== */}
+                  {step === 'mode' && (
+                    <div role="radiogroup" aria-label="无线方案" className="grid grid-cols-2 gap-3.5">
+                      {[
+                        {
+                          id: 'stock' as const,
+                          title: '原装接收器',
+                          badge: '免刷固件',
+                          desc: '适用于 Valve Index 头显内置无线电、HTC Vive 原装接收器。',
+                          points: ['无需更改接收器与手柄固件', '部署驱动后即可直接使用'],
+                        },
+                        {
+                          id: 'doorman' as const,
+                          title: 'Doorman 方案',
+                          badge: '第三方接收器',
+                          desc: '适用于 Holyiot 21017、ProMicro、SlimeVR 等 nRF52840 接收器。',
+                          points: ['需将接收器刷入 Doorman 固件', '追踪器与手柄需首次有线刷入'],
+                        },
+                      ].map((opt) => {
+                        const selected = wirelessMode === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            onClick={() => setWirelessMode(opt.id)}
+                            className={`flex cursor-pointer flex-col justify-between rounded-xl p-4 text-left transition-all duration-150 ${
+                              selected
+                                ? 'bg-[rgba(var(--xjb-accent-rgb),0.05)] ring-2 ring-[var(--xjb-accent)] dark:bg-[rgba(var(--xjb-accent-rgb),0.10)]'
+                                : 'bg-white/75 ring-1 ring-inset ring-zinc-900/[0.09] hover:bg-zinc-50 hover:ring-zinc-900/20 dark:bg-white/[0.02] dark:ring-white/10 dark:hover:bg-white/[0.04] dark:hover:ring-white/20'
+                            }`}
+                          >
+                            <div>
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                  <span
+                                    className={`flex size-4 shrink-0 items-center justify-center rounded-full ring-1 ring-inset transition-colors ${
+                                      selected
+                                        ? 'bg-[var(--xjb-accent)] text-[var(--xjb-accent-fg)] ring-[var(--xjb-accent)]'
+                                        : 'bg-transparent text-transparent ring-zinc-900/25 dark:ring-white/25'
+                                    }`}
+                                  >
+                                    <CheckIcon className="size-3" />
+                                  </span>
+                                  <span className="text-sm font-bold text-zinc-900 dark:text-white">
+                                    {opt.title}
+                                  </span>
+                                </div>
+                                <HBadge tone="zinc">{opt.badge}</HBadge>
+                              </div>
+
+                              <p className="mt-2.5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+                                {opt.desc}
+                              </p>
+                            </div>
+
+                            <ul className="mt-4 space-y-1.5 border-t border-zinc-900/[0.06] pt-3 text-xs text-zinc-700 dark:border-white/[0.07] dark:text-zinc-300">
+                              {opt.points.map((pt) => (
+                                <li key={pt} className="flex items-center gap-2">
+                                  <CheckIcon className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                                  <span>{pt}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* ==================== 4. DONGLE ==================== */}
+                  {step === 'dongle' && (
+                    <div className="space-y-3.5">
+                      {/* Compact Unified Detected Receivers List (Doorman + Convertible SlimeVR) */}
+                      {((fwScan?.doormanDongles?.length ?? 0) > 0 ||
+                        (fwScan?.slimevrReceivers?.length ?? 0) > 0) && (
+                        <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
+                          {(fwScan?.doormanDongles ?? []).map((d) => (
+                            <div
+                              key={d.serial}
+                              className="flex items-center justify-between gap-3 px-4 py-2"
+                            >
+                              <div className="flex min-w-0 items-center gap-2 text-xs">
+                                <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" />
+                                <span className="truncate font-mono font-medium text-zinc-900 dark:text-white">
+                                  {d.label}
+                                </span>
+                                <span className="shrink-0 font-mono text-[11px] text-zinc-400 dark:text-zinc-500">
+                                  {fmtFwHex(d.firmware)}
                                 </span>
                               </div>
+                              {d.needsUpdate ? (
+                                <HButton
+                                  variant="primary"
+                                  size="xs"
+                                  disabled={flashBusy}
+                                  onClick={() =>
+                                    void startJob('firmware.flash_dongle_existing', {
+                                      serial: d.serial,
+                                      updateRadios: true,
+                                      force: true,
+                                      steamvr,
+                                    })
+                                  }
+                                >
+                                  升级固件
+                                </HButton>
+                              ) : (
+                                <HBadge tone="emerald">已就绪</HBadge>
+                              )}
+                            </div>
+                          ))}
 
-                              <HSwitchRow
-                                label="确认当前连接的是 Valve Index 头显"
-                                accent
-                                checked={idxConfirm}
-                                onChange={setIdxConfirm}
-                              />
+                          {(fwScan?.slimevrReceivers ?? []).map((sv) => (
+                            <div
+                              key={`${sv.port}-${sv.serial}`}
+                              className="flex items-center justify-between gap-3 px-4 py-2"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2 text-xs">
+                                  <HBadge tone="sky">可直转</HBadge>
+                                  <span className="truncate font-mono font-medium text-zinc-900 dark:text-white">
+                                    {sv.boardDisplay || sv.board} · {sv.port}
+                                  </span>
+                                </div>
+                                {!sv.supported && sv.unsupportedReason && (
+                                  <div className="mt-0.5 text-[11px] text-amber-700 dark:text-amber-300">
+                                    {sv.unsupportedReason}
+                                  </div>
+                                )}
+                              </div>
+                              {sv.supported ? (
+                                <HButton
+                                  variant="primary"
+                                  size="xs"
+                                  disabled={flashBusy}
+                                  onClick={() =>
+                                    void startJob('firmware.flash_slimevr', {
+                                      port: sv.port,
+                                    })
+                                  }
+                                >
+                                  转为 Doorman
+                                </HButton>
+                              ) : (
+                                <HBadge tone="amber">暂不支持</HBadge>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
 
-                              <HButton
-                                variant="primary"
-                                className="w-full"
-                                disabled={flashBusy || !target || !idxConfirm || idxBootloaders.length > 1}
-                                onClick={() =>
-                                  void startJob('firmware.flash_index_radio', {
-                                    serial: target,
-                                    restore: true,
-                                    fromBootloader: hasBoot,
-                                    steamvr,
-                                  })
-                                }
-                              >
-                                <BoltIcon className="size-4" />
-                                恢复 Index 原厂固件
-                              </HButton>
-                            </>
-                          );
-                        })()}
-                      </div>
-                    ) : (
-                      <div className="space-y-3">
-                        <BaseStationCrpGuide />
-
-                        <div className="space-y-3 rounded-xl bg-zinc-50 p-3.5 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
-                          <HSwitchRow
-                            label="确认当前接入的是平前面板 1.0 基站"
-                            accent
-                            checked={bsConfirm}
-                            onChange={setBsConfirm}
+                      {/* Unified Board Selector + Schematic + Matching Bootloader Port Card */}
+                      <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
+                        <div ref={boardPicker} tabIndex={-1} className="space-y-2.5 p-3">
+                          <GuideBoardPillSelector
+                            selectedBoardId={selectedBoardId}
+                            onSelect={selectBoard}
+                            settleTick={openSettleTick}
                           />
 
-                          {(fwScan?.baseStations?.length ?? 0) > 0 ? (
-                            <div className="space-y-2">
-                              {(fwScan?.baseStations ?? []).map((d) => (
-                                <div
-                                  key={d.mount}
-                                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white px-3 py-2 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-950/80 dark:ring-white/10"
-                                >
-                                  <span className="truncate font-mono text-xs text-zinc-800 dark:text-zinc-100">
-                                    {d.name} ({d.mount}){d.usbSerial || d.usbPort ? ` · ${d.usbSerial || d.usbPort}` : ''}
-                                  </span>
-                                  <div className="flex items-center gap-1.5">
+                          {(fwScan?.boards ?? []).filter((b) => b && !b.indexRadio).length >
+                            QUICK_BOARD_META.length && (
+                            <div className="flex items-center gap-2 pt-0.5">
+                              <span className="shrink-0 text-xs text-zinc-500 dark:text-zinc-400">
+                                更多板型
+                              </span>
+                              <HSelect
+                                value={selectedBoardId}
+                                options={(fwScan?.boards ?? [])
+                                  .filter((b) => b && !b.indexRadio)
+                                  .map((b) => ({
+                                    value: b.id,
+                                    label: b.display,
+                                    sublabel: `${b.soc ?? ''} · ${b.bootloader === 'nordic_dfu' ? 'DFU 串口' : 'UF2 磁盘'}`,
+                                  }))}
+                                onChange={selectBoard}
+                                className="min-w-0 flex-1"
+                              />
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="px-4 py-3.5">
+                          {selectedBoardInfo ? (
+                            <BoardBootloaderGuide
+                              board={selectedBoardInfo}
+                              transitionDir={boardDir}
+                              compact
+                              frameless
+                            />
+                          ) : (
+                            <p role="status" className="text-xs text-zinc-500">
+                              未识别板型 #{selectedBoardId}，请重新选择支持的型号。
+                            </p>
+                          )}
+                        </div>
+
+                        {/* Strictly Filtered Flash Target Bar */}
+                        <div className="bg-zinc-900/[0.02] px-4 py-2.5 dark:bg-white/[0.015]">
+                          {(() => {
+                            const isUf2Board = selectedBoardInfo?.bootloader === 'uf2';
+                            const uf2List = fwScan?.uf2Drives ?? [];
+                            const dfuList =
+                              (fwScan?.dfuDevices?.length ?? 0) > 0
+                                ? (fwScan?.dfuDevices ?? [])
+                                : (fwScan?.dfuPorts ?? []).map((port) => ({
+                                    port,
+                                    serial: '',
+                                    location: '',
+                                  }));
+
+                            if (isUf2Board) {
+                              const selectedSoc = (selectedBoardInfo?.soc ?? '').toLowerCase();
+                              return uf2List.length > 0 ? (
+                                <div className="space-y-1.5">
+                                  {uf2List.map((u) => {
+                                    const socMismatch =
+                                      (u.is52833 && selectedSoc.includes('52840')) ||
+                                      (u.is52840 && selectedSoc.includes('52833'));
+                                    const chipLabel = u.is52833
+                                      ? 'nRF52833'
+                                      : u.is52840
+                                        ? 'nRF52840'
+                                        : '';
+                                    const boardHint = [u.board, u.model]
+                                      .filter((s) => Boolean(s && s.trim()))
+                                      .join(' · ');
+                                    return (
+                                      <div
+                                        key={u.mount}
+                                        className="flex items-center justify-between gap-2 py-0.5"
+                                      >
+                                        <div className="min-w-0 flex-1 space-y-0.5">
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            <span className="truncate font-mono text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                                              {u.name} ({u.mount})
+                                            </span>
+                                            {chipLabel && (
+                                              <HBadge
+                                                tone={socMismatch ? 'amber' : 'sky'}
+                                                className="shrink-0 font-mono text-[10px]"
+                                              >
+                                                {chipLabel}
+                                              </HBadge>
+                                            )}
+                                            <HBadge tone="zinc" className="shrink-0 text-[10px]">
+                                              {u.softDeviceText ||
+                                                (u.softDevice ? 'SoftDevice' : '无 SoftDevice')}
+                                            </HBadge>
+                                          </div>
+                                          {boardHint && (
+                                            <div className="truncate font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+                                              {boardHint}
+                                            </div>
+                                          )}
+                                          {socMismatch && (
+                                            <div className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                                              芯片不匹配：该盘为 {chipLabel}，请先在上方切换为对应的 {chipLabel} 板型
+                                            </div>
+                                          )}
+                                        </div>
+                                        <HButton
+                                          variant="primary"
+                                          size="xs"
+                                          disabled={flashBusy || !selectedBoardInfo || socMismatch}
+                                          onClick={() =>
+                                            void startJob('firmware.flash_dongle_uf2', {
+                                              board: selectedBoardId,
+                                              driveMount: u.mount,
+                                            })
+                                          }
+                                        >
+                                          {socMismatch ? '芯片不匹配' : '写入 UF2'}
+                                        </HButton>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              ) : (
+                                <div className="text-xs text-zinc-500 dark:text-zinc-400">
+                                  暂未检测到 UF2 刷机盘，进入刷机模式后点右上角「扫描」
+                                </div>
+                              );
+                            }
+
+                            return dfuList.length > 0 ? (
+                              <div className="space-y-2.5">
+                                <HSwitchRow
+                                  label={`确认当前接入的硬件确为「${selectedBoardInfo?.display ?? '所选板型'}」（DFU 模式无法自动识别具体 PCB）`}
+                                  accent
+                                  checked={dfuBoardConfirm}
+                                  onChange={setDfuBoardConfirm}
+                                />
+                                <div className="space-y-1.5">
+                                  {dfuList.map((d) => (
+                                    <div
+                                      key={d.port}
+                                      className="flex items-center justify-between gap-2 py-0.5"
+                                    >
+                                      <div className="flex min-w-0 items-center gap-2">
+                                        <span className="font-mono text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                                          {d.port}
+                                        </span>
+                                        {(d.serial || d.location) && (
+                                          <span className="truncate font-mono text-[11px] text-zinc-400 dark:text-zinc-500">
+                                            {d.serial || d.location}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <HButton
+                                        variant="primary"
+                                        size="xs"
+                                        disabled={flashBusy || !selectedBoardInfo || !dfuBoardConfirm}
+                                        onClick={() =>
+                                          void startJob('firmware.flash_dongle_dfu', {
+                                            board: selectedBoardId,
+                                            port: d.port,
+                                          })
+                                        }
+                                      >
+                                        DFU 刷入
+                                      </HButton>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="text-xs text-zinc-500 dark:text-zinc-400">
+                                暂未检测到 DFU 串口，进入刷机模式后点右上角「扫描」
+                              </div>
+                            );
+                          })()}
+                        </div>
+                      </div>
+
+                      <GuideJobProgress jobStatus={jobStatus} />
+                    </div>
+                  )}
+
+                  {/* ==================== 5. RADIO ==================== */}
+                  {step === 'radio' && (
+                    <div className="space-y-3.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <HSegmented<'tk' | 'basestation'>
+                          value={radioSubTab}
+                          items={[
+                            { id: 'tk', label: '追踪器 / 手柄' },
+                            { id: 'basestation', label: '1.0 基站（可选）' },
+                          ]}
+                          onChange={(nextTab) => {
+                            setRadioSubTab(nextTab);
+                            if (!flashBusyRef.current) {
+                              setJobStatus(null);
+                              setBsConfirm(false);
+                            }
+                          }}
+                        />
+                      </div>
+
+                      {radioSubTab === 'tk' ? (
+                        <div className="space-y-3">
+                          {(() => {
+                            const allWired = fwScan?.wiredDevices ?? [];
+                            const bootDevices = allWired.filter((w) => Boolean(w.bootloader));
+                            const normalWired = allWired.filter((w) => !w.bootloader);
+
+                            return (
+                              <>
+                                {bootDevices.length > 0 && (
+                                  <div className="divide-y divide-rose-500/15 overflow-hidden rounded-xl border border-rose-500/25 bg-rose-500/[0.04] dark:divide-rose-400/15 dark:border-rose-400/25 dark:bg-rose-400/[0.06]">
+                                    <div className="flex items-center justify-between gap-2 px-4 py-2.5">
+                                      <div className="flex items-center gap-2">
+                                        <span className="text-xs font-semibold text-rose-900 dark:text-rose-100">
+                                          Bootloader 异常设备（需先修复）
+                                        </span>
+                                        <HBadge tone="rose" className="font-mono text-[10.5px]">
+                                          {bootDevices.length} 台
+                                        </HBadge>
+                                      </div>
+                                      <HButton
+                                        variant="danger"
+                                        size="xs"
+                                        disabled={flashBusy}
+                                        onClick={() =>
+                                          void startJob('firmware.exit_wired_bootloader', {
+                                            steamvr,
+                                          })
+                                        }
+                                      >
+                                        修复退出 Bootloader
+                                      </HButton>
+                                    </div>
+                                    <div className="divide-y divide-rose-500/10 dark:divide-rose-400/10">
+                                      {bootDevices.map((w) => (
+                                        <div
+                                          key={`boot:${w.serial}:${w.pid}`}
+                                          className="flex items-center justify-between gap-2 px-4 py-2"
+                                        >
+                                          <span className="truncate font-mono text-xs text-zinc-800 dark:text-zinc-100">
+                                            {w.modelName || 'Watchman v3 设备'} · {w.serial}
+                                          </span>
+                                          <span className="shrink-0 font-mono text-[11px] text-rose-700 dark:text-rose-300">
+                                            0x2301
+                                          </span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
+
+                                <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
+                                  <div className="flex items-center justify-between gap-2 px-4 py-2.5">
+                                    <div className="flex items-center gap-2">
+                                      <span className="text-xs font-semibold text-zinc-900 dark:text-white">
+                                        USB 有线连接设备
+                                      </span>
+                                      <HBadge tone="zinc" className="font-mono text-[10.5px]">
+                                        {normalWired.length > 0 ? `${normalWired.length} 台` : '未连接'}
+                                      </HBadge>
+                                    </div>
                                     <HButton
                                       variant="primary"
                                       size="xs"
-                                      disabled={flashBusy || !bsConfirm || !fwScan?.hasLhbsImage}
-                                      onClick={() =>
-                                        void startJob('firmware.flash_basestation', {
+                                      disabled={flashBusy || normalWired.length === 0}
+                                      onClick={() => {
+                                        const selected = normalWired.filter(
+                                          (w) => wiredSel[w.serial] ?? true,
+                                        );
+                                        const serials = selected.map((w) => w.serial);
+                                        if (serials.length === 0) {
+                                          toast('请至少勾选一台有线设备', true);
+                                          return;
+                                        }
+                                        void startJob('firmware.flash_wired', {
                                           restore: false,
-                                          driveMount: d.mount,
+                                          serials,
                                           steamvr,
-                                        })
-                                      }
+                                        });
+                                      }}
                                     >
-                                      刷入四基站固件
-                                    </HButton>
-                                    <HButton
-                                      variant="amber"
-                                      size="xs"
-                                      disabled={flashBusy || !bsConfirm || !fwScan?.hasStockBaseImage}
-                                      onClick={() =>
-                                        void startJob('firmware.flash_basestation', {
-                                          restore: true,
-                                          driveMount: d.mount,
-                                          steamvr,
-                                        })
-                                      }
-                                    >
-                                      还原原厂
+                                      刷入选中
                                     </HButton>
                                   </div>
+
+                                  {normalWired.length === 0 ? (
+                                    <div className="px-4 py-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
+                                      请用 USB 数据线将追踪器或手柄连接电脑，再点右上角「扫描」
+                                    </div>
+                                  ) : (
+                                    <div className="max-h-48 divide-y divide-zinc-900/[0.06] overflow-y-auto dark:divide-white/[0.07]">
+                                      {normalWired.map((w) => {
+                                        const on = wiredSel[w.serial] ?? true;
+                                        return (
+                                          <div
+                                            key={w.serial}
+                                            className="flex items-center justify-between gap-3 px-4 py-2.5"
+                                          >
+                                            <div className="flex min-w-0 items-center gap-2">
+                                              <span className="truncate text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                                                {w.modelName}
+                                              </span>
+                                              <span className="shrink-0 font-mono text-[11px] text-zinc-400 dark:text-zinc-500">
+                                                {w.serial}
+                                              </span>
+                                            </div>
+                                            <HSwitch
+                                              ariaLabel={`刷写有线设备 ${w.serial}`}
+                                              checked={on}
+                                              onChange={(v) =>
+                                                setWiredSel((prev) => ({ ...prev, [w.serial]: v }))
+                                              }
+                                            />
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
                                 </div>
-                              ))}
-                            </div>
+                              </>
+                            );
+                          })()}
+                        </div>
+                      ) : (
+                        <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
+                          <div className="p-4">
+                            <BaseStationCrpGuide frameless />
+                          </div>
+
+                          <div className="px-4 py-3">
+                            <HSwitchRow
+                              label="确认接入的是平前面板 1.0 基站（严禁用于曲面 2.0 基站）"
+                              accent
+                              checked={bsConfirm}
+                              onChange={setBsConfirm}
+                            />
+                          </div>
+
+                          <div className="bg-zinc-900/[0.02] px-4 py-2.5 dark:bg-white/[0.015]">
+                            {(fwScan?.baseStations?.length ?? 0) > 0 ? (
+                              <div className="space-y-1.5">
+                                {(fwScan?.baseStations ?? []).map((d) => (
+                                  <div
+                                    key={d.mount}
+                                    className="flex flex-wrap items-center justify-between gap-2 py-0.5"
+                                  >
+                                    <span className="truncate font-mono text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                                      {d.name} ({d.mount})
+                                      {d.usbSerial || d.usbPort
+                                        ? ` · ${d.usbSerial || d.usbPort}`
+                                        : ''}
+                                    </span>
+                                    <div className="flex items-center gap-1.5">
+                                      <HButton
+                                        variant="primary"
+                                        size="xs"
+                                        disabled={flashBusy || !bsConfirm || !fwScan?.hasLhbsImage}
+                                        onClick={() =>
+                                          void startJob('firmware.flash_basestation', {
+                                            restore: false,
+                                            driveMount: d.mount,
+                                            steamvr,
+                                          })
+                                        }
+                                      >
+                                        刷入四基站固件
+                                      </HButton>
+                                      <HButton
+                                        variant="secondary"
+                                        size="xs"
+                                        disabled={
+                                          flashBusy || !bsConfirm || !fwScan?.hasStockBaseImage
+                                        }
+                                        onClick={() =>
+                                          void startJob('firmware.flash_basestation', {
+                                            restore: true,
+                                            driveMount: d.mount,
+                                            steamvr,
+                                          })
+                                        }
+                                      >
+                                        还原原厂
+                                      </HButton>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              <div className="text-xs text-zinc-500 dark:text-zinc-400">
+                                暂未检测到 CRP DISABLD 刷机盘，按上方步骤操作后点右上角「扫描」
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      <GuideJobProgress jobStatus={jobStatus} />
+                    </div>
+                  )}
+
+                  {/* ==================== 6. PAIR ==================== */}
+                  {step === 'pair' && (
+                    <div className="space-y-3.5">
+                      <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
+                        {/* Receiver Status Row */}
+                        <div className="flex items-center justify-between gap-3 px-4 py-3">
+                          {targetDongle ? (
+                            <>
+                              <div className="flex min-w-0 items-center gap-2.5">
+                                {dongles.length > 1 ? (
+                                  <HSelect
+                                    value={targetDongle.serial}
+                                    options={dongles.map((d) => ({
+                                      value: d.serial,
+                                      label: `${d.boardName} · ${d.serial}`,
+                                    }))}
+                                    onChange={setPairDongleSerial}
+                                    className="w-68"
+                                  />
+                                ) : (
+                                  <span className="truncate text-xs font-semibold text-zinc-900 dark:text-white">
+                                    {targetDongle.boardName} ({targetDongle.serial})
+                                  </span>
+                                )}
+                                <span className="shrink-0 text-xs text-zinc-500 dark:text-zinc-400">
+                                  已配对 {targetDongle.paired} · 在线 {targetDongle.joined}
+                                </span>
+                              </div>
+                              <HBadge tone={targetDongle.pairing ? 'amber' : 'emerald'} dot>
+                                {targetDongle.pairing ? '配对中' : '在线'}
+                              </HBadge>
+                            </>
                           ) : (
-                            <div className="rounded-lg bg-white px-3 py-2 text-xs text-zinc-500 ring-1 ring-inset ring-zinc-900/[0.07] dark:bg-zinc-950/70 dark:text-zinc-400 dark:ring-white/8">
-                              按图示进 CRP DISABLD 盘后点「扫描」
-                            </div>
+                            <>
+                              <span className="text-xs text-zinc-500 dark:text-zinc-400">
+                                未检测到在线 Doorman 接收器
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => goToStep('dongle')}
+                                className="cursor-pointer text-xs font-semibold text-zinc-900 hover:underline dark:text-zinc-200"
+                              >
+                                返回刷接收器 →
+                              </button>
+                            </>
                           )}
                         </div>
-                      </div>
-                    )}
 
-                    <GuideJobProgress jobStatus={jobStatus} />
-                  </>
-                )}
-
-                {/* ==================== STEP 7: PAIR (配对) ==================== */}
-                {step === 'pair' && (
-                  <>
-                    <div className="flex items-center justify-between gap-3">
-                      <h3 className="text-base font-bold text-zinc-900 dark:text-white">
-                        无线配对
-                      </h3>
-                      <div className="flex items-center gap-2">
-                        {dongles.length > 1 && targetDongle && (
-                          <HSelect
-                            value={targetDongle.serial}
-                            options={dongles.map((d) => ({
-                              value: d.serial,
-                              label: `${d.boardName} · ${d.serial}`,
-                            }))}
-                            onChange={setPairDongleSerial}
-                            className="w-52"
-                          />
-                        )}
-                        <HButton
-                          variant="secondary"
-                          size="xs"
-                          onClick={() => void refreshDongles()}
-                        >
-                          <ArrowPathIcon className="size-3.5 text-zinc-500 dark:text-zinc-300" />
-                          刷新
-                        </HButton>
-                      </div>
-                    </div>
-
-                    {/* Slim Single-Line Dongle Status Strip */}
-                    <div className="flex items-center justify-between gap-3 rounded-xl bg-zinc-50 px-4 py-2.5 text-xs ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
-                      {targetDongle ? (
-                        <>
-                          <span className="font-semibold text-zinc-900 dark:text-white">
-                            {targetDongle.boardName} · 已配对 {targetDongle.paired} / 在线{' '}
-                            {targetDongle.joined}
-                          </span>
-                          <HBadge tone={targetDongle.pairing ? 'amber' : 'emerald'} dot>
-                            {targetDongle.pairing ? '配对中' : '在线'}
-                          </HBadge>
-                        </>
-                      ) : (
-                        <>
-                          <span className="text-zinc-500 dark:text-zinc-400">
-                            未检测到在线 Doorman 接收器
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => goToStep('dongle')}
-                            className="cursor-pointer font-medium text-zinc-800 hover:underline dark:text-zinc-200"
+                        {/* Pair Action */}
+                        <div className="p-4">
+                          <HButton
+                            variant={targetDongle?.pairing ? 'amber' : 'primary'}
+                            className="w-full"
+                            disabled={!targetDongle || pairingBusy}
+                            onClick={async () => {
+                              if (!targetDongle) return;
+                              setPairingBusy(true);
+                              try {
+                                if (targetDongle.pairing) {
+                                  await callBridge('dongles.stop_pair', {
+                                    serial: targetDongle.serial,
+                                    seconds: 30,
+                                    slot: -1,
+                                  });
+                                  toast('已停止配对');
+                                } else {
+                                  await callBridge('dongles.pair', {
+                                    serial: targetDongle.serial,
+                                    seconds: 30,
+                                    slot: -1,
+                                  });
+                                  toast('已开启 30s 配对窗口');
+                                }
+                                await refreshDongles();
+                              } catch (e) {
+                                toast(String(e), true);
+                              } finally {
+                                setPairingBusy(false);
+                              }
+                            }}
                           >
-                            去刷接收器 →
-                          </button>
-                        </>
-                      )}
-                    </div>
+                            <WifiIcon className="size-4" />
+                            {targetDongle?.pairing ? '停止配对' : '开启 30 秒配对窗口'}
+                          </HButton>
 
-                    {/* Clean Full-Width Single Pairing Card */}
-                    <div className="space-y-4 rounded-2xl bg-zinc-50 p-5 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-zinc-900/75 dark:ring-white/10">
-                      <div className="text-sm font-bold text-zinc-900 dark:text-white">
-                        无线配对
-                      </div>
-
-                      <HButton
-                        variant={targetDongle?.pairing ? 'amber' : 'primary'}
-                        className="w-full"
-                        disabled={!targetDongle || pairingBusy}
-                        onClick={async () => {
-                          if (!targetDongle) return;
-                          setPairingBusy(true);
-                          try {
-                            if (targetDongle.pairing) {
-                              await callBridge('dongles.stop_pair', {
-                                serial: targetDongle.serial,
-                                seconds: 30,
-                                slot: -1,
-                              });
-                              toast('已停止配对');
-                            } else {
-                              await callBridge('dongles.pair', {
-                                serial: targetDongle.serial,
-                                seconds: 30,
-                                slot: -1,
-                              });
-                              toast('已开启 30s 配对窗口');
-                            }
-                            await refreshDongles();
-                          } catch (e) {
-                            toast(String(e), true);
-                          } finally {
-                            setPairingBusy(false);
-                          }
-                        }}
-                      >
-                        <WifiIcon className="size-4" />
-                        {targetDongle?.pairing ? '停止配对' : '开启 30s 配对'}
-                      </HButton>
-
-                      <div className="space-y-1.5 text-xs text-zinc-600 dark:text-zinc-300">
-                        <div>Tracker：长按电源至蓝灯闪</div>
-                        <div>Index 手柄：系统键 + B 至蓝灯闪</div>
+                          <div className="mt-3.5 grid grid-cols-2 gap-3">
+                            <div className="rounded-lg bg-zinc-900/[0.03] px-3 py-2.5 dark:bg-white/[0.03]">
+                              <div className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                                追踪器 (Tracker)
+                              </div>
+                              <div className="mt-0.5 text-[11.5px] text-zinc-500 dark:text-zinc-400">
+                                长按电源键直至指示灯蓝闪
+                              </div>
+                            </div>
+                            <div className="rounded-lg bg-zinc-900/[0.03] px-3 py-2.5 dark:bg-white/[0.03]">
+                              <div className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                                手柄 (Index / Vive)
+                              </div>
+                              <div className="mt-0.5 text-[11.5px] text-zinc-500 dark:text-zinc-400">
+                                同按系统键 + B（或菜单键）至蓝闪
+                              </div>
+                            </div>
+                          </div>
+                        </div>
                       </div>
                     </div>
-                  </>
-                )}
+                  )}
 
-                {/* ==================== STEP 8: DONE (完成) ==================== */}
-                {step === 'done' && (
-                  <>
-                    <div className="flex items-center gap-3">
-                      <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-emerald-600/15 text-emerald-700 dark:bg-emerald-400/18 dark:text-emerald-300">
-                        <CheckCircleIcon className="size-5" />
+                  {/* ==================== 7. DONE ==================== */}
+                  {step === 'done' && (
+                    <div className="space-y-3.5">
+                      <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
+                        <div className="flex items-center justify-between px-4 py-3 text-xs">
+                          <span className="text-zinc-500 dark:text-zinc-400">SteamVR 定位驱动</span>
+                          <HBadge tone={st?.installed ? 'emerald' : 'amber'} dot>
+                            {st?.installed ? '已就绪' : '待安装'}
+                          </HBadge>
+                        </div>
+                        <div className="flex items-center justify-between px-4 py-3 text-xs">
+                          <span className="text-zinc-500 dark:text-zinc-400">无线连接方案</span>
+                          <span className="font-semibold text-zinc-900 dark:text-white">
+                            {wirelessMode === 'doorman' ? 'Doorman 方案' : '原装接收器'}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between px-4 py-3 text-xs">
+                          <span className="text-zinc-500 dark:text-zinc-400">接收器与配对</span>
+                          <span className="font-medium text-zinc-800 dark:text-zinc-200">
+                            {dongles.length > 0
+                              ? `在线 ${dongles.length} 台 · 已配对 ${totalPaired} / 在线 ${totalJoined}`
+                              : wirelessMode === 'doorman'
+                                ? '暂未检测到在线接收器'
+                                : '使用原装无线链路'}
+                          </span>
+                        </div>
                       </div>
-                      <h3 className="text-base font-bold text-zinc-900 dark:text-white">
-                        配置完成
-                      </h3>
-                    </div>
 
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      <HBadge tone={st?.installed ? 'emerald' : 'amber'} dot>
-                        {st?.installed ? '驱动已就绪' : '驱动待安装'}
-                      </HBadge>
-                      <HBadge tone={wirelessMode === 'doorman' ? 'sky' : 'zinc'}>
-                        {wirelessMode === 'doorman' ? 'Doorman 方案' : '原装接收器'}
-                      </HBadge>
-                      <HBadge tone={dongles.length > 0 ? 'emerald' : 'zinc'} dot>
-                        {dongles.length > 0
-                          ? `已检测 ${dongles.length} 台 · 配对 ${totalPaired} / 在线 ${totalJoined}`
-                          : wirelessMode === 'doorman'
-                            ? '暂未检测到 Doorman 棒'
-                            : '原装链路直连'}
-                      </HBadge>
+                      <div className="rounded-xl bg-zinc-900/[0.03] px-4 py-3 text-xs leading-relaxed text-zinc-600 ring-1 ring-inset ring-zinc-900/[0.06] dark:bg-white/[0.025] dark:text-zinc-400 dark:ring-white/[0.07]">
+                        日常添加新设备、开启配对或刷入新硬件，可随时在「设备」页面右上角点击「管理设备」。
+                      </div>
                     </div>
-                  </>
-                )}
+                  )}
+                </div>
               </div>
-            </div>
 
-            {/* Clean Sticky Footer */}
-            <div className="glass-panel-header flex shrink-0 items-center justify-between gap-3 border-t border-b-0 border-zinc-900/[0.08] px-6 py-3.5 dark:border-white/10">
-              <HButton variant="ghost" size="sm" disabled={flashBusy} onClick={handleRequestDismiss}>
-                跳过不再弹出
-              </HButton>
+              {/* Clean Sticky Footer */}
+              <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-zinc-900/[0.07] bg-zinc-900/[0.015] px-6 py-3.5 dark:border-white/[0.07] dark:bg-white/[0.01]">
+                <span className="font-mono text-xs tabular-nums text-zinc-400 dark:text-zinc-500">
+                  步骤 {currentStepIdx + 1} / {activeSteps.length}
+                </span>
 
-              <div className="flex items-center gap-2">
-                <HButton
-                  variant="secondary"
-                  size="sm"
-                  disabled={currentStepIdx === 0 || flashBusy}
-                  onClick={goPrev}
-                >
-                  <ChevronLeftIcon className="size-3.5" />
-                  上一步
-                </HButton>
-
-                {step === 'done' ? (
+                <div className="flex items-center gap-2">
                   <HButton
-                    variant="primary"
+                    variant="secondary"
                     size="sm"
-                    disabled={flashBusy}
-                    onClick={() => {
-                      if (!flashBusyRef.current) onClose('completed');
-                    }}
+                    disabled={currentStepIdx === 0 || flashBusy}
+                    onClick={goPrev}
                   >
-                    <CheckIcon className="size-3.5" />
-                    完成
+                    <ChevronLeftIcon className="size-3.5" />
+                    上一步
                   </HButton>
-                ) : (
-                  <HButton variant="primary" size="sm" disabled={flashBusy} onClick={goNext}>
-                    下一步
-                    <ChevronRightIcon className="size-3.5" />
-                  </HButton>
-                )}
-              </div>
+
+                  {step === 'done' ? (
+                    <HButton
+                      variant="primary"
+                      size="sm"
+                      disabled={flashBusy}
+                      onClick={() => {
+                        if (!flashBusyRef.current) onClose('completed');
+                      }}
+                    >
+                      <CheckIcon className="size-3.5" />
+                      完成配置
+                    </HButton>
+                  ) : (
+                    <HButton variant="primary" size="sm" disabled={flashBusy} onClick={goNext}>
+                      下一步
+                      <ChevronRightIcon className="size-3.5" />
+                    </HButton>
+                  )}
+                </div>
+              </footer>
             </div>
           </div>
         </DialogPanel>
@@ -2620,13 +2899,23 @@ export function SetupGuideModal({
 
       <HConfirmDialog
         open={open && pendingSteamvrJob !== null}
-        title="刷写前将强制结束 Steam / SteamVR"
+        title={
+          pendingSteamvrJob?.willSyncDriver
+            ? '刷写前将结束 SteamVR 并同步驱动'
+            : '刷写前将强制结束 Steam / SteamVR'
+        }
         description={
           pendingSteamvrJob
-            ? `检测到正在运行的进程（${pendingSteamvrJob.runtimes.join('、')}）。刷写固件前必须强制结束 Steam / SteamVR 以防 USB 冲突，确认后将自动结束并立即开始刷写。`
+            ? pendingSteamvrJob.willSyncDriver
+              ? `检测到正在运行的进程（${pendingSteamvrJob.runtimes.join('、')}），且 SteamVR 内的定位驱动需要同步更新。确认后将先强制结束进程并更新驱动，再开始硬件刷写。`
+              : `检测到正在运行的进程（${pendingSteamvrJob.runtimes.join('、')}）。刷写固件前必须强制结束 Steam / SteamVR 以防 USB 冲突，确认后将自动结束并立即开始刷写。`
             : ''
         }
-        confirmLabel="强制结束 SteamVR 并开始刷写"
+        confirmLabel={
+          pendingSteamvrJob?.willSyncDriver
+            ? '结束进程、更新驱动并刷写'
+            : '强制结束 SteamVR 并开始刷写'
+        }
         onClose={() => setPendingSteamvrJob(null)}
         onConfirm={() => {
           const job = pendingSteamvrJob;

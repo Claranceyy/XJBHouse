@@ -1,4 +1,4 @@
-import type { BridgeDongle, BridgeHopChannel, ExternalSpaceCalibStatus, FacePluginBundleState, FaceTrackingConfig, FaceTuningParams, FirmwareScanUsb, JobStatus, SavedSpaceCalibConfig, SpaceCalibManual, TelemetryState } from '../types';
+import type { BridgeDongle, BridgeHopChannel, DeviceTypeEntry, ExternalSpaceCalibStatus, FacePluginBundleState, FaceTrackingConfig, FaceTuningParams, FirmwareScanUsb, InstallerStatus, JobStatus, SavedSpaceCalibConfig, SpaceCalibManual, TelemetryLog, TelemetryState } from '../types';
 
 export function popcount16(mask: number): number {
   let m = mask & 0xffff;
@@ -58,8 +58,8 @@ function buildMockSpectrumBins(): {
       lossAvg,
       lossPeak: Number((lossAvg * 1.8).toFixed(1)),
       lossSamples: 240,
-      autoDropCount: idx === 6 ? 2 : 0,
-      autoDropSec: idx === 6 ? 12 : 0,
+      autoDropCount: idx === 1 ? 1 : idx === 6 ? 4 : idx === 7 ? 2 : idx === 12 ? 3 : 0,
+      autoDropSec: idx === 1 ? 6 : idx === 6 ? 26 : idx === 7 ? 12 : idx === 12 ? 18 : 0,
       rfValid: true,
       rfPeakDbm: peakDbm,
       rfAvgDbm: avgDbm,
@@ -93,6 +93,9 @@ export interface WebPreviewState {
   dongle: BridgeDongle;
   extraDongles: BridgeDongle[];
   runningRuntimes: string[];
+  installer: InstallerStatus;
+  deviceTypes: DeviceTypeEntry[];
+  logs: TelemetryLog[];
   usbScan: FirmwareScanUsb;
   mockJob: MockFlashJobRuntime | null;
   wiredFlashAttempts: number;
@@ -151,6 +154,7 @@ export function getWebPreviewState(): WebPreviewState {
     regionCheek: true,
     regionMouth: true,
     regionTongue: true,
+    shapeRanges: {},
   };
   const defaultFaceConfig: FaceTrackingConfig = {
     enabled: true,
@@ -202,7 +206,7 @@ export function getWebPreviewState(): WebPreviewState {
       boardName: 'Holyiot 21017',
       bootloader: 'nordic_dfu',
       bank: 1,
-      slotCount: 6,
+      slotCount: 10,
       uptimeMs: 428_000,
       joined: 4,
       paired: 5,
@@ -221,7 +225,7 @@ export function getWebPreviewState(): WebPreviewState {
       haveHopTuning: true,
       hopTuningSaved: true,
       hopAutoDropNow: 1,
-      hopAutoDropTotal: 2,
+      hopAutoDropTotal: 10,
       hopTuning: { ...initialTuning },
       savedHopTuning: { ...initialTuning },
       hopChannels,
@@ -434,8 +438,8 @@ export function getWebPreviewState(): WebPreviewState {
           relayPerSec: 0,
           relayRssi: 0,
         },
-        {
-          slot: 5,
+        ...[5, 6, 7, 8, 9].map((slot) => ({
+          slot,
           used: false,
           active: false,
           pairId: '',
@@ -455,47 +459,107 @@ export function getWebPreviewState(): WebPreviewState {
           lightPerSec: 0,
           relayPerSec: 0,
           relayRssi: 0,
-        },
+        })),
       ],
   };
 
-  const blockedIndexDongle: BridgeDongle = {
-    ...primaryDongle,
-    serial: 'OHDG-IDX77201A01',
-    firmware: 0x0034,
-    boardId: 7,
-    boardName: 'Valve Index Radio',
-    bootloader: 'valve_serial',
-    slotCount: 2,
-    joined: 0,
-    paired: 0,
-    satMask: 0,
-    relaying: false,
-    relaySats: [],
-    slots: primaryDongle.slots.slice(0, 2).map((s, idx) => ({
-      ...s,
-      slot: idx,
-      used: false,
-      active: false,
-      serial: '',
-      pairId: '',
-      nickname: '',
-      radioUpdate: false,
-      radioIncompatible: false,
-    })),
-    update: {
-      packaged: 0x0038,
-      packagedExt: 2,
-      ext: 0,
-      available: false,
-      blocked: 'Index 头显无线电仅支持原厂签名恢复，不支持自定义升级',
-    },
-  };
+  const searchParams =
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const isOutdatedMock = searchParams?.get('outdated') === '1';
+  const isConflictsMock = searchParams?.get('conflicts') === '1';
+  const nowSec = Date.now() / 1000;
 
   webPreviewState = {
     dongle: primaryDongle,
-    extraDongles: [blockedIndexDongle],
+    extraDongles: [],
     runningRuntimes: ['vrserver.exe', 'vrmonitor.exe', 'steam.exe'],
+    installer: {
+      product: 'XJBHouse',
+      version: '1.3.6-web',
+      steamvrRoot: 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR',
+      steamvrSaved: true,
+      steamvrValid: true,
+      driverFound: true,
+      installed: true,
+      installedVersion: isOutdatedMock ? '1.3.0' : '1.3.6',
+      driverOutdated: isOutdatedMock,
+      buildTime: 0,
+      hasStockBackup: true,
+      replaced: false,
+      packageHasDriver: true,
+      deviceAccessInstalled: true,
+      runningRuntimes: ['vrserver.exe', 'vrmonitor.exe', 'steam.exe'],
+      dataDir: 'C:\\Users\\demo\\AppData\\Local\\XJBHouse',
+    },
+    deviceTypes: [
+      {
+        serial: 'LHR-9A120001',
+        pid: 0x2015,
+        hwid: 0x0900000d,
+        modelName: 'VIVE Tracker 3.0',
+        kind: 'tracker',
+        error: '',
+      },
+      {
+        serial: 'LHR-4B7A3AB9',
+        pid: 0x2300,
+        hwid: 0x0900000a,
+        modelName: 'Valve Index Controller',
+        kind: 'controller',
+        error: '',
+      },
+    ],
+    logs: [
+      {
+        type: 'log',
+        t: nowSec - 48,
+        level: 'info',
+        serial: 'XJBHouse',
+        text: 'Web 交互预览模式已就绪（全部窗口与弹窗均使用模拟设备数据）',
+      },
+      {
+        type: 'log',
+        t: nowSec - 41,
+        level: 'info',
+        serial: 'RM-8F24A1',
+        text: '房间几何已收敛：2 台 LH2 基站在线，settleSigma = 1.2 mm',
+      },
+      {
+        type: 'log',
+        t: nowSec - 33,
+        level: 'info',
+        serial: 'DML-35A8C012',
+        text: 'Doorman 接收器已连接（Holyiot 21017 · FW 0x0034 · 4/5 槽位活跃）',
+      },
+      {
+        type: 'log',
+        t: nowSec - 24,
+        level: 'warn',
+        serial: 'LHR-9A120002',
+        text: '追踪器电量偏低 (16%)，建议尽快充电',
+      },
+      {
+        type: 'log',
+        t: nowSec - 17,
+        level: 'warn',
+        serial: 'LHR-9A120003',
+        text: '槽位 S2 无线电版本 0x6A000029 低于推荐版本，可在「设备」页点击升级',
+      },
+      {
+        type: 'log',
+        t: nowSec - 10,
+        level: 'info',
+        serial: 'SpaceCalib',
+        text: '连续校准已对齐（Quest 3 ↔ LHR-9A120001，实时偏差 1.4 mm）',
+      },
+      {
+        type: 'log',
+        t: nowSec - 4,
+        level: 'debug',
+        serial: 'FaceTrack',
+        text: 'OSCQuery 已匹配 Karin · FT v2 共 62/74 参数，输出 89.4 Hz',
+      },
+    ],
     mockJob: null,
     wiredFlashAttempts: 0,
     usbScan: {
@@ -619,10 +683,11 @@ export function getWebPreviewState(): WebPreviewState {
     },
     extCalib: {
       installed: true,
-      enabled: false,
-      processRunning: false,
+      enabled: isConflictsMock,
+      autolaunchEnabled: isConflictsMock,
+      processRunning: isConflictsMock,
       driverPath: 'C:\\Program Files\\OpenVR-SpaceCalibrator',
-      disabledByXjb: true,
+      disabledByXjb: !isConflictsMock,
     },
     savedSpaceCalib: {
       enabled: true,
@@ -689,7 +754,7 @@ export function getWebPreviewState(): WebPreviewState {
           sigma: 0.0011,
           status: 'learned',
           p: [-1.65, 2.25, -1.55],
-          q: [0.9239, -0.22, -0.31, -0.05],
+          q: [0.3713, -0.0926, -0.8965, -0.2235],
           faults: 0,
         },
         {
@@ -704,7 +769,7 @@ export function getWebPreviewState(): WebPreviewState {
           sigma: 0.0013,
           status: 'learned',
           p: [1.72, 2.28, 1.62],
-          q: [0.3827, -0.08, 0.91, 0.12],
+          q: [0.8965, -0.2235, 0.3713, 0.0926],
           faults: 0,
         },
       ],
@@ -981,7 +1046,7 @@ export function getWebPreviewState(): WebPreviewState {
         eyeValid: true,
         faceValid: true,
         offHeadMuted: false,
-        vrcftConflict: false,
+        vrcftConflict: isConflictsMock,
         sourceMode: 'auto',
         activeSource: 'vd',
         activeEyeSource: 'vd',
@@ -1027,28 +1092,13 @@ export function getWebPreviewState(): WebPreviewState {
         },
       },
       settings: {
-        smoothingMode: 0,
-        positionSmoothingMs: 60,
-        rotationSmoothingMs: 60,
-        fastPosSmoothingMs: 35,
-        fastRotSmoothingMs: 35,
-        fastRecoveryMs: 45,
-        antiOvershootPosSmoothingMs: 35,
-        antiOvershootRotSmoothingMs: 35,
-        antiOvershootRecoveryMs: 45,
-        antiOvershootStrength: 60,
-        predictWithAcceleration: false,
-        stockFilter: false,
+        predictionLevel: 50,
+        antiJitterLevel: 50,
+        antiFlyLevel: 50,
         useSteamVRRooms: true,
         steamvr: true,
         mixedLight: false,
-        trackerNames: {
-          'LHR-9A120001': '头',
-          'LHR-9A120002': '左足',
-          'LHR-9A120003': '腰',
-          'LHR-9A120004': '胸',
-          'LHR-9A120005': '右足',
-        },
+        trackerNames: {},
         baseStations: {
           running: true,
           library: true,
@@ -1144,10 +1194,15 @@ function resolveMockHmdOverride(
     },
     questpro: {
       model: 'Quest Pro',
-      manufacturer: 'Meta',
+      manufacturer: 'Oculus',
       trackingSystem: 'oculus',
+      serial: '1PASH5D1P17365',
       nativeLighthouse: false,
-      wireless: true,
+      battery: 0,
+      charging: false,
+      wireless: null,
+      resourceRoot: 'virtualdesktop',
+      registeredDeviceType: 'oculus/1PASH5D1P17365',
       displayLatencyMs: 36.2,
     },
     quest2: {
@@ -1175,11 +1230,13 @@ function resolveMockHmdOverride(
     },
     pico4: {
       model: 'PICO 4 Pro',
-      manufacturer: 'PICO',
+      manufacturer: 'Pico',
       trackingSystem: 'pico',
       serial: 'PA7J10MGH204',
       nativeLighthouse: false,
-      wireless: true,
+      battery: null,
+      charging: false,
+      wireless: null,
       displayLatencyMs: 35.1,
     },
     avp: {
@@ -1297,7 +1354,7 @@ function resolveMockHmdOverride(
   };
 
   const patch = presets[preset];
-  return patch ? { ...baseHmd, ...patch } : { ...baseHmd };
+  return patch ? { ...baseHmd, registeredDeviceType: '', resourceRoot: '', ...patch } : { ...baseHmd };
 }
 
 export function cloneMockTelemetry(t: TelemetryState): TelemetryState {

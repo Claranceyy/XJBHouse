@@ -6,6 +6,7 @@ export interface ErrorBoundaryProps {
   scope?: 'app' | 'view';
   resetKey?: string | number;
   title?: string;
+  onError?: (error: Error, info: React.ErrorInfo) => void;
 }
 
 interface ErrorBoundaryState {
@@ -34,6 +35,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
       componentStack: info?.componentStack ?? '',
     });
     console.error('[XJBHouse ErrorBoundary]', error, info?.componentStack);
+    this.props.onError?.(error, info);
   }
 
   public componentDidUpdate(prevProps: ErrorBoundaryProps): void {

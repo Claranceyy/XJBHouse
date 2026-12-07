@@ -91,6 +91,18 @@ TEST(WatchmanOutputTest, DetectsNotFoundSkippedAndErrorLinesOnZeroExit) {
 
   EXPECT_EQ(ClassifyWatchmanOutput(0, {"Failed to send image"}, &reason), WatchmanOutcome::Failed);
   EXPECT_EQ(ClassifyWatchmanOutput(0, {"Unable to read image"}, &reason), WatchmanOutcome::Failed);
+
+  // Explicit target success must win when unrelated USB devices logged "Skipping ...",
+  // and usernames/paths containing "failed" must not trigger a false failure.
+  EXPECT_EQ(ClassifyWatchmanOutput(
+                0,
+                {
+                    "Loading C:\\Users\\failed_user\\doorman.fw",
+                    "Skipping device LHR-OTHER001",
+                    "Successfully updated firmware",
+                },
+                &reason),
+            WatchmanOutcome::Ok);
 }
 
 TEST(WatchmanOutputTest, NonZeroExitCodeIsAlwaysFailed) {
@@ -475,6 +487,94 @@ TEST(DoormanSerialMatchTest, MatchesRawUsbSerialAgainstOhdgPrefixedManagerSerial
   EXPECT_TRUE(lh::slimevr_flash::SerialMatches("bb8ca2a2a7a84f67", "OHDG-BB8CA2A2A7A84F67"));
   EXPECT_TRUE(lh::slimevr_flash::SerialMatches("OHDG-BB8CA2A2A7A84F67", "OHDG-BB8CA2A2A7A84F67"));
   EXPECT_FALSE(lh::slimevr_flash::SerialMatches("BB8CA2A2A7A84F67", "OHDG-0000000000000000"));
+}
+
+TEST(Uf2ImageValidationTest, AcceptsValidImageAndRejectsCorruptOrMisalignedData) {
+  auto makeValidUf2 = [](uint32_t blocks) {
+    std::vector<uint8_t> data(size_t(blocks) * 512u, 0u);
+    auto putU32 = [&](size_t off, uint32_t v) {
+      data[off + 0] = uint8_t(v & 0xFFu);
+      data[off + 1] = uint8_t((v >> 8) & 0xFFu);
+      data[off + 2] = uint8_t((v >> 16) & 0xFFu);
+      data[off + 3] = uint8_t((v >> 24) & 0xFFu);
+    };
+    for (uint32_t i = 0; i < blocks; ++i) {
+      const size_t base = size_t(i) * 512u;
+      putU32(base + 0, 0x0A324655u);
+      putU32(base + 4, 0x9E5D5157u);
+      putU32(base + 16, 256u);
+      putU32(base + 20, i);
+      putU32(base + 24, blocks);
+      putU32(base + 508, 0x0AB16F30u);
+    }
+    return data;
+  };
+
+  std::string err;
+  auto good = makeValidUf2(3);
+  EXPECT_TRUE(ValidateUf2Image(good, &err)) << err;
+
+  EXPECT_FALSE(ValidateUf2Image({}, &err));
+
+  auto truncated = good;
+  truncated.pop_back();
+  EXPECT_FALSE(ValidateUf2Image(truncated, &err));
+
+  auto badMagic = good;
+  badMagic[512] ^= 0xFFu;
+  EXPECT_FALSE(ValidateUf2Image(badMagic, &err));
+
+  auto badEndMagic = good;
+  badEndMagic[508] ^= 0x01u;
+  EXPECT_FALSE(ValidateUf2Image(badEndMagic, &err));
+
+  auto badPayload = good;
+  badPayload[16] = 0xFFu;
+  badPayload[17] = 0x01u;  // 511 > 476
+  EXPECT_FALSE(ValidateUf2Image(badPayload, &err));
+
+  auto badCount = good;
+  badCount[24] = 99u;  // numBlocks mismatch
+  EXPECT_FALSE(ValidateUf2Image(badCount, &err));
+}
+
+TEST(WiredBatchUniquenessTest, RejectsMultipleTracker10WandOrBootloadersAllowsMultipleNewer) {
+  WiredDevice t3a{"LHR-AAA00001", 0x2300, {0x85040000u, "VIVE Tracker 3.0", RadioFamily::Newer, true}, 0, false};
+  WiredDevice t3b{"LHR-AAA00002", 0x2300, {0x85040000u, "VIVE Tracker 3.0", RadioFamily::Newer, true}, 0, false};
+  WiredDevice t1a{"LHR-T1000001", 0x2022, {0x84010000u, "VIVE Tracker 1.0", RadioFamily::Tracker10, true}, 0, false};
+  WiredDevice t1b{"LHR-T1000002", 0x2022, {0x84010000u, "VIVE Tracker 1.0", RadioFamily::Tracker10, true}, 0, false};
+  WiredDevice wanda{"LHR-WND00001", 0x2012, {0x81010500u, "VIVE Wand", RadioFamily::Tracker10, true}, 0, false};
+  WiredDevice wandb{"LHR-WND00002", 0x2012, {0x81010500u, "VIVE Wand", RadioFamily::Tracker10, true}, 0, false};
+  WiredDevice bl1{"(Watchman v3 bootloader)", 0x2301, {0, "Watchman v3 Bootloader", RadioFamily::Newer, true}, 0, true};
+  WiredDevice bl2{"(Watchman v3 bootloader)", 0x2301, {0, "Watchman v3 Bootloader", RadioFamily::Newer, true}, 0, true};
+
+  std::string err;
+  // Multiple Newer (2.0/3.0/Index) trackers + single Tracker 1.0 are safe (Newer uses -s <serial>).
+  EXPECT_TRUE(ValidateWiredFlashBatchUniqueness({t3a, t3b, t1a}, {t3a, t3b, t1a}, &err)) << err;
+  // Two Tracker 1.0 attached while flashing one or both must be rejected.
+  EXPECT_FALSE(ValidateWiredFlashBatchUniqueness({t1a, t1b}, {t1a}, &err));
+  EXPECT_NE(err.find("Tracker 1.0"), std::string::npos);
+  // Two Vive Wands attached while flashing a wand must be rejected.
+  err.clear();
+  EXPECT_FALSE(ValidateWiredFlashBatchUniqueness({wanda, wandb}, {wanda}, &err));
+  EXPECT_NE(err.find("VIVE 手柄"), std::string::npos);
+  // Two Watchman v3 bootloaders attached while flashing bootloader must be rejected.
+  err.clear();
+  EXPECT_FALSE(ValidateWiredFlashBatchUniqueness({bl1, bl2}, {bl1}, &err));
+  EXPECT_NE(err.find("Bootloader"), std::string::npos);
+  // Two Tracker 1.0 attached while ONLY flashing Newer trackers (with -s) is still allowed.
+  err.clear();
+  EXPECT_TRUE(ValidateWiredFlashBatchUniqueness({t3a, t1a, t1b}, {t3a}, &err)) << err;
+}
+
+TEST(FirmwareFlashLockTest, IsLockedReflectsExclusiveLockStateWithoutLeaking) {
+  EXPECT_FALSE(lh::platform::FirmwareFlashLock::IsLocked());
+  {
+    lh::platform::FirmwareFlashLock held;
+    ASSERT_TRUE(held.TryAcquire());
+    EXPECT_TRUE(lh::platform::FirmwareFlashLock::IsLocked());
+  }
+  EXPECT_FALSE(lh::platform::FirmwareFlashLock::IsLocked());
 }
 
 }  // namespace

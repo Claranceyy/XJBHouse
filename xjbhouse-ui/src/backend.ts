@@ -6,7 +6,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 export type WindowResizeDirection = Parameters<
   ReturnType<typeof getCurrentWindow>['startResizeDragging']
 >[0];
-import type { AppInfo, FaceCustomRule, FacePluginBundleState, OtaChannelMode, OtaCheckResult, OtaProgressEvent, TelemetryLog, TelemetryState, VrInputEvent } from './types';
+import type { AppInfo, ChangelogFetchResult, FaceCustomRule, FacePluginBundleState, OtaChannelMode, OtaCheckResult, OtaProgressEvent, TelemetryLog, TelemetryState, VrInputEvent } from './types';
 
 export function formatBridgeError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -15,12 +15,12 @@ export function formatBridgeError(err: unknown): string {
 
 export async function getAppInfo(): Promise<AppInfo> {
   if (!hasTauri()) {
-    const isUrlOverlay =
-      typeof window !== 'undefined' &&
-      new URLSearchParams(window.location.search).get('overlay') === '1';
+    const searchParams =
+      typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+    const isUrlOverlay = searchParams?.get('overlay') === '1';
     return {
       product: 'XJBHouse',
-      version: '1.3.5.02-web',
+      version: '1.3.6-web',
       bridge_loaded: true,
       bridge_path: 'web-preview-mock',
       telemetry_port: 36840,
@@ -32,6 +32,7 @@ export async function getAppInfo(): Promise<AppInfo> {
         driver_dir: null,
         initial_page: null,
         open_tab: null,
+        ota_rollback_error: searchParams?.get('otaRollbackError') || null,
       },
     };
   }
@@ -51,7 +52,7 @@ export async function getTelemetrySnapshot(): Promise<{
       connected: true,
       port: 36840,
       state: cloneMockTelemetry(st.telemetry),
-      logs: [],
+      logs: st.logs.map((item) => ({ ...item })),
     };
   }
   return invoke('xjb_telemetry_snapshot');
@@ -90,6 +91,11 @@ export async function setWindowTheme(mode: 'system' | 'light' | 'dark'): Promise
   }
 }
 
+export function setUiVisible(visible: boolean): void {
+  if (!hasTauri()) return;
+  invoke('xjb_set_ui_visible', { visible }).catch(() => {});
+}
+
 export async function showVrKeyboard(
   description: string,
   existing: string,
@@ -125,8 +131,8 @@ export async function checkAppUpdate(
       typeof window !== 'undefined' &&
       new URLSearchParams(window.location.search).get('outdated') === '1';
     return {
-      currentVersion: '1.3.5.02-web',
-      latestVersion: isOutdatedMock ? '1.4.0' : '1.3.5.02',
+      currentVersion: '1.3.6-web',
+      latestVersion: isOutdatedMock ? '1.4.0' : '1.3.6',
       hasUpdate: isOutdatedMock,
       releaseName: isOutdatedMock ? 'XJBHouse v1.4.0 稳定版' : '',
       notes: isOutdatedMock
@@ -144,13 +150,89 @@ export async function checkAppUpdate(
   return invoke<OtaCheckResult>('xjb_check_update', { channel, customMirror });
 }
 
+export async function fetchAppChangelog(
+  channel: OtaChannelMode = 'auto',
+  customMirror = '',
+  forceRefresh = false,
+): Promise<ChangelogFetchResult> {
+  if (!hasTauri()) {
+    const isOutdatedMock =
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('outdated') === '1';
+    return {
+      entries: isOutdatedMock
+        ? [
+            {
+              tag: 'v1.4.0',
+              releaseName: 'XJBHouse v1.4.0 稳定版',
+              notes:
+                '### 本次更新亮点\n- **驱动页实时更新日志**：支持在线拉取 GitHub Releases 历史版本并内置离线兜底\n- **射频趋势与信道拉黑**：新增 1Hz 信号/丢包双轴曲线与 16 信道可点击拉黑统计\n- **头显校准与 VR 面板**：修复外部 SpaceCalibrator 残留自启与 VR 滑条粘连',
+              publishedAt: '2026-12-08T01:00:00Z',
+              releasePageUrl: 'https://github.com/Claranceyy/XJBHouse/releases/tag/v1.4.0',
+            },
+          ]
+        : [],
+      source: isOutdatedMock ? 'preview-mock' : '',
+      error: '',
+    };
+  }
+  return invoke<ChangelogFetchResult>('xjb_fetch_changelog', {
+    channel,
+    customMirror,
+    forceRefresh,
+  });
+}
+
 export async function downloadAndApplyUpdate(
   downloadUrl: string,
   channel: OtaChannelMode = 'auto',
   customMirror = '',
 ): Promise<void> {
   if (!hasTauri()) {
-    throw new Error('在线更新仅在桌面端可用');
+    const { emitWebEvent } = await import('./preview/state');
+    const total = 18_432_000;
+    const steps: OtaProgressEvent[] = [
+      {
+        stage: 'downloading',
+        percent: 24,
+        downloadedBytes: Math.round(total * 0.24),
+        totalBytes: total,
+        message: '正在下载模拟更新包 (24%)...',
+      },
+      {
+        stage: 'downloading',
+        percent: 68,
+        downloadedBytes: Math.round(total * 0.68),
+        totalBytes: total,
+        message: '正在下载模拟更新包 (68%)...',
+      },
+      {
+        stage: 'verifying',
+        percent: 88,
+        downloadedBytes: total,
+        totalBytes: total,
+        message: '正在校验 SHA-256 摘要...',
+      },
+      {
+        stage: 'extracting',
+        percent: 96,
+        downloadedBytes: total,
+        totalBytes: total,
+        message: '正在解压缩更新文件...',
+      },
+      {
+        stage: 'done',
+        percent: 100,
+        downloadedBytes: total,
+        totalBytes: total,
+        message: '模拟更新流程完成（浏览器预览不覆盖本地文件）',
+      },
+    ];
+    for (const ev of steps) {
+      emitWebEvent('xjb://ota-progress', ev);
+      await new Promise((resolve) => window.setTimeout(resolve, 260));
+    }
+    return;
   }
   await invoke('xjb_apply_update', { downloadUrl, channel, customMirror });
 }
@@ -465,21 +547,72 @@ export async function setFlashGuard(active: boolean): Promise<void> {
   }
 }
 
-export interface PicoConnectConfigResult {
-  ok: boolean;
+export interface PicoConnectFtStatus {
+  installed: boolean;
+  configured: boolean;
+  hasBackup: boolean;
+  picoRunning: boolean;
   path: string;
+  parseError: string | null;
+}
+
+export interface PicoConnectConfigResult extends PicoConnectFtStatus {
+  ok: boolean;
+  verified: boolean;
   message: string;
+}
+
+let mockPicoConfigured = false;
+const MOCK_PICO_CONFIG_PATH = 'C:\\Users\\demo\\AppData\\Roaming\\PICO Connect\\setting.json';
+
+export async function getPicoConnectFaceTrackingStatus(): Promise<PicoConnectFtStatus> {
+  if (!hasTauri()) {
+    return {
+      installed: true,
+      configured: mockPicoConfigured,
+      hasBackup: mockPicoConfigured,
+      picoRunning: false,
+      path: MOCK_PICO_CONFIG_PATH,
+      parseError: null,
+    };
+  }
+  return invoke<PicoConnectFtStatus>('xjb_get_pico_connect_ft_status');
 }
 
 export async function configurePicoConnectFaceTracking(): Promise<PicoConnectConfigResult> {
   if (!hasTauri()) {
+    mockPicoConfigured = true;
     return {
       ok: true,
-      path: 'C:\\Users\\demo\\AppData\\Roaming\\PICO Connect\\setting.json',
-      message: '已写入 PICO Connect 面捕兼容模式 (faceTrackingTransferProtocol=2, UDP 29765)，请重启 PICO Connect 后生效',
+      verified: true,
+      installed: true,
+      configured: true,
+      hasBackup: true,
+      picoRunning: false,
+      path: MOCK_PICO_CONFIG_PATH,
+      parseError: null,
+      message: '已写入 PICO Connect 面捕兼容模式并通过校验 (UDP 29765)',
     };
   }
   return invoke<PicoConnectConfigResult>('xjb_configure_pico_connect_ft');
+}
+
+export async function restorePicoConnectFaceTracking(): Promise<PicoConnectConfigResult> {
+  if (!hasTauri()) {
+    mockPicoConfigured = false;
+    return {
+      ok: true,
+      verified: true,
+      installed: true,
+      configured: false,
+      hasBackup: false,
+      picoRunning: false,
+      path: MOCK_PICO_CONFIG_PATH,
+      parseError: null,
+      message: '已恢复 PICO Connect 默认面捕配置并通过校验',
+    };
+  }
+  return invoke<PicoConnectConfigResult>('xjb_restore_pico_connect_ft');
 }
 
 export type { OtaChannelMode, OtaCheckResult, OtaProgressEvent, VrInputEvent };

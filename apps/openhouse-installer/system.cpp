@@ -261,16 +261,20 @@ namespace {
 #ifdef _WIN32
 const wchar_t* kHosts[] = {L"steam.exe", L"steamwebhelper.exe", L"vrserver.exe", L"vrmonitor.exe", L"vrcompositor.exe",
                            L"vrdashboard.exe", L"vrwebhelper.exe", L"vrstartup.exe", L"vrservice.exe", L"monado-service.exe",
+                           L"lhsession.exe", L"doorman-dongle-manager.exe", L"openhouse-installer.exe",
                            L"openhouse-overlay.exe", L"update-checker.exe", L"openhouse-check.exe"};
 std::vector<std::pair<DWORD, std::string>> Hosts() {
   std::vector<std::pair<DWORD, std::string>> found;
+  const DWORD selfPid = GetCurrentProcessId();
   HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
   if (snap == INVALID_HANDLE_VALUE) return found;
   PROCESSENTRY32W e{};
   e.dwSize = sizeof e;
-  for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e))
+  for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e)) {
+    if (e.th32ProcessID == selfPid) continue;
     for (const wchar_t* name : kHosts)
       if (_wcsicmp(e.szExeFile, name) == 0) found.emplace_back(e.th32ProcessID, Utf8(fs::path(e.szExeFile)));
+  }
   CloseHandle(snap);
   return found;
 }
@@ -367,14 +371,16 @@ std::wstring QuoteWindowsArg(const std::wstring& w) {
   return out;
 }
 #else
-const char* kHosts[] = {"vrserver", "vrmonitor", "vrcompositor", "vrdashboard", "vrwebhelper", "vrstartup", "monado-service", "wivrn-server"};
+const char* kHosts[] = {"vrserver", "vrmonitor", "vrcompositor", "vrdashboard", "vrwebhelper", "vrstartup",
+                        "monado-service", "wivrn-server", "lhsession", "doorman-dongle-manager", "openhouse-installer"};
 std::vector<std::pair<int, std::string>> Hosts() {
   std::vector<std::pair<int, std::string>> found;
+  const int selfPid = int(getpid());
   DIR* d = opendir("/proc");
   if (!d) return found;
   while (dirent* e = readdir(d)) {
     const int pid = std::atoi(e->d_name);
-    if (pid <= 0) continue;
+    if (pid <= 0 || pid == selfPid) continue;
     std::string comm;
     if (!ReadFile(fs::path("/proc") / e->d_name / "comm", &comm)) continue;
     while (!comm.empty() && (comm.back() == '\n' || comm.back() == ' ')) comm.pop_back();
@@ -405,6 +411,9 @@ std::vector<std::string> RunningRuntimes() {
   std::vector<std::string> names;
   for (const auto& [pid, name] : Hosts())
     if (std::find(names.begin(), names.end(), name) == names.end()) names.push_back(name);
+#ifdef _WIN32
+  if (!ExternalXjbProcesses().empty()) names.push_back("xjbhouse.exe (--overlay)");
+#endif
   return names;
 }
 
@@ -461,9 +470,12 @@ bool CloseRuntimes() {
       CloseHandle(h);
     }
   }
-  if (!Hosts().empty()) return false;
+  for (int i = 0; i < 20 && !ExternalXjbProcesses().empty(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  if (!Hosts().empty() || !ExternalXjbProcesses().empty()) return false;
   std::this_thread::sleep_for(std::chrono::milliseconds(500));  // file handles go a moment after the process
-  return Hosts().empty();
+  return Hosts().empty() && ExternalXjbProcesses().empty();
 #else
   std::set<int> signaledPids;
   auto signalPass = [&](int sig, bool* allDenied) -> bool {

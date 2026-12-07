@@ -1,41 +1,85 @@
-import { UnassignedDevices, type UnassignedDeviceItem } from '../components/UnassignedDevices';
-import { calibrationCommand, saveCalibration } from '../calibration';
+import {
+  CALIB_SPEED_SPECS,
+  CalibSoundSynth,
+  DEFAULT_SAVED_SPACE_CALIB,
+  DEFAULT_SPACE_CALIB_MANUAL,
+  SPACE_CALIB_MANUAL_AXES,
+  calibrationCommand,
+  loadCalibPrefs,
+  readCalibCountdownPref,
+  readCalibSoundPref,
+  roundCalibStep,
+  saveCalibration,
+  writeCalibCountdownPref,
+  writeCalibSoundPref,
+  type CalibSpeed,
+} from '../calibration';
 import { BodyBindingsWriter, loadSharedBodyMap } from '../bodyMap';
+import {
+  DEFAULT_FACE_CONFIG,
+  FACE_REGION_ITEMS,
+  SHAPE_RANGE_ITEMS,
+  VR_QUICK_FACE_SLIDERS,
+  buildNextShapeRanges,
+  formatShapeRangeValue,
+  loadSavedFaceConfig,
+  mergeFaceConfig,
+  resolveFaceTuning,
+  sanitizeShapeRanges,
+  sendFaceTrackingUpdate,
+  type ShapeRangeItemDef,
+} from '../faceTracking';
+import {
+  TRACKING_DIMENSIONS,
+  TRACKING_PRESETS,
+  applyDriverTrackingPreset,
+  driverSupportsThreeSliders as checkDriverSupportsThreeSliders,
+  matchesTrackingPreset,
+  readTrackingSliderValue,
+  setDriverTrackingSetting,
+  snapTrackingPercent,
+  type TrackingSliderKey,
+} from '../trackingParams';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AdjustmentsHorizontalIcon,
   ArrowPathIcon,
-  BoltIcon,
-  CheckCircleIcon,
+  ArrowUturnLeftIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   CpuChipIcon,
+  CubeTransparentIcon,
+  EyeIcon,
   EyeSlashIcon,
+  PauseIcon,
   PlayIcon,
   StopIcon,
-  XMarkIcon,
 } from '@heroicons/react/20/solid';
 import {
   callBridge,
   onEvent,
-  sendTelemetryCmd,
   setVrOverlayHighFps,
   showVrKeyboard,
 } from '../backend';
+import { CalibrationStage, type CalibDoneBanner } from '../components/CalibrationStage';
 import {
   TARKOV_BODY_SLOTS,
   TARKOV_SLOT_BY_ID,
   TarkovBodyHud,
   applyTarkovHudSkinLocal,
-  matchSlotByNickname,
   type TarkovBodySlotId,
-  type TarkovHudSlotKey,
   type TarkovSlotStatus,
 } from '../components/TarkovBodyHud';
 import { PixelAuroraBackdrop } from '../components/PointerEffects';
 import { HBadge, PixelBrandMark } from '../components/ui';
-import { useBaseNames } from '../lib/baseNames';
+import { resolveHmdStatusMeta } from '../lib/hmdStatus';
 import type {
+  FaceTrackingConfig,
+  FaceTuningParams,
   SavedSpaceCalibConfig,
   SharedBodyMapEntry,
   SharedBodyMapPayload,
+  SpaceCalibManual,
   TelemetryBase,
   TelemetryDevice,
   TelemetryExternalDevice,
@@ -45,20 +89,25 @@ import type {
   VrInputEvent,
 } from '../types';
 
+const DEFAULT_MANUAL = DEFAULT_SPACE_CALIB_MANUAL;
+const DEFAULT_SAVED_CALIB = DEFAULT_SAVED_SPACE_CALIB;
+const SPEED_ITEMS = CALIB_SPEED_SPECS;
+
+const COUNTDOWN_ITEMS: ReadonlyArray<{ value: number; label: string }> = [
+  { value: 0, label: '立即' },
+  { value: 3, label: '3 秒' },
+  { value: 5, label: '5 秒' },
+];
+
+const roundStep = roundCalibStep;
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
 const OVERLAY_REF_W = 1280;
 const OVERLAY_REF_H = 800;
 const CLICK_SLOP_PX = 28;
-
-const DEFAULT_SAVED_CALIB: SavedSpaceCalibConfig = {
-  enabled: true,
-  autoApply: true,
-  speed: 'normal',
-  refSerial: 'hmd',
-  targetSerial: '',
-  continuous: false,
-  contTrackerSerial: '',
-  hideHeadTracker: false,
-};
 
 function normalizeBatteryPct(raw: number | null | undefined): number | null {
   if (raw === null || raw === undefined || !Number.isFinite(raw)) return null;
@@ -145,23 +194,457 @@ interface VrDragPayload {
   sourceSlot?: TarkovBodySlotId;
 }
 
-interface CalibDoneBanner {
-  mode: 'static' | 'continuous';
-  rmsErrorMm: number;
-  axisCoveragePct: number;
-  qualityGrade: string;
-  elapsedSec: number;
-}
-
 const DRAG_THRESHOLD_PX = 8;
 
-function formatElapsedTime(sec: number): string {
-  const clamped = Math.max(0, Number.isFinite(sec) ? sec : 0);
-  const mins = Math.floor(clamped / 60);
-  const rem = clamped - mins * 60;
-  const whole = Math.floor(rem);
-  const tenths = Math.floor((rem - whole) * 10);
-  return `${String(mins).padStart(2, '0')}:${String(whole).padStart(2, '0')}.${tenths}`;
+function VrParamSliderRow({
+  label,
+  value,
+  min = 0,
+  max = 100,
+  step = 5,
+  unit = '%',
+  signedPlus = false,
+  disabled,
+  onChange,
+  onCommit,
+  onStep,
+  onDragStateChange,
+}: {
+  label: string;
+  value: number;
+  min?: number;
+  max?: number;
+  step?: number;
+  unit?: string;
+  signedPlus?: boolean;
+  disabled: boolean;
+  onChange: (val: number) => void;
+  onCommit: (val: number) => void;
+  onStep: (delta: number) => void;
+  onDragStateChange?: (dragging: boolean) => void;
+}) {
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const draggingRef = useRef(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const latestRef = useRef(value);
+  if (!draggingRef.current) {
+    latestRef.current = value;
+  }
+
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  const onCommitRef = useRef(onCommit);
+  onCommitRef.current = onCommit;
+  const onDragStateChangeRef = useRef(onDragStateChange);
+  onDragStateChangeRef.current = onDragStateChange;
+
+  const span = Math.max(1, max - min);
+  const fillRatio = clamp((value - min) / span, 0, 1);
+  const formattedValue = `${signedPlus && value > 0 ? '+' : ''}${value}${unit}`;
+
+  const computeFromClientX = useCallback(
+    (clientX: number): number => {
+      const el = trackRef.current;
+      if (!el) return latestRef.current;
+      const rect = el.getBoundingClientRect();
+      const ratio = clamp((clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+      const raw = min + ratio * span;
+      const stepped = min + Math.round((raw - min) / step) * step;
+      return clamp(Math.round(stepped), min, max);
+    },
+    [min, max, span, step],
+  );
+  const computeRef = useRef(computeFromClientX);
+  computeRef.current = computeFromClientX;
+
+  // Global window pointer listeners while dragging: synthetic VR PointerEvents cannot use
+  // setPointerCapture, so releasing the VR trigger outside the 32px track must still terminate
+  // the drag cleanly on window (and self-heal immediately if buttons === 0 on move).
+  useEffect(() => {
+    if (!isDragging) return;
+
+    const finishDrag = (clientX?: number) => {
+      if (!draggingRef.current) return;
+      draggingRef.current = false;
+      setIsDragging(false);
+      onDragStateChangeRef.current?.(false);
+      const next =
+        typeof clientX === 'number' && Number.isFinite(clientX)
+          ? computeRef.current(clientX)
+          : latestRef.current;
+      latestRef.current = next;
+      onCommitRef.current(next);
+    };
+
+    const onWinPointerMove = (e: PointerEvent) => {
+      if (!draggingRef.current) return;
+      if ((e.buttons & 1) === 0) {
+        finishDrag(e.clientX);
+        return;
+      }
+      const next = computeRef.current(e.clientX);
+      if (next !== latestRef.current) {
+        latestRef.current = next;
+        onChangeRef.current(next);
+      }
+    };
+
+    const onWinPointerUp = (e: PointerEvent) => {
+      if (typeof e.button === 'number' && e.button > 0) return;
+      finishDrag(e.clientX);
+    };
+
+    const onWinPointerCancel = () => {
+      finishDrag();
+    };
+
+    const onWinBlur = () => {
+      finishDrag();
+    };
+
+    window.addEventListener('pointermove', onWinPointerMove);
+    window.addEventListener('pointerup', onWinPointerUp);
+    window.addEventListener('pointercancel', onWinPointerCancel);
+    window.addEventListener('blur', onWinBlur);
+    return () => {
+      window.removeEventListener('pointermove', onWinPointerMove);
+      window.removeEventListener('pointerup', onWinPointerUp);
+      window.removeEventListener('pointercancel', onWinPointerCancel);
+      window.removeEventListener('blur', onWinBlur);
+      if (draggingRef.current) {
+        draggingRef.current = false;
+        onDragStateChangeRef.current?.(false);
+      }
+    };
+  }, [isDragging]);
+
+  const trackNode = (
+    <div
+      ref={trackRef}
+      data-vr-action="true"
+      data-vr-slider="true"
+      role="slider"
+      aria-label={label}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      aria-valuenow={value}
+      onPointerDown={(e) => {
+        if (disabled || e.button !== 0) return;
+        e.preventDefault();
+        if (!draggingRef.current) {
+          draggingRef.current = true;
+          setIsDragging(true);
+          onDragStateChangeRef.current?.(true);
+        }
+        const next = computeFromClientX(e.clientX);
+        latestRef.current = next;
+        onChange(next);
+      }}
+      className={`relative flex h-6 min-w-0 flex-1 items-center rounded-lg px-1 ${
+        disabled ? 'pointer-events-none opacity-40' : 'cursor-pointer'
+      }`}
+    >
+      <div className="pointer-events-none relative h-[7px] w-full overflow-hidden rounded-[4px] bg-white/[0.12]">
+        <div
+          className="xjb-slider-fill h-full w-full origin-left will-change-transform"
+          style={{ transform: `scaleX(${fillRatio})` }}
+        />
+        <div className="pixel-segment-overlay absolute inset-0" />
+      </div>
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute top-1/2 h-3.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-[3px] bg-white shadow-[0_0_8px_rgba(255,255,255,0.65)]"
+        style={{ left: `calc(4px + (100% - 8px) * ${fillRatio})` }}
+      />
+    </div>
+  );
+
+  return (
+    <div className="glass-well flex shrink-0 flex-col gap-0.5 rounded-xl px-2.5 py-1">
+      <div className="flex items-center justify-between gap-2 leading-none">
+        <span className="truncate text-xs leading-none font-bold text-zinc-100">{label}</span>
+        <span className="xjb-val-pill shrink-0 rounded px-1.5 py-0.5 font-mono text-[10.5px] leading-none font-bold tabular-nums">
+          {formattedValue}
+        </span>
+      </div>
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          aria-label={`减小 ${label}`}
+          disabled={disabled || value <= min}
+          onClick={() => onStep(-step)}
+          className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md bg-white/[0.06] font-mono text-sm leading-none font-bold text-zinc-100 transition-colors hover:bg-white/[0.13] disabled:pointer-events-none disabled:opacity-30"
+        >
+          −
+        </button>
+        {trackNode}
+        <button
+          type="button"
+          aria-label={`增大 ${label}`}
+          disabled={disabled || value >= max}
+          onClick={() => onStep(step)}
+          className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md bg-white/[0.06] font-mono text-sm leading-none font-bold text-zinc-100 transition-colors hover:bg-white/[0.13] disabled:pointer-events-none disabled:opacity-30"
+        >
+          +
+        </button>
+      </div>
+    </div>
+  );
+}
+
+const EYE_SHAPE_RANGE_ITEMS = SHAPE_RANGE_ITEMS.filter((i) => i.group === 'eye');
+const FACE_SHAPE_RANGE_ITEMS = SHAPE_RANGE_ITEMS.filter((i) => i.group === 'face');
+
+function VrShapeRangeRow({
+  item,
+  minVal,
+  maxVal,
+  disabled,
+  onChange,
+  onCommit,
+  onReset,
+  onDragStateChange,
+}: {
+  item: ShapeRangeItemDef;
+  minVal: number;
+  maxVal: number;
+  disabled: boolean;
+  onChange: (mn: number, mx: number) => void;
+  onCommit: (mn: number, mx: number) => void;
+  onReset: () => void;
+  onDragStateChange?: (dragging: boolean) => void;
+}) {
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const activeHandleRef = useRef<'min' | 'max' | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const dragPairRef = useRef<[number, number]>([minVal, maxVal]);
+  if (!activeHandleRef.current) {
+    dragPairRef.current = [minVal, maxVal];
+  }
+
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  const onCommitRef = useRef(onCommit);
+  onCommitRef.current = onCommit;
+  const onDragStateChangeRef = useRef(onDragStateChange);
+  onDragStateChangeRef.current = onDragStateChange;
+
+  const signed = item.lo < 0;
+  const span = Math.max(0.01, item.hi - item.lo);
+  const minRatio = clamp((minVal - item.lo) / span, 0, 1);
+  const maxRatio = clamp((maxVal - item.lo) / span, 0, 1);
+  const modified = Math.abs(minVal - item.lo) >= 0.005 || Math.abs(maxVal - item.hi) >= 0.005;
+
+  const computeFromClientX = useCallback(
+    (clientX: number): number => {
+      const el = trackRef.current;
+      if (!el) return item.lo;
+      const rect = el.getBoundingClientRect();
+      const ratio = clamp((clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+      const raw = item.lo + ratio * span;
+      const stepped = item.lo + Math.round((raw - item.lo) / 0.05) * 0.05;
+      return clamp(Math.round(stepped * 100) / 100, item.lo, item.hi);
+    },
+    [item.lo, item.hi, span],
+  );
+  const computeRef = useRef(computeFromClientX);
+  computeRef.current = computeFromClientX;
+
+  const applyHandleValue = useCallback(
+    (handle: 'min' | 'max', rawVal: number): [number, number] => {
+      const [curMin, curMax] = dragPairRef.current;
+      const nextMin = handle === 'min' ? clamp(rawVal, item.lo, curMax) : curMin;
+      const nextMax = handle === 'max' ? clamp(rawVal, curMin, item.hi) : curMax;
+      return [nextMin, nextMax];
+    },
+    [item.lo, item.hi],
+  );
+  const applyRef = useRef(applyHandleValue);
+  applyRef.current = applyHandleValue;
+
+  // Global window pointer listeners while dragging: ensures VR trigger release off-track
+  // always terminates the dual-thumb drag cleanly without sticky state.
+  useEffect(() => {
+    if (!isDragging) return;
+
+    const finishDrag = (clientX?: number) => {
+      const handle = activeHandleRef.current;
+      if (!handle) return;
+      if (typeof clientX === 'number' && Number.isFinite(clientX)) {
+        dragPairRef.current = applyRef.current(handle, computeRef.current(clientX));
+      }
+      activeHandleRef.current = null;
+      setIsDragging(false);
+      onDragStateChangeRef.current?.(false);
+      const [mn, mx] = dragPairRef.current;
+      onCommitRef.current(mn, mx);
+    };
+
+    const onWinPointerMove = (e: PointerEvent) => {
+      const handle = activeHandleRef.current;
+      if (!handle) return;
+      if ((e.buttons & 1) === 0) {
+        finishDrag(e.clientX);
+        return;
+      }
+      const [prevMin, prevMax] = dragPairRef.current;
+      const [nextMin, nextMax] = applyRef.current(handle, computeRef.current(e.clientX));
+      if (nextMin !== prevMin || nextMax !== prevMax) {
+        dragPairRef.current = [nextMin, nextMax];
+        onChangeRef.current(nextMin, nextMax);
+      }
+    };
+
+    const onWinPointerUp = (e: PointerEvent) => {
+      if (typeof e.button === 'number' && e.button > 0) return;
+      finishDrag(e.clientX);
+    };
+
+    const onWinPointerCancel = () => {
+      finishDrag();
+    };
+
+    const onWinBlur = () => {
+      finishDrag();
+    };
+
+    window.addEventListener('pointermove', onWinPointerMove);
+    window.addEventListener('pointerup', onWinPointerUp);
+    window.addEventListener('pointercancel', onWinPointerCancel);
+    window.addEventListener('blur', onWinBlur);
+    return () => {
+      window.removeEventListener('pointermove', onWinPointerMove);
+      window.removeEventListener('pointerup', onWinPointerUp);
+      window.removeEventListener('pointercancel', onWinPointerCancel);
+      window.removeEventListener('blur', onWinBlur);
+      if (activeHandleRef.current) {
+        activeHandleRef.current = null;
+        onDragStateChangeRef.current?.(false);
+      }
+    };
+  }, [isDragging]);
+
+  const beginDrag = (e: React.PointerEvent<HTMLElement>, forcedHandle?: 'min' | 'max') => {
+    if (disabled || e.button !== 0) return;
+    e.preventDefault();
+    const rawVal = computeFromClientX(e.clientX);
+    let handle: 'min' | 'max';
+    if (forcedHandle) {
+      handle = forcedHandle;
+    } else {
+      const distMin = Math.abs(rawVal - minVal);
+      const distMax = Math.abs(rawVal - maxVal);
+      if (Math.abs(distMin - distMax) < 1e-4) {
+        handle = rawVal < minVal ? 'min' : 'max';
+      } else {
+        handle = distMin < distMax ? 'min' : 'max';
+      }
+    }
+    const wasIdle = !activeHandleRef.current;
+    activeHandleRef.current = handle;
+    dragPairRef.current = [minVal, maxVal];
+    if (wasIdle) {
+      setIsDragging(true);
+      onDragStateChangeRef.current?.(true);
+    }
+    const [nextMin, nextMax] = applyHandleValue(handle, rawVal);
+    dragPairRef.current = [nextMin, nextMax];
+    onChange(nextMin, nextMax);
+  };
+
+  return (
+    <div
+      className={`glass-well flex shrink-0 flex-col gap-0.5 rounded-xl px-2.5 py-1 ${
+        disabled ? 'opacity-40' : ''
+      }`}
+    >
+      <div className="flex items-center justify-between gap-2 leading-none">
+        <span className="truncate text-xs leading-none font-bold text-zinc-100">{item.label}</span>
+        <div className="flex shrink-0 items-center gap-1">
+          <span
+            className={`rounded px-1.5 py-0.5 font-mono text-[10.5px] leading-none font-bold tabular-nums ${
+              modified ? 'xjb-val-pill' : 'bg-white/[0.06] text-zinc-400'
+            }`}
+          >
+            {formatShapeRangeValue(minVal, signed)} ~ {formatShapeRangeValue(maxVal, signed)}
+          </span>
+          {modified && (
+            <button
+              type="button"
+              disabled={disabled}
+              aria-label={`重置 ${item.label} 限幅`}
+              onClick={onReset}
+              className="flex size-4 cursor-pointer items-center justify-center rounded bg-white/[0.08] text-zinc-200 transition-colors hover:bg-white/[0.16] disabled:pointer-events-none"
+            >
+              <ArrowUturnLeftIcon className="size-2.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div
+        ref={trackRef}
+        data-vr-action="true"
+        data-vr-slider="true"
+        onPointerDown={(e) => beginDrag(e)}
+        className={`relative flex h-[18px] w-full items-center rounded-md px-1 ${
+          disabled ? 'pointer-events-none' : 'cursor-pointer'
+        }`}
+      >
+        <div className="pointer-events-none relative h-[6px] w-full overflow-hidden rounded-[3px] bg-white/[0.12]">
+          <div
+            className="xjb-slider-fill absolute inset-y-0"
+            style={{
+              left: `${minRatio * 100}%`,
+              width: `${Math.max(0, (maxRatio - minRatio) * 100)}%`,
+            }}
+          />
+          <div className="pixel-segment-overlay absolute inset-0" />
+          {signed && (
+            <div className="absolute inset-y-0 left-1/2 w-[1.5px] -translate-x-1/2 bg-white/40" />
+          )}
+        </div>
+
+        {/* Min thumb */}
+        <div
+          role="slider"
+          data-vr-action="true"
+          data-vr-slider="true"
+          aria-label={`${item.label} 下限`}
+          aria-valuemin={Math.round(item.lo * 100)}
+          aria-valuemax={Math.round(maxVal * 100)}
+          aria-valuenow={Math.round(minVal * 100)}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            beginDrag(e, 'min');
+          }}
+          style={{ left: `calc(4px + (100% - 8px) * ${minRatio})` }}
+          className={`absolute top-1/2 h-3 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-[3px] bg-white shadow-[0_0_8px_rgba(255,255,255,0.65)] ${
+            minRatio > 0.7 ? 'z-30' : 'z-20'
+          }`}
+        />
+
+        {/* Max thumb */}
+        <div
+          role="slider"
+          data-vr-action="true"
+          data-vr-slider="true"
+          aria-label={`${item.label} 上限`}
+          aria-valuemin={Math.round(minVal * 100)}
+          aria-valuemax={Math.round(item.hi * 100)}
+          aria-valuenow={Math.round(maxVal * 100)}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            beginDrag(e, 'max');
+          }}
+          style={{ left: `calc(4px + (100% - 8px) * ${maxRatio})` }}
+          className={`absolute top-1/2 h-3 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-[3px] bg-white shadow-[0_0_8px_rgba(255,255,255,0.65)] ${
+            minRatio > 0.7 ? 'z-20' : 'z-30'
+          }`}
+        />
+      </div>
+    </div>
+  );
 }
 
 export function VrOverlayView({
@@ -169,7 +652,7 @@ export function VrOverlayView({
   initialVisible,
   isUrlPreview,
   accentRgb = null,
-  appVersion = '1.3.5.02',
+  appVersion = '1.3.6',
   liveStateRef,
   subscribeTelemetry,
 }: {
@@ -196,8 +679,6 @@ export function VrOverlayView({
   const bodyWritingRef = useRef(false);
   const sharedBodyMapInFlightRef = useRef<Promise<void> | null>(null);
   const mountedRef = useRef(true);
-  const [selectedSlot, setSelectedSlot] = useState<TarkovHudSlotKey | null>(null);
-  const [selectedUnassignedKey, setSelectedUnassignedKey] = useState<string | null>(null);
   const [hudNotice, setHudNotice] = useState<{ text: string; err: boolean } | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
 
@@ -212,14 +693,21 @@ export function VrOverlayView({
     started: boolean;
   } | null>(null);
   const vrDragActiveRef = useRef(false);
-  const suppressClickUntilRef = useRef(0);
+  const vrSliderDragCountRef = useRef(0);
+  const [sliderDragging, setSliderDragging] = useState(false);
+  const handleSliderDragStateChange = useCallback((dragging: boolean) => {
+    const next = Math.max(0, vrSliderDragCountRef.current + (dragging ? 1 : -1));
+    vrSliderDragCountRef.current = next;
+    setSliderDragging(next > 0);
+  }, []);
 
   // Full-window calibration countdown, timer & completion state
+  const [countdownSec, setCountdownSec] = useState<number>(() => readCalibCountdownPref(3));
+  const [countdownTotalMs, setCountdownTotalMs] = useState<number>(3000);
   const [vrPrepCountdown, setVrPrepCountdown] = useState<number>(0);
-  const [vrCountdownFrac, setVrCountdownFrac] = useState<number>(1);
-  const countdownStartRef = useRef<number>(0);
+  const [countdownStartMs, setCountdownStartMs] = useState<number>(0);
   const pendingVrCalibRef = useRef<
-    | { kind: 'static'; refSerial: string; targetSerial: string; speed: 'fast' | 'normal' | 'slow' }
+    | { kind: 'static'; refSerial: string; targetSerial: string; speed: CalibSpeed }
     | { kind: 'continuous_reset' }
     | null
   >(null);
@@ -229,6 +717,28 @@ export function VrOverlayView({
   const prevCalibActiveRef = useRef<boolean>(false);
   const [calibDoneBanner, setCalibDoneBanner] = useState<CalibDoneBanner | null>(null);
   const doneBannerTimerRef = useRef<number | null>(null);
+
+  // Top-level right sidebar tabs: Spatial Calibration | Tracking Parameters | Eye & Face Tracking
+  const [rightPanelTab, setRightPanelTab] = useState<'calib' | 'tracking' | 'face'>('calib');
+  const [calibPanelTab, setCalibPanelTab] = useState<'options' | 'manual'>('options');
+  const [faceSubTab, setFaceSubTab] = useState<'switches' | 'tuning' | 'ranges'>('switches');
+  const [faceRangeGroup, setFaceRangeGroup] = useState<'eye' | 'face'>('eye');
+  const [savedFaceConfig, setSavedFaceConfig] = useState<FaceTrackingConfig>(DEFAULT_FACE_CONFIG);
+  const [faceTuningScope, setFaceTuningScope] = useState<'global' | 'avatar'>('global');
+  const [draftFaceTuning, setDraftFaceTuning] = useState<FaceTuningParams | null>(null);
+  const faceDraftTimerRef = useRef<number | null>(null);
+  const [trackingDraft, setTrackingDraft] = useState<Partial<Record<TrackingSliderKey, number>>>({});
+  const [trackingBusy, setTrackingBusy] = useState<boolean>(false);
+  const [manualCoarseStep, setManualCoarseStep] = useState<boolean>(false);
+  const [manualDraft, setManualDraft] = useState<SpaceCalibManual>(DEFAULT_MANUAL);
+  const manualSettleUntilRef = useRef<number>(0);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => readCalibSoundPref());
+  const soundEnabledRef = useRef(soundEnabled);
+  soundEnabledRef.current = soundEnabled;
+  const soundRef = useRef<CalibSoundSynth | null>(null);
+  if (!soundRef.current) {
+    soundRef.current = new CalibSoundSynth();
+  }
 
   const cursorRef = useRef<HTMLDivElement | null>(null);
   const cursorRingRef = useRef<HTMLDivElement | null>(null);
@@ -280,24 +790,52 @@ export function VrOverlayView({
     return task;
   }, []);
 
+  const refreshSavedFaceConfig = useCallback(async () => {
+    try {
+      const cfg = await loadSavedFaceConfig();
+      if (mountedRef.current) {
+        setSavedFaceConfig(cfg);
+      }
+    } catch {
+      // Ignore if bridge not ready
+    }
+  }, []);
+
+  const refreshCalibPrefs = useCallback(async () => {
+    const prefs = await loadCalibPrefs();
+    if (mountedRef.current) {
+      setSoundEnabled(prefs.soundEnabled);
+      setCountdownSec(prefs.countdownSec);
+    }
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     void refreshSavedConfig();
+    void refreshSavedFaceConfig();
     void refreshSharedBodyMap();
+    void refreshCalibPrefs();
     return () => {
       mountedRef.current = false;
       if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
       if (renderTimerRef.current !== null) window.clearTimeout(renderTimerRef.current);
       if (doneBannerTimerRef.current !== null) window.clearTimeout(doneBannerTimerRef.current);
+      if (faceDraftTimerRef.current !== null) window.clearTimeout(faceDraftTimerRef.current);
+      soundRef.current?.dispose();
+      soundRef.current = null;
     };
-  }, [refreshSavedConfig, refreshSharedBodyMap]);
+  }, [refreshSavedConfig, refreshSavedFaceConfig, refreshSharedBodyMap, refreshCalibPrefs]);
 
   // Sync telemetry & shared body map/skin ONLY while visible in VR (0 React re-renders while hidden)
   useEffect(() => {
     if (!effectiveVisible) return;
     setRenderState(liveStateRef.current);
     void refreshSavedConfig();
+    if (!telemetryConnected) {
+      void refreshSavedFaceConfig();
+    }
     void refreshSharedBodyMap();
+    void refreshCalibPrefs();
     if (isUrlPreview) return;
     const syncId = window.setInterval(() => {
       void refreshSharedBodyMap();
@@ -311,7 +849,9 @@ export function VrOverlayView({
     telemetryConnected,
     liveStateRef,
     refreshSavedConfig,
+    refreshSavedFaceConfig,
     refreshSharedBodyMap,
+    refreshCalibPrefs,
   ]);
 
   useEffect(() => {
@@ -343,12 +883,51 @@ export function VrOverlayView({
           prev.spaceCalib?.state !== next.spaceCalib?.state ||
           prev.spaceCalib?.samplesCollected !== next.spaceCalib?.samplesCollected ||
           prev.spaceCalib?.enabled !== next.spaceCalib?.enabled ||
+          prev.spaceCalib?.autoApply !== next.spaceCalib?.autoApply ||
+          prev.spaceCalib?.speed !== next.spaceCalib?.speed ||
+          prev.spaceCalib?.refSerial !== next.spaceCalib?.refSerial ||
+          prev.spaceCalib?.targetSerial !== next.spaceCalib?.targetSerial ||
+          prev.spaceCalib?.contTrackerSerial !== next.spaceCalib?.contTrackerSerial ||
           prev.spaceCalib?.continuous !== next.spaceCalib?.continuous ||
+          prev.spaceCalib?.mountLearned !== next.spaceCalib?.mountLearned ||
           prev.spaceCalib?.hideHeadTracker !== next.spaceCalib?.hideHeadTracker ||
           prev.spaceCalib?.qualityGrade !== next.spaceCalib?.qualityGrade ||
           prev.spaceCalib?.needsMultiAxisHint !== next.spaceCalib?.needsMultiAxisHint ||
           prev.spaceCalib?.qualityHint !== next.spaceCalib?.qualityHint ||
-          prev.spaceCalib?.lastError !== next.spaceCalib?.lastError;
+          prev.spaceCalib?.lastError !== next.spaceCalib?.lastError ||
+          prev.spaceCalib?.manual?.xCm !== next.spaceCalib?.manual?.xCm ||
+          prev.spaceCalib?.manual?.yCm !== next.spaceCalib?.manual?.yCm ||
+          prev.spaceCalib?.manual?.zCm !== next.spaceCalib?.manual?.zCm ||
+          prev.spaceCalib?.manual?.yawDeg !== next.spaceCalib?.manual?.yawDeg ||
+          prev.spaceCalib?.manual?.pitchDeg !== next.spaceCalib?.manual?.pitchDeg ||
+          prev.spaceCalib?.manual?.rollDeg !== next.spaceCalib?.manual?.rollDeg ||
+          prev.spaceCalib?.manual?.scalePct !== next.spaceCalib?.manual?.scalePct ||
+          prev.settings?.predictionLevel !== next.settings?.predictionLevel ||
+          prev.settings?.antiJitterLevel !== next.settings?.antiJitterLevel ||
+          prev.settings?.antiFlyLevel !== next.settings?.antiFlyLevel ||
+          prev.settings?.useSteamVRRooms !== next.settings?.useSteamVRRooms ||
+          prev.settings?.mixedLight !== next.settings?.mixedLight ||
+          prev.settings?.mixedLightControllers !== next.settings?.mixedLightControllers ||
+          prev.settings?.mixedLightTrackers !== next.settings?.mixedLightTrackers ||
+          prev.settings?.mixedLightScout !== next.settings?.mixedLightScout ||
+          prev.settings?.mixedLightRotorReference !== next.settings?.mixedLightRotorReference ||
+          prev.settings?.mixedLightPreferLh2 !== next.settings?.mixedLightPreferLh2 ||
+          prev.faceTracking?.enabled !== next.faceTracking?.enabled ||
+          prev.faceTracking?.paused !== next.faceTracking?.paused ||
+          prev.faceTracking?.activeSource !== next.faceTracking?.activeSource ||
+          prev.faceTracking?.avatarId !== next.faceTracking?.avatarId ||
+          prev.faceTracking?.matchedParams !== next.faceTracking?.matchedParams ||
+          prev.faceTracking?.offHeadMuted !== next.faceTracking?.offHeadMuted ||
+          prev.faceTracking?.usingAvatarOverride !== next.faceTracking?.usingAvatarOverride ||
+          prev.faceTracking?.config?.enabled !== next.faceTracking?.config?.enabled ||
+          prev.faceTracking?.config?.paused !== next.faceTracking?.config?.paused ||
+          prev.faceTracking?.config?.eyeEnabled !== next.faceTracking?.config?.eyeEnabled ||
+          prev.faceTracking?.config?.faceEnabled !== next.faceTracking?.config?.faceEnabled ||
+          prev.faceTracking?.config?.sourceMode !== next.faceTracking?.config?.sourceMode ||
+          prev.faceTracking?.config?.autoCloseOnOffHead !== next.faceTracking?.config?.autoCloseOnOffHead ||
+          prev.faceTracking?.config?.sendVrcNativeEye !== next.faceTracking?.config?.sendVrcNativeEye ||
+          prev.faceTracking?.config?.binaryEncoding !== next.faceTracking?.config?.binaryEncoding ||
+          prev.faceTracking?.config?.usePerAvatarConfig !== next.faceTracking?.config?.usePerAvatarConfig;
 
         if (discreteChanged || elapsed >= minGap) {
           lastRenderAtRef.current = now;
@@ -482,7 +1061,7 @@ export function VrOverlayView({
       }
 
       if (ev.kind === 'leave') {
-        if (isPressed || vrDragActiveRef.current) {
+        if (isPressed || vrDragActiveRef.current || vrSliderDragCountRef.current > 0) {
           dispatchSyntheticPointer('pointercancel', 0);
         }
         isPressed = false;
@@ -512,7 +1091,7 @@ export function VrOverlayView({
       if (ev.kind === 'move') {
         updateCrosshair(true);
         dispatchSyntheticPointer('pointermove', isPressed ? 1 : 0);
-        if (vrDragActiveRef.current) {
+        if (vrDragActiveRef.current || vrSliderDragCountRef.current > 0) {
           setHoverTarget(null);
           return;
         }
@@ -522,9 +1101,14 @@ export function VrOverlayView({
       }
 
       if (ev.kind === 'down') {
+        if (typeof ev.button === 'number' && ev.button !== 0) {
+          return;
+        }
+        if (isPressed || vrDragActiveRef.current || vrSliderDragCountRef.current > 0) {
+          dispatchSyntheticPointer('pointercancel', 0);
+        }
         isPressed = true;
         updateCrosshair(true);
-        dispatchSyntheticPointer('pointerdown', 1);
         const actionEl = findActionElement(pos.x, pos.y);
         setHoverTarget(actionEl);
         clearDownLock();
@@ -532,44 +1116,65 @@ export function VrOverlayView({
           actionEl.setAttribute('data-vr-active', 'true');
           downLock = { el: actionEl, x: pos.x, y: pos.y };
         }
+        dispatchSyntheticPointer('pointerdown', 1);
         return;
       }
 
       if (ev.kind === 'up') {
+        if (typeof ev.button === 'number' && ev.button !== 0) {
+          return;
+        }
         const wasDragging = vrDragActiveRef.current;
-        isPressed = false;
-        updateCrosshair(true);
-        dispatchSyntheticPointer('pointerup', 0);
+        const wasSliderDragging = vrSliderDragCountRef.current > 0;
         const locked = downLock.el;
         const dist = Math.hypot(pos.x - downLock.x, pos.y - downLock.y);
+        isPressed = false;
+        updateCrosshair(true);
         clearDownLock();
+        dispatchSyntheticPointer('pointerup', 0);
 
-        if (wasDragging) {
+        if (wasDragging || wasSliderDragging) {
           return;
         }
 
-        if (locked && dist <= CLICK_SLOP_PX && !isDisabledEl(locked)) {
+        if (locked && locked.getAttribute('data-vr-slider') === 'true') {
+          return;
+        }
+
+        const currentAction = findActionElement(pos.x, pos.y);
+        if (
+          locked &&
+          !isDisabledEl(locked) &&
+          (dist <= CLICK_SLOP_PX || currentAction === locked)
+        ) {
           triggerVrClick(locked);
           return;
         }
 
-        const hit = document.elementFromPoint(pos.x, pos.y);
-        if (hit instanceof HTMLInputElement && (hit.type === 'text' || hit.type === 'number')) {
-          activeInputEl = hit;
-          void showVrKeyboard(hit.placeholder || '输入内容', hit.value, 1);
-          return;
-        }
-
-        const fallbackBtn = findActionElement(pos.x, pos.y);
-        if (fallbackBtn && !isDisabledEl(fallbackBtn)) {
-          triggerVrClick(fallbackBtn);
+        if (!locked && dist <= CLICK_SLOP_PX) {
+          const hit = document.elementFromPoint(pos.x, pos.y);
+          if (hit instanceof HTMLInputElement && (hit.type === 'text' || hit.type === 'number')) {
+            activeInputEl = hit;
+            void showVrKeyboard(hit.placeholder || '输入内容', hit.value, 1);
+          }
         }
       }
     };
 
     void (async () => {
       const u1 = await onEvent<{ visible: boolean }>('xjb://vr-visibility', (v) => {
-        if (!disposed) setOverlayVisible(Boolean(v?.visible));
+        if (disposed) return;
+        const vis = Boolean(v?.visible);
+        if (!vis) {
+          if (isPressed || vrDragActiveRef.current || vrSliderDragCountRef.current > 0) {
+            dispatchSyntheticPointer('pointercancel', 0);
+          }
+          isPressed = false;
+          setHoverTarget(null);
+          clearDownLock();
+          updateCrosshair(false);
+        }
+        setOverlayVisible(vis);
       });
       const u2 = await onEvent<VrInputEvent | VrInputEvent[]>('xjb://vr-input', (payload) => {
         if (disposed || !payload) return;
@@ -615,6 +1220,32 @@ export function VrOverlayView({
   const isContinuousOn = sc?.continuous ?? savedConfig.continuous;
   const hideHeadTracker = sc?.hideHeadTracker ?? savedConfig.hideHeadTracker;
   const activeContSerial = sc?.contTrackerSerial ?? savedConfig.contTrackerSerial;
+  const effectiveSpeed: CalibSpeed = sc?.speed ?? savedConfig.speed ?? 'normal';
+
+  useEffect(() => {
+    const m = sc?.manual;
+    if (!m || performance.now() < manualSettleUntilRef.current) return;
+    const next: SpaceCalibManual = {
+      xCm: roundStep(m.xCm ?? 0, 0.5),
+      yCm: roundStep(m.yCm ?? 0, 0.5),
+      zCm: roundStep(m.zCm ?? 0, 0.5),
+      yawDeg: roundStep(m.yawDeg ?? 0, 0.5),
+      pitchDeg: roundStep(m.pitchDeg ?? 0, 0.5),
+      rollDeg: roundStep(m.rollDeg ?? 0, 0.5),
+      scalePct: roundStep(m.scalePct ?? 100, 0.1),
+    };
+    setManualDraft((prev) =>
+      prev.xCm === next.xCm &&
+      prev.yCm === next.yCm &&
+      prev.zCm === next.zCm &&
+      prev.yawDeg === next.yawDeg &&
+      prev.pitchDeg === next.pitchDeg &&
+      prev.rollDeg === next.rollDeg &&
+      prev.scalePct === next.scalePct
+        ? prev
+        : next,
+    );
+  }, [sc?.manual]);
 
   const persistCalibration = async (patch: Partial<SavedSpaceCalibConfig>) => {
     const saved = await saveCalibration(telemetryConnected, patch);
@@ -650,16 +1281,6 @@ export function VrOverlayView({
     };
   }, [state]);
 
-  const trackerNames = useMemo<Record<string, string>>(() => {
-    const raw = state?.settings?.trackerNames;
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-      if (typeof v === 'string' && v.trim()) out[k] = v.trim();
-    }
-    return out;
-  }, [state?.settings]);
-
   const lhDevices = useMemo<TelemetryDevice[]>(() => {
     if (!state) return [];
     return (state.devices ?? []).filter(
@@ -677,7 +1298,6 @@ export function VrOverlayView({
     return [...state.externalDevices].filter((ed) => ed.connected).sort((a, b) => rank(a) - rank(b));
   }, [state?.externalDevices]);
 
-  const [baseNames] = useBaseNames();
   const knownBases = useMemo<TelemetryBase[]>(() => {
     if (!state?.bases) return [];
     return [...state.bases].sort((a, b) => Number(a.channel || 99) - Number(b.channel || 99));
@@ -714,6 +1334,7 @@ export function VrOverlayView({
         badgeText: 'HMD',
       };
     }
+    const meta = resolveHmdStatusMeta(resolvedHmd);
     const hzText =
       resolvedHmd.refreshHz !== null && Number.isFinite(resolvedHmd.refreshHz)
         ? `${Number.isInteger(resolvedHmd.refreshHz) ? resolvedHmd.refreshHz : resolvedHmd.refreshHz.toFixed(1)} Hz`
@@ -726,20 +1347,19 @@ export function VrOverlayView({
     return {
       bound: true,
       online: resolvedHmd.connected,
-      battery: normalizeBatteryPct(resolvedHmd.battery),
-      charging: Boolean(resolvedHmd.charging),
+      battery: meta.batteryPct,
+      charging: meta.charging,
       badgeText: 'HMD',
       subText: resolvedHmd.model || resolvedHmd.serial,
-      wiredLabel: '有线',
+      wiredLabel: meta.hudStatusLabel,
       opticalState: isOk ? 'ok' : 'standby',
       detailLeft: isOk ? '定位正常' : '待机 / 丢步',
-      detailRight: [hzText, ipdText].filter(Boolean).join(' · ') || '有线供电',
+      detailRight: [hzText, ipdText].filter(Boolean).join(' · ') || meta.powerStateLabel,
     };
   }, [resolvedHmd]);
 
-  // Merge shared desktop body map + driver trackerNames (Doorman Flash / settings.json)
-  // + active continuous head tracker + LH/streaming controllers into Tarkov 11 body slots
-  const { slotBindings, slotStatuses, unassignedLh, unassignedExt } = useMemo(() => {
+  // Merge shared desktop body map + active continuous head tracker + LH/streaming controllers into Tarkov 11 body slots
+  const { slotBindings, slotStatuses } = useMemo(() => {
     const bindings: Partial<Record<TarkovBodySlotId, ResolvedBodyBinding>> = {};
     const assignedLhSerials = new Set<string>();
     const assignedExtKeys = new Set<string>();
@@ -780,7 +1400,9 @@ export function VrOverlayView({
         lhDevice: dv,
         receiver: rx,
         savedEntry,
-        displayName: trackerNames[dv.serial] || roleFallbackName(dv),
+        displayName: savedEntry
+          ? `${TARKOV_SLOT_BY_ID[slotId].shortName} · ${dv.serial}`
+          : dv.serial || roleFallbackName(dv),
         status: {
           bound: true,
           online: dv.connected,
@@ -840,7 +1462,7 @@ export function VrOverlayView({
             kind: 'offline_saved',
             savedEntry: entry,
             receiver: rxFromKey,
-            displayName: entry.serial || entry.itemKey,
+            displayName: `${meta.shortName} · ${entry.serial || entry.itemKey}`,
             status: {
               bound: true,
               online: false,
@@ -855,17 +1477,7 @@ export function VrOverlayView({
       }
     }
 
-    // Pass 2: Driver telemetry trackerNames (Doorman Flash nicknames & settings.json)
-    for (const dv of lhDevices) {
-      if (assignedLhSerials.has(dv.serial)) continue;
-      const matched = matchSlotByNickname(trackerNames[dv.serial]);
-      if (matched && !bindings[matched]) {
-        bindings[matched] = makeLhBinding(matched, dv);
-        assignedLhSerials.add(dv.serial);
-      }
-    }
-
-    // Pass 3: Continuous calibration head tracker fallback -> head_tk
+    // Pass 2: Continuous calibration head tracker fallback -> head_tk
     if (!bindings.head_tk && activeContSerial) {
       const headDv = lhDevices.find(
         (d) => d.serial === activeContSerial && !assignedLhSerials.has(d.serial),
@@ -876,7 +1488,7 @@ export function VrOverlayView({
       }
     }
 
-    // Pass 4: Lighthouse controllers -> left_hand / right_hand
+    // Pass 3: Lighthouse controllers -> left_hand / right_hand
     for (const dv of lhDevices) {
       if (assignedLhSerials.has(dv.serial) || dv.role !== 'controller') continue;
       if (isLeftHand(dv.hand) && !bindings.left_hand) {
@@ -888,7 +1500,7 @@ export function VrOverlayView({
       }
     }
 
-    // Pass 5: External streaming controllers (Quest / Pico / etc.) -> left_hand / right_hand
+    // Pass 4: External streaming controllers (Quest / Pico / etc.) -> left_hand / right_hand
     for (const ed of extDevices) {
       if (ed.role !== 'controller') continue;
       const key = `${ed.id}-${ed.serial}`;
@@ -907,39 +1519,19 @@ export function VrOverlayView({
       if (b) statuses[meta.id] = b.status;
     }
 
-    const unLh = lhDevices.filter((d) => !assignedLhSerials.has(d.serial));
-    const unExt = extDevices.filter((ed) => !assignedExtKeys.has(`${ed.id}-${ed.serial}`));
-
     return {
       slotBindings: bindings,
       slotStatuses: statuses,
-      unassignedLh: unLh,
-      unassignedExt: unExt,
     };
   }, [
     sharedBodyMap,
     lhDevices,
     extDevices,
-    trackerNames,
     receiverBySerial,
     receiverByItemKey,
     spaceEnabled,
     activeContSerial,
   ]);
-
-  // Default inspected slot: prefer head_tk -> first bound LH slot -> hmd
-  const effectiveSelectedSlot = useMemo<TarkovHudSlotKey>(() => {
-    if (selectedSlot === 'hmd') return 'hmd';
-    if (selectedSlot && slotBindings[selectedSlot]) return selectedSlot;
-    if (slotBindings.head_tk) return 'head_tk';
-    const firstOnlineLh = TARKOV_BODY_SLOTS.find(
-      (m) => slotBindings[m.id]?.kind === 'lh' && slotBindings[m.id]?.lhDevice?.connected,
-    );
-    if (firstOnlineLh) return firstOnlineLh.id;
-    const firstBound = TARKOV_BODY_SLOTS.find((m) => Boolean(slotBindings[m.id]));
-    if (firstBound) return firstBound.id;
-    return 'hmd';
-  }, [selectedSlot, slotBindings]);
 
   const pickDefaultTrackerSerial = useCallback((): string => {
     if (activeContSerial && lhDevices.some((d) => d.serial === activeContSerial && d.connected)) {
@@ -984,14 +1576,115 @@ export function VrOverlayView({
     return ed.model ? `${handTxt} · ${ed.model}` : handTxt;
   }, [isStaticRefHmd, resolvedHmd?.model, extDevices, effectiveStaticRefSerial]);
 
+  const bodyPartBySerial = useMemo<Record<string, string>>(() => {
+    const out: Record<string, string> = {};
+    if (sharedBodyMap?.slots) {
+      for (const meta of TARKOV_BODY_SLOTS) {
+        const entry = sharedBodyMap.slots[meta.id];
+        if (!entry) continue;
+        const label = meta.id === 'head_tk' ? '头追' : meta.shortName;
+        const ser = entry.serial?.trim();
+        if (ser) out[ser] = label;
+        const rx = entry.itemKey ? receiverByItemKey.get(entry.itemKey) : undefined;
+        const rxSer = rx && typeof rx.connected === 'string' ? rx.connected.trim() : '';
+        if (rxSer) out[rxSer] = label;
+      }
+    }
+    return out;
+  }, [sharedBodyMap, receiverByItemKey]);
+
   const staticTargetLabel = useMemo(() => {
     if (!effectiveStaticTargetSerial) return '未就绪';
-    const remark = trackerNames[effectiveStaticTargetSerial];
-    if (remark) return remark;
+    const part = bodyPartBySerial[effectiveStaticTargetSerial];
     const d = lhDevices.find((x) => x.serial === effectiveStaticTargetSerial);
+    if (part) return d?.model ? `${part} · ${d.model}` : `${part} · ${effectiveStaticTargetSerial}`;
     if (!d) return effectiveStaticTargetSerial;
     return d.model || (d.role === 'controller' ? '基站手柄' : '追踪器');
-  }, [effectiveStaticTargetSerial, trackerNames, lhDevices]);
+  }, [effectiveStaticTargetSerial, bodyPartBySerial, lhDevices]);
+
+  // VR-friendly reference device options (Static Mode)
+  const staticRefOptions = useMemo<Array<{ value: string; shortLabel: string; detail: string }>>(() => {
+    const opts: Array<{ value: string; shortLabel: string; detail: string }> = [
+      {
+        value: resolvedHmd?.serial || 'hmd',
+        shortLabel: '头显',
+        detail: resolvedHmd?.model || '当前头显',
+      },
+    ];
+    for (const ed of extDevices) {
+      if (!ed.connected) continue;
+      const shortLabel =
+        ed.role === 'controller'
+          ? ed.hand === 'left'
+            ? '左手柄'
+            : ed.hand === 'right'
+              ? '右手柄'
+              : '手柄'
+          : '外部追';
+      opts.push({
+        value: ed.serial,
+        shortLabel,
+        detail: ed.model || shortLabel,
+      });
+    }
+    return opts;
+  }, [resolvedHmd, extDevices]);
+
+  // Unified Lighthouse device options for Continuous head tracker & Static target device
+  const lhDeviceOptions = useMemo<
+    Array<{ value: string; title: string; subtitle: string; online: boolean }>
+  >(() => {
+    const opts: Array<{ value: string; title: string; subtitle: string; online: boolean }> = [];
+    const seen = new Set<string>();
+    const sorted = [...lhDevices]
+      .filter((d) => d.connected)
+      .sort((a, b) => {
+        const rank = (r: TelemetryDevice['role']) => (r === 'tracker' ? 0 : r === 'controller' ? 1 : 2);
+        return rank(a.role) - rank(b.role);
+      });
+    for (const d of sorted) {
+      seen.add(d.serial);
+      const part = bodyPartBySerial[d.serial];
+      const rx = receiverBySerial.get(d.serial);
+      const slotTag = typeof rx?.slot === 'number' ? `S${rx.slot}` : '';
+      const roleName = d.model || (d.role === 'controller' ? '基站手柄' : '追踪器');
+      opts.push({
+        value: d.serial,
+        title: part ? `${part} · ${roleName}` : roleName,
+        subtitle: [slotTag, d.serial].filter(Boolean).join(' · '),
+        online: true,
+      });
+    }
+    for (const savedSer of [activeContSerial, sc?.targetSerial, savedConfig.targetSerial]) {
+      const ser = savedSer?.trim();
+      if (!ser || seen.has(ser)) continue;
+      seen.add(ser);
+      const part = bodyPartBySerial[ser];
+      opts.push({
+        value: ser,
+        title: part ? `${part} · ${ser}` : ser,
+        subtitle: '离线已保存',
+        online: false,
+      });
+    }
+    return opts;
+  }, [lhDevices, bodyPartBySerial, receiverBySerial, activeContSerial, sc?.targetSerial, savedConfig.targetSerial]);
+
+  const effectiveContTrackerSerial = useMemo(() => {
+    if (activeContSerial && lhDeviceOptions.some((o) => o.value === activeContSerial)) {
+      return activeContSerial;
+    }
+    return lhDeviceOptions[0]?.value ?? '';
+  }, [activeContSerial, lhDeviceOptions]);
+
+  const hasManualOffset =
+    Math.abs(manualDraft.xCm) > 0.01 ||
+    Math.abs(manualDraft.yCm) > 0.01 ||
+    Math.abs(manualDraft.zCm) > 0.01 ||
+    Math.abs(manualDraft.yawDeg) > 0.01 ||
+    Math.abs(manualDraft.pitchDeg) > 0.01 ||
+    Math.abs(manualDraft.rollDeg) > 0.01 ||
+    Math.abs(manualDraft.scalePct - 100) > 0.05;
 
   // Top Control Deck Actions
   const handleToggleMasterEnabled = async () => {
@@ -1020,25 +1713,30 @@ export function VrOverlayView({
   const isFullscreenCalib =
     vrPrepCountdown > 0 || (isCalibActiveState && !calibMinimized) || calibDoneBanner !== null;
 
-  // Hold 33 FPS overlay capture while dragging or running full-window calibration animations
+  // Hold 33 FPS overlay capture while dragging (body slots or sliders) or running calibration animations
   useEffect(() => {
-    const needFast = isFullscreenCalib || activeDrag !== null;
+    const needFast = isFullscreenCalib || activeDrag !== null || sliderDragging;
     void setVrOverlayHighFps(needFast);
     return () => {
       void setVrOverlayHighFps(false);
     };
-  }, [isFullscreenCalib, activeDrag]);
+  }, [isFullscreenCalib, activeDrag, sliderDragging]);
 
-  // Smooth 3-second countdown loop (~10 Hz state updates; pauses rAF visual ticks when hidden/minimized)
+  // Precision whole-second countdown scheduler (ring arc runs natively at display refresh rate inside CalibrationStage)
+  const isVrCountdownActive = vrPrepCountdown > 0;
   useEffect(() => {
-    if (vrPrepCountdown <= 0) {
-      setVrCountdownFrac(1);
-      return;
-    }
+    if (!isVrCountdownActive) return;
+
+    const totalMs = Math.max(1000, countdownTotalMs);
+    let timerId: number | null = null;
+    let cancelled = false;
 
     const triggerPendingCalibration = () => {
+      if (cancelled) return;
       setVrPrepCountdown(0);
-      setVrCountdownFrac(0);
+      if (soundEnabledRef.current) {
+        soundRef.current?.play('start');
+      }
       const pending = pendingVrCalibRef.current;
       pendingVrCalibRef.current = null;
       if (!pending) return;
@@ -1056,35 +1754,37 @@ export function VrOverlayView({
       }
     };
 
-    if (!effectiveVisible || calibMinimized) {
-      const remainMs = Math.max(0, 3000 - (performance.now() - countdownStartRef.current));
-      const timerId = window.setTimeout(triggerPendingCalibration, remainMs);
-      return () => window.clearTimeout(timerId);
-    }
-
-    let rafId = 0;
-    let lastTenths = -1;
-    const tick = () => {
-      const elapsedMs = performance.now() - countdownStartRef.current;
-      const remainMs = Math.max(0, 3000 - elapsedMs);
-      if (remainMs <= 0) {
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const elapsedMs = Math.max(0, performance.now() - countdownStartMs);
+      const remainMs = totalMs - elapsedMs;
+      if (remainMs <= 16) {
         triggerPendingCalibration();
         return;
       }
-      const tenths = Math.ceil(remainMs / 100);
-      if (tenths !== lastTenths) {
-        lastTenths = tenths;
-        setVrCountdownFrac(Math.max(0, Math.min(1, (tenths * 100) / 3000)));
-      }
-      const nextDigit = Math.ceil(remainMs / 1000);
-      if (nextDigit !== vrPrepCountdown && nextDigit >= 1 && nextDigit <= 3) {
-        setVrPrepCountdown(nextDigit);
-      }
-      rafId = window.requestAnimationFrame(tick);
+      const curDigit = Math.ceil(remainMs / 1000);
+      const nextBoundaryMs = remainMs - (curDigit - 1) * 1000;
+      timerId = window.setTimeout(() => {
+        if (cancelled) return;
+        const nextRemain = totalMs - (performance.now() - countdownStartMs);
+        if (nextRemain <= 25) {
+          triggerPendingCalibration();
+          return;
+        }
+        setVrPrepCountdown(Math.ceil(nextRemain / 1000));
+        if (soundEnabledRef.current) {
+          soundRef.current?.play('tick');
+        }
+        scheduleNext();
+      }, Math.max(16, nextBoundaryMs));
     };
-    rafId = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(rafId);
-  }, [vrPrepCountdown, effectiveVisible, calibMinimized, showNotice]);
+
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [isVrCountdownActive, countdownStartMs, countdownTotalMs, showNotice]);
 
   // Track calibration elapsed stopwatch + transition to completion card
   useEffect(() => {
@@ -1102,6 +1802,9 @@ export function VrOverlayView({
       calibStartRef.current = null;
       setCalibMinimized(false);
       if (sc && (sc.state === 'aligned' || (isContinuousOn && sc.mountLearned))) {
+        if (soundEnabledRef.current) {
+          soundRef.current?.playCompletionFromUi();
+        }
         setCalibDoneBanner({
           mode: isContinuousOn ? 'continuous' : 'static',
           rmsErrorMm: sc.rmsErrorMm || 0,
@@ -1137,6 +1840,8 @@ export function VrOverlayView({
     return () => window.cancelAnimationFrame(rafId);
   }, [isCalibActiveState, calibMinimized, effectiveVisible]);
 
+  const isCalibLocked = isSampling || vrPrepCountdown > 0;
+
   const handleRecalibrate = async () => {
     if (!telemetryConnected || !spaceEnabled) return;
     try {
@@ -1150,27 +1855,46 @@ export function VrOverlayView({
         return;
       }
       if (isContinuousOn) {
-        pendingVrCalibRef.current = { kind: 'continuous_reset' };
-        countdownStartRef.current = performance.now();
         setCalibDoneBanner(null);
         setCalibMinimized(false);
-        setVrPrepCountdown(3);
+        if (countdownSec <= 0) {
+          if (soundEnabledRef.current) soundRef.current?.play('start');
+          await calibrationCommand('resetMount');
+          return;
+        }
+        pendingVrCalibRef.current = { kind: 'continuous_reset' };
+        setCountdownTotalMs(countdownSec * 1000);
+        setCountdownStartMs(performance.now());
+        setVrPrepCountdown(countdownSec);
+        if (soundEnabledRef.current) soundRef.current?.play('tick');
         return;
       }
       if (!effectiveStaticTargetSerial) {
         showNotice('未检测到在线基站追踪器或手柄', true);
         return;
       }
-      pendingVrCalibRef.current = {
-        kind: 'static',
+      if (effectiveStaticRefSerial === effectiveStaticTargetSerial) {
+        showNotice('参考设备与目标设备不能相同', true);
+        return;
+      }
+      const params = {
         refSerial: effectiveStaticRefSerial,
         targetSerial: effectiveStaticTargetSerial,
-        speed: sc?.speed || savedConfig.speed || 'normal',
+        speed: effectiveSpeed,
       };
-      countdownStartRef.current = performance.now();
       setCalibDoneBanner(null);
       setCalibMinimized(false);
-      setVrPrepCountdown(3);
+      if (countdownSec <= 0) {
+        if (soundEnabledRef.current) soundRef.current?.play('start');
+        await calibrationCommand('startStatic', params);
+        setSavedConfig((prev) => ({ ...prev, ...params, enabled: true, continuous: false }));
+        return;
+      }
+      pendingVrCalibRef.current = { kind: 'static', ...params };
+      setCountdownTotalMs(countdownSec * 1000);
+      setCountdownStartMs(performance.now());
+      setVrPrepCountdown(countdownSec);
+      if (soundEnabledRef.current) soundRef.current?.play('tick');
     } catch (e) {
       showNotice(String(e), true);
     }
@@ -1220,24 +1944,303 @@ export function VrOverlayView({
     }
   };
 
-  const handleBindHeadTracker = async (serial: string) => {
+  const handleSelectContTracker = async (nextSerial: string) => {
+    if (!spaceEnabled || isCalibLocked || !nextSerial || nextSerial === effectiveContTrackerSerial) {
+      return;
+    }
     try {
-      await persistCalibration({ enabled: true, continuous: true, contTrackerSerial: serial, hideHeadTracker });
-      showNotice(`已将 ${shortSerial(serial)} 设为连续校准头追`);
+      await persistCalibration({
+        enabled: true,
+        continuous: true,
+        contTrackerSerial: nextSerial,
+        hideHeadTracker,
+      });
+      const opt = lhDeviceOptions.find((o) => o.value === nextSerial);
+      showNotice(`头顶追踪器：${opt?.title ?? nextSerial}`);
     } catch (e) {
       showNotice(String(e), true);
     }
   };
 
-  const handleIdentify = async (serial: string) => {
-    if (!telemetryConnected) return;
+  const handleSelectStaticRef = async (nextSerial: string) => {
+    if (!spaceEnabled || isCalibLocked || !nextSerial || nextSerial === effectiveStaticRefSerial) {
+      return;
+    }
     try {
-      await sendTelemetryCmd({ cmd: 'identify', serial }, true);
-      showNotice(`已向 ${shortSerial(serial)} 发送闪灯/震动识别`);
+      await persistCalibration({ refSerial: nextSerial });
     } catch (e) {
       showNotice(String(e), true);
     }
   };
+
+  const handleSelectStaticTarget = async (nextSerial: string) => {
+    if (!spaceEnabled || isCalibLocked || !nextSerial || nextSerial === effectiveStaticTargetSerial) {
+      return;
+    }
+    try {
+      await persistCalibration({ targetSerial: nextSerial });
+    } catch (e) {
+      showNotice(String(e), true);
+    }
+  };
+
+  const handleChangeSpeed = async (nextSpeed: CalibSpeed) => {
+    if (!spaceEnabled || isCalibLocked || nextSpeed === effectiveSpeed) return;
+    try {
+      await persistCalibration({ speed: nextSpeed });
+    } catch (e) {
+      showNotice(String(e), true);
+    }
+  };
+
+  const handleChangeCountdown = (nextSec: number) => {
+    if (!spaceEnabled || isCalibLocked) return;
+    setCountdownSec(nextSec);
+    writeCalibCountdownPref(nextSec);
+  };
+
+  const handleToggleAutoApply = async () => {
+    if (!spaceEnabled || isCalibLocked) return;
+    try {
+      await persistCalibration({ enabled: spaceEnabled, autoApply: !autoApply });
+    } catch (e) {
+      showNotice(String(e), true);
+    }
+  };
+
+  const handleToggleSound = () => {
+    const next = !soundEnabled;
+    setSoundEnabled(next);
+    writeCalibSoundPref(next);
+    if (next) soundRef.current?.play('tick');
+  };
+
+  const handleNudgeManual = async (
+    key: keyof SpaceCalibManual,
+    delta: number,
+    min: number,
+    max: number,
+    precisionStep: number,
+  ) => {
+    if (!telemetryConnected || !spaceEnabled) return;
+    const nextVal = roundStep(clamp(manualDraft[key] + delta, min, max), precisionStep);
+    if (nextVal === manualDraft[key]) return;
+    const nextManual: SpaceCalibManual = { ...manualDraft, [key]: nextVal };
+    setManualDraft(nextManual);
+    manualSettleUntilRef.current = performance.now() + 650;
+    try {
+      await calibrationCommand('setManual', { ...nextManual });
+    } catch (e) {
+      manualSettleUntilRef.current = 0;
+      if (sc?.manual) setManualDraft(sc.manual);
+      showNotice(`保存微调失败：${String(e)}`, true);
+    }
+  };
+
+  const handleResetManual = async () => {
+    if (!telemetryConnected || !spaceEnabled) return;
+    setManualDraft(DEFAULT_MANUAL);
+    manualSettleUntilRef.current = performance.now() + 650;
+    try {
+      await calibrationCommand('resetManual');
+      showNotice('已重置手动微调');
+    } catch (e) {
+      manualSettleUntilRef.current = 0;
+      if (sc?.manual) setManualDraft(sc.manual);
+      showNotice(`重置微调失败：${String(e)}`, true);
+    }
+  };
+
+  const settingsObj = state?.settings ?? {};
+  const driverSupportsThreeSliders = checkDriverSupportsThreeSliders(
+    telemetryConnected,
+    settingsObj,
+  );
+  const getTrackingLevel = (key: TrackingSliderKey): number => {
+    if (typeof trackingDraft[key] === 'number') return trackingDraft[key]!;
+    return readTrackingSliderValue(settingsObj, key);
+  };
+  const vrIsPureStock = matchesTrackingPreset(settingsObj, TRACKING_PRESETS.pureStock, trackingDraft);
+  const vrIsBalanced = matchesTrackingPreset(settingsObj, TRACKING_PRESETS.balanced, trackingDraft);
+
+  useEffect(() => {
+    const s = state?.settings;
+    if (!s) return;
+    if (vrSliderDragCountRef.current === 0) {
+      setTrackingDraft((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const k of Object.keys(next) as TrackingSliderKey[]) {
+          if (typeof s[k] === 'number' && Math.round(s[k] as number) === next[k]) {
+            delete next[k];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+  }, [state?.settings]);
+
+  const handleCommitTrackingSlider = async (key: TrackingSliderKey, value: number) => {
+    if (!telemetryConnected || !driverSupportsThreeSliders || trackingBusy) return;
+    const clamped = snapTrackingPercent(value, 5);
+    setTrackingDraft((prev) => ({ ...prev, [key]: clamped }));
+    try {
+      await setDriverTrackingSetting(key, clamped);
+      window.setTimeout(() => {
+        if (!mountedRef.current || vrSliderDragCountRef.current > 0) return;
+        setTrackingDraft((prev) => {
+          if (prev[key] !== clamped) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }, 650);
+    } catch (e) {
+      setTrackingDraft((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      showNotice(`设置失败：${String(e)}`, true);
+    }
+  };
+
+  const handleApplyTrackingPreset = async (presetId: keyof typeof TRACKING_PRESETS) => {
+    if (!telemetryConnected || !driverSupportsThreeSliders || trackingBusy) return;
+    const preset = TRACKING_PRESETS[presetId];
+    setTrackingBusy(true);
+    setTrackingDraft({
+      predictionLevel: preset.predictionLevel,
+      antiJitterLevel: preset.antiJitterLevel,
+      antiFlyLevel: preset.antiFlyLevel,
+    });
+    try {
+      await applyDriverTrackingPreset(preset);
+      showNotice(`已应用${preset.label}`);
+    } catch (e) {
+      showNotice(`应用预设失败：${String(e)}`, true);
+    } finally {
+      setTrackingDraft({});
+      setTrackingBusy(false);
+    }
+  };
+
+  // Shared Eye & Face Tracking state & handlers (single source of truth with Desktop FaceView)
+  const liveFt = state?.faceTracking ?? null;
+  const activeFaceConfig = useMemo<FaceTrackingConfig>(
+    () => mergeFaceConfig(liveFt?.config ?? savedFaceConfig),
+    [liveFt?.config, savedFaceConfig],
+  );
+  const currentFaceAvatarId = liveFt?.avatarId ?? '';
+  const hasFaceAvatarOverride = Boolean(
+    currentFaceAvatarId && activeFaceConfig.avatarOverrides?.[currentFaceAvatarId],
+  );
+
+  useEffect(() => {
+    if (faceTuningScope === 'avatar' && (!currentFaceAvatarId || !activeFaceConfig.usePerAvatarConfig)) {
+      setFaceTuningScope('global');
+    }
+  }, [faceTuningScope, currentFaceAvatarId, activeFaceConfig.usePerAvatarConfig]);
+
+  const resolvedFaceTuning = useMemo<FaceTuningParams>(
+    () =>
+      resolveFaceTuning(
+        activeFaceConfig,
+        faceTuningScope,
+        currentFaceAvatarId,
+        draftFaceTuning,
+      ),
+    [activeFaceConfig, faceTuningScope, currentFaceAvatarId, draftFaceTuning],
+  );
+
+  const enabledFaceRegions = useMemo(
+    () =>
+      FACE_REGION_ITEMS.reduce((acc, item) => acc + (resolvedFaceTuning[item.key] ? 1 : 0), 0),
+    [resolvedFaceTuning],
+  );
+
+  const currentFaceRanges = useMemo(
+    () => sanitizeShapeRanges(resolvedFaceTuning.shapeRanges),
+    [resolvedFaceTuning.shapeRanges],
+  );
+
+  const eyeCustomRangeCount = useMemo(
+    () => EYE_SHAPE_RANGE_ITEMS.reduce((acc, item) => acc + (currentFaceRanges[item.key] ? 1 : 0), 0),
+    [currentFaceRanges],
+  );
+
+  const faceCustomRangeCount = useMemo(
+    () => FACE_SHAPE_RANGE_ITEMS.reduce((acc, item) => acc + (currentFaceRanges[item.key] ? 1 : 0), 0),
+    [currentFaceRanges],
+  );
+
+  const totalCustomRangeCount = eyeCustomRangeCount + faceCustomRangeCount;
+
+  const clearFaceDraft = useCallback(() => {
+    if (faceDraftTimerRef.current !== null) {
+      window.clearTimeout(faceDraftTimerRef.current);
+      faceDraftTimerRef.current = null;
+    }
+    setDraftFaceTuning(null);
+  }, []);
+
+  const dispatchVrFaceUpdate = useCallback(
+    async (payload: Record<string, unknown>, noticeText?: string) => {
+      try {
+        const updated = await sendFaceTrackingUpdate(telemetryConnected, payload);
+        if (updated && mountedRef.current) {
+          setSavedFaceConfig(updated);
+        }
+        if (noticeText) showNotice(noticeText);
+      } catch (e) {
+        showNotice(`面捕设置失败：${e instanceof Error ? e.message : String(e)}`, true);
+      }
+    },
+    [telemetryConnected, showNotice],
+  );
+
+  const updateVrFaceConfig = useCallback(
+    (patch: Partial<FaceTrackingConfig>, noticeText?: string) => {
+      void dispatchVrFaceUpdate({ action: 'set_config', config: patch }, noticeText);
+    },
+    [dispatchVrFaceUpdate],
+  );
+
+  const commitVrFaceTuning = useCallback(
+    (patch: Partial<FaceTuningParams>, noticeText?: string) => {
+      const scope =
+        faceTuningScope === 'avatar' && currentFaceAvatarId && activeFaceConfig.usePerAvatarConfig
+          ? 'avatar'
+          : 'global';
+      setDraftFaceTuning((prev) => ({ ...(prev ?? resolvedFaceTuning), ...patch }));
+      if (faceDraftTimerRef.current !== null) {
+        window.clearTimeout(faceDraftTimerRef.current);
+      }
+      faceDraftTimerRef.current = window.setTimeout(() => {
+        faceDraftTimerRef.current = null;
+        if (mountedRef.current && vrSliderDragCountRef.current === 0) {
+          setDraftFaceTuning(null);
+        }
+      }, 450);
+      void dispatchVrFaceUpdate(
+        {
+          action: 'set_tuning',
+          scope,
+          avatarId: currentFaceAvatarId,
+          tuning: patch,
+        },
+        noticeText,
+      );
+    },
+    [
+      faceTuningScope,
+      currentFaceAvatarId,
+      activeFaceConfig.usePerAvatarConfig,
+      resolvedFaceTuning,
+      dispatchVrFaceUpdate,
+    ],
+  );
 
   // Build shared body-map entry matching Desktop DevicesView byte-for-byte
   const buildEntryForLh = useCallback(
@@ -1318,28 +2321,11 @@ export function VrOverlayView({
       }
 
       nextSlots[targetSlot] = payload.entry;
-      setSelectedSlot(targetSlot);
-      setSelectedUnassignedKey(null);
 
       try {
         await persistSlotsMap(nextSlots);
-        if (telemetryConnected && payload.role === 'tracker') {
-          void sendTelemetryCmd(
-            { cmd: 'renameTracker', serial: payload.serial, name: targetMeta.shortName },
-            true,
-          ).catch(() => {});
-        }
-        if (
-          swappedBinding?.lhDevice &&
-          payload.sourceSlot &&
-          telemetryConnected &&
-          swappedBinding.lhDevice.role === 'tracker'
-        ) {
+        if (swappedBinding?.lhDevice && payload.sourceSlot) {
           const srcMeta = TARKOV_SLOT_BY_ID[payload.sourceSlot];
-          void sendTelemetryCmd(
-            { cmd: 'renameTracker', serial: swappedBinding.lhDevice.serial, name: srcMeta.shortName },
-            true,
-          ).catch(() => {});
           showNotice(`已互换 ${srcMeta.hudTitle} ↔ ${targetMeta.hudTitle}`);
         } else {
           showNotice(`已将 ${payload.label} 装备到 ${targetMeta.hudTitle}`);
@@ -1348,7 +2334,7 @@ export function VrOverlayView({
         // Error notice already shown
       }
     },
-    [sharedBodyMap, slotBindings, buildEntryForLh, persistSlotsMap, telemetryConnected, showNotice],
+    [sharedBodyMap, slotBindings, buildEntryForLh, persistSlotsMap, showNotice],
   );
 
   const handleUnbindSlot = useCallback(
@@ -1365,41 +2351,12 @@ export function VrOverlayView({
       }
       try {
         await persistSlotsMap(nextSlots);
-        if (telemetryConnected && binding.lhDevice && binding.lhDevice.role === 'tracker') {
-          void sendTelemetryCmd(
-            { cmd: 'renameTracker', serial: binding.lhDevice.serial, name: '' },
-            true,
-          ).catch(() => {});
-        }
         showNotice(`已取下 ${meta.hudTitle}`);
       } catch {
         // Error notice already shown
       }
     },
-    [slotBindings, sharedBodyMap, persistSlotsMap, telemetryConnected, showNotice],
-  );
-
-  const handleStartUnassignedDrag = useCallback(
-    (item: UnassignedDeviceItem, e: React.PointerEvent) => {
-      if (e.button !== 0 || !item.key.startsWith('lh:')) return;
-      const serial = item.key.slice(3);
-      const dv = unassignedLh.find((d) => d.serial === serial);
-      if (!dv) return;
-      const entry = buildEntryForLh(dv);
-      pendingDragRef.current = {
-        payload: {
-          itemKey: entry.itemKey,
-          serial: dv.serial,
-          role: dv.role,
-          label: item.label,
-          entry,
-        },
-        startX: e.clientX,
-        startY: e.clientY,
-        started: false,
-      };
-    },
-    [unassignedLh, buildEntryForLh],
+    [slotBindings, sharedBodyMap, persistSlotsMap, showNotice],
   );
 
   const handleStartSlotDrag = useCallback(
@@ -1458,7 +2415,6 @@ export function VrOverlayView({
       setActiveDrag(null);
       setHoverBodySlot(null);
       if (!wasStarted || cancelled) return;
-      suppressClickUntilRef.current = performance.now() + 200;
       const dropSlot = findBodySlotAt(e.clientX, e.clientY);
       if (dropSlot && dropSlot !== pending.payload.sourceSlot) {
         void equipPayloadToSlot(pending.payload, dropSlot);
@@ -1548,114 +2504,6 @@ export function VrOverlayView({
   const seenBasesCount = knownBases.filter((b) => b.seen).length;
   const connectedDevicesCount = state ? (state.devices ?? []).filter((d) => d?.connected).length : 0;
   const equippedCount = Object.values(slotStatuses).filter((s) => s?.bound).length;
-  const batterySamples = [
-    ...(hmdHudStatus.online && hmdHudStatus.battery !== null ? [hmdHudStatus.battery] : []),
-    ...Object.values(slotStatuses).flatMap((s) =>
-      s?.bound && s.online && s.battery !== null ? [s.battery] : [],
-    ),
-  ];
-  const avgBattery =
-    batterySamples.length > 0
-      ? Math.round(batterySamples.reduce((a, b) => a + b, 0) / batterySamples.length)
-      : null;
-
-  const hmdFullTitle = resolvedHmd
-    ? resolvedHmd.manufacturer &&
-      resolvedHmd.model &&
-      !resolvedHmd.model.toLowerCase().includes(resolvedHmd.manufacturer.toLowerCase())
-      ? `${resolvedHmd.manufacturer} ${resolvedHmd.model}`
-      : resolvedHmd.model || 'SteamVR 头显'
-    : '未连接头显';
-
-  const selectedUnassigned = useMemo<{
-    key: string;
-    title: string;
-    binding: ResolvedBodyBinding;
-  } | null>(() => {
-    if (!selectedUnassignedKey) return null;
-    const lhHit = unassignedLh.find((dv) => `lh:${dv.serial}` === selectedUnassignedKey);
-    if (lhHit) {
-      const bat = normalizeBatteryPct(lhHit.battery);
-      const seeingSet = getDeviceSeeingBases(lhHit);
-      const seeingCount = seeingSet.size > 0 ? seeingSet.size : lhHit.basesSeen;
-      const litOk = isDeviceLitOk(lhHit, seeingCount);
-      const coasting = lhHit.connected && lhHit.state === 'coasting';
-      const rx = receiverBySerial.get(lhHit.serial);
-      const isHeadRef = Boolean(spaceEnabled && activeContSerial === lhHit.serial);
-      const displayName = trackerNames[lhHit.serial] || roleFallbackName(lhHit);
-      const status: TarkovSlotStatus = {
-        bound: true,
-        online: lhHit.connected,
-        battery: bat,
-        charging: Boolean(lhHit.charging),
-        lossPercent: lhHit.connected && typeof rx?.loss === 'number' ? rx.loss : null,
-        rssiDbm: lhHit.connected && Array.isArray(rx?.rssi) && rx.rssi[0] < 0 ? rx.rssi[0] : null,
-        fps: lhHit.connected && typeof rx?.framesPerSec === 'number' ? rx.framesPerSec : null,
-        badgeText:
-          typeof rx?.slot === 'number'
-            ? `S${rx.slot}`
-            : isHeadRef
-              ? '头追'
-              : lhHit.role === 'controller'
-                ? '手柄'
-                : '在线',
-        subText: lhHit.serial,
-        opticalState: lhHit.connected ? (litOk ? 'ok' : coasting ? 'coasting' : 'lost') : undefined,
-        seeingBases: lhHit.connected ? seeingCount : null,
-      };
-      return {
-        key: selectedUnassignedKey,
-        title: lhHit.role === 'controller' ? '未装备手柄' : '未装备追踪器',
-        binding: {
-          slotId: 'head_tk',
-          kind: 'lh',
-          displayName,
-          status,
-          lhDevice: lhHit,
-          receiver: rx,
-        },
-      };
-    }
-    const extHit = unassignedExt.find((ed) => `ext:${ed.id}-${ed.serial}` === selectedUnassignedKey);
-    if (extHit) {
-      const bat = normalizeBatteryPct(extHit.battery);
-      const displayName = extControllerTitle(extHit);
-      const status: TarkovSlotStatus = {
-        bound: true,
-        online: extHit.connected,
-        battery: bat,
-        charging: Boolean(extHit.charging),
-        badgeText: '串流',
-        subText: extHit.serial,
-        opticalState: extHit.valid ? 'ok' : 'standby',
-        detailLeft: extHit.valid ? '定位正常' : '待机',
-        detailRight: extHit.model ? extHit.model.slice(0, 12) : '串流手柄',
-      };
-      return {
-        key: selectedUnassignedKey,
-        title: '未装备串流设备',
-        binding: {
-          slotId: 'right_hand',
-          kind: 'ext',
-          displayName,
-          status,
-          extDevice: extHit,
-        },
-      };
-    }
-    return null;
-  }, [
-    selectedUnassignedKey,
-    unassignedLh,
-    unassignedExt,
-    receiverBySerial,
-    spaceEnabled,
-    activeContSerial,
-    trackerNames,
-  ]);
-
-  const selectedBinding =
-    effectiveSelectedSlot === 'hmd' ? null : (slotBindings[effectiveSelectedSlot] ?? null);
 
   const isLearningOrSampling =
     sc?.state === 'sampling' || sc?.state === 'computing' || sc?.state === 'learning_mount';
@@ -1686,41 +2534,16 @@ export function VrOverlayView({
         g[data-vr-hover="true"] > path {
           stroke: var(--xjb-accent) !important;
         }
-        @keyframes vrCalibSpin {
-          from { transform: rotate(0deg); }
-          to { transform: rotate(360deg); }
-        }
-        @keyframes vrCalibPulse {
-          0%, 100% { transform: scale(1); opacity: 0.55; }
-          50% { transform: scale(1.07); opacity: 0.92; }
-        }
-        @keyframes vrCalibPop {
-          0% { transform: scale(0.72); opacity: 0.35; }
-          55% { transform: scale(1.08); opacity: 1; }
-          100% { transform: scale(1); opacity: 1; }
-        }
-        .vr-calib-spin {
-          transform-origin: center;
-          animation: vrCalibSpin 12s linear infinite;
-        }
-        .vr-calib-spin-rev {
-          transform-origin: center;
-          animation: vrCalibSpin 18s linear infinite reverse;
-        }
-        .vr-calib-pulse {
-          animation: vrCalibPulse 1.6s ease-in-out infinite;
-        }
-        .vr-calib-pop {
-          animation: vrCalibPop 0.36s cubic-bezier(0.22, 1, 0.36, 1) forwards;
-        }
       `}</style>
 
       {/* FULL-WINDOW IMMERSIVE CALIBRATION STAGE (Clears regular dual-column workspace) */}
       {isFullscreenCalib ? (
-        <FullWindowCalibrationStage
+        <CalibrationStage
+          variant="vr"
           appVersion={appVersion}
-          vrPrepCountdown={vrPrepCountdown}
-          vrCountdownFrac={vrCountdownFrac}
+          prepCountdown={vrPrepCountdown}
+          countdownStartMs={countdownStartMs}
+          countdownTotalMs={countdownTotalMs}
           pendingKind={pendingVrCalibRef.current?.kind ?? (isContinuousOn ? 'continuous_reset' : 'static')}
           sc={sc}
           isContinuousOn={isContinuousOn}
@@ -1756,7 +2579,7 @@ export function VrOverlayView({
       {/* ZONE 1: Open Main-Page Hero Brand Band (Transparent over Top Aurora Glow + Tree-Branch KPIs + 4-Bar Spectral Rule) */}
       <header className="relative z-10 flex shrink-0 flex-col gap-2">
         <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-4">
-          {/* Left: Pixelated Tri-Beacon Logo + Stacked XJBHouse VR & Version + Online Pill */}
+          {/* Left: Pixelated Tri-Beacon Logo + Stacked XJBHouse VR & Version */}
           <div className="flex shrink-0 items-center gap-3 whitespace-nowrap">
             <PixelBrandMark className="size-11 shrink-0" />
             <div className="flex flex-col items-start gap-1">
@@ -1767,13 +2590,6 @@ export function VrOverlayView({
                 <span className="xjb-val-pill rounded-md px-1.5 py-0.5 font-mono text-[10.5px] font-semibold">
                   v{appVersion}
                 </span>
-                <HBadge
-                  tone={telemetryConnected ? 'emerald' : 'amber'}
-                  dot={telemetryConnected}
-                  className="px-2 py-0.5 text-[11px]"
-                >
-                  {telemetryConnected ? '定位在线' : '等待驱动'}
-                </HBadge>
               </div>
             </div>
           </div>
@@ -1790,29 +2606,6 @@ export function VrOverlayView({
                 <span className="font-mono text-[15px] font-bold tabular-nums text-white">
                   {seenBasesCount} / {knownBases.length}
                 </span>
-                {knownBases.length > 0 && (
-                  <div className="flex items-center gap-1.5">
-                    {knownBases.slice(0, 4).map((b) => (
-                      <span
-                        key={b.serial}
-                        className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11px] font-semibold ring-1 ring-inset ${
-                          b.seen
-                            ? 'bg-emerald-500/12 text-emerald-200 ring-emerald-400/25'
-                            : 'bg-white/[0.04] text-zinc-500 ring-white/[0.08]'
-                        }`}
-                      >
-                        <span
-                          className={`size-1.5 rounded-full ${
-                            b.seen ? 'bg-emerald-400' : 'bg-zinc-600'
-                          }`}
-                        />
-                        {baseNames[b.serial]
-                          ? `${baseNames[b.serial]}·Ch${b.channel || '?'}`
-                          : `Ch${b.channel || '?'}`}
-                      </span>
-                    ))}
-                  </div>
-                )}
               </div>
             </div>
 
@@ -1886,7 +2679,7 @@ export function VrOverlayView({
             </div>
           </div>
 
-          {/* Right: Transient Action Notice (or Subtle HMD Brand Pill) */}
+          {/* Right: Transient Action Notice */}
           <div className="flex min-w-0 items-center justify-end gap-2">
             {hudNotice ? (
               <div
@@ -1896,10 +2689,6 @@ export function VrOverlayView({
               >
                 {hudNotice.text}
               </div>
-            ) : resolvedHmd ? (
-              <span className="glass-well truncate rounded-xl px-2.5 py-1 font-mono text-xs font-semibold text-zinc-300">
-                {hmdFullTitle}
-              </span>
             ) : null}
           </div>
         </div>
@@ -1928,24 +2717,10 @@ export function VrOverlayView({
           </div>
         ) : (
           <div className="grid h-full grid-cols-[minmax(0,1fr)_380px] gap-2.5 overflow-hidden">
-            {/* Left Primary Canvas: Neon Aurora Glass Card + Tarkov Body HUD + Inline Unassigned Chips */}
+            {/* Left Primary Canvas: Neon Aurora Glass Card + Tarkov Body HUD */}
             <section className="glass-card flex min-h-0 flex-col overflow-hidden rounded-2xl p-3.5">
               <div className="mb-2 flex shrink-0 items-center justify-between gap-3 px-1">
-                <div className="flex items-center gap-2">
-                  <span className="text-base font-bold text-white">设备状态</span>
-                  <HBadge tone="zinc" className="font-mono tabular-nums">
-                    已装备 {equippedCount} / 11
-                  </HBadge>
-                  {avgBattery !== null && (
-                    <HBadge
-                      tone={avgBattery >= 50 ? 'emerald' : avgBattery >= 20 ? 'amber' : 'rose'}
-                      dot
-                      className="font-mono tabular-nums"
-                    >
-                      均值 {avgBattery}%
-                    </HBadge>
-                  )}
-                </div>
+                <span className="text-base font-bold text-white">设备状态</span>
               </div>
 
               <TarkovBodyHud
@@ -1955,65 +2730,68 @@ export function VrOverlayView({
                 slotStatuses={slotStatuses}
                 draggingActive={Boolean(activeDrag)}
                 hoverSlot={hoverBodySlot}
-                selectedSlot={selectedUnassigned ? null : effectiveSelectedSlot}
                 onUnbindSlot={(slotId) => void handleUnbindSlot(slotId)}
                 onSlotPointerDown={handleStartSlotDrag}
-                onSelectSlot={(slot) => {
-                  if (performance.now() < suppressClickUntilRef.current) return;
-                  if (
-                    slot !== 'hmd' &&
-                    selectedUnassigned?.binding.kind === 'lh' &&
-                    selectedUnassigned.binding.lhDevice &&
-                    !slotBindings[slot]
-                  ) {
-                    const dv = selectedUnassigned.binding.lhDevice;
-                    const entry = buildEntryForLh(dv);
-                    void equipPayloadToSlot(
-                      {
-                        itemKey: entry.itemKey,
-                        serial: dv.serial,
-                        role: dv.role,
-                        label: selectedUnassigned.binding.displayName,
-                        entry,
-                      },
-                      slot,
-                    );
-                    return;
-                  }
-                  setSelectedUnassignedKey(null);
-                  setSelectedSlot(slot);
-                }}
                 className="glass-well min-h-0 flex-1"
                 svgClassName="h-full w-full"
               />
-
-              <UnassignedDevices
-                selected={selectedUnassigned?.key}
-                draggingKey={activeDrag ? `lh:${activeDrag.serial}` : null}
-                onItemPointerDown={handleStartUnassignedDrag}
-                onSelect={(key) => {
-                  if (performance.now() < suppressClickUntilRef.current) return;
-                  setSelectedUnassignedKey((prev) => (prev === key ? null : key));
-                }}
-                items={[
-                  ...unassignedLh.map((dv) => ({
-                    key: `lh:${dv.serial}`,
-                    label: trackerNames[dv.serial] || roleFallbackName(dv),
-                    battery: normalizeBatteryPct(dv.battery),
-                  })),
-                  ...unassignedExt.map((ed) => ({
-                    key: `ext:${ed.id}-${ed.serial}`,
-                    label: extControllerTitle(ed),
-                    battery: normalizeBatteryPct(ed.battery),
-                  })),
-                ]}
-              />
             </section>
 
-            {/* Right Sidebar: Always Strictly 2 Neon Aurora Glass Cards, Zero Vertical Scroll */}
-            <aside className="flex min-h-0 flex-col gap-2.5 overflow-hidden">
+            {/* Right Sidebar: 3 Independent Top-Level Tabs (Spatial Calibration | Tracking Params | Eye & Face) */}
+            <aside className="flex min-h-0 flex-col gap-2 overflow-hidden">
+              <div
+                role="tablist"
+                aria-label="VR 功能面板切换"
+                className="glass-card grid shrink-0 grid-cols-3 gap-1 rounded-2xl p-1"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={rightPanelTab === 'calib'}
+                  onClick={() => setRightPanelTab('calib')}
+                  className={`inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl text-[13.5px] font-bold transition-colors ${
+                    rightPanelTab === 'calib'
+                      ? 'xjb-accent-pill xjb-accent-fg'
+                      : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
+                  }`}
+                >
+                  <AdjustmentsHorizontalIcon className="size-4 shrink-0" />
+                  <span>空间校准</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={rightPanelTab === 'tracking'}
+                  onClick={() => setRightPanelTab('tracking')}
+                  className={`inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl text-[13.5px] font-bold transition-colors ${
+                    rightPanelTab === 'tracking'
+                      ? 'xjb-accent-pill xjb-accent-fg'
+                      : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
+                  }`}
+                >
+                  <CubeTransparentIcon className="size-4 shrink-0" />
+                  <span>定位参数</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={rightPanelTab === 'face'}
+                  onClick={() => setRightPanelTab('face')}
+                  className={`inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl text-[13.5px] font-bold transition-colors ${
+                    rightPanelTab === 'face'
+                      ? 'xjb-accent-pill xjb-accent-fg'
+                      : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
+                  }`}
+                >
+                  <EyeIcon className="size-4 shrink-0" />
+                  <span>眼追面捕</span>
+                </button>
+              </div>
+
+              {rightPanelTab === 'calib' ? (
+                <>
               {/* Card 1: Neon Aurora Spatial Calibration Control Panel */}
-              <section className="glass-card flex shrink-0 flex-col gap-2.5 rounded-2xl p-3.5">
+              <section className="glass-card flex shrink-0 flex-col gap-2 rounded-2xl p-3">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <span className="text-base font-bold text-white">空间校准</span>
@@ -2021,11 +2799,25 @@ export function VrOverlayView({
                       BETA
                     </span>
                   </div>
-                  <span className="font-mono text-sm font-bold tabular-nums text-zinc-200">
-                    {sc && (sc.active || sc.rmsErrorMm > 0) && Number.isFinite(sc.rmsErrorMm)
-                      ? `残差 ${sc.rmsErrorMm.toFixed(2)} mm`
-                      : '未校准'}
-                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={spaceEnabled}
+                    aria-label="内置空间校准开关"
+                    disabled={isCalibLocked}
+                    onClick={() => void handleToggleMasterEnabled()}
+                    className={`inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full p-0.5 transition-all disabled:pointer-events-none disabled:opacity-45 ${
+                      spaceEnabled
+                        ? 'bg-[var(--xjb-accent)] shadow-[0_0_12px_-2px_rgba(var(--xjb-accent-rgb),0.7)]'
+                        : 'bg-zinc-700'
+                    }`}
+                  >
+                    <span
+                      className={`size-5 rounded-full bg-white transition-transform ${
+                        spaceEnabled ? 'translate-x-5' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
                 </div>
 
                 {/* HMD-Brand Accented Segmented Mode Switcher (Enlarged for VR) */}
@@ -2038,9 +2830,9 @@ export function VrOverlayView({
                     type="button"
                     role="tab"
                     aria-selected={spaceEnabled && isContinuousOn}
-                    disabled={isSampling || vrPrepCountdown > 0}
+                    disabled={isCalibLocked}
                     onClick={() => void handleSetContinuousMode(true)}
-                    className={`min-h-[44px] cursor-pointer rounded-lg text-[15px] font-bold transition-colors disabled:pointer-events-none disabled:opacity-40 ${
+                    className={`min-h-[38px] cursor-pointer rounded-lg text-[14px] font-bold transition-colors disabled:pointer-events-none disabled:opacity-40 ${
                       spaceEnabled && isContinuousOn
                         ? 'xjb-accent-pill xjb-accent-fg'
                         : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
@@ -2052,9 +2844,9 @@ export function VrOverlayView({
                     type="button"
                     role="tab"
                     aria-selected={spaceEnabled && !isContinuousOn}
-                    disabled={isSampling || vrPrepCountdown > 0}
+                    disabled={isCalibLocked}
                     onClick={() => void handleSetContinuousMode(false)}
-                    className={`min-h-[44px] cursor-pointer rounded-lg text-[15px] font-bold transition-colors disabled:pointer-events-none disabled:opacity-40 ${
+                    className={`min-h-[38px] cursor-pointer rounded-lg text-[14px] font-bold transition-colors disabled:pointer-events-none disabled:opacity-40 ${
                       spaceEnabled && !isContinuousOn
                         ? 'xjb-accent-pill xjb-accent-fg'
                         : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
@@ -2069,18 +2861,18 @@ export function VrOverlayView({
                   <button
                     type="button"
                     onClick={() => void handleToggleMasterEnabled()}
-                    className="xjb-btn-primary inline-flex min-h-[58px] w-full cursor-pointer items-center justify-center gap-2.5 rounded-xl px-5 text-[17px] font-bold tracking-wide"
+                    className="xjb-btn-primary inline-flex min-h-[46px] w-full cursor-pointer items-center justify-center gap-2.5 rounded-xl px-5 text-[15px] font-bold tracking-wide"
                   >
-                    <PlayIcon className="size-6 shrink-0" />
+                    <PlayIcon className="size-5 shrink-0" />
                     <span>开启内置校准</span>
                   </button>
                 ) : isCalibActiveState && calibMinimized ? (
                   <button
                     type="button"
                     onClick={() => setCalibMinimized(false)}
-                    className="xjb-btn-primary inline-flex min-h-[58px] w-full cursor-pointer items-center justify-center gap-2.5 rounded-xl px-5 text-[17px] font-bold tracking-wide"
+                    className="xjb-btn-primary inline-flex min-h-[46px] w-full cursor-pointer items-center justify-center gap-2.5 rounded-xl px-5 text-[15px] font-bold tracking-wide"
                   >
-                    <ArrowPathIcon className="size-6 shrink-0 animate-spin" />
+                    <ArrowPathIcon className="size-5 shrink-0 animate-spin" />
                     <span>
                       展开校准进度 ({sc?.samplesCollected ?? 0}/{sc?.samplesTarget ?? 0})
                     </span>
@@ -2090,18 +2882,18 @@ export function VrOverlayView({
                     type="button"
                     disabled={!telemetryConnected}
                     onClick={() => void handleRecalibrate()}
-                    className={`inline-flex min-h-[58px] w-full cursor-pointer items-center justify-center gap-2.5 rounded-xl px-5 text-[17px] font-bold tracking-wide transition-colors disabled:pointer-events-none disabled:opacity-35 ${
+                    className={`inline-flex min-h-[46px] w-full cursor-pointer items-center justify-center gap-2.5 rounded-xl px-5 text-[15px] font-bold tracking-wide transition-colors disabled:pointer-events-none disabled:opacity-35 ${
                       isSampling || vrPrepCountdown > 0
                         ? 'bg-rose-600 text-white shadow-[0_6px_22px_-4px_rgba(225,29,72,0.65)] hover:bg-rose-500'
                         : 'xjb-btn-primary shadow-[0_6px_24px_-4px_rgba(var(--xjb-accent-rgb),0.55)]'
                     }`}
                   >
                     {isSampling || vrPrepCountdown > 0 ? (
-                      <StopIcon className="size-6 shrink-0" />
+                      <StopIcon className="size-5 shrink-0" />
                     ) : isContinuousOn ? (
-                      <ArrowPathIcon className="size-6 shrink-0" />
+                      <ArrowPathIcon className="size-5 shrink-0" />
                     ) : (
-                      <PlayIcon className="size-6 shrink-0" />
+                      <PlayIcon className="size-5 shrink-0" />
                     )}
                     <span>
                       {vrPrepCountdown > 0
@@ -2117,128 +2909,1139 @@ export function VrOverlayView({
                   </button>
                 )}
 
-                {/* Hide Head Tracker Neon Switch Row (Continuous Mode) */}
-                {spaceEnabled && isContinuousOn && (
-                  <button
-                    type="button"
-                    onClick={() => void handleToggleHideHeadTracker()}
-                    className="glass-well flex min-h-[40px] w-full cursor-pointer items-center justify-between rounded-xl px-3.5 text-left transition-colors hover:border-white/20"
-                  >
-                    <span className="inline-flex items-center gap-2.5 text-sm font-semibold text-zinc-200">
-                      <EyeSlashIcon className="size-4 text-[var(--xjb-accent)]" />
-                      <span>游戏中隐藏头追</span>
-                    </span>
-                    <span
-                      aria-hidden="true"
-                      className={`inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition-all ${
-                        hideHeadTracker
-                          ? 'bg-[var(--xjb-accent)] shadow-[0_0_12px_-2px_rgba(var(--xjb-accent-rgb),0.7)]'
-                          : 'bg-zinc-700'
+                {/* Active Cue / Error Banner (Only during learning, sampling, countdown or error) */}
+                {spaceEnabled &&
+                  ((isContinuousOn && sc?.state === 'learning_mount') ||
+                    (!isContinuousOn &&
+                      ((sc?.state === 'error' && sc.lastError) ||
+                        vrPrepCountdown > 0 ||
+                        isSampling))) && (
+                    <div
+                      className={`line-clamp-2 rounded-xl px-3 py-1.5 text-xs font-medium leading-snug ring-1 ring-inset ${
+                        sc?.state === 'error' && sc.lastError
+                          ? 'bg-rose-500/12 text-rose-200 ring-rose-400/35'
+                          : vrPrepCountdown > 0 || sc?.needsMultiAxisHint
+                            ? 'bg-amber-500/12 text-amber-200 ring-amber-400/35'
+                            : 'bg-sky-500/12 text-sky-100 ring-sky-400/30'
                       }`}
                     >
-                      <span
-                        className={`size-5 rounded-full bg-white transition-transform ${
-                          hideHeadTracker ? 'translate-x-5' : 'translate-x-0'
-                        }`}
-                      />
-                    </span>
-                  </button>
-                )}
-
-                {/* Continuous Mount Learning Live Motion Cue */}
-                {spaceEnabled && isContinuousOn && sc?.state === 'learning_mount' && (
-                  <div
-                    className={`line-clamp-2 rounded-xl px-3 py-1.5 text-xs font-medium leading-snug ring-1 ring-inset ${
-                      sc.needsMultiAxisHint
-                        ? 'bg-amber-500/12 text-amber-200 ring-amber-400/35'
-                        : 'bg-sky-500/12 text-sky-100 ring-sky-400/30'
-                    }`}
-                  >
-                    {sc.qualityHint || '缓慢左右转头、抬头低头与左右歪头以完成支架学习'}
-                  </div>
-                )}
-
-                {/* Static Mode Paired Devices + Active Countdown/Sampling/Error Cue Only */}
-                {spaceEnabled && !isContinuousOn && (
-                  <div className="flex flex-col gap-1.5">
-                    <div className="glass-well flex items-center justify-between gap-2 rounded-xl px-3 py-1.5 text-xs">
-                      <span className="truncate text-zinc-300" title={`参考：${staticRefLabel}`}>
-                        <span className="text-zinc-500">参考 </span>
-                        <span className="font-semibold text-zinc-100">{staticRefLabel}</span>
-                      </span>
-                      <span className="shrink-0 text-[var(--xjb-accent)]">↔</span>
-                      <span className="truncate text-zinc-300" title={`目标：${staticTargetLabel}`}>
-                        <span className="text-zinc-500">目标 </span>
-                        <span className="font-semibold text-zinc-100">{staticTargetLabel}</span>
-                      </span>
-                    </div>
-                    {((sc?.state === 'error' && sc.lastError) ||
-                      vrPrepCountdown > 0 ||
-                      isSampling) && (
-                      <div
-                        className={`line-clamp-2 rounded-xl px-3 py-1.5 text-xs font-medium leading-snug ring-1 ring-inset ${
-                          sc?.state === 'error' && sc.lastError
-                            ? 'bg-rose-500/12 text-rose-200 ring-rose-400/35'
-                            : vrPrepCountdown > 0 || (isSampling && sc?.needsMultiAxisHint)
-                              ? 'bg-amber-500/12 text-amber-200 ring-amber-400/35'
-                              : 'bg-sky-500/12 text-sky-100 ring-sky-400/30'
-                        }`}
-                      >
-                        {sc?.state === 'error' && sc.lastError
+                      {isContinuousOn
+                        ? sc?.qualityHint || '缓慢左右转头、抬头低头与左右歪头以完成支架学习'
+                        : sc?.state === 'error' && sc.lastError
                           ? sc.lastError
                           : vrPrepCountdown > 0
-                            ? `倒计时 ${vrPrepCountdown}s：将参考与目标设备紧贴捏牢，准备缓慢三轴转动`
+                            ? `倒计时 ${vrPrepCountdown}s：紧贴固定设备，准备缓慢三轴转动`
                             : sc?.qualityHint ||
                               (isStaticRefHmd
                                 ? '紧贴头显，缓慢做左右转头、抬头低头与左右歪头'
                                 : '捏牢手柄与追踪器，在胸前小范围缓慢三轴翻腕')}
-                      </div>
-                    )}
-                  </div>
-                )}
+                    </div>
+                  )}
               </section>
 
-              {/* Card 2: Selected Body Slot / Unassigned Device Neon Aurora Glass Card */}
-              <section className="glass-card flex min-h-0 flex-1 flex-col justify-between overflow-hidden rounded-2xl p-3.5">
-                {selectedUnassigned ? (
-                  <BodySlotInspectorCard
-                    binding={selectedUnassigned.binding}
-                    customBadgeTitle={selectedUnassigned.title}
-                    spaceEnabled={spaceEnabled}
-                    isContinuousOn={isContinuousOn}
-                    activeContSerial={activeContSerial}
-                    telemetryConnected={telemetryConnected}
-                    onBindHeadTracker={(ser) => void handleBindHeadTracker(ser)}
-                    onIdentify={(ser) => void handleIdentify(ser)}
-                  />
-                ) : effectiveSelectedSlot === 'hmd' ? (
-                  <HmdInspectorCard
-                    resolvedHmd={resolvedHmd}
-                    hmdFullTitle={hmdFullTitle}
-                  />
-                ) : selectedBinding ? (
-                  <BodySlotInspectorCard
-                    binding={selectedBinding}
-                    spaceEnabled={spaceEnabled}
-                    isContinuousOn={isContinuousOn}
-                    activeContSerial={activeContSerial}
-                    telemetryConnected={telemetryConnected}
-                    onBindHeadTracker={(ser) => void handleBindHeadTracker(ser)}
-                    onIdentify={(ser) => void handleIdentify(ser)}
-                    onUnbind={
-                      selectedBinding.kind !== 'ext'
-                        ? () => void handleUnbindSlot(selectedBinding.slotId)
-                        : undefined
-                    }
-                  />
+              {/* Card 2: Mode-Specific Calibration Options & Manual Fine-Tuning */}
+              <section className="glass-card flex min-h-0 flex-1 flex-col gap-2 overflow-hidden rounded-2xl p-3">
+                {/* Sub-panel Switcher: Mode Options vs Manual Fine-Tuning */}
+                <div
+                  role="tablist"
+                  aria-label="校准参数视图"
+                  className="glass-well grid shrink-0 grid-cols-2 gap-1 rounded-xl p-1"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={calibPanelTab === 'options'}
+                    onClick={() => setCalibPanelTab('options')}
+                    className={`min-h-[32px] cursor-pointer rounded-lg text-[13px] font-bold transition-colors ${
+                      calibPanelTab === 'options'
+                        ? 'bg-white/[0.11] text-white shadow-xs ring-1 ring-inset ring-white/[0.12]'
+                        : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
+                    }`}
+                  >
+                    {isContinuousOn ? '连续校准选项' : '单次校准选项'}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={calibPanelTab === 'manual'}
+                    onClick={() => setCalibPanelTab('manual')}
+                    className={`inline-flex min-h-[32px] cursor-pointer items-center justify-center gap-1.5 rounded-lg text-[13px] font-bold transition-colors ${
+                      calibPanelTab === 'manual'
+                        ? 'bg-white/[0.11] text-white shadow-xs ring-1 ring-inset ring-white/[0.12]'
+                        : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
+                    }`}
+                  >
+                    <AdjustmentsHorizontalIcon className="size-3.5 shrink-0" />
+                    <span>手动微调</span>
+                    {hasManualOffset && (
+                      <span className="size-1.5 shrink-0 rounded-full bg-amber-400" />
+                    )}
+                  </button>
+                </div>
+
+                {calibPanelTab === 'options' ? (
+                  <div className="flex min-h-0 flex-1 flex-col gap-2.5">
+                    {isContinuousOn ? (
+                      <>
+                        {/* Continuous Mode Option 1: Head Tracker Selector */}
+                        {(() => {
+                          const idx = Math.max(
+                            0,
+                            lhDeviceOptions.findIndex((o) => o.value === effectiveContTrackerSerial),
+                          );
+                          const current = lhDeviceOptions[idx];
+                          const canCycle = spaceEnabled && !isCalibLocked && lhDeviceOptions.length > 1;
+                          const stepDevice = (dir: -1 | 1) => {
+                            if (!canCycle) return;
+                            const nextIdx = (idx + dir + lhDeviceOptions.length) % lhDeviceOptions.length;
+                            void handleSelectContTracker(lhDeviceOptions[nextIdx].value);
+                          };
+                          return (
+                            <div className="flex flex-col gap-1">
+                              <div className="flex items-center justify-between gap-2 px-0.5">
+                                <span className="text-xs font-semibold text-zinc-300">头顶追踪器</span>
+                                <span className="font-mono text-[11px] tabular-nums text-zinc-400">
+                                  {lhDeviceOptions.length > 0
+                                    ? `${idx + 1} / ${lhDeviceOptions.length}`
+                                    : '未检测到'}
+                                </span>
+                              </div>
+                              <div className="glass-well flex items-center gap-1.5 rounded-xl p-1">
+                                <button
+                                  type="button"
+                                  aria-label="上一个头顶追踪器"
+                                  disabled={!canCycle}
+                                  onClick={() => stepDevice(-1)}
+                                  className="flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-white/[0.05] text-zinc-200 transition-colors hover:bg-white/[0.11] disabled:pointer-events-none disabled:opacity-30"
+                                >
+                                  <ChevronLeftIcon className="size-5" />
+                                </button>
+                                <div className="min-w-0 flex-1 px-1 text-center">
+                                  <div className="truncate text-[13px] font-bold text-white">
+                                    {current?.title || '暂无可用追踪器'}
+                                  </div>
+                                  <div className="truncate font-mono text-[10.5px] text-zinc-400">
+                                    {current?.subtitle || '请连接基站追踪器'}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  aria-label="下一个头顶追踪器"
+                                  disabled={!canCycle}
+                                  onClick={() => stepDevice(1)}
+                                  className="flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-white/[0.05] text-zinc-200 transition-colors hover:bg-white/[0.11] disabled:pointer-events-none disabled:opacity-30"
+                                >
+                                  <ChevronRightIcon className="size-5" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })()}
+
+                        {/* Continuous Mode Option 2: Hide Head Tracker */}
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={hideHeadTracker}
+                          disabled={!spaceEnabled}
+                          onClick={() => void handleToggleHideHeadTracker()}
+                          className="glass-well flex min-h-[42px] w-full cursor-pointer items-center justify-between rounded-xl px-3.5 text-left transition-colors hover:border-white/20 disabled:pointer-events-none disabled:opacity-45"
+                        >
+                          <span className="inline-flex items-center gap-2 text-[13px] font-semibold text-zinc-200">
+                            <EyeSlashIcon className="size-4 shrink-0 text-[var(--xjb-accent)]" />
+                            <span>游戏中隐藏头追</span>
+                          </span>
+                          <span
+                            aria-hidden="true"
+                            className={`inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition-all ${
+                              hideHeadTracker
+                                ? 'bg-[var(--xjb-accent)] shadow-[0_0_12px_-2px_rgba(var(--xjb-accent-rgb),0.7)]'
+                                : 'bg-zinc-700'
+                            }`}
+                          >
+                            <span
+                              className={`size-5 rounded-full bg-white transition-transform ${
+                                hideHeadTracker ? 'translate-x-5' : 'translate-x-0'
+                              }`}
+                            />
+                          </span>
+                        </button>
+
+                        {/* Continuous Mode Option 3: Prep Countdown */}
+                        <div className="flex flex-col gap-1">
+                          <div className="flex items-center justify-between gap-2 px-0.5">
+                            <span className="text-xs font-semibold text-zinc-300">准备倒计时</span>
+                            <span className="text-[11px] text-zinc-400">学习偏移前预留</span>
+                          </div>
+                          <div className="glass-well grid grid-cols-3 gap-1 rounded-xl p-1">
+                            {COUNTDOWN_ITEMS.map((item) => {
+                              const active = countdownSec === item.value;
+                              return (
+                                <button
+                                  key={item.value}
+                                  type="button"
+                                  disabled={!spaceEnabled || isCalibLocked}
+                                  onClick={() => handleChangeCountdown(item.value)}
+                                  className={`min-h-[36px] cursor-pointer rounded-lg text-xs font-bold transition-colors disabled:pointer-events-none disabled:opacity-40 ${
+                                    active
+                                      ? 'xjb-accent-pill xjb-accent-fg'
+                                      : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
+                                  }`}
+                                >
+                                  {item.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Continuous Live Mount & Room Readout */}
+                        <div className="grid grid-cols-2 gap-2">
+                          <div className="glass-well min-w-0 rounded-xl px-3 py-2">
+                            <div className="text-[11px] font-medium text-zinc-400">支架偏移</div>
+                            <div className="mt-0.5 truncate font-mono text-[13px] font-bold tabular-nums text-zinc-100">
+                              {!spaceEnabled
+                                ? '已停用'
+                                : sc?.mountLearned
+                                  ? sc.liveOffsetMm !== null &&
+                                    sc.liveOffsetMm !== undefined &&
+                                    Number.isFinite(sc.liveOffsetMm)
+                                    ? `已锁定 · ${sc.liveOffsetMm.toFixed(1)}mm`
+                                    : '已锁定'
+                                  : sc?.state === 'learning_mount'
+                                    ? '学习中...'
+                                    : '待学习'}
+                            </div>
+                          </div>
+                          <div className="glass-well min-w-0 rounded-xl px-3 py-2">
+                            <div className="text-[11px] font-medium text-zinc-400">房间 ID</div>
+                            <div
+                              className="mt-0.5 truncate font-mono text-[13px] font-bold text-zinc-100"
+                              title={sc?.roomId || state?.room?.id || '--'}
+                            >
+                              {sc?.roomId || state?.room?.id || '--'}
+                            </div>
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        {/* Static Mode Option 1: Reference Device */}
+                        {(() => {
+                          const currentRef = staticRefOptions.find(
+                            (o) => o.value === effectiveStaticRefSerial,
+                          );
+                          const refIdx = Math.max(
+                            0,
+                            staticRefOptions.findIndex((o) => o.value === effectiveStaticRefSerial),
+                          );
+                          return (
+                            <div className="flex flex-col gap-1">
+                              <div className="flex items-center justify-between gap-2 px-0.5">
+                                <span className="shrink-0 text-xs font-semibold text-zinc-300">
+                                  参考设备
+                                </span>
+                                <span className="truncate font-mono text-[11px] text-zinc-400">
+                                  {currentRef?.detail || staticRefLabel}
+                                </span>
+                              </div>
+                              {staticRefOptions.length <= 3 ? (
+                                <div
+                                  className={`glass-well grid gap-1 rounded-xl p-1 ${
+                                    staticRefOptions.length === 1
+                                      ? 'grid-cols-1'
+                                      : staticRefOptions.length === 2
+                                        ? 'grid-cols-2'
+                                        : 'grid-cols-3'
+                                  }`}
+                                >
+                                  {staticRefOptions.map((opt) => {
+                                    const active = opt.value === effectiveStaticRefSerial;
+                                    return (
+                                      <button
+                                        key={opt.value}
+                                        type="button"
+                                        disabled={!spaceEnabled || isCalibLocked}
+                                        onClick={() => void handleSelectStaticRef(opt.value)}
+                                        className={`min-h-[36px] cursor-pointer truncate rounded-lg px-2 text-xs font-bold transition-colors disabled:pointer-events-none disabled:opacity-40 ${
+                                          active
+                                            ? 'xjb-accent-pill xjb-accent-fg'
+                                            : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
+                                        }`}
+                                      >
+                                        {opt.shortLabel}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              ) : (
+                                <div className="glass-well flex items-center gap-1.5 rounded-xl p-1">
+                                  <button
+                                    type="button"
+                                    aria-label="上一个参考设备"
+                                    disabled={!spaceEnabled || isCalibLocked}
+                                    onClick={() => {
+                                      const next =
+                                        (refIdx - 1 + staticRefOptions.length) %
+                                        staticRefOptions.length;
+                                      void handleSelectStaticRef(staticRefOptions[next].value);
+                                    }}
+                                    className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-white/[0.05] text-zinc-200 hover:bg-white/[0.11] disabled:pointer-events-none disabled:opacity-30"
+                                  >
+                                    <ChevronLeftIcon className="size-4" />
+                                  </button>
+                                  <div className="min-w-0 flex-1 truncate text-center text-xs font-bold text-white">
+                                    {currentRef?.shortLabel || staticRefLabel}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    aria-label="下一个参考设备"
+                                    disabled={!spaceEnabled || isCalibLocked}
+                                    onClick={() => {
+                                      const next = (refIdx + 1) % staticRefOptions.length;
+                                      void handleSelectStaticRef(staticRefOptions[next].value);
+                                    }}
+                                    className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-white/[0.05] text-zinc-200 hover:bg-white/[0.11] disabled:pointer-events-none disabled:opacity-30"
+                                  >
+                                    <ChevronRightIcon className="size-4" />
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
+
+                        {/* Static Mode Option 2: Target Device */}
+                        {(() => {
+                          const idx = Math.max(
+                            0,
+                            lhDeviceOptions.findIndex((o) => o.value === effectiveStaticTargetSerial),
+                          );
+                          const current = lhDeviceOptions[idx];
+                          const canCycle = spaceEnabled && !isCalibLocked && lhDeviceOptions.length > 1;
+                          const stepTarget = (dir: -1 | 1) => {
+                            if (!canCycle) return;
+                            const nextIdx = (idx + dir + lhDeviceOptions.length) % lhDeviceOptions.length;
+                            void handleSelectStaticTarget(lhDeviceOptions[nextIdx].value);
+                          };
+                          return (
+                            <div className="flex flex-col gap-1">
+                              <div className="flex items-center justify-between gap-2 px-0.5">
+                                <span className="text-xs font-semibold text-zinc-300">目标设备</span>
+                                <span className="font-mono text-[11px] tabular-nums text-zinc-400">
+                                  {lhDeviceOptions.length > 0
+                                    ? `${idx + 1} / ${lhDeviceOptions.length}`
+                                    : '未检测到'}
+                                </span>
+                              </div>
+                              <div className="glass-well flex items-center gap-1.5 rounded-xl p-1">
+                                <button
+                                  type="button"
+                                  aria-label="上一个目标设备"
+                                  disabled={!canCycle}
+                                  onClick={() => stepTarget(-1)}
+                                  className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-white/[0.05] text-zinc-200 transition-colors hover:bg-white/[0.11] disabled:pointer-events-none disabled:opacity-30"
+                                >
+                                  <ChevronLeftIcon className="size-4" />
+                                </button>
+                                <div className="min-w-0 flex-1 px-1 text-center">
+                                  <div className="truncate text-[13px] font-bold text-white">
+                                    {current?.title || staticTargetLabel}
+                                  </div>
+                                  <div className="truncate font-mono text-[10.5px] text-zinc-400">
+                                    {current?.subtitle || '请连接基站追踪器或手柄'}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  aria-label="下一个目标设备"
+                                  disabled={!canCycle}
+                                  onClick={() => stepTarget(1)}
+                                  className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-white/[0.05] text-zinc-200 transition-colors hover:bg-white/[0.11] disabled:pointer-events-none disabled:opacity-30"
+                                >
+                                  <ChevronRightIcon className="size-4" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })()}
+
+                        {/* Static Mode Option 3: Sampling Speed */}
+                        <div className="flex flex-col gap-1">
+                          <div className="flex items-center justify-between gap-2 px-0.5">
+                            <span className="text-xs font-semibold text-zinc-300">采样档位</span>
+                            <span className="font-mono text-[11px] text-zinc-400">
+                              {SPEED_ITEMS.find((s) => s.value === effectiveSpeed)?.hint || '约 8~12 秒'}
+                            </span>
+                          </div>
+                          <div className="glass-well grid grid-cols-3 gap-1 rounded-xl p-1">
+                            {SPEED_ITEMS.map((item) => {
+                              const active = effectiveSpeed === item.value;
+                              return (
+                                <button
+                                  key={item.value}
+                                  type="button"
+                                  disabled={!spaceEnabled || isCalibLocked}
+                                  onClick={() => void handleChangeSpeed(item.value)}
+                                  className={`min-h-[36px] cursor-pointer rounded-lg text-xs font-bold transition-colors disabled:pointer-events-none disabled:opacity-40 ${
+                                    active
+                                      ? 'xjb-accent-pill xjb-accent-fg'
+                                      : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
+                                  }`}
+                                >
+                                  {item.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Static Mode Option 4: Prep Countdown */}
+                        <div className="flex flex-col gap-1">
+                          <div className="flex items-center justify-between gap-2 px-0.5">
+                            <span className="text-xs font-semibold text-zinc-300">准备倒计时</span>
+                            <span className="text-[11px] text-zinc-400">采样前预留</span>
+                          </div>
+                          <div className="glass-well grid grid-cols-3 gap-1 rounded-xl p-1">
+                            {COUNTDOWN_ITEMS.map((item) => {
+                              const active = countdownSec === item.value;
+                              return (
+                                <button
+                                  key={item.value}
+                                  type="button"
+                                  disabled={!spaceEnabled || isCalibLocked}
+                                  onClick={() => handleChangeCountdown(item.value)}
+                                  className={`min-h-[36px] cursor-pointer rounded-lg text-xs font-bold transition-colors disabled:pointer-events-none disabled:opacity-40 ${
+                                    active
+                                      ? 'xjb-accent-pill xjb-accent-fg'
+                                      : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
+                                  }`}
+                                >
+                                  {item.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </>
+                    )}
+
+                    {/* Shared Calibration Preferences Footer */}
+                    <div className="mt-auto grid grid-cols-2 gap-2 border-t border-white/[0.08] pt-2.5">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={autoApply}
+                        disabled={!spaceEnabled || isCalibLocked}
+                        onClick={() => void handleToggleAutoApply()}
+                        className="glass-well flex min-h-[40px] cursor-pointer items-center justify-between gap-1.5 rounded-xl px-2.5 text-left transition-colors hover:border-white/20 disabled:pointer-events-none disabled:opacity-45"
+                      >
+                        <span className="truncate text-xs font-semibold text-zinc-200">
+                          自动应用
+                        </span>
+                        <span
+                          aria-hidden="true"
+                          className={`inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-all ${
+                            autoApply
+                              ? 'bg-[var(--xjb-accent)] shadow-[0_0_10px_-2px_rgba(var(--xjb-accent-rgb),0.7)]'
+                              : 'bg-zinc-700'
+                          }`}
+                        >
+                          <span
+                            className={`size-4 rounded-full bg-white transition-transform ${
+                              autoApply ? 'translate-x-4' : 'translate-x-0'
+                            }`}
+                          />
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={soundEnabled}
+                        disabled={!spaceEnabled}
+                        onClick={handleToggleSound}
+                        className="glass-well flex min-h-[40px] cursor-pointer items-center justify-between gap-1.5 rounded-xl px-2.5 text-left transition-colors hover:border-white/20 disabled:pointer-events-none disabled:opacity-45"
+                      >
+                        <span className="truncate text-xs font-semibold text-zinc-200">
+                          校准提示音
+                        </span>
+                        <span
+                          aria-hidden="true"
+                          className={`inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-all ${
+                            soundEnabled
+                              ? 'bg-[var(--xjb-accent)] shadow-[0_0_10px_-2px_rgba(var(--xjb-accent-rgb),0.7)]'
+                              : 'bg-zinc-700'
+                          }`}
+                        >
+                          <span
+                            className={`size-4 rounded-full bg-white transition-transform ${
+                              soundEnabled ? 'translate-x-4' : 'translate-x-0'
+                            }`}
+                          />
+                        </span>
+                      </button>
+                    </div>
+                  </div>
                 ) : (
-                  <div className="flex flex-1 flex-col items-center justify-center gap-2 py-4 text-center">
-                    <div className="text-lg font-bold text-zinc-100">
-                      {TARKOV_SLOT_BY_ID[effectiveSelectedSlot].hudTitle} · 未装备
+                  /* Tab 2: VR-Friendly Manual Spatial Fine-Tuning Steppers */
+                  <div className="flex min-h-0 flex-1 flex-col gap-1.5">
+                    <div className="flex shrink-0 items-center justify-between gap-2">
+                      <div className="glass-well inline-flex items-center gap-1 rounded-lg p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setManualCoarseStep(false)}
+                          className={`min-h-[28px] cursor-pointer rounded-md px-2.5 text-[11px] font-bold transition-colors ${
+                            !manualCoarseStep
+                              ? 'xjb-accent-pill xjb-accent-fg'
+                              : 'text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          精细步进
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setManualCoarseStep(true)}
+                          className={`min-h-[28px] cursor-pointer rounded-md px-2.5 text-[11px] font-bold transition-colors ${
+                            manualCoarseStep
+                              ? 'xjb-accent-pill xjb-accent-fg'
+                              : 'text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          快速步进
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={!telemetryConnected || !spaceEnabled}
+                        onClick={() => void handleResetManual()}
+                        className="glass-well inline-flex min-h-[30px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-bold text-zinc-200 transition-colors hover:bg-white/[0.08] disabled:pointer-events-none disabled:opacity-40"
+                      >
+                        <ArrowPathIcon className="size-3.5 text-zinc-400" />
+                        <span>重置微调</span>
+                      </button>
+                    </div>
+
+                    <div className="flex min-h-0 flex-1 flex-col justify-between gap-1.5">
+                      {SPACE_CALIB_MANUAL_AXES.map((axis) => {
+                        const step = manualCoarseStep ? axis.coarseStep : axis.fineStep;
+                        const val = manualDraft[axis.key];
+                        const changed = Math.abs(val - axis.base) > 0.01;
+                        const formatted =
+                          axis.key === 'scalePct'
+                            ? `${val.toFixed(1)}%`
+                            : `${val > 0 ? '+' : ''}${val.toFixed(1)}${axis.unit}`;
+                        return (
+                          <div
+                            key={axis.key}
+                            className="glass-well flex h-[36px] items-center gap-2 rounded-xl px-2.5"
+                          >
+                            <span className="w-[70px] shrink-0 text-xs font-semibold text-zinc-300">
+                              {axis.label}
+                            </span>
+                            <button
+                              type="button"
+                              aria-label={`减小 ${axis.label}`}
+                              disabled={!telemetryConnected || !spaceEnabled || val <= axis.min}
+                              onClick={() =>
+                                void handleNudgeManual(
+                                  axis.key,
+                                  -step,
+                                  axis.min,
+                                  axis.max,
+                                  axis.precision,
+                                )
+                              }
+                              className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-white/[0.06] font-mono text-base font-bold text-zinc-100 transition-colors hover:bg-white/[0.13] disabled:pointer-events-none disabled:opacity-30"
+                            >
+                              −
+                            </button>
+                            <span
+                              className={`min-w-0 flex-1 text-center font-mono text-[13px] font-bold tabular-nums ${
+                                changed ? 'text-amber-300' : 'text-zinc-200'
+                              }`}
+                            >
+                              {formatted}
+                            </span>
+                            <button
+                              type="button"
+                              aria-label={`增大 ${axis.label}`}
+                              disabled={!telemetryConnected || !spaceEnabled || val >= axis.max}
+                              onClick={() =>
+                                void handleNudgeManual(
+                                  axis.key,
+                                  step,
+                                  axis.min,
+                                  axis.max,
+                                  axis.precision,
+                                )
+                              }
+                              className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-white/[0.06] font-mono text-base font-bold text-zinc-100 transition-colors hover:bg-white/[0.13] disabled:pointer-events-none disabled:opacity-30"
+                            >
+                              +
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
               </section>
+                </>
+              ) : rightPanelTab === 'tracking' ? (
+                /* Independent Top-Level Tab 2: Dedicated Driver Tracking Parameters Card */
+                <section className="glass-card flex shrink-0 flex-col gap-3 rounded-2xl p-3.5">
+                  <div className="flex shrink-0 items-center justify-between gap-2">
+                    <span className="text-base font-bold text-white">驱动定位参数</span>
+                    <div className="glass-well inline-flex items-center gap-1 rounded-xl p-1">
+                      <button
+                        type="button"
+                        disabled={!telemetryConnected || !driverSupportsThreeSliders || trackingBusy}
+                        onClick={() => void handleApplyTrackingPreset('pureStock')}
+                        className={`min-h-[30px] cursor-pointer rounded-lg px-2.5 text-xs font-bold transition-colors disabled:pointer-events-none disabled:opacity-40 ${
+                          vrIsPureStock
+                            ? 'xjb-accent-pill xjb-accent-fg'
+                            : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
+                        }`}
+                      >
+                        {TRACKING_PRESETS.pureStock.label}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!telemetryConnected || !driverSupportsThreeSliders || trackingBusy}
+                        onClick={() => void handleApplyTrackingPreset('balanced')}
+                        className={`min-h-[30px] cursor-pointer rounded-lg px-2.5 text-xs font-bold transition-colors disabled:pointer-events-none disabled:opacity-40 ${
+                          vrIsBalanced
+                            ? 'xjb-accent-pill xjb-accent-fg'
+                            : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
+                        }`}
+                      >
+                        {TRACKING_PRESETS.balanced.label}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 flex-col gap-2.5">
+                    {TRACKING_DIMENSIONS.map((spec) => {
+                      const val = getTrackingLevel(spec.key);
+                      return (
+                        <VrParamSliderRow
+                          key={spec.key}
+                          label={spec.label}
+                          value={val}
+                          min={0}
+                          max={100}
+                          step={5}
+                          unit="%"
+                          disabled={!telemetryConnected || !driverSupportsThreeSliders || trackingBusy}
+                          onDragStateChange={handleSliderDragStateChange}
+                          onChange={(nextVal) =>
+                            setTrackingDraft((prev) => ({ ...prev, [spec.key]: nextVal }))
+                          }
+                          onCommit={(nextVal) => void handleCommitTrackingSlider(spec.key, nextVal)}
+                          onStep={(delta) =>
+                            void handleCommitTrackingSlider(spec.key, clamp(val + delta, 0, 100))
+                          }
+                        />
+                      );
+                    })}
+                  </div>
+                </section>
+              ) : (
+                /* Independent Top-Level Tab 3: Eye & Face Tracking (Shared 1:1 with Desktop FaceView) */
+                <>
+                  <section className="glass-card flex shrink-0 flex-col gap-1.5 rounded-2xl p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="text-base font-bold text-white">眼追面捕</span>
+                        <span className="shrink-0 rounded bg-amber-400/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-300 ring-1 ring-inset ring-amber-300/30">
+                          BETA
+                        </span>
+                        {activeFaceConfig.enabled && (
+                          activeFaceConfig.paused ? (
+                            <HBadge tone="amber" dot className="px-2 py-0.5 text-[11px] font-bold">
+                              已暂停
+                            </HBadge>
+                          ) : liveFt?.offHeadMuted ? (
+                            <HBadge tone="amber" dot className="px-2 py-0.5 text-[11px] font-bold">
+                              摘头显闭眼
+                            </HBadge>
+                          ) : liveFt && liveFt.activeSource && liveFt.activeSource !== 'none' ? (
+                            <span className="xjb-val-pill rounded-md px-1.5 py-0.5 font-mono text-[11px] font-bold tabular-nums">
+                              {Math.round(liveFt.oscOutHz || 0)} Hz
+                            </span>
+                          ) : (
+                            <span className="rounded-md bg-white/[0.06] px-1.5 py-0.5 font-mono text-[11px] font-semibold text-zinc-400">
+                              待机监听
+                            </span>
+                          )
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={activeFaceConfig.enabled}
+                        aria-label="启用内置眼追面捕引擎"
+                        onClick={() =>
+                          updateVrFaceConfig(
+                            { enabled: !activeFaceConfig.enabled },
+                            !activeFaceConfig.enabled ? '已启用眼追面捕引擎' : '已关闭眼追面捕引擎',
+                          )
+                        }
+                        className={`inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full p-0.5 transition-all ${
+                          activeFaceConfig.enabled
+                            ? 'bg-[var(--xjb-accent)] shadow-[0_0_12px_-2px_rgba(var(--xjb-accent-rgb),0.7)]'
+                            : 'bg-zinc-700'
+                        }`}
+                      >
+                        <span
+                          className={`size-5 rounded-full bg-white transition-transform ${
+                            activeFaceConfig.enabled ? 'translate-x-5' : 'translate-x-0'
+                          }`}
+                        />
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        disabled={!activeFaceConfig.enabled}
+                        onClick={() =>
+                          void dispatchVrFaceUpdate(
+                            { action: 'set_paused', paused: !activeFaceConfig.paused },
+                            !activeFaceConfig.paused ? '已暂停表情输出' : '已恢复表情输出',
+                          )
+                        }
+                        className={`inline-flex min-h-[32px] cursor-pointer items-center justify-center gap-1.5 rounded-xl text-xs font-bold transition-colors disabled:pointer-events-none disabled:opacity-40 ${
+                          activeFaceConfig.paused
+                            ? 'bg-amber-500/20 text-amber-200 ring-1 ring-inset ring-amber-400/40 hover:bg-amber-500/30'
+                            : 'glass-well text-zinc-100 hover:bg-white/[0.08]'
+                        }`}
+                      >
+                        {activeFaceConfig.paused ? (
+                          <>
+                            <PlayIcon className="size-3.5 shrink-0" />
+                            <span>恢复输出</span>
+                          </>
+                        ) : (
+                          <>
+                            <PauseIcon className="size-3.5 shrink-0" />
+                            <span>暂停输出</span>
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={!telemetryConnected || !activeFaceConfig.enabled}
+                        onClick={() =>
+                          void dispatchVrFaceUpdate(
+                            { action: 'reload_avatar' },
+                            '已重扫当前模型参数',
+                          )
+                        }
+                        className="glass-well inline-flex min-h-[32px] cursor-pointer items-center justify-center gap-1.5 rounded-xl text-xs font-bold text-zinc-100 transition-colors hover:bg-white/[0.08] disabled:pointer-events-none disabled:opacity-40"
+                      >
+                        <ArrowPathIcon className="size-3.5 shrink-0 text-[var(--xjb-accent)]" />
+                        <span>重扫模型</span>
+                      </button>
+                    </div>
+
+                    <div className="glass-well flex items-center justify-between gap-2 rounded-xl px-2.5 py-1">
+                      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                        <span className="truncate text-xs font-bold text-zinc-100">
+                          {liveFt?.avatarName || '未检测到模型'}
+                        </span>
+                        {liveFt && liveFt.totalAvatarParams > 0 && (
+                          <span className="shrink-0 rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums text-zinc-300">
+                            {liveFt.matchedParams}/{liveFt.totalAvatarParams}
+                          </span>
+                        )}
+                      </div>
+                      <div className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-black/25 p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            clearFaceDraft();
+                            setFaceTuningScope('global');
+                          }}
+                          className={`min-h-[24px] cursor-pointer rounded-md px-2 text-[11px] font-bold transition-colors ${
+                            faceTuningScope === 'global'
+                              ? 'xjb-accent-pill xjb-accent-fg'
+                              : 'text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          全局
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!currentFaceAvatarId || !activeFaceConfig.usePerAvatarConfig}
+                          onClick={() => {
+                            clearFaceDraft();
+                            setFaceTuningScope('avatar');
+                          }}
+                          className={`inline-flex min-h-[24px] cursor-pointer items-center gap-1 rounded-md px-2 text-[11px] font-bold transition-colors disabled:pointer-events-none disabled:opacity-35 ${
+                            faceTuningScope === 'avatar'
+                              ? 'xjb-accent-pill xjb-accent-fg'
+                              : 'text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          <span>当前模型</span>
+                          {hasFaceAvatarOverride && (
+                            <span className="size-1.5 shrink-0 rounded-full bg-amber-400" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </section>
+
+                  <section className="glass-card flex shrink-0 flex-col gap-2 overflow-hidden rounded-2xl p-2.5">
+                    <div
+                      role="tablist"
+                      aria-label="眼追面捕参数视图"
+                      className="glass-well grid shrink-0 grid-cols-3 gap-1 rounded-xl p-1"
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={faceSubTab === 'switches'}
+                        onClick={() => setFaceSubTab('switches')}
+                        className={`min-h-[30px] cursor-pointer rounded-lg text-[12.5px] font-bold transition-colors ${
+                          faceSubTab === 'switches'
+                            ? 'bg-white/[0.11] text-white shadow-xs ring-1 ring-inset ring-white/[0.12]'
+                            : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
+                        }`}
+                      >
+                        通道开关
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={faceSubTab === 'tuning'}
+                        onClick={() => setFaceSubTab('tuning')}
+                        className={`min-h-[30px] cursor-pointer rounded-lg text-[12.5px] font-bold transition-colors ${
+                          faceSubTab === 'tuning'
+                            ? 'bg-white/[0.11] text-white shadow-xs ring-1 ring-inset ring-white/[0.12]'
+                            : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
+                        }`}
+                      >
+                        灵敏微调
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={faceSubTab === 'ranges'}
+                        onClick={() => setFaceSubTab('ranges')}
+                        className={`inline-flex min-h-[30px] cursor-pointer items-center justify-center gap-1 rounded-lg text-[12.5px] font-bold transition-colors ${
+                          faceSubTab === 'ranges'
+                            ? 'bg-white/[0.11] text-white shadow-xs ring-1 ring-inset ring-white/[0.12]'
+                            : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
+                        }`}
+                      >
+                        <span>范围调整</span>
+                        {totalCustomRangeCount > 0 && (
+                          <span className="size-1.5 shrink-0 rounded-full bg-[var(--xjb-accent)]" />
+                        )}
+                      </button>
+                    </div>
+
+                    {faceSubTab === 'switches' ? (
+                      <div className="flex flex-col gap-3 pt-0.5">
+                        {/* 1. Core Strategy Switches (Shared 1:1 with Desktop 01 · 驱动级开关与输出策略) */}
+                        <div className="grid shrink-0 grid-cols-2 gap-1.5">
+                          {(
+                            [
+                              { key: 'eyeEnabled', label: '眼球追踪' },
+                              { key: 'faceEnabled', label: '面部表情' },
+                              { key: 'autoCloseOnOffHead', label: '摘头显闭眼' },
+                              { key: 'sendVrcNativeEye', label: '原生眼追' },
+                              { key: 'binaryEncoding', label: '二进制编码' },
+                              { key: 'usePerAvatarConfig', label: '按模型记住' },
+                            ] as const
+                          ).map((sw) => {
+                            const checked = Boolean(activeFaceConfig[sw.key]);
+                            return (
+                              <button
+                                key={sw.key}
+                                type="button"
+                                role="switch"
+                                aria-checked={checked}
+                                disabled={!activeFaceConfig.enabled}
+                                onClick={() => updateVrFaceConfig({ [sw.key]: !checked })}
+                                className="glass-well flex min-h-[36px] cursor-pointer items-center justify-between gap-1.5 rounded-xl px-2.5 text-left transition-colors hover:border-white/20 disabled:pointer-events-none disabled:opacity-45"
+                              >
+                                <span className="truncate text-xs font-semibold text-zinc-200">
+                                  {sw.label}
+                                </span>
+                                <span
+                                  aria-hidden="true"
+                                  className={`inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-all ${
+                                    checked
+                                      ? 'bg-[var(--xjb-accent)] shadow-[0_0_10px_-2px_rgba(var(--xjb-accent-rgb),0.7)]'
+                                      : 'bg-zinc-700'
+                                  }`}
+                                >
+                                  <span
+                                    className={`size-4 rounded-full bg-white transition-transform ${
+                                      checked ? 'translate-x-4' : 'translate-x-0'
+                                    }`}
+                                  />
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {/* 3. 6 Anatomical Region Toggles (Shared 1:1 with Desktop 03 · 分区表情通道开关) */}
+                        <div className="flex shrink-0 flex-col gap-1">
+                          <div className="flex items-center justify-between gap-2 px-0.5">
+                            <span className="text-xs font-semibold text-zinc-300">分区表情通道</span>
+                            <span className="font-mono text-[11px] tabular-nums text-zinc-400">
+                              {enabledFaceRegions}/6 开启
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-3 gap-1.5">
+                            {FACE_REGION_ITEMS.map((item) => {
+                              const on = Boolean(resolvedFaceTuning[item.key]);
+                              return (
+                                <button
+                                  key={item.key}
+                                  type="button"
+                                  disabled={!activeFaceConfig.enabled}
+                                  onClick={() =>
+                                    commitVrFaceTuning({
+                                      [item.key]: !on,
+                                    } as Partial<FaceTuningParams>)
+                                  }
+                                  className={`flex min-h-[34px] cursor-pointer items-center justify-center rounded-xl px-2 text-xs transition-all disabled:pointer-events-none disabled:opacity-45 ${
+                                    on
+                                      ? 'xjb-accent-chip font-bold'
+                                      : 'bg-white/[0.03] text-zinc-500 line-through ring-1 ring-inset ring-white/[0.07]'
+                                  }`}
+                                >
+                                  <span className="truncate">{item.label}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    ) : faceSubTab === 'tuning' ? (
+                      /* Sub-tab 2: Mirror-Side High-Frequency Sensitivity & 1€ Smoothing Sliders */
+                      <div className="flex flex-col gap-1.5">
+                        <div className="flex shrink-0 items-center justify-between gap-2">
+                          <span className="truncate text-xs font-semibold text-zinc-300">
+                            {faceTuningScope === 'avatar' && currentFaceAvatarId
+                              ? hasFaceAvatarOverride
+                                ? '当前模型 · 已定制'
+                                : '当前模型配置'
+                              : '全局默认配置'}
+                          </span>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {faceTuningScope === 'avatar' && hasFaceAvatarOverride && (
+                              <button
+                                type="button"
+                                disabled={!activeFaceConfig.enabled}
+                                onClick={() => {
+                                  clearFaceDraft();
+                                  void dispatchVrFaceUpdate(
+                                    {
+                                      action: 'clear_avatar_override',
+                                      avatarId: currentFaceAvatarId,
+                                    },
+                                    '已清除当前模型覆盖，回退全局默认',
+                                  );
+                                }}
+                                className="glass-well min-h-[26px] cursor-pointer rounded-lg px-2 text-[11px] font-bold text-amber-200 transition-colors hover:bg-white/[0.08] disabled:pointer-events-none disabled:opacity-40"
+                              >
+                                清除覆盖
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={!activeFaceConfig.enabled}
+                              onClick={() => {
+                                clearFaceDraft();
+                                void dispatchVrFaceUpdate(
+                                  {
+                                    action: 'reset_tuning',
+                                    scope:
+                                      faceTuningScope === 'avatar' && currentFaceAvatarId
+                                        ? 'avatar'
+                                        : 'global',
+                                    avatarId: currentFaceAvatarId,
+                                  },
+                                  '已恢复默认灵敏度参数',
+                                );
+                              }}
+                              className="glass-well inline-flex min-h-[26px] cursor-pointer items-center gap-1 rounded-lg px-2.5 text-[11.5px] font-bold text-zinc-200 transition-colors hover:bg-white/[0.08] disabled:pointer-events-none disabled:opacity-40"
+                            >
+                              <ArrowPathIcon className="size-3 text-zinc-400" />
+                              <span>恢复默认</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-col gap-1.5 overflow-hidden">
+                          {VR_QUICK_FACE_SLIDERS.map((spec) => {
+                            const step = spec.vrStep ?? spec.step;
+                            const displayVal = Math.round(resolvedFaceTuning[spec.key] * spec.scale);
+                            return (
+                              <VrParamSliderRow
+                                key={spec.key}
+                                label={spec.vrLabel ?? spec.label}
+                                value={displayVal}
+                                min={spec.min}
+                                max={spec.max}
+                                step={step}
+                                unit={spec.unit}
+                                signedPlus={spec.min < 0}
+                                disabled={!activeFaceConfig.enabled}
+                                onDragStateChange={handleSliderDragStateChange}
+                                onChange={(nextVal) =>
+                                  setDraftFaceTuning({
+                                    ...resolvedFaceTuning,
+                                    [spec.key]: nextVal / spec.scale,
+                                  })
+                                }
+                                onCommit={(nextVal) =>
+                                  commitVrFaceTuning({ [spec.key]: nextVal / spec.scale })
+                                }
+                                onStep={(delta) => {
+                                  const nextVal = clamp(displayVal + delta, spec.min, spec.max);
+                                  commitVrFaceTuning({ [spec.key]: nextVal / spec.scale });
+                                }}
+                              />
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : (
+                      /* Sub-tab 3: Per-Shape Output Travel Clamp (Shared 1:1 with Desktop 04 · 各形态行程范围限幅) */
+                      <div className="flex flex-col gap-1.5">
+                        <div className="flex shrink-0 items-center justify-between gap-1.5">
+                          <div
+                            role="tablist"
+                            aria-label="形态行程分组"
+                            className="inline-flex items-center gap-1 rounded-lg bg-black/25 p-0.5"
+                          >
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={faceRangeGroup === 'eye'}
+                              onClick={() => setFaceRangeGroup('eye')}
+                              className={`inline-flex min-h-[24px] cursor-pointer items-center gap-1 rounded-md px-2.5 text-xs font-bold transition-colors ${
+                                faceRangeGroup === 'eye'
+                                  ? 'xjb-accent-pill xjb-accent-fg'
+                                  : 'text-zinc-400 hover:text-zinc-200'
+                              }`}
+                            >
+                              <span>眼部行程</span>
+                              {eyeCustomRangeCount > 0 && (
+                                <span className="rounded bg-white/15 px-1 font-mono text-[10px] leading-tight">
+                                  {eyeCustomRangeCount}
+                                </span>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={faceRangeGroup === 'face'}
+                              onClick={() => setFaceRangeGroup('face')}
+                              className={`inline-flex min-h-[24px] cursor-pointer items-center gap-1 rounded-md px-2.5 text-xs font-bold transition-colors ${
+                                faceRangeGroup === 'face'
+                                  ? 'xjb-accent-pill xjb-accent-fg'
+                                  : 'text-zinc-400 hover:text-zinc-200'
+                              }`}
+                            >
+                              <span>面部行程</span>
+                              {faceCustomRangeCount > 0 && (
+                                <span className="rounded bg-white/15 px-1 font-mono text-[10px] leading-tight">
+                                  {faceCustomRangeCount}
+                                </span>
+                              )}
+                            </button>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={!activeFaceConfig.enabled || totalCustomRangeCount === 0}
+                            onClick={() =>
+                              commitVrFaceTuning({ shapeRanges: {} }, '已重置全部形态行程限幅')
+                            }
+                            className="glass-well inline-flex min-h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2.5 text-[11.5px] font-bold text-zinc-200 transition-colors hover:bg-white/[0.08] disabled:pointer-events-none disabled:opacity-40"
+                          >
+                            <ArrowUturnLeftIcon className="size-3 text-zinc-400" />
+                            <span>
+                              {totalCustomRangeCount > 0
+                                ? `重置限幅 (${totalCustomRangeCount})`
+                                : '默认全行程'}
+                            </span>
+                          </button>
+                        </div>
+
+                        <div className="flex flex-col gap-1 overflow-hidden">
+                          {(faceRangeGroup === 'eye'
+                            ? EYE_SHAPE_RANGE_ITEMS
+                            : FACE_SHAPE_RANGE_ITEMS
+                          ).map((item) => {
+                            const r = currentFaceRanges[item.key];
+                            const mn = r ? r.min : item.lo;
+                            const mx = r ? r.max : item.hi;
+                            return (
+                              <VrShapeRangeRow
+                                key={item.key}
+                                item={item}
+                                minVal={mn}
+                                maxVal={mx}
+                                disabled={!activeFaceConfig.enabled}
+                                onDragStateChange={handleSliderDragStateChange}
+                                onChange={(nextMin, nextMax) => {
+                                  const nextRanges = buildNextShapeRanges(
+                                    currentFaceRanges,
+                                    item.key,
+                                    nextMin,
+                                    nextMax,
+                                    item.lo,
+                                    item.hi,
+                                  );
+                                  setDraftFaceTuning({
+                                    ...resolvedFaceTuning,
+                                    shapeRanges: nextRanges,
+                                  });
+                                }}
+                                onCommit={(nextMin, nextMax) => {
+                                  const nextRanges = buildNextShapeRanges(
+                                    currentFaceRanges,
+                                    item.key,
+                                    nextMin,
+                                    nextMax,
+                                    item.lo,
+                                    item.hi,
+                                  );
+                                  commitVrFaceTuning({ shapeRanges: nextRanges });
+                                }}
+                                onReset={() => {
+                                  const nextRanges = buildNextShapeRanges(
+                                    currentFaceRanges,
+                                    item.key,
+                                    item.lo,
+                                    item.hi,
+                                    item.lo,
+                                    item.hi,
+                                  );
+                                  commitVrFaceTuning({ shapeRanges: nextRanges });
+                                }}
+                              />
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </section>
+                </>
+              )}
             </aside>
           </div>
         )}
@@ -2273,771 +4076,6 @@ export function VrOverlayView({
           className="flex size-6 items-center justify-center rounded-full bg-white/15 ring-2 ring-white/90 shadow-[0_0_12px_rgba(255,255,255,0.45)]"
         >
           <span className="size-1.5 rounded-full bg-white" />
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function HmdInspectorCard({
-  resolvedHmd,
-  hmdFullTitle,
-}: {
-  resolvedHmd: TelemetryHmd | null;
-  hmdFullTitle: string;
-}) {
-  if (!resolvedHmd) {
-    return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-2 py-6 text-center">
-        <div className="text-lg font-bold text-zinc-100">头显 · 未连接</div>
-        <div className="text-sm text-zinc-400">请确认 SteamVR 头显已唤醒</div>
-      </div>
-    );
-  }
-  const hmdBatPct = normalizeBatteryPct(resolvedHmd.battery);
-  const resText =
-    resolvedHmd.renderWidth && resolvedHmd.renderHeight
-      ? `${resolvedHmd.renderWidth} × ${resolvedHmd.renderHeight}`
-      : '--';
-  return (
-    <div className="flex flex-1 flex-col gap-3">
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="xjb-accent-chip rounded-lg px-2.5 py-0.5 text-sm font-bold">
-              头显
-            </span>
-            <span className="text-sm font-medium text-zinc-400">
-              {resolvedHmd.nativeLighthouse ? '原生光学' : '串流混搭'}
-            </span>
-          </div>
-          <div className="mt-1 truncate text-lg font-bold text-white">{hmdFullTitle}</div>
-        </div>
-
-        <div className="shrink-0 font-mono text-2xl font-bold tabular-nums text-emerald-400">
-          {hmdBatPct !== null ? `${hmdBatPct}%${resolvedHmd.charging ? '⚡' : ''}` : '有线'}
-        </div>
-      </div>
-
-      <div className="glass-well inline-flex w-fit items-center gap-2 rounded-xl px-3 py-1 text-sm font-semibold text-zinc-100">
-        <span
-          className={`size-2 rounded-full ${
-            resolvedHmd.valid && !resolvedHmd.standby ? 'bg-emerald-400' : 'bg-amber-400'
-          }`}
-        />
-        <span>{resolvedHmd.valid && !resolvedHmd.standby ? '定位正常' : '待机 / 丢步'}</span>
-      </div>
-
-      <div className="grid grid-cols-2 gap-2">
-        <div className="glass-well rounded-xl px-3 py-2.5">
-          <div className="text-xs font-medium text-zinc-400">刷新率</div>
-          <div className="mt-1 font-mono text-lg font-bold tabular-nums text-white">
-            {resolvedHmd.refreshHz !== null && Number.isFinite(resolvedHmd.refreshHz)
-              ? `${Number.isInteger(resolvedHmd.refreshHz) ? resolvedHmd.refreshHz : resolvedHmd.refreshHz.toFixed(1)} Hz`
-              : '--'}
-          </div>
-        </div>
-        <div className="glass-well rounded-xl px-3 py-2.5">
-          <div className="text-xs font-medium text-zinc-400">瞳距 IPD</div>
-          <div className="mt-1 font-mono text-lg font-bold tabular-nums text-white">
-            {resolvedHmd.ipdMm !== null && Number.isFinite(resolvedHmd.ipdMm)
-              ? `${resolvedHmd.ipdMm.toFixed(1)} mm`
-              : '--'}
-          </div>
-        </div>
-        <div className="glass-well col-span-2 rounded-xl px-3 py-2.5">
-          <div className="text-xs font-medium text-zinc-400">单眼渲染分辨率</div>
-          <div className="mt-1 font-mono text-lg font-bold tabular-nums text-white">
-            {resText}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function BodySlotInspectorCard({
-  binding,
-  customBadgeTitle,
-  spaceEnabled,
-  isContinuousOn,
-  activeContSerial,
-  telemetryConnected,
-  onBindHeadTracker,
-  onIdentify,
-  onUnbind,
-}: {
-  binding: ResolvedBodyBinding;
-  customBadgeTitle?: string;
-  spaceEnabled: boolean;
-  isContinuousOn: boolean;
-  activeContSerial: string;
-  telemetryConnected: boolean;
-  onBindHeadTracker: (serial: string) => void;
-  onIdentify: (serial: string) => void;
-  onUnbind?: () => void;
-}) {
-  const meta = TARKOV_SLOT_BY_ID[binding.slotId];
-  const badgeTitle = customBadgeTitle || meta.hudTitle;
-  const st = binding.status;
-
-  if (binding.kind === 'lh' && binding.lhDevice) {
-    const dv = binding.lhDevice;
-    const isHeadRef = Boolean(spaceEnabled && activeContSerial === dv.serial);
-
-    const batColor = !dv.connected
-      ? 'text-rose-400'
-      : st.battery !== null && st.battery <= 20
-        ? 'text-rose-400'
-        : st.battery !== null && st.battery < 45
-          ? 'text-amber-300'
-          : 'text-emerald-400';
-
-    return (
-      <div className="flex flex-1 flex-col gap-3">
-        {/* Top Identity + Big Battery */}
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="xjb-accent-chip rounded-lg px-2.5 py-0.5 text-sm font-bold">
-                {badgeTitle}
-              </span>
-              <span className="font-mono text-xs font-semibold text-zinc-400">
-                {st.badgeText} · {shortSerial(dv.serial)}
-              </span>
-            </div>
-            <div className="mt-1 truncate text-lg font-bold text-white">
-              {dv.model || binding.displayName}
-            </div>
-          </div>
-
-          <div className={`shrink-0 font-mono text-2xl font-bold tabular-nums ${batColor}`}>
-            {!dv.connected
-              ? '离线'
-              : st.battery !== null
-                ? `${st.battery}%${st.charging ? '⚡' : ''}`
-                : '在线'}
-          </div>
-        </div>
-
-        {/* Neon Aurora 3-Tile Telemetry */}
-        <div className="grid grid-cols-3 gap-2">
-          <div className="glass-well rounded-xl px-3 py-2.5">
-            <div className="text-xs font-medium text-zinc-400">丢包</div>
-            <div
-              className={`mt-1 font-mono text-lg font-bold tabular-nums ${
-                typeof st.lossPercent === 'number'
-                  ? st.lossPercent >= 5
-                    ? 'text-rose-400'
-                    : st.lossPercent >= 1
-                      ? 'text-amber-300'
-                      : 'text-white'
-                  : 'text-zinc-500'
-              }`}
-            >
-              {typeof st.lossPercent === 'number' && Number.isFinite(st.lossPercent)
-                ? `${st.lossPercent.toFixed(1)}%`
-                : '--'}
-            </div>
-          </div>
-
-          <div className="glass-well rounded-xl px-3 py-2.5">
-            <div className="text-xs font-medium text-zinc-400">信号 dBm</div>
-            <div
-              className={`mt-1 font-mono text-lg font-bold tabular-nums ${
-                typeof st.rssiDbm === 'number' && Number.isFinite(st.rssiDbm)
-                  ? st.rssiDbm <= -78
-                    ? 'text-rose-400'
-                    : st.rssiDbm <= -70
-                      ? 'text-amber-300'
-                      : 'text-white'
-                  : 'text-zinc-500'
-              }`}
-            >
-              {typeof st.rssiDbm === 'number' && Number.isFinite(st.rssiDbm)
-                ? Math.round(st.rssiDbm)
-                : '--'}
-            </div>
-          </div>
-
-          <div className="glass-well rounded-xl px-3 py-2.5">
-            <div className="text-xs font-medium text-zinc-400">帧率 Hz</div>
-            <div className="mt-1 font-mono text-lg font-bold tabular-nums text-white">
-              {typeof st.fps === 'number' && Number.isFinite(st.fps) ? Math.round(st.fps) : '--'}
-            </div>
-          </div>
-        </div>
-
-        {/* Clean Neon Aurora VR Action Buttons Pinned to Bottom */}
-        <div className="mt-auto grid grid-cols-2 gap-2 pt-1">
-          {dv.role === 'tracker' ? (
-            <>
-              <button
-                type="button"
-                disabled={!dv.connected}
-                onClick={() => onBindHeadTracker(dv.serial)}
-                className={`inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl px-3 text-sm font-bold transition-colors disabled:pointer-events-none disabled:opacity-35 ${
-                  isHeadRef && isContinuousOn
-                    ? 'xjb-chip-active'
-                    : 'glass-well text-zinc-100 hover:border-white/25'
-                }`}
-              >
-                {isHeadRef && isContinuousOn && (
-                  <span className="size-2 rounded-full bg-emerald-400" />
-                )}
-                <span>{isHeadRef && isContinuousOn ? '当前头追' : '设为头追'}</span>
-              </button>
-              <button
-                type="button"
-                disabled={!telemetryConnected || !dv.connected}
-                onClick={() => onIdentify(dv.serial)}
-                className="glass-well inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl px-3 text-sm font-bold text-zinc-100 transition-colors hover:border-white/25 disabled:pointer-events-none disabled:opacity-35"
-              >
-                <BoltIcon className="size-4 text-[var(--xjb-accent)]" />
-                <span>闪灯识别</span>
-              </button>
-              {onUnbind && (
-                <button
-                  type="button"
-                  onClick={onUnbind}
-                  className="glass-well col-span-2 inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-bold text-rose-300 transition-colors hover:border-rose-400/40 hover:bg-rose-500/10"
-                >
-                  <XMarkIcon className="size-4" />
-                  <span>从「{meta.hudTitle}」取下槽位</span>
-                </button>
-              )}
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                disabled={!telemetryConnected || !dv.connected}
-                onClick={() => onIdentify(dv.serial)}
-                className={`glass-well inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl px-4 text-sm font-bold text-zinc-100 transition-colors hover:border-white/25 disabled:pointer-events-none disabled:opacity-35 ${
-                  onUnbind ? '' : 'col-span-2'
-                }`}
-              >
-                <BoltIcon className="size-4 text-[var(--xjb-accent)]" />
-                <span>震动识别</span>
-              </button>
-              {onUnbind && (
-                <button
-                  type="button"
-                  onClick={onUnbind}
-                  className="glass-well inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-xl px-3 text-sm font-bold text-rose-300 transition-colors hover:border-rose-400/40 hover:bg-rose-500/10"
-                >
-                  <XMarkIcon className="size-4" />
-                  <span>取下槽位</span>
-                </button>
-              )}
-            </>
-          )}
-        </div>
-      </div>
-    );
-  }
-
-  if (binding.kind === 'ext' && binding.extDevice) {
-    const ed = binding.extDevice;
-    return (
-      <div className="flex flex-1 flex-col gap-3">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="xjb-accent-chip rounded-lg px-2.5 py-0.5 text-sm font-bold">
-                {badgeTitle}
-              </span>
-              <span className="text-sm font-medium text-zinc-400">串流设备</span>
-            </div>
-            <div className="mt-1 truncate text-lg font-bold text-white">
-              {binding.displayName}
-            </div>
-          </div>
-          <div className="shrink-0 font-mono text-2xl font-bold tabular-nums text-emerald-400">
-            {st.battery !== null ? `${st.battery}%${st.charging ? '⚡' : ''}` : '在线'}
-          </div>
-        </div>
-
-        <div className="glass-well inline-flex w-fit items-center gap-2 rounded-xl px-3 py-1 text-sm font-semibold text-zinc-100">
-          <span className={`size-2 rounded-full ${ed.valid ? 'bg-emerald-400' : 'bg-zinc-500'}`} />
-          <span>{ed.valid ? '定位正常' : '待机'}</span>
-        </div>
-
-        <div className="grid grid-cols-2 gap-2">
-          <div className="glass-well rounded-xl px-3 py-2.5">
-            <div className="text-xs font-medium text-zinc-400">型号</div>
-            <div className="mt-1 truncate font-mono text-base font-bold text-white">
-              {ed.model || '手柄'}
-            </div>
-          </div>
-          <div className="glass-well rounded-xl px-3 py-2.5">
-            <div className="text-xs font-medium text-zinc-400">系统</div>
-            <div className="mt-1 truncate font-mono text-base font-bold text-zinc-200">
-              {ed.trackingSystem || 'stream'}
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div className="flex flex-1 flex-col gap-4">
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="rounded-lg bg-white/[0.08] px-2.5 py-0.5 text-sm font-bold text-white">
-              {meta.hudTitle}
-            </span>
-            <span className="font-mono text-xs font-semibold text-zinc-400">
-              {st.badgeText} · {st.subText ? shortSerial(st.subText) : '--'}
-            </span>
-          </div>
-          <div className="mt-1.5 text-lg font-bold text-zinc-300">已装备 · 当前离线</div>
-        </div>
-        <div className="shrink-0 font-mono text-2xl font-bold text-rose-400">离线</div>
-      </div>
-      <div className="rounded-xl bg-rose-500/10 px-4 py-3 text-sm font-semibold text-rose-200 ring-1 ring-inset ring-rose-400/25">
-        设备当前离线，唤醒连接后将自动恢复电量与链路信息
-      </div>
-      {onUnbind && (
-        <button
-          type="button"
-          onClick={onUnbind}
-          className="glass-well mt-auto inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-xl px-4 text-sm font-bold text-rose-300 transition-colors hover:border-rose-400/40 hover:bg-rose-500/10"
-        >
-          <XMarkIcon className="size-4" />
-          <span>清除离线绑定</span>
-        </button>
-      )}
-    </div>
-  );
-}
-
-function FullWindowCalibrationStage({
-  appVersion,
-  vrPrepCountdown,
-  vrCountdownFrac,
-  pendingKind,
-  sc,
-  isContinuousOn,
-  samplePct,
-  calibElapsedSec,
-  staticRefLabel,
-  staticTargetLabel,
-  isStaticRefHmd,
-  doneBanner,
-  onCancelCountdown,
-  onCancelStatic,
-  onResetMount,
-  onStopContinuous,
-  onMinimize,
-  onCloseDone,
-}: {
-  appVersion: string;
-  vrPrepCountdown: number;
-  vrCountdownFrac: number;
-  pendingKind: 'static' | 'continuous_reset';
-  sc: TelemetryState['spaceCalib'];
-  isContinuousOn: boolean;
-  samplePct: number;
-  calibElapsedSec: number;
-  staticRefLabel: string;
-  staticTargetLabel: string;
-  isStaticRefHmd: boolean;
-  doneBanner: CalibDoneBanner | null;
-  onCancelCountdown: () => void;
-  onCancelStatic: () => void;
-  onResetMount: () => void;
-  onStopContinuous: () => void;
-  onMinimize: () => void;
-  onCloseDone: () => void;
-}) {
-  const ringR = 134;
-  const ringC = 2 * Math.PI * ringR;
-
-  // Phase 1: 3-2-1 Full-Window Prep Countdown
-  if (vrPrepCountdown > 0) {
-    const isCont = pendingKind === 'continuous_reset';
-    const dashOffset = ringC * (1 - Math.max(0, Math.min(1, vrCountdownFrac)));
-    return (
-      <div className="relative z-10 flex h-full w-full flex-col justify-between px-6 py-4">
-        {/* Minimal top bar */}
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <PixelBrandMark className="size-9 shrink-0" />
-            <div className="flex items-center gap-2.5">
-              <span className="text-lg font-bold text-white">XJBHouse VR</span>
-              <span className="xjb-val-pill rounded-md px-2 py-0.5 font-mono text-xs font-semibold">
-                v{appVersion}
-              </span>
-              <HBadge tone="amber" dot className="px-3 py-1 text-xs font-bold">
-                {isCont ? '连续支架学习 · 准备倒计时' : '单次空间校准 · 准备倒计时'}
-              </HBadge>
-            </div>
-          </div>
-          <div className="glass-well flex items-center gap-2.5 rounded-xl px-4 py-2 text-sm">
-            <span className="text-zinc-400">参考</span>
-            <span className="font-bold text-white">{staticRefLabel}</span>
-            <span className="text-[var(--xjb-accent)]">↔</span>
-            <span className="text-zinc-400">目标</span>
-            <span className="font-bold text-white">{staticTargetLabel}</span>
-          </div>
-        </div>
-
-        {/* Center Hero Countdown Ring */}
-        <div className="flex flex-1 flex-col items-center justify-center gap-6">
-          <div className="relative flex size-[330px] items-center justify-center">
-            <div
-              className="vr-calib-pulse pointer-events-none absolute inset-6 rounded-full"
-              style={{
-                background:
-                  'radial-gradient(circle, rgba(var(--xjb-accent-rgb), 0.28) 0%, rgba(var(--xjb-accent-rgb), 0) 70%)',
-              }}
-            />
-            <svg viewBox="0 0 320 320" className="size-full overflow-visible">
-              <circle
-                cx="160"
-                cy="160"
-                r="150"
-                fill="none"
-                stroke="rgba(var(--xjb-accent-rgb), 0.28)"
-                strokeWidth="2"
-                strokeDasharray="6 10"
-                className="vr-calib-spin"
-              />
-              <circle
-                cx="160"
-                cy="160"
-                r={ringR}
-                fill="rgba(9, 13, 22, 0.58)"
-                stroke="rgba(255,255,255,0.10)"
-                strokeWidth="12"
-              />
-              <circle
-                cx="160"
-                cy="160"
-                r={ringR}
-                fill="none"
-                stroke="var(--xjb-accent)"
-                strokeWidth="12"
-                strokeLinecap="round"
-                strokeDasharray={ringC}
-                strokeDashoffset={dashOffset}
-                transform="rotate(-90 160 160)"
-                style={{ filter: 'drop-shadow(0 0 12px rgba(var(--xjb-accent-rgb), 0.85))' }}
-              />
-            </svg>
-            <div className="absolute inset-0 flex flex-col items-center justify-center">
-              <span
-                key={vrPrepCountdown}
-                className="vr-calib-pop font-mono text-[138px] leading-none font-black tabular-nums text-white"
-                style={{ textShadow: '0 0 36px rgba(var(--xjb-accent-rgb), 0.75)' }}
-              >
-                {vrPrepCountdown}
-              </span>
-              <span className="mt-2 text-lg font-bold tracking-widest text-zinc-300">
-                秒后开始采样
-              </span>
-            </div>
-          </div>
-
-          <div className="glass-card max-w-[820px] rounded-2xl border-amber-400/35 bg-amber-500/10 px-7 py-4 text-center">
-            <div className="text-[22px] font-extrabold text-amber-100">
-              {isCont || isStaticRefHmd
-                ? '保持追踪器与头显相对固定，倒计时结束后缓慢左右转头、抬头低头与歪头'
-                : '将手柄与追踪器紧贴捏牢，倒计时结束后在胸前缓慢三轴翻腕画 8 字'}
-            </div>
-          </div>
-        </div>
-
-        {/* Bottom Giant Cancel Button */}
-        <div className="flex justify-center pb-2">
-          <button
-            type="button"
-            onClick={onCancelCountdown}
-            className="inline-flex min-h-[64px] min-w-[280px] cursor-pointer items-center justify-center gap-3 rounded-2xl bg-rose-600 px-8 text-[19px] font-extrabold text-white shadow-[0_10px_30px_-6px_rgba(225,29,72,0.7)] transition-colors hover:bg-rose-500"
-          >
-            <StopIcon className="size-6 shrink-0" />
-            <span>取消校准倒计时</span>
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  // Phase 3: Full-Window Completion Card
-  if (doneBanner) {
-    const gradeLabel =
-      doneBanner.qualityGrade === 'excellent'
-        ? '极佳'
-        : doneBanner.qualityGrade === 'good'
-          ? '良好'
-          : doneBanner.qualityGrade === 'fair'
-            ? '一般'
-            : '已完成';
-    return (
-      <div className="relative z-10 flex h-full w-full flex-col items-center justify-center gap-7 px-8 py-6">
-        <div className="flex flex-col items-center gap-3">
-          <div className="flex size-28 items-center justify-center rounded-full bg-emerald-500/18 ring-4 ring-emerald-400/60 shadow-[0_0_48px_-4px_rgba(52,211,153,0.7)]">
-            <CheckCircleIcon className="size-16 text-emerald-300" />
-          </div>
-          <div className="text-[40px] font-black tracking-tight text-white">空间校准完成</div>
-        </div>
-
-        <div className="grid w-full max-w-[760px] grid-cols-3 gap-4">
-          <div className="glass-card flex flex-col items-center rounded-2xl px-5 py-5">
-            <span className="text-sm font-semibold text-zinc-400">拟合残差 RMS</span>
-            <span className="mt-2 font-mono text-[38px] font-black tabular-nums text-emerald-300">
-              {Number.isFinite(doneBanner.rmsErrorMm) ? doneBanner.rmsErrorMm.toFixed(2) : '0.00'}
-              <span className="ml-1 text-lg font-bold text-zinc-400">mm</span>
-            </span>
-          </div>
-          <div className="glass-card flex flex-col items-center rounded-2xl px-5 py-5">
-            <span className="text-sm font-semibold text-zinc-400">多轴覆盖 · 质量</span>
-            <span className="mt-2 font-mono text-[38px] font-black tabular-nums text-white">
-              {doneBanner.axisCoveragePct >= 0 && Number.isFinite(doneBanner.axisCoveragePct)
-                ? `${Math.round(doneBanner.axisCoveragePct)}%`
-                : gradeLabel}
-            </span>
-          </div>
-          <div className="glass-card flex flex-col items-center rounded-2xl px-5 py-5">
-            <span className="text-sm font-semibold text-zinc-400">本次校准用时</span>
-            <span className="mt-2 font-mono text-[38px] font-black tabular-nums text-cyan-300">
-              {Number.isFinite(doneBanner.elapsedSec) ? doneBanner.elapsedSec.toFixed(1) : '0.0'}
-              <span className="ml-1 text-lg font-bold text-zinc-400">s</span>
-            </span>
-          </div>
-        </div>
-
-        <button
-          type="button"
-          onClick={onCloseDone}
-          className="xjb-btn-primary inline-flex min-h-[62px] min-w-[260px] cursor-pointer items-center justify-center gap-2 rounded-2xl px-8 text-[18px] font-extrabold"
-        >
-          <span>立即返回面板</span>
-        </button>
-      </div>
-    );
-  }
-
-  // Phase 2: Active Sampling / Computing / Continuous Mount Learning
-  const isComputing = sc?.state === 'computing';
-  const isFrozenCoasting = sc?.state === 'frozen_coasting';
-  const isLearning = isContinuousOn && (sc?.state === 'learning_mount' || isFrozenCoasting);
-  const collected = sc?.samplesCollected ?? 0;
-  const target = sc?.samplesTarget ?? (isLearning ? 90 : 150);
-  const pct = Math.max(0, Math.min(100, samplePct));
-  const dashOffset = ringC * (1 - pct / 100);
-  const needsWarning = Boolean(sc?.needsMultiAxisHint || isFrozenCoasting);
-  const ringStroke = isFrozenCoasting
-    ? '#fb7185'
-    : needsWarning
-      ? '#fbbf24'
-      : 'var(--xjb-accent)';
-
-  const stageTitle = isComputing
-    ? '正在解算空间矩阵'
-    : isFrozenCoasting
-      ? '短暂遮挡保持中 · 请回到基站视野'
-      : isLearning
-        ? '正在连续学习头显支架偏移'
-        : '正在采集多轴校准样本';
-
-  const guidanceText = isFrozenCoasting
-    ? '当前追踪器或头显被短暂遮挡，保持姿态回到基站视野后将自动继续采样'
-    : sc?.qualityHint ||
-      (isLearning || isStaticRefHmd
-        ? '缓慢做左右转头、抬头低头与左右歪头（覆盖俯仰 + 翻滚 + 偏航三轴）'
-        : '捏牢手柄与追踪器，在胸前小范围缓慢三轴翻腕画 8 字');
-
-  return (
-    <div className="relative z-10 flex h-full w-full flex-col justify-between px-6 py-4">
-      {/* Minimal top status header */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <PixelBrandMark className="size-9 shrink-0" />
-          <span className="text-lg font-bold text-white">XJBHouse VR</span>
-          <HBadge
-            tone={isFrozenCoasting ? 'rose' : needsWarning ? 'amber' : 'emerald'}
-            dot
-            className="px-3.5 py-1 text-sm font-bold"
-          >
-            {stageTitle}
-          </HBadge>
-        </div>
-        <div className="glass-well flex items-center gap-2.5 rounded-xl px-4 py-2 text-sm">
-          <span className="text-zinc-400">参考</span>
-          <span className="font-bold text-white">{staticRefLabel}</span>
-          <span className="text-[var(--xjb-accent)]">↔</span>
-          <span className="text-zinc-400">目标</span>
-          <span className="font-bold text-white">{staticTargetLabel}</span>
-        </div>
-      </div>
-
-      {/* Main Split Calibration Telemetry Hero */}
-      <div className="flex flex-1 items-center justify-center gap-12 px-4">
-        {/* Left: Giant Dual-Ring Animated Progress Gauge + Big Sample Counter */}
-        <div className="relative flex size-[360px] shrink-0 items-center justify-center">
-          <div
-            className="vr-calib-pulse pointer-events-none absolute inset-4 rounded-full"
-            style={{
-              background: needsWarning
-                ? 'radial-gradient(circle, rgba(251, 191, 36, 0.22) 0%, rgba(251, 191, 36, 0) 70%)'
-                : 'radial-gradient(circle, rgba(var(--xjb-accent-rgb), 0.24) 0%, rgba(var(--xjb-accent-rgb), 0) 70%)',
-            }}
-          />
-          <svg viewBox="0 0 320 320" className="size-full overflow-visible">
-            <circle
-              cx="160"
-              cy="160"
-              r="152"
-              fill="none"
-              stroke={needsWarning ? 'rgba(251,191,36,0.35)' : 'rgba(var(--xjb-accent-rgb), 0.35)'}
-              strokeWidth="2.5"
-              strokeDasharray="10 12"
-              className="vr-calib-spin"
-            />
-            <circle
-              cx="160"
-              cy="160"
-              r="114"
-              fill="none"
-              stroke="rgba(255,255,255,0.12)"
-              strokeWidth="1.5"
-              strokeDasharray="3 9"
-              className="vr-calib-spin-rev"
-            />
-            <circle
-              cx="160"
-              cy="160"
-              r={ringR}
-              fill="rgba(9, 13, 22, 0.62)"
-              stroke="rgba(255,255,255,0.10)"
-              strokeWidth="14"
-            />
-            <circle
-              cx="160"
-              cy="160"
-              r={ringR}
-              fill="none"
-              stroke={ringStroke}
-              strokeWidth="14"
-              strokeLinecap="round"
-              strokeDasharray={ringC}
-              strokeDashoffset={dashOffset}
-              transform="rotate(-90 160 160)"
-              style={{
-                transition: 'stroke-dashoffset 140ms ease-out',
-                filter: needsWarning
-                  ? 'drop-shadow(0 0 12px rgba(251,191,36,0.75))'
-                  : 'drop-shadow(0 0 14px rgba(var(--xjb-accent-rgb), 0.85))',
-              }}
-            />
-          </svg>
-          <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
-            <span className="font-mono text-[76px] leading-none font-black tabular-nums text-white">
-              {Math.round(pct)}
-              <span className="text-[34px] font-bold text-zinc-400">%</span>
-            </span>
-            <div className="mt-3 rounded-xl bg-white/[0.08] px-4 py-1.5 font-mono text-[26px] leading-none font-extrabold tabular-nums text-white ring-1 ring-white/15">
-              {collected}
-              <span className="mx-1 text-zinc-400">/</span>
-              {target}
-            </div>
-          </div>
-        </div>
-
-        {/* Right: Elapsed Stopwatch + Real-time Motion Cue + Oversized Controls */}
-        <div className="flex w-full max-w-[580px] flex-col gap-5">
-          {/* Stopwatch + Progress Strip */}
-          <div className="glass-card flex items-center justify-between rounded-2xl px-6 py-5">
-            <div className="font-mono text-[56px] leading-none font-black tabular-nums text-white">
-              {formatElapsedTime(calibElapsedSec)}
-            </div>
-            <HBadge
-              tone={isFrozenCoasting ? 'rose' : needsWarning ? 'amber' : 'sky'}
-              dot
-              className="px-3.5 py-1.5 text-base font-bold"
-            >
-              {isComputing
-                ? '解算矩阵'
-                : isFrozenCoasting
-                  ? '遮挡暂停'
-                  : needsWarning
-                    ? '请补充俯仰/翻滚'
-                    : '采样良好'}
-            </HBadge>
-          </div>
-
-          {/* Real-time Motion Guidance Card */}
-          <div
-            className={`rounded-2xl px-6 py-5 ring-2 ring-inset transition-colors ${
-              isFrozenCoasting
-                ? 'bg-rose-500/15 text-rose-100 ring-rose-400/55'
-                : needsWarning
-                  ? 'bg-amber-500/15 text-amber-100 ring-amber-400/55'
-                  : 'bg-sky-500/12 text-sky-100 ring-sky-400/40'
-            }`}
-          >
-            <div className="text-[22px] leading-snug font-extrabold">{guidanceText}</div>
-          </div>
-
-          {/* Oversized VR Action Buttons */}
-          {isLearning ? (
-            <div className="grid grid-cols-3 gap-3">
-              <button
-                type="button"
-                onClick={onResetMount}
-                className="glass-well inline-flex min-h-[62px] cursor-pointer items-center justify-center gap-2 rounded-2xl px-4 text-[17px] font-bold text-white hover:border-white/30"
-              >
-                <ArrowPathIcon className="size-5 shrink-0" />
-                <span>重新采样</span>
-              </button>
-              <button
-                type="button"
-                onClick={onMinimize}
-                className="glass-well inline-flex min-h-[62px] cursor-pointer items-center justify-center gap-2 rounded-2xl px-4 text-[17px] font-bold text-zinc-200 hover:border-white/30"
-              >
-                <span>后台学习</span>
-              </button>
-              <button
-                type="button"
-                onClick={onStopContinuous}
-                className="inline-flex min-h-[62px] cursor-pointer items-center justify-center gap-2 rounded-2xl bg-rose-600 px-4 text-[17px] font-bold text-white shadow-[0_8px_24px_-6px_rgba(225,29,72,0.65)] hover:bg-rose-500"
-              >
-                <StopIcon className="size-5 shrink-0" />
-                <span>停止连续</span>
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={onCancelStatic}
-              className="inline-flex min-h-[64px] w-full cursor-pointer items-center justify-center gap-3 rounded-2xl bg-rose-600 px-8 text-[19px] font-extrabold text-white shadow-[0_10px_30px_-6px_rgba(225,29,72,0.7)] transition-colors hover:bg-rose-500"
-            >
-              <StopIcon className="size-6 shrink-0" />
-              <span>取消本次校准</span>
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Bottom linear progress bar */}
-      <div className="pb-1">
-        <div className="relative h-3 w-full overflow-hidden rounded-full bg-white/10">
-          <div
-            className="h-full rounded-full transition-all duration-150"
-            style={{
-              width: `${pct}%`,
-              background: isFrozenCoasting
-                ? '#fb7185'
-                : needsWarning
-                  ? '#fbbf24'
-                  : 'var(--xjb-accent)',
-            }}
-          />
-          <div className="pixel-segment-overlay absolute inset-0" />
         </div>
       </div>
     </div>

@@ -229,7 +229,7 @@ struct DongleState {
 
 class Dongle {
  public:
-  Dongle(std::array<std::string, kInterfaces> paths, std::string serial);
+  Dongle(std::array<std::string, kInterfaces> paths, std::string serial, bool streamCapture = true);
   ~Dongle();
   const std::string& Serial() const { return serial_; }
   const std::string& Path() const { return paths_[0]; }
@@ -245,6 +245,8 @@ class Dongle {
   void Identify(int slot, Done done);           // read its config over the radio for its name
   // Read unnamed devices' configs by itself (off while the driver runs: it names them).
   void SetAutoIdentify(bool on) { autoIdentify_ = on; }
+  // Subscribe to sibling high-rate stream interfaces 1..4 (off while SteamVR driver owns tracking).
+  void SetStreamCapture(bool on) { streamCapture_.store(on, std::memory_order_relaxed); }
   // RSSI over 2400..2480 MHz (pauses the link ~0.2 s per pass; multi-pass inserts safe gaps when devices are active).
   void Scan(Done done, int passes = 1);
   // Continuous channel diagnostics (debug mode): collects unbounded loss/auto-drop and optional RF sweeps.
@@ -301,6 +303,7 @@ class Dongle {
   void Run();
   bool OpenControl();
   void OpenNextStream();
+  void CloseStreams();
   void Close();
   bool Command(uint8_t cmd, const uint8_t* args, size_t n, Reply* reply, int timeoutMs = 300);
   bool RunOneScanSweep(std::vector<uint8_t>* sweep);
@@ -332,7 +335,7 @@ class Dongle {
   void* devs_[kInterfaces] = {};
   uint8_t seq_ = 0;
   std::thread thread_;
-  std::atomic<bool> stop_{false}, alive_{true};
+  std::atomic<bool> stop_{false}, alive_{true}, streamCapture_{true};
 
  public:
   void RequestStop() { stop_ = true; }   // its thread ends after the request it's in
@@ -381,6 +384,7 @@ class Dongle {
   std::array<double, kSlots> radioAskT_{};
   std::array<int, kSlots> radioTries_{};
   double nextLive_ = 0, nextSlow_ = 0, nextStats_ = 0;
+  bool wasPassive_ = false;
   // timing mode
   std::atomic<int> keepMode_{-2};             // -2: the UI hasn't said yet
   double nextTiming_ = 0, confirmUntil_ = 0;
@@ -430,6 +434,7 @@ class DongleManager {
   void Poll(double now);
   void SetPaused(bool paused);
   bool Paused() const { return paused_; }
+  void SetStreamCapture(bool on);
   void RequestStopAll();
   static bool WaitUntilDropped(int timeoutMs = 2500);
   const std::vector<std::shared_ptr<Dongle>>& Dongles() const { return dongles_; }
@@ -442,7 +447,7 @@ class DongleManager {
   std::mutex foundMutex_;
   std::vector<Found> found_;
   bool foundFresh_ = false;
-  std::atomic<bool> stop_{false}, paused_{false}, rescanNow_{false};
+  std::atomic<bool> stop_{false}, paused_{false}, rescanNow_{false}, streamCapture_{true};
   std::thread scanner_;
 };
 

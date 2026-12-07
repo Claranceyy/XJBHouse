@@ -69,6 +69,8 @@ class RoomMap {
   static constexpr int kMinLocateKeyframes = 12;  // keyframes before the solver first places a base
   // Persistence (own format). Missing file = empty map, not an error.
   bool Load(const std::string& path, std::string* error = nullptr);
+  std::string Serialize() const;
+  static bool WriteSerialized(const std::string& path, const std::string& serialized, std::string* error = nullptr);
   bool Save(const std::string& path, std::string* error = nullptr) const;
   // Adds rooms from a SteamVR lighthousedb.json (rooted base poses only) and the
   // base calibrations it contains. Existing rooms with the same id are kept.

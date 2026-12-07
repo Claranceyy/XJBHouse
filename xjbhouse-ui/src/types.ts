@@ -62,6 +62,8 @@ export interface TelemetryHmd {
   registeredDeviceType?: string;
   /** OpenVR Prop_DriverVersion_String */
   driverVersion?: string;
+  /** OpenVR Prop_ResourceRoot_String（如 Virtual Desktop 的 "virtualdesktop"） */
+  resourceRoot?: string;
   valid: boolean;
   result: string;
   p: [number, number, number];
@@ -134,6 +136,7 @@ export interface SpaceCalibState {
 export interface ExternalSpaceCalibStatus {
   installed: boolean;
   enabled: boolean;
+  autolaunchEnabled?: boolean;
   processRunning: boolean;
   driverPath: string;
   disabledByXjb: boolean;
@@ -218,6 +221,47 @@ export interface SharedBodyMapPayload {
   skin?: SharedTarkovHudSkin;
 }
 
+export interface TelemetryDoormanRepeater {
+  id: number;
+  answering: boolean;
+  lastAnswer?: number;
+  asksPerSec?: number;
+  answersPerSec?: number;
+  wireless?: boolean;
+  serial?: string;
+  board?: number;
+  firmware?: number;
+  state?: number;
+  hearsMainRssi?: number;
+  heardRssi?: number[];
+}
+
+export interface TelemetryDoormanDongle {
+  serial: string;
+  role: 'main' | 'repeater';
+  netBase: string;
+  board?: number;
+  auto?: boolean;
+  repeaterMask?: number;
+  repeaters?: TelemetryDoormanRepeater[];
+  relaying?: boolean;
+  uselessFor?: number;
+  repeaterId?: number;
+  mainBase?: string;
+  main?: string;
+  following?: boolean;
+  mainRssi?: number;
+  heard?: Array<{ slot: number; perSec: number; rssi: number }>;
+  state?: number;
+  channelMask?: number;
+  homeMask?: number;
+  hopAutoDropNow?: number;
+  hopAutoDropTotal?: number;
+  hopLoss?: number[];
+  hopAutoDropCount?: number[];
+  hopAutoDropSec?: number[];
+}
+
 export interface TelemetryState {
   type: 'state';
   t: number;
@@ -233,6 +277,7 @@ export interface TelemetryState {
   bases: TelemetryBase[];
   devices: TelemetryDevice[];
   receivers: TelemetryReceiver[];
+  dongles?: TelemetryDoormanDongle[];
   hmd?: TelemetryHmd | null;
   externalDevices?: TelemetryExternalDevice[];
   spaceCalib?: SpaceCalibState;
@@ -246,6 +291,11 @@ export interface TelemetryState {
 export type FaceSourceMode = 'auto' | 'vd' | 'steamlink' | 'pico' | 'mobile' | 'diy' | 'osc';
 export type FaceEyeSource = 'auto' | 'vd' | 'steamlink' | 'pico' | 'mobile' | 'etvr' | 'osc' | 'none';
 export type FaceMouthSource = 'auto' | 'vd' | 'steamlink' | 'pico' | 'mobile' | 'babble' | 'osc' | 'none';
+
+export interface FaceShapeRange {
+  min: number;
+  max: number;
+}
 
 export interface FaceTuningParams {
   eyeSmoothing: number;
@@ -266,6 +316,7 @@ export interface FaceTuningParams {
   regionCheek: boolean;
   regionMouth: boolean;
   regionTongue: boolean;
+  shapeRanges?: Record<string, FaceShapeRange>;
 }
 
 export interface FaceCustomRule {
@@ -413,7 +464,7 @@ export interface InstallerStatus {
 }
 
 export function formatVersionTag(ver: string | undefined): string {
-  const clean = (ver || '1.3.5.02').split('-')[0].replace(/^v/i, '');
+  const clean = (ver || '1.3.6').split('-')[0].replace(/^v/i, '');
   return `v${clean}`;
 }
 
@@ -702,6 +753,7 @@ export interface FirmwareWiredDevice {
 
 export interface FirmwareScanUsb {
   busy: boolean;
+  activeWiredSkipped?: boolean;
   packagedDongleVersion?: number;
   hasLhbsImage?: boolean;
   hasStockBaseImage?: boolean;
@@ -741,9 +793,6 @@ export interface FirmwareScanAll {
     slots: number;
     needsUpdate: boolean;
   }>;
-  indexRadios: string[];
-  pickedIndexRadio: string;
-  indexBootloaders: Array<{ port: string; serial: string }>;
   wiredDevices: FirmwareWiredDevice[];
   wirelessDevices: Array<{
     key: string;
@@ -793,6 +842,7 @@ export interface AppInfo {
     post_ota?: boolean;
     deep_link_url?: string | null;
     target_device?: string | null;
+    ota_rollback_error?: string | null;
   };
 }
 
@@ -819,4 +869,18 @@ export interface OtaProgressEvent {
   downloadedBytes: number;
   totalBytes: number;
   message: string;
+}
+
+export interface ChangelogEntry {
+  tag: string;
+  releaseName: string;
+  notes: string;
+  publishedAt: string;
+  releasePageUrl: string;
+}
+
+export interface ChangelogFetchResult {
+  entries: ChangelogEntry[];
+  source: string;
+  error: string;
 }

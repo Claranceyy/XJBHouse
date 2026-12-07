@@ -748,6 +748,10 @@ void OpenInterfaces(const std::array<std::string, kDoormanInterfaces>& paths,
 bool DoormanDongle::Open(const DoormanDongleFound& found, double now) {
   if (dev_ || TakeOpened()) return true;
   if (opener_.joinable() || now < nextOpen_) return false;   // still opening, or tried less than 2 s ago
+  if (lh::platform::FirmwareFlashLock::IsLocked()) {
+    nextOpen_ = now + 1.0;
+    return false;
+  }
   nextOpen_ = now + 2.0;
   if (g_doormanInlineIo) {
     OpenInterfaces(found.paths, &openedDevs_, &openedWriteDev_, false, &openedSlow_);
@@ -794,6 +798,10 @@ bool DoormanDongle::TakeOpened() {
   sentHome_ = -1;               // it may still have a home from before (until it's unplugged): told again
   haveSentTuning_ = false;
   chLogLastMask_ = 0; chLogSamples_ = 0; chLogLossSum_ = {}; chLogOnCount_ = {};
+  chPrevMaskValid_ = false; chPrevMask_ = 0xFFFF; chPrevHome_ = 0xFFFF; chLastSampleT_ = 0.0;
+  chStatsValid_ = false; chLastMask_ = 0xFFFF; chLastHome_ = 0xFFFF;
+  chAutoDropNow_ = 0; chAutoDropTotal_ = 0;
+  chLastLoss_ = {}; chAutoDropCount_ = {}; chAutoDropSec_ = {};
   Send(kCmdInfo, nullptr, 0);   // how many slots it has
   idsSeq_[0] = idsSeq_[1] = -1;
   nextIds_ = nextMissingIds_ = 0;
@@ -1298,9 +1306,15 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
       // The first buffered byte is the frame's length (protocol.md: a fragment carries the raw
       // bytes of [len][frame]). A fragment that brought none — its start was lost, or a short
       // report — leaves the accumulator empty, and reading its first byte there is past the end.
-      if (!frag[slot].empty() && frag[slot].size() >= size_t(1 + frag[slot][0])) {
-        OnFrame(slot, t, frag[slot].data() + 1, frag[slot][0], last);
-        frag[slot].clear();
+      if (!frag[slot].empty()) {
+        if (frag[slot][0] == 0) {
+          frag[slot].clear();
+          return;
+        }
+        if (frag[slot].size() >= size_t(1 + frag[slot][0])) {
+          OnFrame(slot, t, frag[slot].data() + 1, frag[slot][0], last);
+          frag[slot].clear();
+        }
       }
       return;
     }
@@ -1465,6 +1479,41 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
         ++chLogOnCount_[size_t(k)];
       }
     }
+    uint16_t homeNow = sentHome_ >= 0 ? uint16_t(sentHome_)
+                                      : (xjbFlashState_ == 1 && !xjbHomeExplicit_.load()
+                                             ? xjbFlashHome_
+                                             : wantHome_.load());
+    if (!TakesHome(DoormanPopcount(homeNow))) homeNow = 0xFFFF;
+    const uint16_t maskNow = c.mask;
+    const uint32_t dtSec =
+        chLastSampleT_ > 0.0
+            ? uint32_t(std::clamp(int(std::lround(t - chLastSampleT_)), 1, 5))
+            : 2u;
+    int autoDropNow = 0;
+    for (int k = 0; k < kDoormanChannels; ++k) {
+      const bool inHomeNow = ((homeNow >> k) & 1) != 0;
+      const bool onNow = ((maskNow >> k) & 1) != 0;
+      if (inHomeNow && !onNow) {
+        ++autoDropNow;
+        chAutoDropSec_[size_t(k)] =
+            uint16_t(std::min<uint32_t>(0xFFFFu, uint32_t(chAutoDropSec_[size_t(k)]) + dtSec));
+        const bool wasInHome = chPrevMaskValid_ && (((chPrevHome_ >> k) & 1) != 0);
+        const bool wasOn = chPrevMaskValid_ && (((chPrevMask_ >> k) & 1) != 0);
+        if (!chPrevMaskValid_ || (wasInHome && wasOn)) {
+          if (chAutoDropCount_[size_t(k)] < 0xFFFFu) ++chAutoDropCount_[size_t(k)];
+          ++chAutoDropTotal_;
+        }
+      }
+    }
+    chPrevMask_ = maskNow;
+    chPrevHome_ = homeNow;
+    chPrevMaskValid_ = true;
+    chLastSampleT_ = t;
+    chStatsValid_ = true;
+    chLastMask_ = maskNow;
+    chLastHome_ = homeNow;
+    chLastLoss_ = c.loss;
+    chAutoDropNow_ = autoDropNow;
     std::lock_guard lock(channelsMutex_);
     channels_ = c;
   } else if (r[0] == kCmdHome) {
@@ -1780,6 +1829,7 @@ void DoormanDongle::OnSyncStatus(double now, const uint8_t* d) {
 }
 
 void DoormanDongle::OnFrame(int slot, double t, const uint8_t* f, int n, bool last) {
+  if (!f || n <= 0) return;
   Slot& s = slots_[slot];
   if (f[0] == 'p' || f[0] == 'q' || f[0] == 's') {
     if (s.silentStage)
@@ -2332,6 +2382,16 @@ void DoormanDongle::RefreshStatsCache() {     // reader thread: slots_ is its ow
   std::lock_guard lock(mutex_);
   statsCache_.swap(out);
   repCache_ = rep_;
+  repCache_.haveChannelStats = chStatsValid_;
+  if (chStatsValid_) {
+    repCache_.channelMask = chLastMask_;
+    repCache_.homeMask = chLastHome_;
+    repCache_.hopAutoDropNow = chAutoDropNow_;
+    repCache_.hopAutoDropTotal = chAutoDropTotal_;
+    repCache_.hopLoss = chLastLoss_;
+    repCache_.hopAutoDropCount = chAutoDropCount_;
+    repCache_.hopAutoDropSec = chAutoDropSec_;
+  }
 }
 
 
@@ -2361,7 +2421,8 @@ bool DoormanDongle::AnyOtherSlotUpdating(int exceptSlot) const {
     if (i == exceptSlot) continue;
     const RadioUpdateState st = slots_[i].job.state;
     if (st == RadioUpdateState::Sending || st == RadioUpdateState::Checking ||
-        st == RadioUpdateState::Restarting || st == RadioUpdateState::TurnOn) {
+        st == RadioUpdateState::Restarting ||
+        (st == RadioUpdateState::TurnOn && !slots_[i].job.left && slots_[i].job.flashLock != nullptr)) {
       return true;
     }
   }
@@ -2509,6 +2570,8 @@ void DoormanDongle::RunRadioUpdate(int slot, double now) {
         // Gone while restarting: it's restarting (it rejoins with the new radio), or it went off.
         if (job.state == RadioUpdateState::Restarting) {
           job.state = RadioUpdateState::TurnOn; job.sentT = now; job.request.clear(); job.left = true;
+          job.activity.reset();
+          job.flashLock.reset();
           return;
         }
         EndRadioUpdate(slot, now, RadioUpdateState::Failed, "the device went away during the update; its radio is unchanged");
@@ -2540,7 +2603,13 @@ void DoormanDongle::RunRadioUpdate(int slot, double now) {
       return;
     case RadioUpdateState::TurnOn:
       job.activity.reset();   // the image is staged; waiting for a user power-on can take hours
-      if (!s.active) { job.left = true; job.backT = -1; return; }
+      if (!s.active) {
+        job.left = true;
+        job.backT = -1;
+        job.flashLock.reset();
+        return;
+      }
+      if (job.left) job.flashLock.reset();
       if (!s.radio || !job.image) return;
       if (s.radio == job.image->version) { EndRadioUpdate(slot, now, RadioUpdateState::Done); return; }
       if (job.left) {
@@ -2555,7 +2624,10 @@ void DoormanDongle::RunRadioUpdate(int slot, double now) {
         Downlink(slot, reboot, sizeof reboot);
         job.rebootT = now;
       } else if (now - job.sentT > 20) {
-        // A 1.0 device's radio never restarts: it installs at the next power-on. Turned off, as the installer does.
+        // A 1.0 device's radio never restarts: it installs at the next power-on. Release the global
+        // cross-process flash lock once we have waited 20 s (e.g. device stays powered on USB charge)
+        // so other slots, desktop flashing, and runtimes.close are never deadlocked forever.
+        job.flashLock.reset();
         const uint8_t off[] = {'P', 0x9f, 4, 'o', 'f', 'f', '!'};
         Downlink(slot, off, sizeof off);
         job.sentT = now;   // (again in 20 s if it's still on)

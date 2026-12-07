@@ -62,6 +62,11 @@ class LighthouseDirect {
       vibrationAccelScale_ = 1.0;
     }
   }
+  void SetAntiFlyThresholds(double baseRejectMove, double blindMaxSpeed, double blindFade) {
+    baseFrameRejectMove_ = std::clamp(baseRejectMove, 0.04, 0.50);
+    blindMaxSpeed_ = std::clamp(blindMaxSpeed, 1.0, 20.0);
+    blindFade_ = std::clamp(blindFade, 0.05, 1.0);
+  }
   // Not stock: disable IMU integration for a device with a dead/corrupted IMU (optical-only tracking).
   void SetImuDisabled(bool disabled) {
     imuDisabled_ = disabled;
@@ -201,6 +206,9 @@ class LighthouseDirect {
   double time_ = 0, lastOpticalTime_ = 0, opticalTimeout_ = 0.5;
   bool swing_ = false;
   bool imuDisabled_ = false;
+  double baseFrameRejectMove_ = direct::DirectFilter::kFrameRejectMove;
+  double blindMaxSpeed_ = kBlindMaxSpeed;
+  double blindFade_ = kBlindFade;
   double accelClippedAt_ = -1e300;  // the last sample with an accelerometer axis clipped
   double violentUntil_ = -1e300;  // IMU calibration held until (freezeImuCalibration)
   // Vibration: the accelerometer's first and second differences between samples,

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include "common/doorman_boards.hpp"
 #include <atomic>
@@ -91,17 +92,34 @@ inline WatchmanOutcome ClassifyWatchmanOutput(int rc, const std::vector<std::str
   auto containsCI = [&](const std::string& haystack, const char* needleLower) {
     return toLower(haystack).find(needleLower) != std::string::npos;
   };
+  auto hasWordToken = [](const std::string& low, const char* token) {
+    const size_t tlen = std::strlen(token);
+    size_t pos = 0;
+    while ((pos = low.find(token, pos)) != std::string::npos) {
+      auto isIdent = [](char c) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        return std::isalnum(u) || c == '_' || c == '\\' || c == '/';
+      };
+      const bool leftOk = (pos == 0) || !isIdent(low[pos - 1]);
+      const bool rightOk = (pos + tlen >= low.size()) || !isIdent(low[pos + tlen]);
+      if (leftOk && rightOk) return true;
+      pos += tlen;
+    }
+    return false;
+  };
   auto isFailureLine = [&](const std::string& line) {
     const std::string low = toLower(line);
     return low.find("error:") != std::string::npos ||
-           low.find("failed") != std::string::npos ||
-           low.find("unable to") != std::string::npos;
+           low.find("unable to") != std::string::npos ||
+           hasWordToken(low, "failed");
   };
-  auto isSuccessLine = [&](const std::string& line) {
+  auto isExplicitSuccessLine = [&](const std::string& line) {
+    return toLower(trim(line)).find("successfully updated firmware") != std::string::npos;
+  };
+  auto isDoneLine = [&](const std::string& line) {
     const std::string t = trim(line);
     if (t.empty()) return false;
     const std::string low = toLower(t);
-    if (low.find("successfully updated firmware") != std::string::npos) return true;
     if (low == "done" || low == "done." || low == "done!") return true;
     if (low.find("not done") != std::string::npos) return false;
     size_t end = low.size();
@@ -116,7 +134,8 @@ inline WatchmanOutcome ClassifyWatchmanOutput(int rc, const std::vector<std::str
 
   std::string lastNonEmpty;
   std::string wrongModeLine, notFoundLine, skippedLine, errorLine;
-  bool sawSuccess = false;
+  bool sawExplicitSuccess = false;
+  bool sawDone = false;
   for (const auto& raw : lines) {
     const std::string line = trim(raw);
     if (line.empty()) continue;
@@ -125,7 +144,8 @@ inline WatchmanOutcome ClassifyWatchmanOutput(int rc, const std::vector<std::str
     if (notFoundLine.empty() && containsCI(line, "found 0 matching devices")) notFoundLine = line;
     if (skippedLine.empty() && containsCI(line, "skipping")) skippedLine = line;
     if (errorLine.empty() && isFailureLine(line)) errorLine = line;
-    if (isSuccessLine(line)) sawSuccess = true;
+    if (isExplicitSuccessLine(line)) sawExplicitSuccess = true;
+    if (isDoneLine(line)) sawDone = true;
   }
 
   auto setReason = [&](const std::string& r) {
@@ -153,9 +173,12 @@ inline WatchmanOutcome ClassifyWatchmanOutput(int rc, const std::vector<std::str
 
   if (!wrongModeLine.empty()) { setReason(wrongModeLine); return WatchmanOutcome::WrongMode; }
   if (!notFoundLine.empty()) { setReason(notFoundLine); return WatchmanOutcome::NotFound; }
-  if (!skippedLine.empty()) { setReason(skippedLine); return WatchmanOutcome::Skipped; }
   if (!errorLine.empty()) { setReason(errorLine); return WatchmanOutcome::Failed; }
-  if (sawSuccess) { setReason({}); return WatchmanOutcome::Ok; }
+  // When multiple Valve USB devices are connected, the updater may log "Skipping ..." for unrelated
+  // devices before logging "Successfully updated firmware" for the target device.
+  if (sawExplicitSuccess) { setReason({}); return WatchmanOutcome::Ok; }
+  if (!skippedLine.empty()) { setReason(skippedLine); return WatchmanOutcome::Skipped; }
+  if (sawDone) { setReason({}); return WatchmanOutcome::Ok; }
 
   setReason(lastNonEmpty.empty() ? "SteamVR's firmware updater exited without reporting completion" : lastNonEmpty);
   return WatchmanOutcome::Failed;
@@ -168,7 +191,53 @@ struct WiredDevice {
   uint32_t radioVersion = 0;  // not readable over USB: 0
   bool bootloader = false;    // true for Watchman v3 Bootloader (28de:2301)
 };
+
+// SteamVR's lighthouse_watchman_update cannot target Vive Tracker 1.0, Vive Wand, or
+// Watchman v3 Bootloader (28de:2301) by serial (-s); it opens the first matching USB ID.
+// Refuse flashing any of those classes when more than one matching device is attached.
+inline bool ValidateWiredFlashBatchUniqueness(const std::vector<WiredDevice>& liveDevices,
+                                              const std::vector<WiredDevice>& chosen,
+                                              std::string* error = nullptr) {
+  constexpr uint32_t kWandHwidVal = 0x81010500u;
+  auto isWand = [&](const WiredDevice& d) {
+    return d.model.hwid == kWandHwidVal || d.pid == 0x2011u || d.pid == 0x2012u;
+  };
+  auto isTracker10 = [&](const WiredDevice& d) {
+    return d.model.family == RadioFamily::Tracker10 && !isWand(d);
+  };
+  auto isV3Bootloader = [&](const WiredDevice& d) {
+    return d.bootloader || d.pid == 0x2301u ||
+           (d.model.family == RadioFamily::Newer && !d.serial.empty() && d.serial[0] == '(');
+  };
+
+  size_t liveWands = 0, liveTracker10s = 0, liveV3Boots = 0;
+  for (const auto& d : liveDevices) {
+    if (isWand(d)) ++liveWands;
+    else if (isTracker10(d)) ++liveTracker10s;
+    if (isV3Bootloader(d)) ++liveV3Boots;
+  }
+
+  for (const auto& d : chosen) {
+    if (isWand(d) && liveWands > 1) {
+      if (error) *error = "检测到同时连接了多台 VIVE 手柄（" + std::to_string(liveWands) +
+                          " 台），SteamVR 工具无法按序列号区分；请先拔掉其余手柄，仅保留 1 台后再刷写";
+      return false;
+    }
+    if (isTracker10(d) && liveTracker10s > 1) {
+      if (error) *error = "检测到同时连接了多台 VIVE Tracker 1.0（" + std::to_string(liveTracker10s) +
+                          " 台），SteamVR 工具无法按序列号区分；请先拔掉其余 1.0 追踪器，仅保留 1 台后再刷写";
+      return false;
+    }
+    if (isV3Bootloader(d) && liveV3Boots > 1) {
+      if (error) *error = "检测到同时连接了多个 Watchman v3 Bootloader 设备（" + std::to_string(liveV3Boots) +
+                          " 台），无法按序列号区分；请先拔掉其余 Bootloader 设备，仅保留 1 台后再刷写";
+      return false;
+    }
+  }
+  return true;
+}
 std::vector<WiredDevice> FindWiredDevices();
+std::vector<WiredDevice> FindWiredDevicesEx(bool bootloadersOnly);
 fs::path WatchmanUpdateTool(const fs::path& steamvr);
 bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::path& image, const Progress& progress,
                 std::string* error, const std::function<void(const std::string&)>& log = nullptr);
@@ -213,6 +282,7 @@ struct DoormanDongleInfo {
   int slots = 8;                 // the slots it has (it says so from firmware 0x002A; older ones have 8)
   int oldRadios = -1;            // its connected devices whose radio has an update (-1: not asked)
   const lh::doorman_boards::Board* Board() const { return lh::doorman_boards::Find(board, softDeviceBuild); }
+  const lh::doorman_boards::Board* ExactBoard() const { return lh::doorman_boards::FindExact(board, softDeviceBuild); }
   bool NordicDfu() const { const auto* b = Board(); return b && std::strcmp(b->bootloader, "nordic_dfu") == 0; }
   bool Banked() const { return bank != 0; }   // updates itself over USB, no bootloader
   bool IndexRadio() const { const auto* b = Board(); return b && b->indexRadio; }
@@ -237,17 +307,78 @@ void ReleaseAllDeviceHandles();
 // Turns a device on a Doorman Dongle off (its main MCU's power-off command, as the driver sends it).
 void PowerOffDevice(const WirelessDevice& device);
 
-// ---- the Valve Index HMD's radio as a Doorman dongle ----
-// The headset has two radios (28DE:2102); one is flashed, the other is left to SteamVR.
-std::vector<std::string> FindIndexRadios();               // stock radios' USB serials
-std::string PickIndexRadio(const std::vector<std::string>& serials);   // the one to flash ("" none)
-// SteamVR's newest Index radio package (its signed init packet is the reference), "" none.
-std::string IndexRadioPackage(const std::string& steamvrRoot);
-// Requires an Index init packet signed for the exact application. An empty image selects the
-// stock application from the package. On success flashedChip identifies the bootloader that accepted it.
-bool FlashIndexRadio(const std::string& serial, const std::function<bool()>& enterDfu, const std::string& image,
-                     const std::string& package, const Progress& progress, std::string* error, std::string* flashedChip = nullptr);
-bool TriggerIndexRadioDfu(const std::string& serial);    // a stock radio into its bootloader
+// Computes the inactive target bank base address from (board, runningBank) matching doorman/dongle-fw/src/banks.h,
+// so the host can validate the vector table BEFORE sending CMD_BANK_BEGIN (which erases flash).
+inline uint32_t ExpectedTargetBankAddress(const lh::doorman_boards::Board* board, int runningBank) {
+  if (!board || !board->soc || board->indexRadio) return 0;
+  if (runningBank != 1 && runningBank != 2) return 0;
+  const bool is52833 = std::strcmp(board->soc, "nrf52833") == 0;
+  const bool is52840 = std::strcmp(board->soc, "nrf52840") == 0;
+  if (!is52833 && !is52840) return 0;
+  uint32_t bankA = 0, bankB = 0;
+  if (is52833) {
+    bankA = board->softdevice ? 0x00032000u : 0x00010000u;
+    bankB = board->softdevice ? 0x00048000u : 0x00030000u;
+  } else {
+    bankA = board->softdevice ? 0x00030000u : 0x00010000u;
+    bankB = board->softdevice ? 0x0008E000u : 0x00070000u;
+  }
+  return runningBank == 1 ? bankB : bankA;
+}
+
+// Validates a bank firmware image's Cortex-M4 vector table (initial SP and Reset_Handler) against
+// the target bank base returned by CMD_BANK_BEGIN and the target board's SoC SRAM bounds.
+inline bool ValidateBankImageVectorTable(const std::vector<uint8_t>& image, uint32_t targetBank,
+                                         const lh::doorman_boards::Board* board, std::string* error = nullptr) {
+  auto setError = [&](const std::string& msg) {
+    if (error) *error = msg;
+  };
+  if (image.size() < 8) {
+    setError("firmware image is too small for vector table");
+    return false;
+  }
+  if (targetBank == 0 || (targetBank & 0xFFFu) != 0) {
+    setError("invalid target bank address returned by dongle");
+    return false;
+  }
+  auto rd32 = [](const uint8_t* p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+  };
+  const uint32_t initialSp = rd32(image.data());
+  const uint32_t resetWord = rd32(image.data() + 4);
+  if ((resetWord & 1u) == 0) {
+    setError("firmware image Reset_Handler missing Thumb bit");
+    return false;
+  }
+  const uint32_t resetAddr = resetWord & ~1u;
+  const uint64_t imageBase = uint64_t(targetBank) + 0x1000u;
+  const uint64_t imageEnd = imageBase + image.size();
+  if (resetAddr < imageBase || resetAddr >= imageEnd) {
+    char buf[192];
+    std::snprintf(buf, sizeof buf,
+                  "Reset_Handler (0x%08X) outside target bank 0x%08X image range [0x%08X, 0x%08X)",
+                  resetAddr, targetBank, uint32_t(imageBase), uint32_t(imageEnd));
+    setError(buf);
+    return false;
+  }
+  const bool is52833 = board && board->soc && std::strcmp(board->soc, "nrf52833") == 0;
+  const bool is52840 = board && board->soc && std::strcmp(board->soc, "nrf52840") == 0;
+  if (!is52833 && !is52840) {
+    setError("unknown target board SoC for bank update");
+    return false;
+  }
+  const uint32_t ramMin = 0x20000400u;
+  const uint32_t ramMax = is52833 ? 0x20020000u : 0x20040000u;
+  if (initialSp < ramMin || initialSp > ramMax || (initialSp & 3u) != 0) {
+    char buf[160];
+    std::snprintf(buf, sizeof buf,
+                  "initial SP (0x%08X) outside %s SRAM [0x%08X, 0x%08X]",
+                  initialSp, board->soc, ramMin, ramMax);
+    setError(buf);
+    return false;
+  }
+  return true;
+}
 
 // A banked dongle writes `image` (the firmware for the bank it isn't running) and restarts into it.
 bool BankUpdate(const DoormanDongleInfo& d, std::vector<uint8_t> image, const std::function<void(float)>& progress,

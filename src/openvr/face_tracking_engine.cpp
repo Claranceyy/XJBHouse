@@ -2275,6 +2275,9 @@ void FaceTrackingEngine::ProcessAndSendFrame(
       }
     }
 
+    // Apply per-shape [min, max] output travel clamps before deriving combined & native channels
+    ApplyShapeRanges(tuning, cooked, cfg.eyeEnabled, cfg.faceEnabled);
+
     FinalizeDerivedUeParams(cooked);
 
     // Apply 1€ adaptive filter per channel
@@ -2334,13 +2337,17 @@ void FaceTrackingEngine::ProcessAndSendFrame(
       hasSentNativeEye_ = true;
     }
 
-    // 2) Full Unified Expressions v2 (binary 1/2/4/8/16/Negative + float + custom rules)
-    avatarTable_.EmitFrame(cooked, tuning.deadband, cfg.binaryEncoding, cfg.customRules, bundleWriter_);
-
-    if (!bundleWriter_.Empty()) {
-      SendOscUdp(cfg.oscOutHost, cfg.oscOutPort, bundleWriter_.Data(), bundleWriter_.Size());
-      sentPacket = true;
-    }
+    // 2) Full Unified Expressions v2 (local Float + remote synced binary 1/2/4/8/16/Negative + custom rules)
+    auto flushBundle = [&](OscBundleWriter& w) {
+      if (!w.Empty()) {
+        SendOscUdp(cfg.oscOutHost, cfg.oscOutPort, w.Data(), w.Size());
+        sentPacket = true;
+        w.Reset();
+      }
+    };
+    avatarTable_.EmitFrame(
+        cooked, tuning.deadband, cfg.binaryEncoding, cfg.customRules, bundleWriter_, flushBundle);
+    flushBundle(bundleWriter_);
   }
 
   const auto nowUs = std::chrono::duration<double, std::micro>(

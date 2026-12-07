@@ -531,6 +531,13 @@ html[data-theme="light"] .xjb-spectral-bar {
   animation-play-state: paused;
 }
 
+/* Instantly freeze all CSS keyframe animations when the desktop window is minimized/hidden */
+html[data-xjb-hidden='1'] *,
+html[data-xjb-hidden='1'] *::before,
+html[data-xjb-hidden='1'] *::after {
+  animation-play-state: paused !important;
+}
+
 /* ---- Interactive Fluent Reveal 1px Edge Light on Cards, Docks & Buttons ---- */
 .xjb-btn-glow {
   position: relative;
@@ -672,8 +679,79 @@ input:focus-visible {
   outline-offset: 2px;
 }
 
+/* ---- Shared Calibration Stage Ring & Countdown Motion ---- */
+@keyframes vrCalibSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@keyframes vrCalibPulse {
+  0%, 100% { transform: scale(1); opacity: 0.55; }
+  50% { transform: scale(1.07); opacity: 0.92; }
+}
+@keyframes vrCalibPop {
+  0% { transform: translate3d(0, -8px, 0) scale(1.24); opacity: 0; }
+  16% { transform: translate3d(0, 0, 0) scale(0.985); opacity: 1; }
+  24% { transform: translate3d(0, 0, 0) scale(1); opacity: 1; }
+  78% { transform: translate3d(0, 0, 0) scale(1); opacity: 1; }
+  100% { transform: translate3d(0, 6px, 0) scale(0.84); opacity: 0; }
+}
+@keyframes vrCalibRipple {
+  0% { transform: scale(0.82); opacity: 0.52; }
+  100% { transform: scale(1.16); opacity: 0; }
+}
+.vr-calib-spin {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: vrCalibSpin 12s linear infinite;
+}
+.vr-calib-spin-rev {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: vrCalibSpin 18s linear infinite reverse;
+}
+.vr-calib-pulse {
+  animation: vrCalibPulse 1.6s ease-in-out infinite;
+}
+.vr-calib-pop {
+  will-change: transform, opacity;
+  animation: vrCalibPop 1000ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.vr-calib-ripple {
+  transform-box: fill-box;
+  transform-origin: center;
+  will-change: transform, opacity;
+  animation: vrCalibRipple 960ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* ---- Smooth Collapsible Disclosure Grid (0fr <-> 1fr + Opacity) ---- */
+.xjb-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 220ms cubic-bezier(0.32, 0.72, 0, 1),
+    opacity 175ms ease-out,
+    margin 220ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+.xjb-collapse[data-open="false"] {
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+}
+.xjb-collapse[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition:
+    grid-template-rows 260ms cubic-bezier(0.32, 0.72, 0, 1),
+    opacity 210ms ease-out,
+    margin 260ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
 /* ---- Reduced Motion Accessibility Fallback (No Displacement / Scale, ~150ms Fade) ---- */
 @media (prefers-reduced-motion: reduce) {
+  .xjb-collapse,
+  .xjb-collapse[data-open="true"] {
+    transition: opacity 150ms ease-out !important;
+  }
   *,
   *::before,
   *::after {
@@ -696,8 +774,17 @@ input:focus-visible {
   }
 
   .xjb-ambient-breath-top,
-  .xjb-ambient-breath-bottom {
+  .xjb-ambient-breath-bottom,
+  .vr-calib-spin,
+  .vr-calib-spin-rev,
+  .vr-calib-pulse,
+  .vr-calib-pop,
+  .vr-calib-ripple {
     animation: none !important;
+  }
+
+  .xjb-ambient-breath-top,
+  .xjb-ambient-breath-bottom {
     opacity: 0.72 !important;
   }
 

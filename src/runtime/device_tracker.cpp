@@ -86,23 +86,38 @@ void DeviceTracker::SetImuDisabled(bool on) {
 void DeviceTracker::ApplyFilterMode() {
   // LH_STOCK_FILTER: the verified stock behaviour (including 20 ms inertial lag and no PredictNow),
   // kept intact for legacy A/B replay comparisons.
-  // UI hot-toggle `tuning_.stockFilter`: disables non-stock EKF patches (violent/vibration/clipping/gates)
-  // and output smoothing/coasting/still-hold, while keeping 120 ms lag + PredictNow so LH2 (50 ms SOB hold)
-  // does not drop late optical frames.
+  // UI 3-slider mode (`predictionLevel`, `antiJitterLevel`, `antiFlyLevel`):
+  //  - `antiFlyLevel == 0` disables non-stock EKF gates/slow-state holds/handover while keeping 120 ms LH2 lag + PredictNow;
+  //  - HMD and calibration-reference trackers (`IsStyleExempt()`) always bypass anti-jitter smoothing, still-hold, and anti-overshoot.
   static const bool envStock = std::getenv("LH_STOCK_FILTER") != nullptr;
-  const bool stock = envStock || tuning_.stockFilter;
+  const bool disablePatches = envStock || (tuning_.useThreeSliders ? (tuning_.antiFlyLevel <= 1e-4) : tuning_.stockFilter);
+  const double gateSigma = disablePatches ? 0.0 : (tuning_.useThreeSliders ? std::max(0.0, tuning_.gateSigmaOverride) : kGateSigma);
   predictOutput_ = !envStock;
   inertialLag_ = envStock ? 0.02 : 0.12;
-  smoothOutput_ = !stock;
-  holdStill_ = !stock;
-  if (filter_) filter_->SetImprovements(!stock, stock ? 0.0 : kGateSigma, !stock);
+  if (tuning_.useThreeSliders) {
+    const bool bypassSmooth = IsStyleExempt() || tuning_.antiJitterLevel <= 1e-4 || tuning_.mode == OutputSmoothingMode::Off;
+    smoothOutput_ = !envStock && !bypassSmooth;
+    holdStill_ = !envStock && !IsStyleExempt() && tuning_.antiJitterLevel >= 20.0;
+    if (filter_) {
+      filter_->SetImprovements(!disablePatches, gateSigma, !disablePatches);
+      filter_->SetAntiFlyThresholds(tuning_.frameRejectMove, tuning_.blindMaxSpeed, tuning_.blindFade);
+    }
+  } else {
+    smoothOutput_ = !disablePatches;
+    holdStill_ = !disablePatches && !IsStyleExempt();
+    if (filter_) {
+      filter_->SetImprovements(!disablePatches, gateSigma, !disablePatches);
+      filter_->SetAntiFlyThresholds(direct::DirectFilter::kFrameRejectMove, LighthouseDirect::kBlindMaxSpeed, LighthouseDirect::kBlindFade);
+    }
+  }
   if (!smoothOutput_) {
-    haveSmooth_ = false;
     offsetP_.setZero();
     offsetQ_.setIdentity();
     recoverySpanP_ = 0.0;
     recoverySpanQ_ = 0.0;
     coastAnchor_.reset();
+    heldPose_.reset();
+  } else if (!holdStill_) {
     heldPose_.reset();
   }
 }
@@ -795,7 +810,7 @@ void DeviceTracker::CheckHealth() {
   // and the bases' room poses disagreeing by centimetres made each a jump (spikes > 5
   // cm 0 -> 13); the stock path rides those stretches out better there.
   static const bool envStock = std::getenv("LH_STOCK_FILTER") != nullptr;
-  const bool stock = envStock || tuning_.stockFilter;
+  const bool stock = envStock || (tuning_.useThreeSliders ? (tuning_.antiFlyLevel <= 1e-4) : tuning_.stockFilter);
   if (reacquireOn_) {
     const uint32_t on = reacquireOn_, primary = filter_->BaseSerial(0);
     reacquireOn_ = 0;
@@ -942,7 +957,8 @@ void DeviceTracker::CheckHealth() {
   // or ran out of bounds first (fastmotion3 + fastmotion5: fly-aways 2 -> 0, coasting
   // about 5 -> 0.5 %; testswing drops out more, 37 -> 29 % valid, but with fewer jumps
   // and rotation spikes: what it lost was tracking on a wrong pose).
-  if (refusedLit_ >= 8 && Now() - filter_->LastOpticalTime() > kRefusedLightReset) {
+  const double refusedResetSec = tuning_.useThreeSliders ? std::clamp(tuning_.refusedLightReset, 0.2, 2.0) : kRefusedLightReset;
+  if (!stock && refusedLit_ >= 8 && Now() - filter_->LastOpticalTime() > refusedResetSec) {
     Log("light keeps arriving but none fits the pose: reacquiring");
     if (calm_) carry_ = calm_;
     ResetFilter();
@@ -1024,10 +1040,12 @@ TrackerOutput DeviceTracker::RawOutput(Eigen::Vector3d* rawWorldAccel) const {
   out.filterPosition = base->worldFromBase * baseFromImu.translation();
   out.filterTime = filter_->Time();
   if (predictOutput_) {
-    // 抑过冲去程软阻尼/限幅仅对非 HMD 设备（TK 与手柄）生效，避免头显画面发闷引起晕动。
-    const double antiStrength = (smoothOutput_ && tuning_.mode == OutputSmoothingMode::AntiOvershoot && allowHold_)
-                                    ? tuning_.antiOvershootStrength
-                                    : 0.0;
+    // 抑过冲去程软阻尼/限幅仅对普通非豁免设备生效，HMD 与空间校准基准追踪器严格豁免以防晕动与校准相位滞后；
+    // 在三滑条模式下由「预测」滑条独立控制，与「防抖」滑条完全正交解耦。
+    const bool enableAnti = tuning_.useThreeSliders
+                                ? (!IsStyleExempt() && tuning_.antiOvershootStrength > 0.0)
+                                : (smoothOutput_ && tuning_.mode == OutputSmoothingMode::AntiOvershoot && !IsStyleExempt());
+    const double antiStrength = enableAnti ? tuning_.antiOvershootStrength : 0.0;
     const auto now = filter_->PredictNow(antiStrength);
     out.deviceTime = now.time;
     baseFromImu.translation() = Eigen::Vector3d(now.p);
@@ -1041,7 +1059,14 @@ TrackerOutput DeviceTracker::RawOutput(Eigen::Vector3d* rawWorldAccel) const {
   Eigen::Vector3d worldAccel = Eigen::Vector3d::Zero();
   if (!imuDisabled_) worldAccel = base->worldFromBase.rotation() * acceleration;
   if (rawWorldAccel) *rawWorldAccel = worldAccel;
-  if (reportAcceleration_ && !imuDisabled_ && !tuning_.stockFilter) out.acceleration = worldAccel;
+  if (!imuDisabled_) {
+    if (tuning_.useThreeSliders) {
+      const double w = IsStyleExempt() ? 1.0 : std::clamp(tuning_.accelerationWeight, 0.0, 1.0);
+      out.acceleration = w * worldAccel;
+    } else if (reportAcceleration_ && (!tuning_.stockFilter || IsHmdDevice())) {
+      out.acceleration = worldAccel;
+    }
+  }
   out.angularVelocity = out.worldFromImu.rotation() * omega;
   const double age = Now() - filter_->LastOpticalTime();
   out.valid = true;
@@ -1078,7 +1103,8 @@ void DeviceTracker::UpdateOutput() {
     return;
   }
   if (raw.valid) switchedAt_.reset();
-  const bool rawBypass = !smoothOutput_ || tuning_.mode == OutputSmoothingMode::Off;
+  const bool rawBypass = !smoothOutput_ || tuning_.mode == OutputSmoothingMode::Off ||
+                         (tuning_.useThreeSliders && IsStyleExempt());
   if (rawBypass || !raw.valid) {
     // Keep a valid raw sample as the starting point if smoothing is switched back on.
     haveSmooth_ = raw.valid;
@@ -1100,7 +1126,7 @@ void DeviceTracker::UpdateOutput() {
   const bool fastMode = (tuning_.mode == OutputSmoothingMode::FastRecovery ||
                          tuning_.mode == OutputSmoothingMode::AntiOvershoot);
   const double antiStrength =
-      (tuning_.mode == OutputSmoothingMode::AntiOvershoot && allowHold_) ? tuning_.antiOvershootStrength : 0.0;
+      (tuning_.mode == OutputSmoothingMode::AntiOvershoot && !IsStyleExempt()) ? tuning_.antiOvershootStrength : 0.0;
   const Eigen::Vector3d p = raw.worldFromImu.translation();
   const Eigen::Quaterniond q(raw.worldFromImu.rotation());
   if (!haveSmooth_) {

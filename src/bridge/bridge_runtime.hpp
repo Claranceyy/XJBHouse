@@ -32,7 +32,7 @@ std::string FormatHex16(uint16_t value);
 std::string FormatHex32(uint32_t value);
 fs::path ResolveSteamVR(const json& params);
 fs::path DongleFwFolder();
-void PauseAllUsbForJob();
+bool PauseAllUsbForJob(int timeoutMs = 3500);
 void RequestStopAllDongles();
 
 class BackgroundJob {
@@ -59,7 +59,7 @@ class BackgroundJob {
     logs_.clear();
   }
 
-  bool Start(std::function<bool(BackgroundJob&)> fn, bool pauseUsb = true) {
+  bool Start(std::function<bool(BackgroundJob&)> fn, bool pauseUsb = true, bool requireUsbDropped = false) {
     std::lock_guard lifecycle(lifecycle_);
     if (running_.load()) return false;
     if (thread_.joinable()) thread_.join();
@@ -83,10 +83,12 @@ class BackgroundJob {
     }
     try {
       thread_ = std::thread(
-          [this, fn = std::move(fn), flashHold = std::move(flashLock), hold = std::move(activity), pauseUsb]() mutable {
+          [this, fn = std::move(fn), flashHold = std::move(flashLock), hold = std::move(activity), pauseUsb, requireUsbDropped]() mutable {
             bool res = false;
             try {
-              if (pauseUsb) PauseAllUsbForJob();
+              if (pauseUsb && !PauseAllUsbForJob() && requireUsbDropped) {
+                throw std::runtime_error("接收器后台线程未能及时释放 USB 句柄，已中止写入以避免并发冲突，请稍后重试或重新插拔接收器");
+              }
               res = fn(*this);
             } catch (const std::exception& e) {
               Fail(e.what());

@@ -2,6 +2,7 @@
 mod elevated;
 mod body_map;
 pub mod bridge;
+pub mod calib_audio;
 pub mod face_plugins;
 pub mod notify;
 pub mod telemetry;
@@ -25,6 +26,7 @@ pub struct LaunchConfig {
     pub post_ota: bool,
     pub deep_link_url: Option<String>,
     pub target_device: Option<String>,
+    pub ota_rollback_error: Option<String>,
 }
 
 #[cfg(target_os = "windows")]
@@ -233,6 +235,15 @@ fn xjb_set_flash_guard(state: State<'_, AppState>, active: bool) {
         .store(active, std::sync::atomic::Ordering::Release);
 }
 
+#[tauri::command]
+fn xjb_set_ui_visible(state: State<'_, AppState>, app: AppHandle, visible: bool) {
+    if state.launch.overlay_mode {
+        // Overlay mode visibility is governed exclusively by SteamVR Dashboard state in vr_overlay.rs.
+        return;
+    }
+    state.telemetry.set_ui_visible(visible, Some(&app));
+}
+
 #[derive(Serialize)]
 pub struct AppInfoResponse {
     pub product: &'static str,
@@ -259,14 +270,14 @@ async fn xjb_app_info(app: AppHandle) -> AppInfoResponse {
     };
     let fallback_launch = launch.clone();
     tokio::task::spawn_blocking(move || {
-        let snap = telemetry.snapshot();
+        let (telemetry_port, telemetry_connected) = telemetry.status_brief();
         AppInfoResponse {
             product: "XJBHouse",
             version: bridge.version(),
             bridge_loaded: bridge.is_loaded(),
             bridge_path: bridge.loaded_path(),
-            telemetry_port: snap.port,
-            telemetry_connected: snap.connected,
+            telemetry_port,
+            telemetry_connected,
             vr_overlay_running: vr.is_running(),
             vr_overlay_visible: vr.is_visible(),
             launch,
@@ -370,6 +381,9 @@ async fn xjb_toggle_vr_overlay(
         }
         return Ok(true);
     }
+    if enable && state.is_flashing_active() {
+        return Err("正在刷写固件，为避免拉起 SteamVR 抢占 USB 设备，刷写期间禁止开启 VR 叠加层".to_string());
+    }
     tokio::task::spawn_blocking(move || vr_overlay::set_external_overlay_enabled(enable))
         .await
         .map_err(|e| e.to_string())?
@@ -432,6 +446,104 @@ fn restored_route(code: usize) -> Option<String> {
 #[cfg(target_os = "windows")]
 static MAIN_APP_HANDLE: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 
+static MAIN_WAS_MINIMIZED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+static LAST_COMPOSITOR_RESYNC_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn should_emit_compositor_resync(now_ms: u64, min_interval_ms: u64) -> bool {
+    let mut prev = LAST_COMPOSITOR_RESYNC_MS.load(std::sync::atomic::Ordering::Acquire);
+    loop {
+        if prev != 0 && now_ms.saturating_sub(prev) < min_interval_ms {
+            return false;
+        }
+        match LAST_COMPOSITOR_RESYNC_MS.compare_exchange_weak(
+            prev,
+            now_ms.max(1),
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+fn monotonic_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn notify_main_window_compositor_resync(
+    hwnd: windows::Win32::Foundation::HWND,
+    reason: &'static str,
+    focus_webview: bool,
+) {
+    use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_INVALIDATE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetWindowPos,
+        SIZE_MAXIMIZED, SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, WM_SIZE,
+    };
+
+    if !IsWindow(hwnd).as_bool()
+        || !IsWindowVisible(hwnd).as_bool()
+        || IsIconic(hwnd).as_bool()
+    {
+        return;
+    }
+
+    if !should_emit_compositor_resync(monotonic_ms(), 220) {
+        return;
+    }
+
+    // Force DWM frame/client recalculation and invalidate child WebView2 surfaces without moving/resizing.
+    let _ = SetWindowPos(
+        hwnd,
+        None,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    );
+    let _ = RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+
+    // Re-post the current client size so wry/WebView2 re-syncs controller bounds & DirectComposition hit-test.
+    let mut rc = RECT::default();
+    if GetClientRect(hwnd, &mut rc).is_ok() {
+        let w = (rc.right - rc.left).max(0) as usize;
+        let h = (rc.bottom - rc.top).max(0) as usize;
+        if w > 0 && h > 0 {
+            let size_type = if IsZoomed(hwnd).as_bool() {
+                SIZE_MAXIMIZED as usize
+            } else {
+                SIZE_RESTORED as usize
+            };
+            let packed = (w & 0xFFFF) | ((h & 0xFFFF) << 16);
+            let _ = PostMessageW(hwnd, WM_SIZE, WPARAM(size_type), LPARAM(packed as isize));
+        }
+    }
+
+    if let Some(app) = MAIN_APP_HANDLE.get() {
+        let _ = app.emit("xjb://compositor-resync", json!({ "reason": reason }));
+        if focus_webview {
+            let app_focus = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let Some(win) = app_focus.get_webview_window("main") {
+                    if !win.is_minimized().unwrap_or(true) && win.is_visible().unwrap_or(false) {
+                        // Tauri's set_focus() routes through wry -> ICoreWebView2Controller::MoveFocus.
+                        let _ = win.set_focus();
+                    }
+                }
+            });
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 const WIN_SUBCLASS_ID: usize = 0x584A_4201;
 
@@ -453,7 +565,8 @@ unsafe extern "system" fn xjb_main_subclass_proc(
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SC_MINIMIZE, SC_RESTORE,
-        SW_RESTORE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_NCDESTROY, WM_SYSCOMMAND,
+        SW_RESTORE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_NCDESTROY,
+        WM_SYSCOMMAND,
     };
 
     thread_local! {
@@ -464,9 +577,15 @@ unsafe extern "system" fn xjb_main_subclass_proc(
         WM_SYSCOMMAND => {
             let cmd = wparam.0 & 0xFFF0;
             if cmd == SC_RESTORE as usize {
-                return DefSubclassProc(hwnd, msg, WPARAM(SC_RESTORE as usize), lparam);
+                let was_iconic = IsIconic(hwnd).as_bool();
+                let res = DefSubclassProc(hwnd, msg, WPARAM(SC_RESTORE as usize), lparam);
+                if was_iconic && !IsIconic(hwnd).as_bool() {
+                    notify_main_window_compositor_resync(hwnd, "sc_restore", true);
+                }
+                return res;
             }
             if cmd == SC_MINIMIZE as usize {
+                MAIN_WAS_MINIMIZED.store(true, std::sync::atomic::Ordering::Release);
                 return DefSubclassProc(hwnd, msg, WPARAM(SC_MINIMIZE as usize), lparam);
             }
         }
@@ -483,13 +602,21 @@ unsafe extern "system" fn xjb_main_subclass_proc(
                     if IsIconic(hwnd).as_bool() {
                         let _ = ShowWindow(hwnd, SW_RESTORE);
                     }
-                    let _ = SetFocus(hwnd);
                     IN_RESTORE.with(|f| f.set(false));
+                    notify_main_window_compositor_resync(hwnd, "wm_activate_restore", true);
                 }
-                return LRESULT(0);
+                // Fall through to DefSubclassProc so Tauri/tao/WebView2 still receives WM_ACTIVATE
+                // after restore instead of swallowing it and leaving WebView2 hit-test/focus stale.
+            }
+        }
+        WM_DISPLAYCHANGE => {
+            if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                notify_main_window_compositor_resync(hwnd, "display_change", false);
             }
         }
         m if m == WM_APP_RESTORE => {
+            let was_hidden_or_iconic =
+                !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool();
             if !IsWindowVisible(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_SHOW);
             }
@@ -510,6 +637,9 @@ unsafe extern "system" fn xjb_main_subclass_proc(
             }
             let _ = SetForegroundWindow(hwnd);
             let _ = SetFocus(hwnd);
+            if was_hidden_or_iconic {
+                notify_main_window_compositor_resync(hwnd, "app_restore", true);
+            }
             if let Some(tab) = restored_route(wparam.0) {
                 if let Some(app) = MAIN_APP_HANDLE.get() {
                     let _ = app.emit("xjb://open-tab", json!({ "tab": tab }));
@@ -814,6 +944,20 @@ async fn xjb_check_update(
 }
 
 #[tauri::command]
+async fn xjb_fetch_changelog(
+    channel: Option<String>,
+    custom_mirror: Option<String>,
+    force_refresh: Option<bool>,
+) -> Result<updater::ChangelogFetchResult, String> {
+    let ch = channel.unwrap_or_else(|| "auto".to_string());
+    let mirror = custom_mirror.unwrap_or_default();
+    let force = force_refresh.unwrap_or(false);
+    tokio::task::spawn_blocking(move || updater::fetch_release_notes(&ch, &mirror, force))
+        .await
+        .map_err(|e| format!("获取更新日志任务异常: {}", e))
+}
+
+#[tauri::command]
 async fn xjb_apply_update(
     app: AppHandle,
     download_url: String,
@@ -922,7 +1066,7 @@ fn xjb_set_hud_window_mode(
 }
 
 #[cfg(target_os = "windows")]
-fn detect_running_streamers_windows() -> Vec<String> {
+pub(crate) fn detect_running_streamers_windows() -> Vec<String> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
@@ -996,11 +1140,89 @@ fn detect_running_streamers_windows() -> Vec<String> {
         }
         let _ = CloseHandle(snap);
     }
+
+    // Also inspect volatile USB Enum keys to distinguish wired USB vs wireless streaming
+    // for dual-mode headsets (Pico VID_2D40, Meta Quest VID_2833).
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+            REG_DWORD, REG_SZ, REG_VALUE_TYPE,
+        };
+        for svc in [
+            "SYSTEM\\CurrentControlSet\\Services\\usbccgp\\Enum\0",
+            "SYSTEM\\CurrentControlSet\\Services\\WinUsb\\Enum\0",
+        ] {
+            let subkey: Vec<u16> = svc.encode_utf16().collect();
+            unsafe {
+                let mut hkey = HKEY::default();
+                if RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    PCWSTR(subkey.as_ptr()),
+                    0,
+                    KEY_READ,
+                    &mut hkey,
+                )
+                .is_ok()
+                {
+                    let count_name: Vec<u16> = "Count\0".encode_utf16().collect();
+                    let mut count: u32 = 0;
+                    let mut count_cb = std::mem::size_of::<u32>() as u32;
+                    let mut vtype = REG_VALUE_TYPE::default();
+                    if RegQueryValueExW(
+                        hkey,
+                        PCWSTR(count_name.as_ptr()),
+                        None,
+                        Some(&mut vtype),
+                        Some((&mut count as *mut u32).cast()),
+                        Some(&mut count_cb),
+                    )
+                    .is_ok()
+                        && vtype == REG_DWORD
+                    {
+                        for idx in 0..count.min(64) {
+                            let idx_name: Vec<u16> = format!("{idx}\0").encode_utf16().collect();
+                            let mut buf = [0u16; 260];
+                            let mut cb = (buf.len() * 2) as u32;
+                            let mut stype = REG_VALUE_TYPE::default();
+                            if RegQueryValueExW(
+                                hkey,
+                                PCWSTR(idx_name.as_ptr()),
+                                None,
+                                Some(&mut stype),
+                                Some(buf.as_mut_ptr().cast()),
+                                Some(&mut cb),
+                            )
+                            .is_ok()
+                                && stype == REG_SZ
+                            {
+                                let wlen = (cb as usize / 2).min(buf.len());
+                                let end = buf[..wlen]
+                                    .iter()
+                                    .position(|&c| c == 0)
+                                    .unwrap_or(wlen);
+                                let id_lower =
+                                    String::from_utf16_lossy(&buf[..end]).to_ascii_lowercase();
+                                if id_lower.contains("vid_2d40") {
+                                    push_unique("usb_pico");
+                                }
+                                if id_lower.contains("vid_2833") {
+                                    push_unique("usb_quest");
+                                }
+                            }
+                        }
+                    }
+                    let _ = RegCloseKey(hkey);
+                }
+            }
+        }
+    }
+
     found
 }
 
 #[cfg(not(target_os = "windows"))]
-fn detect_running_streamers_windows() -> Vec<String> {
+pub(crate) fn detect_running_streamers_windows() -> Vec<String> {
     Vec::new()
 }
 
@@ -1009,6 +1231,24 @@ async fn xjb_detect_streamers() -> Vec<String> {
     tokio::task::spawn_blocking(detect_running_streamers_windows)
         .await
         .unwrap_or_default()
+}
+
+#[tauri::command]
+fn xjb_play_calib_sound(kind: String) {
+    calib_audio::play_calib_sound(kind.trim());
+}
+
+#[tauri::command]
+fn xjb_get_calib_prefs() -> calib_audio::CalibPrefs {
+    calib_audio::get_prefs()
+}
+
+#[tauri::command]
+fn xjb_set_calib_prefs(
+    sound_enabled: Option<bool>,
+    countdown_sec: Option<u32>,
+) -> calib_audio::CalibPrefs {
+    calib_audio::set_prefs(sound_enabled, countdown_sec)
 }
 
 #[tauri::command]
@@ -1094,80 +1334,315 @@ fn xjb_vr_overlay_set_high_fps(state: State<'_, AppState>, active: bool) -> Resu
 }
 
 #[tauri::command]
+async fn xjb_get_pico_connect_ft_status() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(get_pico_connect_ft_status_blocking)
+        .await
+        .map_err(|e| format!("PICO Connect 状态检测异常: {e}"))?
+}
+
+#[tauri::command]
 async fn xjb_configure_pico_connect_ft() -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(configure_pico_connect_ft_blocking)
         .await
         .map_err(|e| format!("PICO Connect 配置任务异常: {e}"))?
 }
 
-fn configure_pico_connect_ft_blocking() -> Result<Value, String> {
+#[tauri::command]
+async fn xjb_restore_pico_connect_ft() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(restore_pico_connect_ft_blocking)
+        .await
+        .map_err(|e| format!("PICO Connect 恢复任务异常: {e}"))?
+}
+
+fn resolve_pico_connect_paths() -> Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf), String> {
     let appdata = std::env::var_os("APPDATA")
         .map(std::path::PathBuf::from)
         .ok_or_else(|| "无法读取 APPDATA 环境变量".to_string())?;
     let pico_dir = appdata.join("PICO Connect");
+    let primary = pico_dir.join("setting.json");
+    let alt = pico_dir.join("settings.json");
+    let target = match (primary.exists(), alt.exists()) {
+        (true, true) => {
+            let pm = std::fs::metadata(&primary).and_then(|m| m.modified()).ok();
+            let am = std::fs::metadata(&alt).and_then(|m| m.modified()).ok();
+            if am >= pm { alt } else { primary }
+        }
+        (false, true) => alt,
+        (true, false) => primary,
+        (false, false) => alt,
+    };
+    let backup = target.with_extension("json.xjb.bak");
+    Ok((pico_dir, target, backup))
+}
+
+fn is_pico_compat_pair(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.get("faceTrackingTransferProtocol").and_then(|v| v.as_i64()) == Some(2)
+        && obj.get("faceTrackingMode").and_then(|v| v.as_i64()) == Some(1)
+}
+
+fn is_pico_compat_doc(doc: &Value) -> bool {
+    if let Some(lab) = doc.get("lab").and_then(|v| v.as_object()) {
+        if lab.contains_key("faceTrackingTransferProtocol") || lab.contains_key("faceTrackingMode") {
+            return is_pico_compat_pair(lab);
+        }
+    }
+    doc.as_object().map(is_pico_compat_pair).unwrap_or(false)
+}
+
+fn apply_pico_compat_fields(doc: &mut Value, prefer_nested_lab: bool) {
+    let Some(map) = doc.as_object_mut() else {
+        return;
+    };
+    if let Some(lab) = map.get_mut("lab").and_then(|v| v.as_object_mut()) {
+        lab.insert("faceTrackingTransferProtocol".to_string(), json!(2));
+        lab.insert("faceTrackingMode".to_string(), json!(1));
+        if map.contains_key("faceTrackingTransferProtocol") || map.contains_key("faceTrackingMode") {
+            map.insert("faceTrackingTransferProtocol".to_string(), json!(2));
+            map.insert("faceTrackingMode".to_string(), json!(1));
+        }
+    } else if prefer_nested_lab
+        && !map.contains_key("faceTrackingTransferProtocol")
+        && !map.contains_key("faceTrackingMode")
+    {
+        map.insert(
+            "lab".to_string(),
+            json!({
+                "faceTrackingTransferProtocol": 2,
+                "faceTrackingMode": 1
+            }),
+        );
+    } else {
+        map.insert("faceTrackingTransferProtocol".to_string(), json!(2));
+        map.insert("faceTrackingMode".to_string(), json!(1));
+    }
+}
+
+fn restore_pico_compat_fields(doc: &mut Value, clean_backup: Option<&Value>) {
+    let Some(map) = doc.as_object_mut() else {
+        return;
+    };
+    const KEYS: [&str; 2] = ["faceTrackingTransferProtocol", "faceTrackingMode"];
+    if let Some(bak_map) = clean_backup.and_then(|b| b.as_object()) {
+        for key in KEYS {
+            if let Some(orig_val) = bak_map.get(key) {
+                map.insert(key.to_string(), orig_val.clone());
+            } else {
+                map.remove(key);
+            }
+        }
+        let bak_lab = bak_map.get("lab").and_then(|v| v.as_object());
+        if let Some(lab) = map.get_mut("lab").and_then(|v| v.as_object_mut()) {
+            for key in KEYS {
+                if let Some(orig_val) = bak_lab.and_then(|bl| bl.get(key)) {
+                    lab.insert(key.to_string(), orig_val.clone());
+                } else {
+                    lab.remove(key);
+                }
+            }
+        }
+    } else if let Some(lab) = map.get_mut("lab").and_then(|v| v.as_object_mut()) {
+        lab.insert("faceTrackingTransferProtocol".to_string(), json!(0));
+        lab.insert("faceTrackingMode".to_string(), json!(0));
+        for key in KEYS {
+            if map.contains_key(key) {
+                map.insert(key.to_string(), json!(0));
+            }
+        }
+    } else {
+        map.insert("faceTrackingTransferProtocol".to_string(), json!(0));
+        map.insert("faceTrackingMode".to_string(), json!(0));
+    }
+}
+
+fn is_pico_connect_running() -> bool {
+    detect_running_streamers_windows()
+        .iter()
+        .any(|s| s == "pico_connect")
+}
+
+fn read_pico_json_doc(path: &std::path::Path) -> Result<Value, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("读取 PICO Connect 配置失败: {e}"))?;
+    let clean = raw.trim_start_matches('\u{feff}').trim();
+    if clean.is_empty() {
+        return Ok(json!({}));
+    }
+    let doc = serde_json::from_str::<Value>(clean)
+        .map_err(|e| format!("解析 PICO Connect JSON 失败: {e}"))?;
+    if !doc.is_object() {
+        return Err("PICO Connect 配置文件根节点不是有效 JSON 对象".to_string());
+    }
+    Ok(doc)
+}
+
+fn write_pico_json_atomic(target: &std::path::Path, doc: &Value) -> Result<(), String> {
+    let serialized = serde_json::to_string_pretty(doc)
+        .map_err(|e| format!("序列化 PICO Connect 配置失败: {e}"))?;
+    let tmp = target.with_extension("json.xjb.tmp");
+    std::fs::write(&tmp, serialized.as_bytes())
+        .map_err(|e| format!("写入 PICO Connect 临时配置失败: {e}"))?;
+    std::fs::rename(&tmp, target)
+        .or_else(|_| {
+            let res = std::fs::write(target, serialized.as_bytes());
+            let _ = std::fs::remove_file(&tmp);
+            res
+        })
+        .map_err(|e| format!("保存 PICO Connect 配置失败: {e}"))
+}
+
+fn get_pico_connect_ft_status_blocking() -> Result<Value, String> {
+    let (pico_dir, target, backup) = resolve_pico_connect_paths()?;
+    let pico_running = is_pico_connect_running();
+    if !pico_dir.is_dir() {
+        return Ok(json!({
+            "installed": false,
+            "configured": false,
+            "hasBackup": false,
+            "picoRunning": pico_running,
+            "path": "",
+            "parseError": Value::Null
+        }));
+    }
+
+    let mut configured = false;
+    let mut parse_error: Option<String> = None;
+    if target.exists() {
+        match read_pico_json_doc(&target) {
+            Ok(doc) => {
+                configured = is_pico_compat_doc(&doc);
+            }
+            Err(err) => {
+                parse_error = Some(err);
+            }
+        }
+    }
+
+    Ok(json!({
+        "installed": true,
+        "configured": configured,
+        "hasBackup": backup.exists(),
+        "picoRunning": pico_running,
+        "path": target.to_string_lossy().to_string(),
+        "parseError": parse_error
+    }))
+}
+
+fn configure_pico_connect_ft_blocking() -> Result<Value, String> {
+    let (pico_dir, target, backup) = resolve_pico_connect_paths()?;
     if !pico_dir.is_dir() {
         return Err(
             "未检测到 PICO Connect 配置目录，请先安装并运行一次 PICO Connect 后再点此配置"
                 .to_string(),
         );
     }
-    let primary = pico_dir.join("setting.json");
-    let alt = pico_dir.join("settings.json");
-    let target = if primary.exists() {
-        primary
-    } else if alt.exists() {
-        alt
+
+    let mut doc = if target.exists() {
+        read_pico_json_doc(&target)?
     } else {
-        primary
+        json!({})
+    };
+    let was_configured = is_pico_compat_doc(&doc);
+
+    if target.exists() && (!backup.exists() || !was_configured) {
+        let _ = std::fs::copy(&target, &backup);
+    }
+
+    let prefer_nested_lab = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.eq_ignore_ascii_case("settings.json"))
+        .unwrap_or(false);
+    apply_pico_compat_fields(&mut doc, prefer_nested_lab);
+
+    write_pico_json_atomic(&target, &doc)?;
+
+    // Read-back verification from disk
+    let verify_doc = read_pico_json_doc(&target)
+        .map_err(|e| format!("配置写入后回读校验失败: {e}"))?;
+    if !is_pico_compat_doc(&verify_doc) {
+        return Err(
+            "配置写入后回读校验未通过，请检查 PICO Connect 配置文件是否被只读锁定或被安全软件拦截"
+                .to_string(),
+        );
+    }
+
+    let pico_running = is_pico_connect_running();
+    let path_str = target.to_string_lossy().to_string();
+    let message = if pico_running {
+        "已写入并通过回读校验 (UDP 29765)；检测到 PICO Connect 正在运行，请重启它使配置生效"
+    } else {
+        "已写入 PICO Connect 面捕兼容模式并通过校验 (UDP 29765)"
     };
 
-    let mut doc: Value = if target.exists() {
-        let raw = std::fs::read_to_string(&target)
-            .map_err(|e| format!("读取 PICO Connect 配置失败: {e}"))?;
-        let clean = raw.trim_start_matches('\u{feff}').trim();
-        if clean.is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str::<Value>(clean)
-                .map_err(|e| format!("解析 PICO Connect JSON 失败: {e}"))?
-        }
+    Ok(json!({
+        "ok": true,
+        "verified": true,
+        "installed": true,
+        "configured": true,
+        "hasBackup": backup.exists(),
+        "picoRunning": pico_running,
+        "path": path_str,
+        "parseError": Value::Null,
+        "message": message
+    }))
+}
+
+fn restore_pico_connect_ft_blocking() -> Result<Value, String> {
+    let (pico_dir, target, backup) = resolve_pico_connect_paths()?;
+    if !pico_dir.is_dir() {
+        return Err("未检测到 PICO Connect 配置目录".to_string());
+    }
+    if !target.exists() && !backup.exists() {
+        return Err("未找到可恢复的 PICO Connect 配置文件".to_string());
+    }
+
+    let mut doc = if target.exists() {
+        read_pico_json_doc(&target)?
     } else {
         json!({})
     };
 
-    if !doc.is_object() {
-        return Err("PICO Connect 配置文件根节点不是有效 JSON 对象".to_string());
+    let clean_backup_doc = if backup.exists() {
+        read_pico_json_doc(&backup)
+            .ok()
+            .filter(|b| !is_pico_compat_doc(b))
+    } else {
+        None
+    };
+
+    restore_pico_compat_fields(&mut doc, clean_backup_doc.as_ref());
+
+    write_pico_json_atomic(&target, &doc)?;
+
+    // Read-back verification from disk
+    let verify_doc = read_pico_json_doc(&target)
+        .map_err(|e| format!("恢复写入后回读校验失败: {e}"))?;
+    if is_pico_compat_doc(&verify_doc) {
+        return Err("恢复默认配置后回读校验未通过，配置文件可能被只读锁定".to_string());
     }
 
-    if target.exists() {
-        let backup = target.with_extension("json.xjb.bak");
-        if !backup.exists() {
-            let _ = std::fs::copy(&target, &backup);
-        }
+    if backup.exists() {
+        let _ = std::fs::remove_file(&backup);
     }
 
-    if let Some(map) = doc.as_object_mut() {
-        map.insert("faceTrackingTransferProtocol".to_string(), json!(2));
-        map.insert("faceTrackingMode".to_string(), json!(1));
-    }
-
-    let serialized = serde_json::to_string_pretty(&doc)
-        .map_err(|e| format!("序列化 PICO Connect 配置失败: {e}"))?;
-    let tmp = target.with_extension("json.xjb.tmp");
-    std::fs::write(&tmp, serialized.as_bytes())
-        .map_err(|e| format!("写入 PICO Connect 临时配置失败: {e}"))?;
-    std::fs::rename(&tmp, &target).or_else(|_| {
-        let res = std::fs::write(&target, serialized.as_bytes());
-        let _ = std::fs::remove_file(&tmp);
-        res
-    })
-    .map_err(|e| format!("保存 PICO Connect 配置失败: {e}"))?;
-
+    let pico_running = is_pico_connect_running();
     let path_str = target.to_string_lossy().to_string();
+    let message = if pico_running {
+        "已恢复 PICO Connect 默认面捕配置并通过校验；检测到 PICO Connect 正在运行，请重启它生效"
+    } else {
+        "已恢复 PICO Connect 默认面捕配置并通过校验"
+    };
+
     Ok(json!({
         "ok": true,
+        "verified": true,
+        "installed": true,
+        "configured": false,
+        "hasBackup": backup.exists(),
+        "picoRunning": pico_running,
         "path": path_str,
-        "message": "已写入 PICO Connect 面捕兼容模式 (faceTrackingTransferProtocol=2, UDP 29765)，请重启 PICO Connect 后生效"
+        "parseError": Value::Null,
+        "message": message
     }))
 }
 
@@ -1551,7 +2026,7 @@ pub fn run() {
         }
     }
 
-    let (launch, check_only) = parse_cli_args();
+    let (mut launch, check_only) = parse_cli_args();
     if check_only {
         run_cli_check();
         return;
@@ -1560,7 +2035,7 @@ pub fn run() {
     let overlay_ipc = if launch.overlay_mode {
         std::env::set_var(
             "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-            "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling --disable-background-timer-throttling --disable-renderer-backgrounding",
+            "--autoplay-policy=no-user-gesture-required --disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling --disable-background-timer-throttling --disable-renderer-backgrounding",
         );
         let base_dir = std::env::var_os("LOCALAPPDATA")
             .map(std::path::PathBuf::from)
@@ -1573,11 +2048,13 @@ pub fn run() {
         if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
             std::env::set_var(
                 "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-                "--disable-features=CalculateNativeWinOcclusion",
+                "--autoplay-policy=no-user-gesture-required --disable-features=CalculateNativeWinOcclusion",
             );
         }
         None
     };
+
+    let _ = calib_audio::refresh_prefs_from_disk();
 
     #[cfg(target_os = "windows")]
     let single_instance = if !launch.overlay_mode && launch.initial_page.is_none() {
@@ -1585,6 +2062,10 @@ pub fn run() {
     } else {
         None
     };
+
+    if !launch.overlay_mode && launch.initial_page.is_none() {
+        launch.ota_rollback_error = updater::take_ota_rollback_error();
+    }
 
     let bridge = NativeBridge::load_default();
     let telemetry = TelemetryHub::new(resolve_telemetry_port());
@@ -1608,13 +2089,69 @@ pub fn run() {
     tauri::Builder::default()
         .manage(app_state)
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Resized(_)
+            | tauri::WindowEvent::Focused(_)
+            | tauri::WindowEvent::ScaleFactorChanged { .. } = event
+            {
+                let app = window.app_handle();
+                if let Some(st) = app.try_state::<AppState>() {
+                    if !st.launch.overlay_mode && window.label() == "main" {
+                        let minimized = window.is_minimized().unwrap_or(false);
+                        let shown = window.is_visible().unwrap_or(true);
+                        let visible_now = !minimized && shown;
+                        if minimized {
+                            MAIN_WAS_MINIMIZED.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        st.telemetry.set_ui_visible(visible_now, Some(app));
+                        let restored_from_min = visible_now
+                            && MAIN_WAS_MINIMIZED.swap(false, std::sync::atomic::Ordering::AcqRel);
+                        let scale_changed =
+                            matches!(event, tauri::WindowEvent::ScaleFactorChanged { .. });
+                        if restored_from_min || scale_changed {
+                            #[cfg(target_os = "windows")]
+                            {
+                                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                                use windows::Win32::Foundation::HWND;
+                                if let Ok(handle) = window.window_handle() {
+                                    if let RawWindowHandle::Win32(h) = handle.as_raw() {
+                                        let hwnd = HWND(h.hwnd.get() as *mut core::ffi::c_void);
+                                        let reason = if scale_changed {
+                                            "scale_changed"
+                                        } else {
+                                            "window_restored"
+                                        };
+                                        unsafe {
+                                            notify_main_window_compositor_resync(
+                                                hwnd,
+                                                reason,
+                                                restored_from_min,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            #[cfg(not(target_os = "windows"))]
+                            {
+                                let reason = if scale_changed {
+                                    "scale_changed"
+                                } else {
+                                    "window_restored"
+                                };
+                                let _ = app.emit(
+                                    "xjb://compositor-resync",
+                                    json!({ "reason": reason }),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
                 if let Some(st) = app.try_state::<AppState>() {
                     let is_overlay = st.launch.overlay_mode;
-                    let is_page = st.launch.initial_page.is_some();
-                    let is_main_desktop = !is_overlay && !is_page && window.label() == "main";
-                    if is_main_desktop
+                    let is_desktop_window = !is_overlay && window.label() == "main";
+                    if is_desktop_window
                         && !st.allow_exit.load(std::sync::atomic::Ordering::Acquire)
                         && st.is_flashing_active()
                     {
@@ -1644,6 +2181,9 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            if overlay_on_boot {
+                telemetry.set_ui_visible(false, None);
+            }
             telemetry.spawn_worker(Some(app.handle().clone()));
             if overlay_on_boot {
                 vr_overlay::prepare_overlay_window(app.handle());
@@ -1671,10 +2211,12 @@ pub fn run() {
             xjb_telemetry_cmd,
             xjb_bridge_invoke,
             xjb_set_flash_guard,
+            xjb_set_ui_visible,
             xjb_vr_keyboard,
             xjb_toggle_vr_overlay,
             xjb_set_theme,
             xjb_check_update,
+            xjb_fetch_changelog,
             xjb_apply_update,
             xjb_open_external,
             xjb_notify_user,
@@ -1689,7 +2231,12 @@ pub fn run() {
             xjb_face_plugin_remove,
             xjb_face_plugins_open_dir,
             xjb_vr_overlay_set_high_fps,
+            xjb_get_pico_connect_ft_status,
             xjb_configure_pico_connect_ft,
+            xjb_restore_pico_connect_ft,
+            xjb_play_calib_sound,
+            xjb_get_calib_prefs,
+            xjb_set_calib_prefs,
         ])
         .build(tauri::generate_context!())
         .expect("error while building XJBHouse")
@@ -1697,7 +2244,6 @@ pub fn run() {
             tauri::RunEvent::ExitRequested { api, .. } => {
                 let st = app_handle.state::<AppState>();
                 if !st.launch.overlay_mode
-                    && st.launch.initial_page.is_none()
                     && !st.allow_exit.load(std::sync::atomic::Ordering::Acquire)
                     && st.is_flashing_active()
                 {
@@ -1965,6 +2511,75 @@ mod tests {
 
         drop(shm);
         assert!(DesktopWindowInfoMapping::read_named(&map_name).is_none());
+    }
+
+    #[test]
+    fn pico_connect_nested_lab_and_flat_config_roundtrip() {
+        // 1) Modern PICO Connect v10.6+ settings.json with nested "lab" object
+        let orig_nested = json!({
+            "game": { "resolution": "hd" },
+            "lab": {
+                "quic": false,
+                "faceTrackingMode": 0,
+                "faceTrackingTransferProtocol": 0
+            }
+        });
+        assert!(!is_pico_compat_doc(&orig_nested));
+
+        let mut doc = orig_nested.clone();
+        apply_pico_compat_fields(&mut doc, true);
+        assert!(is_pico_compat_doc(&doc));
+        assert_eq!(doc["lab"]["faceTrackingTransferProtocol"], json!(2));
+        assert_eq!(doc["lab"]["faceTrackingMode"], json!(1));
+        assert!(doc.get("faceTrackingTransferProtocol").is_none());
+
+        // User edits game resolution in the meantime; restore keeps user's new setting
+        doc["game"]["resolution"] = json!("ultra");
+        restore_pico_compat_fields(&mut doc, Some(&orig_nested));
+        assert!(!is_pico_compat_doc(&doc));
+        assert_eq!(doc["lab"]["faceTrackingTransferProtocol"], json!(0));
+        assert_eq!(doc["lab"]["faceTrackingMode"], json!(0));
+        assert_eq!(doc["game"]["resolution"], json!("ultra"));
+
+        // Restore without backup on pre-configured nested doc resets lab fields to 0
+        apply_pico_compat_fields(&mut doc, true);
+        assert!(is_pico_compat_doc(&doc));
+        restore_pico_compat_fields(&mut doc, None);
+        assert!(!is_pico_compat_doc(&doc));
+        assert_eq!(doc["lab"]["faceTrackingTransferProtocol"], json!(0));
+        assert_eq!(doc["lab"]["faceTrackingMode"], json!(0));
+
+        // 2) Legacy PICO Connect setting.json with flat root keys
+        let orig_flat = json!({ "bitrate": 100 });
+        let mut flat = orig_flat.clone();
+        apply_pico_compat_fields(&mut flat, false);
+        assert!(is_pico_compat_doc(&flat));
+        assert_eq!(flat["faceTrackingTransferProtocol"], json!(2));
+        restore_pico_compat_fields(&mut flat, Some(&orig_flat));
+        assert!(!is_pico_compat_doc(&flat));
+        assert!(flat.get("faceTrackingTransferProtocol").is_none());
+        assert_eq!(flat["bitrate"], json!(100));
+    }
+
+    #[test]
+    fn launch_config_serializes_ota_rollback_error_key() {
+        let mut cfg = LaunchConfig::default();
+        let default_json = serde_json::to_value(&cfg).unwrap();
+        assert!(default_json.get("ota_rollback_error").unwrap().is_null());
+
+        cfg.ota_rollback_error = Some("文件被占用，已回滚".to_string());
+        let with_err = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(with_err["ota_rollback_error"], json!("文件被占用，已回滚"));
+    }
+
+    #[test]
+    fn compositor_resync_debounce_rate_limits_rapid_triggers() {
+        LAST_COMPOSITOR_RESYNC_MS.store(0, std::sync::atomic::Ordering::Release);
+        assert!(should_emit_compositor_resync(1000, 220));
+        assert!(!should_emit_compositor_resync(1050, 220));
+        assert!(!should_emit_compositor_resync(1219, 220));
+        assert!(should_emit_compositor_resync(1220, 220));
+        LAST_COMPOSITOR_RESYNC_MS.store(0, std::sync::atomic::Ordering::Release);
     }
 
 }

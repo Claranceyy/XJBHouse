@@ -30,6 +30,10 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* method, const char* params_json
 // Frees a string returned by `xjb_bridge_call()`.
 XJB_BRIDGE_API void xjb_bridge_free(char* ptr);
 
+// Signals active Dongle worker threads to stop without blocking or tearing down global state.
+// Call before acquiring exclusive USB locks during process shutdown.
+XJB_BRIDGE_API void xjb_bridge_request_stop(void);
+
 // Stops background USB scanner/worker threads cleanly before process exit.
 XJB_BRIDGE_API void xjb_bridge_shutdown(void);
 

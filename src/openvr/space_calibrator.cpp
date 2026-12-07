@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 
 namespace lh::openvr {
 namespace {
@@ -42,6 +43,38 @@ constexpr double kSteadyZeroWeightLinMps = 1.10;
 
 bool IsFiniteIsometry(const Eigen::Isometry3d& iso) {
   return iso.matrix().allFinite();
+}
+
+bool JsonBool(const json& j, const char* k, bool def) {
+  if (!j.is_object()) return def;
+  const auto it = j.find(k);
+  return (it != j.end() && it->is_boolean()) ? it->get<bool>() : def;
+}
+
+std::string JsonString(const json& j, const char* k, const std::string& def = {}) {
+  if (!j.is_object()) return def;
+  const auto it = j.find(k);
+  return (it != j.end() && it->is_string()) ? it->get<std::string>() : def;
+}
+
+double JsonDouble(const json& j, const char* k, double def) {
+  if (!j.is_object()) return def;
+  const auto it = j.find(k);
+  if (it == j.end() || !it->is_number()) return def;
+  const double v = it->get<double>();
+  return std::isfinite(v) ? v : def;
+}
+
+int JsonInt(const json& j, const char* k, int def) {
+  if (!j.is_object()) return def;
+  const auto it = j.find(k);
+  if (it == j.end() || !it->is_number()) return def;
+  const double v = it->get<double>();
+  if (!std::isfinite(v) || v < static_cast<double>(std::numeric_limits<int>::min()) ||
+      v > static_cast<double>(std::numeric_limits<int>::max())) {
+    return def;
+  }
+  return static_cast<int>(std::lround(v));
 }
 
 json IsometryToJson(const Eigen::Isometry3d& iso) {
@@ -862,14 +895,14 @@ void SpaceCalibrator::LoadFromJson(const json& j) {
   mountAxisCoveragePct_ = -1;
   if (j.contains("mount") && j["mount"].is_object()) {
     const auto& m = j["mount"];
-    const bool learned = m.value("learned", false);
-    const std::string trk = m.value("trackerSerial", std::string());
+    const bool learned = JsonBool(m, "learned", false);
+    const std::string trk = JsonString(m, "trackerSerial");
     Eigen::Isometry3d c;
     if (learned && JsonToIsometry(m, &c)) {
       mountC_ = c;
       mountTrackerSerial_ = trk;
-      mountRmsErrorMm_ = m.value("rmsErrorMm", 0.0);
-      mountAxisCoveragePct_ = m.value("axisCoveragePct", -1);
+      mountRmsErrorMm_ = JsonDouble(m, "rmsErrorMm", 0.0);
+      mountAxisCoveragePct_ = JsonInt(m, "axisCoveragePct", -1);
       if (!contTrackerSerial_.empty() && trk == contTrackerSerial_) {
         mountLearned_ = true;
       }
@@ -882,10 +915,10 @@ void SpaceCalibrator::LoadFromJson(const json& j) {
       if (!rj.is_object()) continue;
       RoomSlot slot;
       if (rj.contains("manual")) slot.manual = JsonToManual(rj["manual"]);
-      if (rj.value("hasY", false) && JsonToIsometry(rj, &slot.y)) {
+      if (JsonBool(rj, "hasY", false) && JsonToIsometry(rj, &slot.y)) {
         slot.hasY = true;
-        slot.rmsErrorMm = rj.value("rmsErrorMm", 0.0);
-        slot.axisCoveragePct = rj.value("axisCoveragePct", -1);
+        slot.rmsErrorMm = JsonDouble(rj, "rmsErrorMm", 0.0);
+        slot.axisCoveragePct = JsonInt(rj, "axisCoveragePct", -1);
       }
       rooms_[roomKey] = slot;
     }
@@ -956,14 +989,14 @@ void SpaceCalibrator::SyncExternalConfig(const json& j) {
       mountAxisCoveragePct_ = -1;
       instantAligned_ = false;
     } else if (m.is_object()) {
-      const bool extLearned = m.value("learned", false);
-      const std::string extTrk = m.value("trackerSerial", std::string());
+      const bool extLearned = JsonBool(m, "learned", false);
+      const std::string extTrk = JsonString(m, "trackerSerial");
       Eigen::Isometry3d extC;
       if (!mountLearned_ && extLearned && JsonToIsometry(m, &extC)) {
         mountC_ = extC;
         mountTrackerSerial_ = extTrk;
-        mountRmsErrorMm_ = m.value("rmsErrorMm", 0.0);
-        mountAxisCoveragePct_ = m.value("axisCoveragePct", -1);
+        mountRmsErrorMm_ = JsonDouble(m, "rmsErrorMm", 0.0);
+        mountAxisCoveragePct_ = JsonInt(m, "axisCoveragePct", -1);
         if (!contTrackerSerial_.empty() && extTrk == contTrackerSerial_) {
           mountLearned_ = true;
         }
@@ -991,10 +1024,10 @@ void SpaceCalibrator::SyncExternalConfig(const json& j) {
       if (!rj.is_object()) continue;
       RoomSlot parsed;
       if (rj.contains("manual")) parsed.manual = JsonToManual(rj["manual"]);
-      if (rj.value("hasY", false) && JsonToIsometry(rj, &parsed.y)) {
+      if (JsonBool(rj, "hasY", false) && JsonToIsometry(rj, &parsed.y)) {
         parsed.hasY = true;
-        parsed.rmsErrorMm = rj.value("rmsErrorMm", 0.0);
-        parsed.axisCoveragePct = rj.value("axisCoveragePct", -1);
+        parsed.rmsErrorMm = JsonDouble(rj, "rmsErrorMm", 0.0);
+        parsed.axisCoveragePct = JsonInt(rj, "axisCoveragePct", -1);
       }
       if (roomKey == curKey) {
         if (rj.contains("manual")) {

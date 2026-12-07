@@ -10,11 +10,11 @@ import {
   type WindowHudMode,
   type WindowResizeDirection,
 } from '../backend';
+import { resolveHmdStatusMeta } from '../lib/hmdStatus';
 import {
   TARKOV_BODY_SLOTS,
   TarkovBodyHud,
   applyTarkovHudSkinLocal,
-  matchSlotByNickname,
   type TarkovBodySlotId,
   type TarkovSlotStatus,
 } from './TarkovBodyHud';
@@ -160,6 +160,7 @@ export function MiniTarkovWindow({
         badgeText: 'HMD',
       };
     }
+    const meta = resolveHmdStatusMeta(resolvedHmd);
     const hzText =
       resolvedHmd.refreshHz !== null && Number.isFinite(resolvedHmd.refreshHz)
         ? `${Number.isInteger(resolvedHmd.refreshHz) ? resolvedHmd.refreshHz : resolvedHmd.refreshHz.toFixed(1)} Hz`
@@ -172,21 +173,20 @@ export function MiniTarkovWindow({
     return {
       bound: true,
       online: resolvedHmd.connected,
-      battery: normalizeBattery(resolvedHmd.battery),
-      charging: Boolean(resolvedHmd.charging),
+      battery: meta.batteryPct,
+      charging: meta.charging,
       badgeText: 'HMD',
       subText: resolvedHmd.model || resolvedHmd.serial,
-      wiredLabel: '有线',
+      wiredLabel: meta.hudStatusLabel,
       opticalState: isOk ? 'ok' : 'standby',
       detailLeft: isOk ? '定位正常' : '待机 / 丢步',
-      detailRight: [hzText, ipdText].filter(Boolean).join(' · ') || '有线供电',
+      detailRight: [hzText, ipdText].filter(Boolean).join(' · ') || meta.powerStateLabel,
     };
   }, [resolvedHmd]);
 
   const slotStatuses = useMemo<Partial<Record<TarkovBodySlotId, TarkovSlotStatus>>>(() => {
     const out: Partial<Record<TarkovBodySlotId, TarkovSlotStatus>> = {};
     const usedSerials = new Set<string>();
-    const usedSlotKeys = new Set<string>();
 
     const lhDevices = (liveState?.devices ?? []).filter(
       (d) =>
@@ -203,18 +203,10 @@ export function MiniTarkovWindow({
       }
       if (r.serial) {
         rxBySerial.set(r.serial, r);
-        const baseDongle = r.serial.includes(':') ? r.serial.split(':')[0] : r.serial;
+        const baseDongle = r.serial.split(/[/:]/)[0] ?? r.serial;
         if (typeof r.slot === 'number') {
           rxBySlotKey.set(`slot:${baseDongle}:${r.slot}`, r);
         }
-      }
-    }
-
-    const trackerNames: Record<string, string> = {};
-    const rawNames = liveState?.settings?.trackerNames;
-    if (rawNames && typeof rawNames === 'object' && !Array.isArray(rawNames)) {
-      for (const [k, v] of Object.entries(rawNames as Record<string, unknown>)) {
-        if (typeof v === 'string' && v.trim()) trackerNames[k] = v.trim();
       }
     }
 
@@ -233,7 +225,6 @@ export function MiniTarkovWindow({
       const isOnline = slFound.active || Boolean(dv?.connected);
       const opt = resolveDeviceOptical(dv);
       if (serial) usedSerials.add(serial);
-      usedSlotKeys.add(`slot:${dSerial}:${slotNum}`);
 
       const lossPct = Number.isFinite(slFound.lossPercent)
         ? slFound.lossPercent
@@ -297,7 +288,7 @@ export function MiniTarkovWindow({
     // Pass 1: Shared / local explicit body map
     for (const meta of TARKOV_BODY_SLOTS) {
       const entry = sharedBodyMap?.slots?.[meta.id];
-      const itemKey = entry?.itemKey || localBodyMap[meta.id];
+      const itemKey = sharedBodyMap ? entry?.itemKey : localBodyMap[meta.id];
       if (!itemKey) continue;
 
       if (itemKey.startsWith('slot:')) {
@@ -343,37 +334,14 @@ export function MiniTarkovWindow({
       }
     }
 
-    // Pass 2: Doorman Flash nicknames (works even before user visited DevicesView)
-    for (const d of dongles) {
-      for (const sl of d.slots) {
-        if (!sl.used) continue;
-        const key = `slot:${d.serial}:${sl.slot}`;
-        if (usedSlotKeys.has(key)) continue;
-        const matched = matchSlotByNickname(sl.nickname);
-        if (matched && !out[matched]) {
-          const built = buildFromDongleSlot(d.serial, sl.slot);
-          if (built) out[matched] = built;
-        }
-      }
-    }
-
-    // Pass 3: Driver telemetry trackerNames
-    for (const dv of lhDevices) {
-      if (usedSerials.has(dv.serial)) continue;
-      const matched = matchSlotByNickname(trackerNames[dv.serial]);
-      if (matched && !out[matched]) {
-        out[matched] = buildFromLhDevice(dv);
-      }
-    }
-
-    // Pass 4: Continuous calibration head tracker -> head_tk
+    // Pass 2: Continuous calibration head tracker -> head_tk
     const contSer = liveState?.spaceCalib?.contTrackerSerial;
     if (!out.head_tk && contSer) {
       const headDv = lhDevices.find((d) => d.serial === contSer && !usedSerials.has(d.serial));
       if (headDv) out.head_tk = buildFromLhDevice(headDv, '头追');
     }
 
-    // Pass 5: Lighthouse & streaming controllers -> left_hand / right_hand
+    // Pass 3: Lighthouse & streaming controllers -> left_hand / right_hand
     for (const dv of lhDevices) {
       if (usedSerials.has(dv.serial) || dv.role !== 'controller') continue;
       if (isLeftHand(dv.hand) && !out.left_hand) {
@@ -519,7 +487,7 @@ export function MiniTarkovWindow({
             </button>
             <button
               type="button"
-              title="最小化为纯透明底小人（适合 OBS 直接叠加）"
+              title="切换为 Mini Mini 纯透明底小人（适合 OBS 直接叠加）"
               onClick={() => onSetMode('silhouette')}
               className={`inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors ${
                 isDark
@@ -528,7 +496,7 @@ export function MiniTarkovWindow({
               }`}
             >
               <MinusIcon className="size-3 shrink-0" />
-              <span>最小化</span>
+              <span>Mini Mini</span>
             </button>
           </>
         )}

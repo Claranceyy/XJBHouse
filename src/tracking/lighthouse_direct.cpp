@@ -220,7 +220,7 @@ bool LighthouseDirect::ImuUpdate(const ImuSample& sample) {
   if (swing_ && sample.time - lastOpticalTime_ > kBlindAfter && dt > 0) {
     double* v = filter_.x + 3;
     const double speed = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-    const double k = (speed > kBlindMaxSpeed ? kBlindMaxSpeed / speed : 1.0) * std::exp(-dt / kBlindFade);
+    const double k = (speed > blindMaxSpeed_ ? blindMaxSpeed_ / speed : 1.0) * std::exp(-dt / blindFade_);
     for (int i = 3; i < 9; ++i) filter_.x[i] *= k;   // velocity and acceleration
   }
   time_ = sample.time;
@@ -569,7 +569,9 @@ bool LighthouseDirect::ApplyOpticalResiduals(const OpticalFrame& frame, const Ba
   // testswing tracked 29 -> 40 %; wandfast jumps > 5 cm 30 -> 42; fastmotionindex and
   // vrchat-01 unchanged: their accelerometers barely clip). 35 cm gained nothing more and
   // cost jumps; widening it by time refused instead (frames already metres off by then).
-  filter_.frameRejectMove = swing_ && time - accelClippedAt_ < kClippedGateFor ? kClippedGateMove : DirectFilter::kFrameRejectMove;
+  filter_.frameRejectMove = swing_ && time - accelClippedAt_ < kClippedGateFor
+                                ? std::max(baseFrameRejectMove_, kClippedGateMove)
+                                : baseFrameRejectMove_;
   const uint64_t gatedBefore = filter_.gatedRows;
   const bool ok = filter_.Update(residuals, R, Eigen::Map<Vec>(z.data(), m), true);
   filter_.frameGateOff = false;

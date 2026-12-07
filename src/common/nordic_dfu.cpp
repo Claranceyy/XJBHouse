@@ -91,47 +91,6 @@ std::vector<uint8_t> InitPacket(const std::vector<uint8_t>& app) {
   return packet;
 }
 
-// ---- signed init packets (Valve) ----
-struct PbField {
-  int field = 0, wire = 0;
-  uint64_t v = 0;
-  std::vector<uint8_t> b;
-};
-
-bool ReadVarint(const uint8_t*& p, const uint8_t* end, uint64_t* v) {
-  *v = 0;
-  for (int shift = 0; p < end && shift < 64; shift += 7) {
-    const uint8_t c = *p++;
-    if (shift == 63 && c > 1) return false;
-    *v |= uint64_t(c & 0x7F) << shift;
-    if (!(c & 0x80)) return true;
-  }
-  return false;
-}
-
-bool ParsePb(const std::vector<uint8_t>& msg, std::vector<PbField>* out) {
-  const uint8_t *p = msg.data(), *end = p + msg.size();
-  while (p < end) {
-    uint64_t key;
-    if (!ReadVarint(p, end, &key) || key < 8 || key >> 3 > 0x1FFFFFFF) return false;
-    PbField f;
-    f.field = int(key >> 3);
-    f.wire = int(key & 7);
-    if (f.wire == 0) {
-      if (!ReadVarint(p, end, &f.v)) return false;
-    } else if (f.wire == 2) {
-      uint64_t n;
-      if (!ReadVarint(p, end, &n) || n > uint64_t(end - p)) return false;
-      f.b.assign(p, p + n);
-      p += n;
-    } else {
-      return false;
-    }
-    out->push_back(std::move(f));
-  }
-  return true;
-}
-
 // ---- serial port ----
 class Port {
  public:
@@ -628,11 +587,9 @@ bool SendSlimeVrDfu(const SlimeVrPort& expected,
   return true;
 }
 
-bool Flash(const std::string& portName, const Image& image, const std::function<void(float)>& progress, std::string* error,
-           const std::vector<uint8_t>* initPacket, const std::function<bool()>& verifyPort) {
+bool Flash(const std::string& portName, const Image& image, const std::function<void(float)>& progress, std::string* error) {
   Port port;
   if (!port.Open(portName, error)) return false;
-  if (verifyPort && !verifyPort()) { *error = "USB device identity changed before DFU"; return false; }
   Dfu dfu(port);
   // The first bytes after the port opens can get lost: ping until it answers.
   bool alive = false;
@@ -646,78 +603,8 @@ bool Flash(const std::string& portName, const Image& image, const std::function<
   const size_t mtu = size_t(p[0] | p[1] << 8);
   if (mtu < 5) { *error = "DFU MTU too small for a write"; return false; }
   const size_t chunk = (mtu - 1) / 2 - 1;  // room for SLIP escaping and the opcode
-  if (!dfu.SendObject(1, initPacket ? *initPacket : InitPacket(image.data), chunk, nullptr, error)) return false;
+  if (!dfu.SendObject(1, InitPacket(image.data), chunk, nullptr, error)) return false;
   return dfu.SendObject(2, image.data, chunk, progress, error);
-}
-
-// ---- Valve ----
-
-std::vector<ValvePort> FindValveBootloaders() {
-  return FindSerialPortsWithIdentity(0x28DE, 0x2104);
-}
-
-bool ValveBootloaderInfo(const std::string& portName, uint32_t* version, uint32_t* appAddress, std::string* error) {
-  Port port;
-  if (!port.Open(portName, error)) return false;
-  Dfu dfu(port);
-  bool alive = false;
-  for (int i = 0; i < 6 && !alive; ++i) alive = dfu.Request({kPing, uint8_t(i + 1)}, nullptr, 0.5, error);
-  if (!alive) { *error = "the bootloader on " + portName + " didn't answer"; return false; }
-  // Firmware version, by image: 0 the bootloader, then the SoftDevice when there is one, then the application
-  // (type 1) when its bank is valid. Image 1 is the SoftDevice on an Index radio (at 0x1000, its own version).
-  // No valid application (an interrupted update): it goes where the SoftDevice ends (its reported size is that end
-  // address, SD_SIZE_GET). There is no installed application version in that case.
-  uint32_t sdEnd = 0x1000;
-  for (uint8_t image = 1; image <= 3; ++image) {
-    std::vector<uint8_t> r;
-    if (!dfu.Request({0x0B, image}, &r, 2.0, error)) return false;
-    if (r.size() < 13) { *error = "short version reply"; return false; }
-    if (r[0] == 0x00) sdEnd = (Get32(r.data() + 9) + 0xFFF) & ~0xFFFu;
-    if (r[0] == 0x01) {
-      *version = Get32(r.data() + 1);
-      *appAddress = Get32(r.data() + 5);
-      return true;
-    }
-    if (r[0] != 0x00) break;
-  }
-  *version = 0;
-  *appAddress = sdEnd;
-  return true;
-}
-
-
-// Pass only the original signed command to the device. Check its declared application
-// and image digest before entering the bootloader; signature verification is performed there.
-bool CheckValvePackage(const std::vector<uint8_t>& dat, const std::vector<uint8_t>& app, uint32_t hw) {
-  if (dat.empty() || dat.size() > 16384 || app.empty() || app.size() > 1024 * 1024) return false;
-  std::vector<PbField> top, signedCommand, command, init, hash;
-  auto unique = [](const std::vector<PbField>& fields, int id, int wire) -> const PbField* {
-    const PbField* found = nullptr;
-    for (const auto& field : fields) {
-      if (field.field != id) continue;
-      if (found || field.wire != wire) return nullptr;
-      found = &field;
-    }
-    return found;
-  };
-  auto message = [&](const std::vector<PbField>& fields, int id, std::vector<PbField>& child) {
-    const auto* f = unique(fields, id, 2);
-    return f && !f->b.empty() && ParsePb(f->b, &child);
-  };
-  auto equals = [&](const std::vector<PbField>& fields, int id, uint64_t value) {
-    const auto* f = unique(fields, id, 0);
-    return f && f->v == value;
-  };
-  if (!ParsePb(dat, &top) || top.size() != 1 || !message(top, 2, signedCommand) ||
-      !equals(signedCommand, 2, 0) || !message(signedCommand, 1, command) ||
-      !equals(command, 1, 1) || !message(command, 2, init) ||
-      !equals(init, 2, hw) || !equals(init, 4, 0) || !equals(init, 7, app.size()) ||
-      !message(init, 8, hash) || !equals(hash, 1, 3)) return false;
-  const auto* signature = unique(signedCommand, 3, 2);
-  const auto* digest = unique(hash, 2, 2);
-  auto expected = Sha256(app);
-  std::reverse(expected.begin(), expected.end());
-  return signature && signature->b.size() == 64 && digest && digest->b == expected;
 }
 
 bool ReadZipEntry(const std::string& zip, const std::string& name, std::vector<uint8_t>* out) {

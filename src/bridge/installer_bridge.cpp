@@ -127,6 +127,20 @@ bool GetJsonBool(const json& obj, const char* key, bool fallback = false) {
   return it != obj.end() && it->is_boolean() ? it->get<bool>() : fallback;
 }
 
+const char* AcquireInstallerFlashGuard(lh::platform::FirmwareFlashLock* guard) {
+  if (g_job.Running()) {
+    return "当前正在执行硬件固件刷写任务，请等待刷写完成后再执行此操作";
+  }
+  if (!guard->TryAcquire()) {
+    return "检测到其他进程（如 SteamVR 后台驱动或独立刷机工具）正在刷写固件，已拒绝操作，请等待刷写完成后再试";
+  }
+  if (g_job.Running()) {
+    guard->Release();
+    return "当前正在执行硬件固件刷写任务，请等待刷写完成后再执行此操作";
+  }
+  return nullptr;
+}
+
 }  // namespace
 
 char* InstallerCommand(const std::string& method, const json& params) {
@@ -135,11 +149,14 @@ char* InstallerCommand(const std::string& method, const json& params) {
     return Ok({{"running", openhouse::installer::RunningRuntimes()}});
   }
   if (method == "runtimes.close") {
+    lh::platform::FirmwareFlashLock flashGuard;
+    if (const char* busy = AcquireInstallerFlashGuard(&flashGuard)) return Err(busy);
     const bool closed = openhouse::installer::CloseRuntimes();
     const auto still = openhouse::installer::RunningRuntimes();
-    if (!closed && !still.empty()) {
+    if (!closed || !still.empty()) {
       std::string names;
       for (const auto& r : still) names += (names.empty() ? "" : ", ") + r;
+      if (names.empty()) names = "未知残留进程";
       return Err("部分进程未能自动关闭 (" + names + ")，请手动退出 Steam 与 SteamVR");
     }
     return Ok({{"closed", true}, {"running", still}});
@@ -183,6 +200,8 @@ char* InstallerCommand(const std::string& method, const json& params) {
   }
 
   if (method == "installer.install") {
+    lh::platform::FirmwareFlashLock flashGuard;
+    if (const char* busy = AcquireInstallerFlashGuard(&flashGuard)) return Err(busy);
     const auto running = openhouse::installer::RunningRuntimes();
     if (!running.empty() && !GetJsonBool(params, "force", false)) {
       std::string names;
@@ -201,6 +220,8 @@ char* InstallerCommand(const std::string& method, const json& params) {
   }
 
   if (method == "installer.uninstall") {
+    lh::platform::FirmwareFlashLock flashGuard;
+    if (const char* busy = AcquireInstallerFlashGuard(&flashGuard)) return Err(busy);
     const auto running = openhouse::installer::RunningRuntimes();
     if (!running.empty() && !GetJsonBool(params, "force", false)) {
       std::string names;

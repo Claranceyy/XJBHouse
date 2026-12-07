@@ -1,7 +1,7 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -210,12 +210,40 @@ pub struct TelemetryCache {
     pub last_reply: Option<Value>,
 }
 
+pub(crate) fn merge_delta_state(
+    frame: &mut Value,
+    last_settings: &mut Option<Value>,
+    last_face_config: &mut Option<Value>,
+) {
+    let Some(obj) = frame.as_object_mut() else {
+        return;
+    };
+    if let Some(settings) = obj.get("settings") {
+        if settings.is_object() {
+            *last_settings = Some(settings.clone());
+        }
+    } else if let Some(cached) = last_settings.as_ref() {
+        obj.insert("settings".to_string(), cached.clone());
+    }
+
+    if let Some(ft) = obj.get_mut("faceTracking").and_then(Value::as_object_mut) {
+        if let Some(cfg) = ft.get("config") {
+            if cfg.is_object() {
+                *last_face_config = Some(cfg.clone());
+            }
+        } else if let Some(cached_cfg) = last_face_config.as_ref() {
+            ft.insert("config".to_string(), cached_cfg.clone());
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TelemetryHub {
     cache: Arc<Mutex<TelemetryCache>>,
     cmd_tx: Arc<Mutex<Option<mpsc::Sender<String>>>>,
     pending: Arc<Mutex<HashMap<u64, Reply>>>,
     next_id: Arc<AtomicU64>,
+    ui_visible: Arc<AtomicBool>,
 }
 
 impl TelemetryHub {
@@ -227,6 +255,29 @@ impl TelemetryHub {
             cmd_tx: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(1)),
+            ui_visible: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    pub fn status_brief(&self) -> (u16, bool) {
+        self.cache
+            .lock()
+            .map(|g| (g.port, g.connected))
+            .unwrap_or((DEFAULT_TELEMETRY_PORT, false))
+    }
+
+    pub fn set_ui_visible(&self, visible: bool, app: Option<&AppHandle>) {
+        let prev = self.ui_visible.swap(visible, Ordering::AcqRel);
+        if visible != prev {
+            if let Some(h) = app {
+                let _ = h.emit("xjb://ui-visibility", json!({ "visible": visible }));
+                if visible {
+                    let latest = self.cache.lock().ok().and_then(|c| c.state.clone());
+                    if let Some(st) = latest {
+                        let _ = h.emit("xjb://telemetry-state", &st);
+                    }
+                }
+            }
         }
     }
 
@@ -281,10 +332,11 @@ impl TelemetryHub {
     }
 
     pub fn spawn_worker(&self, app: Option<AppHandle>) {
-        let port = self.snapshot().port;
+        let (port, _) = self.status_brief();
         let cache = self.cache.clone();
         let cmd_slot = self.cmd_tx.clone();
         let pending = self.pending.clone();
+        let ui_visible = self.ui_visible.clone();
 
         tauri::async_runtime::spawn(async move {
             let addr = format!("127.0.0.1:{}", port);
@@ -294,6 +346,8 @@ impl TelemetryHub {
                         let _ = stream.set_nodelay(true);
                         let (read_half, mut write_half) = stream.into_split();
                         let (tx, mut rx) = mpsc::channel::<String>(128);
+                        // Negotiate delta telemetry (omit unchanged static settings & faceTracking.config).
+                        let _ = tx.try_send("{\"type\":\"caps\",\"delta\":true}\n".to_string());
 
                         if let Ok(mut slot) = cmd_slot.lock() {
                             *slot = Some(tx);
@@ -318,7 +372,10 @@ impl TelemetryHub {
                         let mut line = Vec::new();
                         let mut replay_pending = true;
                         let mut interference = InterferenceMonitor::new();
+                        let mut calib_audio_mon = crate::calib_audio::CalibStateAudioMonitor::new();
                         let mono_origin = Instant::now();
+                        let mut last_settings: Option<Value> = None;
+                        let mut last_face_config: Option<Value> = None;
                         loop {
                             // read_until is cancellation safe: a replay timeout retains partial bytes.
                             let remaining = MAX_FRAME + 1 - line.len();
@@ -342,7 +399,7 @@ impl TelemetryHub {
                             }
                             let frame = serde_json::from_slice::<Value>(&line);
                             line.clear();
-                            let Ok(frame) = frame else { continue };
+                            let Ok(mut frame) = frame else { continue };
                             let kind = frame
                                 .get("type")
                                 .and_then(Value::as_str)
@@ -351,20 +408,41 @@ impl TelemetryHub {
 
                             match kind.as_str() {
                                 "hello" => {
-                                    if let Ok(mut c) = cache.lock() {
-                                        c.hello = Some(frame.clone());
-                                    }
                                     if let Some(h) = &app {
                                         let _ = h.emit("xjb://telemetry-hello", &frame);
+                                    }
+                                    if let Ok(mut c) = cache.lock() {
+                                        c.hello = Some(frame);
                                     }
                                 }
                                 "state" => {
                                     flush_replay_logs(&cache, &app, &mut replay_pending);
-                                    if let Ok(mut c) = cache.lock() {
-                                        c.state = Some(frame.clone());
+                                    merge_delta_state(
+                                        &mut frame,
+                                        &mut last_settings,
+                                        &mut last_face_config,
+                                    );
+                                    crate::calib_audio::update_hmd_audio_hint(&frame);
+                                    if let Some(cue) = calib_audio_mon.update(&frame) {
+                                        let is_overlay_proc = app
+                                            .as_ref()
+                                            .and_then(|h| {
+                                                h.try_state::<crate::AppState>()
+                                                    .map(|st| st.launch.overlay_mode)
+                                            })
+                                            .unwrap_or(false);
+                                        // Deduplicate across Desktop + VR Overlay processes while guaranteeing playback
+                                        // even if SteamVR Dashboard is closed or Desktop window is minimized.
+                                        let owns_bg_cue = is_overlay_proc
+                                            || !crate::vr_overlay::is_overlay_process_running();
+                                        if owns_bg_cue && crate::calib_audio::is_sound_enabled_fresh() {
+                                            crate::calib_audio::play_calib_sound(cue);
+                                        }
                                     }
                                     if let Some(h) = &app {
-                                        let _ = h.emit("xjb://telemetry-state", &frame);
+                                        if ui_visible.load(Ordering::Acquire) {
+                                            let _ = h.emit("xjb://telemetry-state", &frame);
+                                        }
                                         let alerts = interference
                                             .update(&frame, mono_origin.elapsed().as_secs_f64());
                                         for alert in alerts {
@@ -410,6 +488,9 @@ impl TelemetryHub {
                                                 });
                                             }
                                         }
+                                    }
+                                    if let Ok(mut c) = cache.lock() {
+                                        c.state = Some(frame);
                                     }
                                 }
                                 "log" => {
@@ -625,5 +706,64 @@ mod tests {
             fired_again.extend(mon.update(&high_loss_strong, after_cooldown + step as f64));
         }
         assert_eq!(fired_again.len(), 1);
+    }
+
+    #[test]
+    fn merge_delta_state_rehydrates_omitted_settings_and_face_config() {
+        let mut last_settings = None;
+        let mut last_face_cfg = None;
+
+        // First full frame populates cached static objects.
+        let mut first = json!({
+            "type": "state",
+            "t": 1.0,
+            "settingsRev": 1,
+            "settings": { "smoothingMode": 2, "steamvr": true },
+            "faceTracking": {
+                "enabled": true,
+                "configRev": 1,
+                "config": { "sourceMode": "vd", "oscOutPort": 9000 }
+            }
+        });
+        merge_delta_state(&mut first, &mut last_settings, &mut last_face_cfg);
+        assert_eq!(first["settings"]["smoothingMode"], 2);
+        assert_eq!(first["faceTracking"]["config"]["sourceMode"], "vd");
+
+        // Second slim delta frame omits static objects -> rehydrated from cache.
+        let mut second = json!({
+            "type": "state",
+            "t": 1.05,
+            "settingsRev": 1,
+            "faceTracking": {
+                "enabled": true,
+                "configRev": 1
+            }
+        });
+        merge_delta_state(&mut second, &mut last_settings, &mut last_face_cfg);
+        assert_eq!(second["settings"]["smoothingMode"], 2);
+        assert_eq!(second["faceTracking"]["config"]["oscOutPort"], 9000);
+
+        // Third frame updates settings -> cache refreshes.
+        let mut third = json!({
+            "type": "state",
+            "t": 1.10,
+            "settingsRev": 2,
+            "settings": { "smoothingMode": 1, "steamvr": true },
+            "faceTracking": {
+                "enabled": true,
+                "configRev": 1
+            }
+        });
+        merge_delta_state(&mut third, &mut last_settings, &mut last_face_cfg);
+        assert_eq!(third["settings"]["smoothingMode"], 1);
+        assert_eq!(last_settings.as_ref().unwrap()["smoothingMode"], 1);
+    }
+
+    #[test]
+    fn status_brief_reports_port_and_connection_without_full_clone() {
+        let hub = TelemetryHub::new(36841);
+        assert_eq!(hub.status_brief(), (36841, false));
+        hub.cache.lock().unwrap().connected = true;
+        assert_eq!(hub.status_brief(), (36841, true));
     }
 }

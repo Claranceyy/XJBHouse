@@ -112,6 +112,14 @@ XJB_BRIDGE_API void xjb_bridge_free(char* ptr) {
   std::free(ptr);
 }
 
+XJB_BRIDGE_API void xjb_bridge_request_stop(void) {
+  try {
+    RequestStopAllDongles();
+  } catch (const std::exception&) {
+  } catch (...) {
+  }
+}
+
 XJB_BRIDGE_API void xjb_bridge_shutdown(void) {
   try {
     // 1. Signal all active Dongle workers to stop (without calling hid_exit) so any in-flight OTA unblocks.

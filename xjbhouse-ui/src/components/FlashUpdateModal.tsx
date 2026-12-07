@@ -33,7 +33,7 @@ import {
   BoardBootloaderGuide,
   type BoardGuideInfo,
 } from './BoardBootloaderGuide';
-import { HBadge, HButton, HSegmented, HSelect, HSwitchRow } from './ui';
+import { HBadge, HButton, HCollapse, HSegmented, HSelect, HSwitchRow } from './ui';
 
 export type FlashTarget =
   | {
@@ -56,6 +56,8 @@ export type FlashTarget =
       kind: 'wired';
       device: FirmwareWiredDevice;
       defaultRestore?: boolean;
+      lockMode?: boolean;
+      pairedSlotRef?: { dongleSerial: string; slot: number };
     }
   | {
       kind: 'wiredBootloader';
@@ -99,6 +101,7 @@ export interface FlashUpdateModalProps {
   pushLocalLogsBatch?: (entries: Array<{ level: string; text: string }>) => void;
   toast: (msg: string, err?: boolean) => void;
   onBusyChange?: (busy: boolean) => void;
+  onJobComplete?: (target: FlashTarget, detail?: { restore?: boolean }) => void;
   onClose: () => void;
 }
 
@@ -169,11 +172,26 @@ function fmtPidHex(v: number | undefined): string {
   return `0x${v.toString(16).toUpperCase().padStart(4, '0')}`;
 }
 
+function filterUf2BoardsBySoc(
+  boards: readonly FirmwareBoardInfo[],
+  drive: FirmwareUf2Drive,
+): FirmwareBoardInfo[] {
+  if (drive.is52833 && !drive.is52840) {
+    const filtered = boards.filter((b) => (b.soc ?? '').toLowerCase().includes('52833'));
+    if (filtered.length > 0) return filtered;
+  } else if (drive.is52840 && !drive.is52833) {
+    const filtered = boards.filter((b) => (b.soc ?? '').toLowerCase().includes('52840'));
+    if (filtered.length > 0) return filtered;
+  }
+  return [...boards];
+}
+
 function resolveDefaultBoardId(target: FlashTarget | null): number {
   if (!target) return 1;
   if (target.kind === 'uf2') {
     const candidates = (target.boards ?? []).filter((b) => b && !b.indexRadio && b.bootloader === 'uf2');
-    const list = candidates.length > 0 ? candidates : FALLBACK_UF2_BOARDS;
+    const allUf2 = candidates.length > 0 ? candidates : FALLBACK_UF2_BOARDS;
+    const list = filterUf2BoardsBySoc(allUf2, target.drive);
     if (
       target.initialBoardId !== undefined &&
       list.some((b) => b.id === target.initialBoardId)
@@ -181,12 +199,18 @@ function resolveDefaultBoardId(target: FlashTarget | null): number {
       return target.initialBoardId;
     }
     const hint = `${target.drive.board ?? ''} ${target.drive.model ?? ''}`.toLowerCase();
-    const matched = list.find(
-      (b) =>
-        hint.includes((b.name ?? '').toLowerCase()) ||
-        hint.includes((b.display ?? '').toLowerCase()) ||
-        (target.drive.is52833 && (b.soc ?? '').toLowerCase().includes('52833')),
-    );
+    // Match longer board names/displays first so e.g. "foxdongleneo" wins over "foxdongle"
+    // and dedicated nRF52833 boards match before falling back to Generic nRF52833.
+    const ranked = [...list].sort((a, b) => {
+      const aLen = Math.max((a.name ?? '').length, (a.display ?? '').length);
+      const bLen = Math.max((b.name ?? '').length, (b.display ?? '').length);
+      return bLen - aLen;
+    });
+    const matched = ranked.find((b) => {
+      const name = (b.name ?? '').trim().toLowerCase();
+      const display = (b.display ?? '').trim().toLowerCase();
+      return (name.length > 0 && hint.includes(name)) || (display.length > 0 && hint.includes(display));
+    });
     return matched?.id ?? list[0].id;
   }
   if (target.kind === 'dfu') {
@@ -227,7 +251,9 @@ function buildSuccessSummary(
     case 'slotRadio':
       return `槽位 S${target.slot.slot} (${target.slot.serial || target.slot.pairId}) 无线电升级完成。`;
     case 'wired':
-      return `${target.device.modelName || '有线设备'} (${target.device.serial}) 有线刷写完成。`;
+      return target.defaultRestore
+        ? `${target.device.modelName || '有线设备'} (${target.device.serial}) 已恢复 SteamVR 原厂固件。`
+        : `${target.device.modelName || '有线设备'} (${target.device.serial}) 有线刷写完成。`;
     case 'wiredBootloader':
       return '设备已退出 Bootloader 模式。';
     case 'slimevr':
@@ -251,6 +277,7 @@ export function FlashUpdateModal({
   pushLocalLogsBatch,
   toast,
   onBusyChange,
+  onJobComplete,
   onClose,
 }: FlashUpdateModalProps) {
   const open = target !== null;
@@ -270,6 +297,7 @@ export function FlashUpdateModal({
   const [wiredMode, setWiredMode] = useState<'flash' | 'restore'>('flash');
   const [selectedBoardId, setSelectedBoardId] = useState<number>(1);
   const [bsConfirm, setBsConfirm] = useState(false);
+  const [dfuBoardConfirm, setDfuBoardConfirm] = useState(false);
 
   // Runtime polling state
   const [pollingJob, setPollingJob] = useState(false);
@@ -298,8 +326,12 @@ export function FlashUpdateModal({
   toastRef.current = toast;
   const onBusyChangeRef = useRef(onBusyChange);
   onBusyChangeRef.current = onBusyChange;
+  const onJobCompleteRef = useRef(onJobComplete);
+  onJobCompleteRef.current = onJobComplete;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const wiredModeRef = useRef(wiredMode);
+  wiredModeRef.current = wiredMode;
 
   const effectiveStatus = liveInstallerStatus ?? installerStatus;
   const effectiveStatusRef = useRef(effectiveStatus);
@@ -307,7 +339,7 @@ export function FlashUpdateModal({
   const effectiveSteamvrRoot = effectiveStatus?.steamvrRoot ?? '';
   const effectiveSteamvrRootRef = useRef(effectiveSteamvrRoot);
   effectiveSteamvrRootRef.current = effectiveSteamvrRoot;
-  const effectiveAppVersion = appVersion || effectiveStatus?.version || '1.3.5.02';
+  const effectiveAppVersion = appVersion || effectiveStatus?.version || '1.3.6';
   const effectiveAppVersionRef = useRef(effectiveAppVersion);
   effectiveAppVersionRef.current = effectiveAppVersion;
 
@@ -321,7 +353,7 @@ export function FlashUpdateModal({
       case 'slotRadio':
         return `slotRadio:${target.dongle.serial}:${target.slot.slot}`;
       case 'wired':
-        return `wired:${target.device.serial}`;
+        return `wired:${target.device.serial}:${target.defaultRestore ? 'restore' : 'flash'}:${target.lockMode ? 'locked' : 'free'}`;
       case 'wiredBootloader':
         return `wiredBootloader:${target.device.serial}`;
       case 'uf2':
@@ -395,6 +427,7 @@ export function FlashUpdateModal({
     setWiredMode(target.kind === 'wired' && target.defaultRestore ? 'restore' : 'flash');
     setSelectedBoardId(resolveDefaultBoardId(target));
     setBsConfirm(false);
+    setDfuBoardConfirm(false);
     onBusyChangeRef.current?.(false);
     void fetchLiveInstallerStatus();
   }, [target, targetKey, fetchLiveInstallerStatus]);
@@ -447,26 +480,32 @@ export function FlashUpdateModal({
       currentTarget.kind === 'slimevr' ||
       currentTarget.kind === 'basestation';
 
-    if (needsDongles) {
-      void refreshDonglesRef.current().catch(() => {});
-      // Follow-up refresh after brief reboot settle window
-      window.setTimeout(() => {
-        if (mountedRef.current) {
-          void refreshDonglesRef.current().catch(() => {});
-        }
-      }, 1200);
-    }
-    if (needsUsb) {
-      void callBridge<FirmwareScanUsb>('firmware.scan_usb', {
-        ...(steamvr ? { steamvr } : {}),
-      })
-        .then((usb) => {
+    // Serialize post-flash refreshes (dongles -> usb) so `firmware.scan_usb` try_write never
+    // collides with `dongles.snapshot`, and skip delayed follow-up if a new flash has started.
+    void (async () => {
+      if (needsDongles && !startInFlightRef.current) {
+        await refreshDonglesRef.current().catch(() => {});
+      }
+      if (needsUsb && mountedRef.current && !startInFlightRef.current) {
+        try {
+          const usb = await callBridge<FirmwareScanUsb>('firmware.scan_usb', {
+            ...(steamvr ? { steamvr } : {}),
+          });
           if (mountedRef.current && usb && !usb.busy) {
             onUsbScanUpdateRef.current?.(usb);
           }
-        })
-        .catch(() => {});
-    }
+        } catch {
+          // ignore
+        }
+      }
+      if (needsDongles) {
+        window.setTimeout(() => {
+          if (mountedRef.current && !startInFlightRef.current) {
+            void refreshDonglesRef.current().catch(() => {});
+          }
+        }, 1200);
+      }
+    })();
   }, []);
 
   const finishJobSuccess = useCallback(
@@ -481,6 +520,9 @@ export function FlashUpdateModal({
       setProgress(1);
       setPhase('success');
       toastRef.current(summary);
+      onJobCompleteRef.current?.(currentTarget, {
+        restore: currentTarget.kind === 'wired' ? wiredModeRef.current === 'restore' : undefined,
+      });
       refreshBadgesInBackground(currentTarget);
     },
     [refreshBadgesInBackground],
@@ -713,7 +755,7 @@ export function FlashUpdateModal({
       return { ok: true, steamvrRoot: baseRoot };
     }
 
-    const curAppVer = effectiveAppVersionRef.current || st.version || '1.3.5.02';
+    const curAppVer = effectiveAppVersionRef.current || st.version || '1.3.6';
     const replaced = Boolean(st.replaced);
     const outdated = !replaced && isInstalledDriverOutdated(st, curAppVer);
     if (!replaced && !outdated) {
@@ -934,7 +976,7 @@ export function FlashUpdateModal({
           },
           restore
             ? `正在恢复 ${target.device.serial} 的 SteamVR 原厂无线电固件...`
-            : `正在向 ${target.device.serial} 刷入 XJBHouse 无线电固件...`,
+            : `正在向 ${target.device.serial} 刷入 Doorman 无线电固件...`,
         );
         return;
       }
@@ -1017,7 +1059,8 @@ export function FlashUpdateModal({
     if (!target) return [] as FirmwareBoardInfo[];
     if (target.kind === 'uf2') {
       const list = (target.boards ?? []).filter((b) => b && !b.indexRadio && b.bootloader === 'uf2');
-      return list.length > 0 ? list : [...FALLBACK_UF2_BOARDS];
+      const allUf2 = list.length > 0 ? list : [...FALLBACK_UF2_BOARDS];
+      return filterUf2BoardsBySoc(allUf2, target.drive);
     }
     if (target.kind === 'dfu') {
       const list = (target.boards ?? []).filter((b) => b && !b.indexRadio && b.bootloader === 'nordic_dfu');
@@ -1118,14 +1161,26 @@ export function FlashUpdateModal({
             phase === 'preflight' && incompatible ? 'bg-rose-500 dark:bg-rose-400' : stripClass,
         };
       }
-      case 'wired':
+      case 'wired': {
+        const isRestoreLocked = Boolean(target.lockMode && target.defaultRestore);
+        const isFlashLocked = Boolean(target.lockMode && !target.defaultRestore);
         return {
-          title: 'USB 有线设备无线电刷写',
+          title: isRestoreLocked
+            ? '恢复 SteamVR 原厂无线电固件'
+            : isFlashLocked
+              ? '刷入 Doorman 无线电固件'
+              : 'USB 有线设备无线电刷写',
           subtitle: `${target.device.modelName || '追踪器 / 手柄'} · ${target.device.serial}`,
-          badgeText: 'USB 有线',
-          badgeTone: 'sky' as const,
-          stripClass: phase === 'preflight' ? 'bg-sky-500 dark:bg-sky-400' : stripClass,
+          badgeText: isRestoreLocked ? '恢复原厂' : 'USB 有线',
+          badgeTone: (isRestoreLocked ? 'amber' : 'sky') as 'amber' | 'sky',
+          stripClass:
+            phase === 'preflight'
+              ? isRestoreLocked
+                ? 'bg-amber-500 dark:bg-amber-400'
+                : 'bg-sky-500 dark:bg-sky-400'
+              : stripClass,
         };
+      }
       case 'wiredBootloader':
         return {
           title: 'Watchman v3 Bootloader 修复',
@@ -1222,7 +1277,7 @@ export function FlashUpdateModal({
     if (target.kind === 'wired') {
       if (steamvrRootMissing) return '未检测到有效的 SteamVR 安装目录';
       if (wiredMode === 'flash' && !target.device.hasOurImage) {
-        return '当前版本不含该型号的 XJBHouse 无线电固件';
+        return '当前版本不含该型号的 Doorman 无线电固件';
       }
       if (wiredMode === 'restore' && !target.device.hasStockImage) {
         return '未在 SteamVR 目录找到该型号的原厂无线电固件';
@@ -1237,11 +1292,14 @@ export function FlashUpdateModal({
     if ((target.kind === 'uf2' || target.kind === 'dfu') && !selectedBoardInfo) {
       return '请先选择匹配的接收器板型';
     }
+    if (target.kind === 'dfu' && !dfuBoardConfirm) {
+      return 'Nordic DFU 无法自动区分硬件板型，请核对并勾选上方板型确认开关';
+    }
     if (target.kind === 'slimevr' && !target.receiver.supported) {
       return target.receiver.unsupportedReason || '该 SlimeVR 接收器暂不支持一键转换';
     }
     return '';
-  }, [target, steamvrRootMissing, wiredMode, selectedBoardInfo]);
+  }, [target, steamvrRootMissing, wiredMode, selectedBoardInfo, dfuBoardConfirm]);
 
   const primaryActionLabel = useMemo(() => {
     if (!target) return '开始刷写';
@@ -1340,16 +1398,9 @@ export function FlashUpdateModal({
               </div>
 
               <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <DialogTitle className="text-[15px] font-bold tracking-tight text-zinc-900 dark:text-white">
-                    {headerMeta.title}
-                  </DialogTitle>
-                  {headerMeta.badgeText && (
-                    <HBadge tone={headerMeta.badgeTone} className="px-2 py-0.5 text-[11px]">
-                      {headerMeta.badgeText}
-                    </HBadge>
-                  )}
-                </div>
+                <DialogTitle className="text-[15px] font-bold tracking-tight text-zinc-900 dark:text-white">
+                  {headerMeta.title}
+                </DialogTitle>
                 {headerMeta.subtitle && (
                   <p className="mt-0.5 truncate font-mono text-xs text-zinc-500 dark:text-zinc-400">
                     {headerMeta.subtitle}
@@ -1516,11 +1567,7 @@ export function FlashUpdateModal({
                 )}
 
                 {target.kind === 'slotRadio' && (
-                  <div className="glass-well space-y-2 rounded-xl p-3.5 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-zinc-500 dark:text-zinc-400">升级通道</span>
-                      <HBadge tone="sky">桌面端独占无线通道（零冲突）</HBadge>
-                    </div>
+                  <div className="glass-well rounded-xl p-3.5 text-xs">
                     <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
                       结束 SteamVR 后由桌面端直接通过 Doorman 接收器向槽位 S{target.slot.slot} 推送无线电固件，全程提供实时进度与完整日志。请保持追踪器 / 手柄处于开机在线状态。
                     </p>
@@ -1536,22 +1583,35 @@ export function FlashUpdateModal({
                       </span>
                     </div>
 
-                    <div className="space-y-1.5">
-                      <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">
-                        选择刷写操作
+                    {!target.lockMode ? (
+                      <div className="space-y-1.5">
+                        <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">
+                          选择刷写操作
+                        </div>
+                        <HSegmented<'flash' | 'restore'>
+                          value={wiredMode}
+                          items={[
+                            { id: 'flash', label: '刷入 Doorman 无线电' },
+                            { id: 'restore', label: '恢复 SteamVR 原厂固件' },
+                          ]}
+                          onChange={setWiredMode}
+                        />
                       </div>
-                      <HSegmented<'flash' | 'restore'>
-                        value={wiredMode}
-                        items={[
-                          { id: 'flash', label: '刷入 XJBHouse 无线电' },
-                          { id: 'restore', label: '恢复 SteamVR 原厂固件' },
-                        ]}
-                        onChange={setWiredMode}
-                      />
-                    </div>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="text-zinc-500 dark:text-zinc-400">目标操作</span>
+                        <span className="font-semibold text-zinc-900 dark:text-white">
+                          {wiredMode === 'restore'
+                            ? '刷回本地 SteamVR 原厂无线电固件'
+                            : '刷入 Doorman 无线电固件'}
+                        </span>
+                      </div>
+                    )}
 
                     <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-                      刷写过程会实时输出工具日志并如实回报结果。
+                      {wiredMode === 'restore'
+                        ? '恢复原厂固件期间请勿拔掉 USB 数据线；完成后若该设备曾绑定在接收器槽位上将自动解绑。'
+                        : '刷写期间请勿拔掉 USB 数据线；刷入完成后拔线即可开启 30s 无线配对。'}
                     </p>
                   </div>
                 )}
@@ -1593,9 +1653,20 @@ export function FlashUpdateModal({
                           label: b.display,
                           sublabel: `${(b.soc ?? '').toUpperCase()} · ${b.bootloader === 'nordic_dfu' ? 'Nordic DFU' : 'UF2'}`,
                         }))}
-                        onChange={setSelectedBoardId}
+                        onChange={(nextId) => {
+                          setSelectedBoardId(nextId);
+                          setDfuBoardConfirm(false);
+                        }}
                         className="w-full"
                       />
+                      <HCollapse open={target.kind === 'dfu'} innerClassName="pt-1">
+                        <HSwitchRow
+                          label={`确认当前接入的硬件确为「${selectedBoardInfo?.display ?? '所选板型'}」（DFU 模式无法自动识别具体 PCB）`}
+                          accent
+                          checked={dfuBoardConfirm}
+                          onChange={setDfuBoardConfirm}
+                        />
+                      </HCollapse>
                     </div>
 
                     {selectedBoardInfo && (
@@ -1645,11 +1716,11 @@ export function FlashUpdateModal({
                 )}
 
                 {/* Disabled Reason Hint */}
-                {startDisabledReason && target.kind !== 'basestation' && (
+                <HCollapse open={Boolean(startDisabledReason && target.kind !== 'basestation')}>
                   <div className="rounded-xl bg-zinc-900/[0.045] px-3.5 py-2.5 text-xs font-medium text-zinc-700 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-white/[0.045] dark:text-zinc-300 dark:ring-white/10">
                     {startDisabledReason}
                   </div>
-                )}
+                </HCollapse>
               </>
             )}
 
@@ -1805,20 +1876,8 @@ export function FlashUpdateModal({
           </div>
 
           {/* Footer */}
-          <div className="glass-panel-header flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-b-0 border-zinc-900/[0.08] px-5 py-3.5 dark:border-white/10">
-            <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
-              {phase === 'running'
-                ? '刷写任务进行中...'
-                : phase === 'preflight' && steamvrActive && canAutoSyncDriver
-                  ? '将先结束 SteamVR、同步驱动再刷写'
-                  : phase === 'preflight' && canAutoSyncDriver
-                    ? '将先同步更新 SteamVR 驱动再刷写'
-                    : phase === 'preflight' && steamvrActive
-                      ? '点击后将强制结束 SteamVR 并开始刷写'
-                      : ''}
-            </div>
-
-            <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+          <div className="glass-panel-header flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-b-0 border-zinc-900/[0.08] px-5 py-3.5 dark:border-white/10">
+            <div className="flex flex-wrap items-center justify-end gap-2">
               {phase === 'preflight' && target && (
                 <>
                   <HButton variant="secondary" size="sm" onClick={onClose}>

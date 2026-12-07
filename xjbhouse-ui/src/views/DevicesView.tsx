@@ -1,22 +1,33 @@
 import { BodyBindingsWriter, loadSharedBodyMap } from '../bodyMap';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Dialog, DialogBackdrop, DialogPanel, DialogTitle } from '@headlessui/react';
 import {
   ArrowPathIcon,
+  ArrowUturnLeftIcon,
   BoltIcon,
+  CpuChipIcon,
+  PlusIcon,
   PowerIcon,
-  TrashIcon,
   WifiIcon,
+  WrenchScrewdriverIcon,
+  XMarkIcon,
 } from '@heroicons/react/20/solid';
 import {
   callBridge,
+  detectRunningStreamers,
   sendTelemetryCmd,
 } from '../backend';
+import { resolveHmdStatusMeta } from '../lib/hmdStatus';
+import {
+  dongleSerialMatches,
+  receiverBaseDongleSerial,
+  receiverMatchesDongleSlot,
+} from '../lib/mergeDongleTelemetry';
 import { FlashUpdateModal, type FlashTarget } from '../components/FlashUpdateModal';
 import {
   TARKOV_BODY_SLOTS,
   TARKOV_SLOT_BY_ID,
   TarkovBodyHud,
-  matchSlotByNickname,
   type TarkovBodySlotId,
   type TarkovSlotStatus,
 } from '../components/TarkovBodyHud';
@@ -24,8 +35,9 @@ import {
   HBadge,
   HButton,
   HCard,
-  HConfirmDialog,
+  HCollapse,
   HInput,
+  HSegmented,
   HSelect,
   HSwitch,
 } from '../components/ui';
@@ -55,6 +67,23 @@ function fmtPidHex(v: number): string {
   return v ? `0x${v.toString(16).toUpperCase().padStart(4, '0')}` : '--';
 }
 
+function normalizeSerial(raw: string | null | undefined): string {
+  const u = (raw ?? '').trim().toUpperCase();
+  return u.startsWith('OHDG-') ? u.slice(5) : u;
+}
+
+/** Matches C++ `lh::slimevr_flash::SerialMatches` (strip OHDG-, case-insensitive, 16-char high/low 8-char word-swap). */
+function serialMatches(a: string | null | undefined, b: string | null | undefined): boolean {
+  const sa = normalizeSerial(a);
+  const sb = normalizeSerial(b);
+  if (!sa || !sb) return false;
+  if (sa === sb) return true;
+  if (sa.length === 16 && sb.length === 16 && sa === sb.slice(8, 16) + sb.slice(0, 8)) {
+    return true;
+  }
+  return false;
+}
+
 function fmtDongleUpdateBadge(dongle: BridgeDongle): string {
   const upd = dongle.update;
   if (!upd) return '可更新';
@@ -64,11 +93,11 @@ function fmtDongleUpdateBadge(dongle: BridgeDongle): string {
   return `可更新 ${fmtFwHex(dongle.firmware)} → ${fmtFwHex(upd.packaged)}`;
 }
 
-function batteryTone(pct: number | null): 'emerald' | 'amber' | 'rose' | 'zinc' {
-  if (pct === null) return 'zinc';
-  if (pct >= 50) return 'emerald';
-  if (pct >= 20) return 'amber';
-  return 'rose';
+function batteryTextClass(pct: number | null): string {
+  if (pct === null) return '';
+  if (pct >= 50) return 'text-emerald-600 dark:text-emerald-400';
+  if (pct >= 20) return 'text-amber-600 dark:text-amber-300';
+  return 'text-rose-600 dark:text-rose-400';
 }
 
 function normalizeBattery(raw: number | null | undefined): number | null {
@@ -195,14 +224,8 @@ function resolveSlotTelemetry(
 ): ResolvedSlotTelemetry {
   if (!liveState) return { device: null, receiver: null, battery: null, charging: false };
   const rx =
-    (liveState.receivers ?? []).find(
-      (r) =>
-        r &&
-        r.slot === sl.slot &&
-        (r.serial === dongleSerial ||
-          r.serial?.startsWith(`${dongleSerial}:`) ||
-          (r.serial ? dongleSerial.includes(r.serial.split(':')[0] ?? '') : false)),
-    ) ?? null;
+    (liveState.receivers ?? []).find((r) => receiverMatchesDongleSlot(r, dongleSerial, sl.slot)) ??
+    null;
   let matchedSerial = (sl.serial ?? '').trim();
   if (!matchedSerial && rx && typeof rx.connected === 'string' && rx.connected.trim()) {
     matchedSerial = rx.connected.trim();
@@ -287,8 +310,6 @@ export function DevicesView({
   const [repMainHex, setRepMainHex] = useState('');
   const [repSatId, setRepSatId] = useState<number>(0);
   const [linkingRepeater, setLinkingRepeater] = useState(false);
-  const [confirmForgetOpen, setConfirmForgetOpen] = useState(false);
-  const [forgetTriggerEl, setForgetTriggerEl] = useState<HTMLElement | null>(null);
 
   // Universal flash modal + lightweight USB flashable device scan
   const [flashTarget, setFlashTarget] = useState<FlashTarget | null>(null);
@@ -300,9 +321,9 @@ export function DevicesView({
   onFlashModalStateChangeRef.current = onFlashModalStateChange;
   const [usbScan, setUsbScan] = useState<FirmwareScanUsb | null>(null);
   const [scanningUsb, setScanningUsb] = useState(false);
-  const [usbCardHighlight, setUsbCardHighlight] = useState(false);
+  const [manageModalOpen, setManageModalOpen] = useState(false);
+  const [manageTab, setManageTab] = useState<'paired' | 'add'>('paired');
   const preferredBoardIdRef = useRef<number | undefined>(undefined);
-  const usbCardRef = useRef<HTMLDivElement | null>(null);
   const usbScanInFlightRef = useRef<Promise<FirmwareScanUsb | null> | null>(null);
   const handledActionIdRef = useRef<number>(0);
   const mountedRef = useRef(true);
@@ -353,7 +374,7 @@ export function DevicesView({
   }, [flashTarget, flashRunning]);
 
   const scanUsb = useCallback(
-    async (force = false): Promise<FirmwareScanUsb | null> => {
+    async (force = false, passive = false): Promise<FirmwareScanUsb | null> => {
       if (usbScanInFlightRef.current) {
         return usbScanInFlightRef.current;
       }
@@ -365,13 +386,26 @@ export function DevicesView({
         if (mountedRef.current) setScanningUsb(true);
         try {
           const steamvr = installerStatus?.steamvrRoot?.trim() || '';
-          const res = await callBridge<FirmwareScanUsb>(
-            'firmware.scan_usb',
-            steamvr ? { steamvr } : {},
-          );
+          const skipActiveWiredHid = Boolean(passive && !force && telemetryConnected);
+          const params: Record<string, unknown> = {};
+          if (steamvr) params.steamvr = steamvr;
+          if (skipActiveWiredHid) params.skipActiveWiredHid = true;
+          const res = await callBridge<FirmwareScanUsb>('firmware.scan_usb', params);
           if (!mountedRef.current) return null;
           if (res && !res.busy) {
-            setUsbScan(res);
+            if (res.activeWiredSkipped) {
+              // Preserve previously detected normal wired devices while updating live bootloaders / UF2 / DFU / SlimeVR / bases.
+              setUsbScan((prev) => {
+                const prevNormal = (prev?.wiredDevices ?? []).filter((w) => !w.bootloader);
+                const freshBootloaders = (res.wiredDevices ?? []).filter((w) => Boolean(w.bootloader));
+                return {
+                  ...res,
+                  wiredDevices: [...prevNormal, ...freshBootloaders],
+                };
+              });
+            } else {
+              setUsbScan(res);
+            }
           }
           return res ?? null;
         } catch {
@@ -386,24 +420,25 @@ export function DevicesView({
       usbScanInFlightRef.current = task;
       return task;
     },
-    [flashTarget, flashRunning, guideOpen, installerStatus?.steamvrRoot],
+    [flashTarget, flashRunning, guideOpen, installerStatus?.steamvrRoot, telemetryConnected],
   );
 
-  // Poll `firmware.scan_usb` every 4s ONLY while DevicesView is active, modal is closed, no flash job is running, and SetupGuideModal is closed
+  // Poll `firmware.scan_usb` every 4s ONLY while DevicesView is active, modal is closed, no flash job is running, and SetupGuideModal is closed.
+  // While SteamVR is online, pass `passive = true` on entry & ticks so active wired trackers/HMDs aren't probed; manual refresh still runs full scan when requested.
   useEffect(() => {
     if (flashTarget !== null || flashRunning || guideOpen) return;
     if (!document.hidden) {
-      void scanUsb();
+      void scanUsb(false, telemetryConnected);
     }
     const timer = window.setInterval(() => {
       if (!document.hidden) {
-        void scanUsb();
+        void scanUsb(false, true);
       }
     }, 4000);
     return () => {
       window.clearInterval(timer);
     };
-  }, [flashTarget, flashRunning, guideOpen, scanUsb]);
+  }, [flashTarget, flashRunning, guideOpen, scanUsb, telemetryConnected]);
 
   const normalizedDfuDevices = useMemo<FirmwareDfuDevice[]>(() => {
     if (usbScan?.dfuDevices && usbScan.dfuDevices.length > 0) {
@@ -464,11 +499,10 @@ export function DevicesView({
       return;
     }
     let cancelled = false;
+    let completed = false;
 
     const handleAction = async () => {
-      if (devicesAction.boardId !== undefined) {
-        preferredBoardIdRef.current = devicesAction.boardId;
-      }
+      preferredBoardIdRef.current = devicesAction.boardId;
 
       if (devicesAction.kind === 'focus-usb') {
         const latestUsb = await scanUsbRef.current(true);
@@ -483,32 +517,62 @@ export function DevicesView({
           (scanData?.slimevrReceivers?.length ?? 0) +
           (scanData?.baseStations?.length ?? 0);
 
-        if (count > 0) {
-          window.setTimeout(() => {
-            if (!mountedRef.current) return;
-            usbCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            setUsbCardHighlight(true);
-            window.setTimeout(() => {
-              if (mountedRef.current) setUsbCardHighlight(false);
-            }, 2200);
-          }, 80);
-        } else {
+        setManageTab('add');
+        setManageModalOpen(true);
+        if (count === 0) {
           toastRef.current(
             devicesAction.prefer === 'basestation'
-              ? '未检测到处于 CRP DISABLD 模式的 1.0 基站，接入后将自动显示在「USB 待刷写」区域'
-              : '未检测到处于刷机模式的 USB 设备，连接设备或进入刷机模式后将自动显示在「USB 待刷写」区域',
+              ? '已打开「管理设备」窗口：接入 CRP DISABLD 模式的 1.0 基站后将自动列出'
+              : '已打开「管理设备」窗口：通过 USB 连接设备或进入刷机模式后将自动列出',
           );
         }
+        completed = true;
         onDevicesActionHandledRef.current?.();
         return;
       }
 
-      // kind === 'auto-update': find first updatable device and open FlashUpdateModal
+      // kind === 'auto-update': find matching updatable device and open FlashUpdateModal
       let list = donglesRef.current;
-      if (list.length === 0) {
+      const curLive = liveStateRef.current;
+      const targetDev = devicesAction.targetDevice?.trim() || '';
+
+      const slotMatchesTarget = (d: BridgeDongle, sl: BridgeDongleSlot, target: string): boolean => {
+        if (serialMatches(sl.serial, target)) return true;
+        const tel = resolveSlotTelemetry(d.serial, sl, curLive);
+        if (tel.device?.serial && serialMatches(tel.device.serial, target)) return true;
+        if (
+          tel.receiver &&
+          typeof tel.receiver.connected === 'string' &&
+          serialMatches(tel.receiver.connected, target)
+        ) {
+          return true;
+        }
+        return false;
+      };
+
+      const dongleMatchesTarget = (d: BridgeDongle, target: string): boolean => {
+        if (serialMatches(d.serial, target)) return true;
+        for (const sl of d.slots ?? []) {
+          if (!sl || !sl.used) continue;
+          if (slotMatchesTarget(d, sl, target)) return true;
+        }
+        return false;
+      };
+
+      const listHasTarget = (items: BridgeDongle[], target: string): boolean =>
+        items.some(
+          (d) =>
+            dongleMatchesTarget(d, target) ||
+            (d.relaySats ?? []).some(
+              (rs) => rs?.autoSerial && serialMatches(rs.autoSerial, target),
+            ),
+        );
+
+      if (list.length === 0 || (targetDev && !listHasTarget(list, targetDev))) {
         try {
           const snap = await callBridge<{ dongles: BridgeDongle[] }>('dongles.snapshot', {
             ensureActive: true,
+            driverOnline: telemetryConnected,
           });
           list = snap.dongles ?? [];
         } catch {
@@ -519,9 +583,6 @@ export function DevicesView({
       if (cancelled || !mountedRef.current || flashRunningRef.current || flashTargetRef.current !== null) {
         return;
       }
-
-      const curLive = liveStateRef.current;
-      const targetDev = devicesAction.targetDevice?.trim().toLowerCase() || '';
 
       const findSlotTarget = (requireMatch?: string): FlashTarget | null => {
         let fallback: FlashTarget | null = null;
@@ -536,8 +597,7 @@ export function DevicesView({
             if (!needs) continue;
             if (requireMatch) {
               const hit =
-                (sl.serial ?? '').toLowerCase() === requireMatch ||
-                (d.serial ?? '').toLowerCase() === requireMatch;
+                slotMatchesTarget(d, sl, requireMatch) || serialMatches(d.serial, requireMatch);
               if (!hit) continue;
             }
             const cand: FlashTarget = { kind: 'slotRadio', dongle: d, slot: sl, receiver: rx };
@@ -560,13 +620,13 @@ export function DevicesView({
           : list;
         for (const d of ordered) {
           if (!d.update?.available) continue;
-          if (requireMatch && (d.serial ?? '').toLowerCase() !== requireMatch) continue;
+          if (requireMatch && !dongleMatchesTarget(d, requireMatch)) continue;
           return { kind: 'dongle', dongle: d };
         }
         return null;
       };
 
-      const findRepeaterTarget = (): FlashTarget | null => {
+      const findRepeaterTarget = (requireMatch?: string): FlashTarget | null => {
         for (const d of list) {
           for (const rs of d.relaySats ?? []) {
             const canUpd = Boolean(
@@ -577,39 +637,72 @@ export function DevicesView({
                     rs.autoFirmware >= 0x0035 &&
                     d.firmware > rs.autoFirmware)),
             );
-            if (canUpd) {
-              return { kind: 'repeater', dongle: d, satId: rs.id, sat: rs };
+            if (!canUpd) continue;
+            if (
+              requireMatch &&
+              !serialMatches(rs.autoSerial, requireMatch) &&
+              !serialMatches(d.serial, requireMatch)
+            ) {
+              continue;
             }
+            return { kind: 'repeater', dongle: d, satId: rs.id, sat: rs };
           }
         }
         return null;
       };
 
       let chosen: FlashTarget | null = null;
+      let latestScanData: FirmwareScanUsb | null = usbScanRef.current;
+
       if (targetDev) {
-        chosen = findDongleTarget(targetDev) ?? findSlotTarget(targetDev);
-      }
-      if (!chosen) {
+        if (devicesAction.prefer === 'radio') {
+          chosen =
+            findSlotTarget(targetDev) ??
+            findDongleTarget(targetDev) ??
+            findRepeaterTarget(targetDev);
+        } else {
+          chosen =
+            findDongleTarget(targetDev) ??
+            findRepeaterTarget(targetDev) ??
+            findSlotTarget(targetDev);
+        }
+        // Only check wired bootloader if it explicitly matches targetDev (strict no-fallback)
+        if (!chosen) {
+          const latestUsb = await scanUsbRef.current(true);
+          if (cancelled || !mountedRef.current || flashRunningRef.current || flashTargetRef.current !== null) {
+            return;
+          }
+          latestScanData = latestUsb && !latestUsb.busy ? latestUsb : usbScanRef.current;
+          const bootList = (latestScanData?.wiredDevices ?? []).filter((w) => w.bootloader);
+          const matchedBoot = bootList.find((w) => serialMatches(w.serial, targetDev));
+          if (matchedBoot) {
+            chosen = {
+              kind: 'wiredBootloader',
+              device: matchedBoot,
+              bootloaderCount: bootList.length,
+            };
+          }
+        }
+      } else {
         if (devicesAction.prefer === 'radio') {
           chosen = findSlotTarget() ?? findDongleTarget() ?? findRepeaterTarget();
         } else {
           chosen = findDongleTarget() ?? findRepeaterTarget() ?? findSlotTarget();
         }
-      }
-
-      if (!chosen) {
-        const latestUsb = await scanUsbRef.current(true);
-        if (cancelled || !mountedRef.current || flashRunningRef.current || flashTargetRef.current !== null) {
-          return;
-        }
-        const scanData = latestUsb && !latestUsb.busy ? latestUsb : usbScanRef.current;
-        const bootList = (scanData?.wiredDevices ?? []).filter((w) => w.bootloader);
-        if (bootList.length > 0) {
-          chosen = {
-            kind: 'wiredBootloader',
-            device: bootList[0],
-            bootloaderCount: bootList.length,
-          };
+        if (!chosen) {
+          const latestUsb = await scanUsbRef.current(true);
+          if (cancelled || !mountedRef.current || flashRunningRef.current || flashTargetRef.current !== null) {
+            return;
+          }
+          latestScanData = latestUsb && !latestUsb.busy ? latestUsb : usbScanRef.current;
+          const bootList = (latestScanData?.wiredDevices ?? []).filter((w) => w.bootloader);
+          if (bootList.length > 0) {
+            chosen = {
+              kind: 'wiredBootloader',
+              device: bootList[0],
+              bootloaderCount: bootList.length,
+            };
+          }
         }
       }
 
@@ -626,6 +719,26 @@ export function DevicesView({
           onSelectSerialRef.current(chosen.dongle.serial);
         }
         openFlashTarget(chosen);
+      } else if (targetDev) {
+        // Strict no-fallback when targetDevice is explicitly specified
+        const exactDongle = list.find((d) => serialMatches(d.serial, targetDev));
+        const targetExists =
+          listHasTarget(list, targetDev) ||
+          (curLive?.devices ?? []).some((dv) => dv?.serial && serialMatches(dv.serial, targetDev)) ||
+          (curLive?.receivers ?? []).some(
+            (rx) =>
+              (rx?.serial && serialMatches(rx.serial.split(/[:/]/)[0], targetDev)) ||
+              (typeof rx?.connected === 'string' && serialMatches(rx.connected, targetDev)),
+          ) ||
+          (latestScanData?.wiredDevices ?? []).some((w) => serialMatches(w.serial, targetDev));
+
+        if (exactDongle?.update?.blocked) {
+          toastRef.current(exactDongle.update.blocked, true);
+        } else if (targetExists) {
+          toastRef.current(`目标设备 ${targetDev} 已是最新固件`);
+        } else {
+          toastRef.current(`未检测到目标设备 ${targetDev}，请检查连接`, true);
+        }
       } else {
         const blocked = list.find((d) => d.update?.blocked);
         if (blocked?.update?.blocked) {
@@ -634,22 +747,24 @@ export function DevicesView({
           toastRef.current('当前已连接的接收器与设备固件均为最新');
         }
       }
+      completed = true;
       onDevicesActionHandledRef.current?.();
     };
 
     void handleAction();
     return () => {
       cancelled = true;
+      if (!completed && handledActionIdRef.current === devicesAction.id) {
+        handledActionIdRef.current = 0;
+      }
     };
   }, [devicesAction, openFlashTarget]);
 
   const [bodyMap, setBodyMap] = useState<Partial<Record<TarkovBodySlotId, string>>>(() =>
     loadBodyMap(),
   );
-  const [sharedMapLoaded, setSharedMapLoaded] = useState(false);
   const writerRef = useRef<BodyBindingsWriter | null>(null);
   const desiredMapRef = useRef(bodyMap);
-  const manualUnbinds = useRef(new Set<string>());
   const [stockLabels, setStockLabels] = useState<Record<string, string>>(() => loadStockLabels());
 
   const showBindings = useCallback((map: typeof bodyMap) => {
@@ -667,7 +782,6 @@ export function DevicesView({
         saveBodyMap(map);
         showBindings(map);
       }
-      setSharedMapLoaded(true);
     }).catch((e) => {
       if (!cancelled) toast(`无法读取共享身体映射: ${String(e)}`, true);
     });
@@ -760,27 +874,6 @@ export function DevicesView({
     }
   }, [entriesForBindings, showBindings]);
 
-  // Restore hardware nicknames and update telemetry metadata without queuing duplicate snapshots.
-  const lastAutoSnapshot = useRef('');
-  useEffect(() => {
-    if (!sharedMapLoaded) return;
-    const map = { ...desiredMapRef.current };
-    const usedKeys = new Set(Object.values(map));
-    for (const slot of dongle?.slots ?? []) {
-      if (!slot.used || !dongle) continue;
-      const key = `slot:${dongle.serial}:${slot.slot}`;
-      const matched = matchSlotByNickname(slot.nickname);
-      if (matched && !map[matched] && !usedKeys.has(key) && !manualUnbinds.current.has(key)) {
-        usedKeys.add(key);
-        map[matched] = key;
-      }
-    }
-    const snapshot = JSON.stringify(entriesForBindings(map));
-    if (lastAutoSnapshot.current === snapshot) return;
-    lastAutoSnapshot.current = snapshot;
-    void persistBindings(map).catch((e) => toast(`身体映射同步失败: ${String(e)}`, true));
-  }, [sharedMapLoaded, dongle, entriesForBindings, persistBindings, toast]);
-
   // 汇总原装接收器设备（未被任何 Doorman 槽位认领的 SteamVR Lighthouse 追踪器/手柄）
   const stockDevices = useMemo<TelemetryDevice[]>(() => {
     if (!liveState?.devices?.length) return [];
@@ -790,10 +883,26 @@ export function DevicesView({
         if (sl?.used && sl.serial) claimedSerials.add(sl.serial);
       }
     }
+    if (dongles.length > 0) {
+      for (const r of liveState.receivers ?? []) {
+        if (
+          r &&
+          typeof r.slot === 'number' &&
+          r.slot >= 0 &&
+          typeof r.connected === 'string' &&
+          r.connected.trim()
+        ) {
+          const base = receiverBaseDongleSerial(r.serial);
+          if (base && dongles.some((d) => dongleSerialMatches(d.serial, base))) {
+            claimedSerials.add(r.connected.trim());
+          }
+        }
+      }
+    }
     return liveState.devices.filter(
       (dv) => dv.role !== 'hmd' && dv.role !== 'base' && !claimedSerials.has(dv.serial),
     );
-  }, [dongles, liveState?.devices]);
+  }, [dongles, liveState?.devices, liveState?.receivers]);
 
   // 反向查询：每个 itemKey 当前装备在哪个身体部位
   const itemToBodySlot = useMemo<Record<string, TarkovBodySlotId>>(() => {
@@ -806,9 +915,29 @@ export function DevicesView({
   }, [bodyMap]);
 
   // 构建头显默认槽状态（自动读取 SteamVR 头显实时电量与刷新率/IPD）
+  const [runningStreamers, setRunningStreamers] = useState<string[]>([]);
+  useEffect(() => {
+    let alive = true;
+    const poll = () => {
+      if (document.hidden) return;
+      detectRunningStreamers()
+        .then((list) => {
+          if (alive) setRunningStreamers(list);
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = window.setInterval(poll, 5000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
   const hmdHudStatus = useMemo<TarkovSlotStatus>(() => {
     const hmd = liveState?.hmd;
     if (hmd && hmd.connected) {
+      const meta = resolveHmdStatusMeta(hmd, runningStreamers);
       const hzLabel =
         hmd.refreshHz !== null && Number.isFinite(hmd.refreshHz)
           ? `${Number.isInteger(hmd.refreshHz) ? hmd.refreshHz : hmd.refreshHz.toFixed(1)} Hz`
@@ -818,14 +947,14 @@ export function DevicesView({
       return {
         bound: true,
         online: true,
-        battery: normalizeBattery(hmd.battery),
-        charging: Boolean(hmd.charging),
+        battery: meta.batteryPct,
+        charging: meta.charging,
         badgeText: 'HMD',
         subText: hmd.model || hmd.serial,
-        wiredLabel: '有线',
+        wiredLabel: meta.hudStatusLabel,
         opticalState: hmd.valid && !hmd.standby ? 'ok' : 'standby',
         detailLeft: hmd.valid && !hmd.standby ? '定位正常' : '待机 / 丢步',
-        detailRight: [hzLabel, ipdLabel].filter(Boolean).join(' · ') || '有线供电',
+        detailRight: [hzLabel, ipdLabel].filter(Boolean).join(' · ') || meta.powerStateLabel,
       };
     }
     return {
@@ -835,7 +964,7 @@ export function DevicesView({
       charging: false,
       badgeText: 'HMD',
     };
-  }, [liveState?.hmd]);
+  }, [liveState?.hmd, runningStreamers]);
 
   // 构建全身 11 个可拖拽部位的实时电量、丢包、信号与 FPS 状态
   const slotStatuses = useMemo<Partial<Record<TarkovBodySlotId, TarkovSlotStatus>>>(() => {
@@ -930,7 +1059,6 @@ export function DevicesView({
       for (const meta of TARKOV_BODY_SLOTS) {
         if (next[meta.id] === payload.itemKey) delete next[meta.id];
       }
-      manualUnbinds.current.delete(payload.itemKey);
       next[targetSlot] = payload.itemKey;
       try {
         await persistBindings(next, true);
@@ -939,28 +1067,18 @@ export function DevicesView({
         return;
       }
 
-      if (payload.kind === 'doorman' && payload.dongleSerial && payload.slotIndex !== undefined) {
-        try {
-          await callBridge('dongles.set_name', {
-            serial: payload.dongleSerial,
-            slot: payload.slotIndex,
-            name: shortName,
-          });
-          await refreshDongles();
-          toast(`已将 S${payload.slotIndex} 装备至「${shortName}」并自动命名`);
-        } catch (e) {
-          toast(`部位已绑定，写入接收器名称失败: ${String(e)}`, true);
-        }
+      if (payload.kind === 'doorman' && payload.slotIndex !== undefined) {
+        toast(`已将 S${payload.slotIndex} 装备至「${shortName}」`);
       } else if (payload.kind === 'stock' && payload.deviceSerial) {
         setStockLabels((prev) => {
-          const next = { ...prev, [payload.deviceSerial!]: shortName };
-          saveStockLabels(next);
-          return next;
+          const nextLabels = { ...prev, [payload.deviceSerial!]: shortName };
+          saveStockLabels(nextLabels);
+          return nextLabels;
         });
         toast(`已将 ${payload.deviceSerial} 装备至「${shortName}」`);
       }
     },
-    [persistBindings, refreshDongles, toast],
+    [persistBindings, toast],
   );
 
   const handleUnbindSlot = useCallback(
@@ -968,12 +1086,10 @@ export function DevicesView({
       const next = { ...desiredMapRef.current };
       const removedKey = next[slotId];
       if (!removedKey) return;
-      manualUnbinds.current.add(removedKey);
       delete next[slotId];
       try {
         await persistBindings(next, true);
       } catch (e) {
-        manualUnbinds.current.delete(removedKey);
         toast(`解除部位绑定失败: ${String(e)}`, true);
         return;
       }
@@ -981,28 +1097,87 @@ export function DevicesView({
         const parts = removedKey.split(':');
         const slotNum = Number(parts[parts.length - 1]);
         const dSerial = parts.slice(1, -1).join(':');
-        try {
-          await callBridge('dongles.set_name', {
-            serial: dSerial,
-            slot: slotNum,
-            name: '',
-          });
-          await refreshDongles();
-        } catch {
-          // ignore
+        const dFound = donglesRef.current.find((d) => d.serial === dSerial);
+        const slFound = (dFound?.slots ?? []).find((s) => s.slot === slotNum);
+        // 仅当历史硬件 Flash 仍残留旧备注名时发一次空字符串归零；新设备/已清零设备跳过不写 Flash
+        if (Boolean(slFound?.nickname?.trim())) {
+          try {
+            await callBridge('dongles.set_name', {
+              serial: dSerial,
+              slot: slotNum,
+              name: '',
+            });
+            await refreshDongles();
+          } catch {
+            // ignore
+          }
         }
       } else if (removedKey.startsWith('lh:')) {
         const devSer = removedKey.slice(3);
         setStockLabels((prev) => {
           if (!(devSer in prev)) return prev;
-          const next = { ...prev };
-          delete next[devSer];
-          saveStockLabels(next);
-          return next;
+          const nextLabels = { ...prev };
+          delete nextLabels[devSer];
+          saveStockLabels(nextLabels);
+          return nextLabels;
         });
       }
     },
     [persistBindings, refreshDongles, toast],
+  );
+
+  const handleUnbindPairedSlot = useCallback(
+    async (dongleSerial: string, slotNum: number, silent = false) => {
+      try {
+        await callBridge('dongles.forget', {
+          serial: dongleSerial,
+          slot: slotNum,
+        });
+        const slotKey = `slot:${dongleSerial}:${slotNum}`;
+        const curMap = desiredMapRef.current;
+        let mapChanged = false;
+        const nextMap = { ...curMap };
+        for (const meta of TARKOV_BODY_SLOTS) {
+          if (nextMap[meta.id] === slotKey) {
+            delete nextMap[meta.id];
+            mapChanged = true;
+          }
+        }
+        if (mapChanged) {
+          await persistBindings(nextMap, true).catch(() => {});
+        }
+        if (!silent) {
+          toast(`已解绑槽位 S${slotNum}`);
+        }
+        await refreshDongles();
+      } catch (e) {
+        if (!silent) {
+          toast(String(e), true);
+        }
+      }
+    },
+    [persistBindings, refreshDongles, toast],
+  );
+
+  const handleFlashJobComplete = useCallback(
+    (completedTarget: FlashTarget, detail?: { restore?: boolean }) => {
+      if (completedTarget.kind !== 'wired' || !detail?.restore) return;
+      const explicitSlot = completedTarget.pairedSlotRef;
+      if (explicitSlot) {
+        void handleUnbindPairedSlot(explicitSlot.dongleSerial, explicitSlot.slot, true);
+        return;
+      }
+      const restoredSer = completedTarget.device.serial;
+      if (!restoredSer) return;
+      for (const d of donglesRef.current) {
+        for (const sl of d.slots ?? []) {
+          if (sl?.used && sl.serial && serialMatches(sl.serial, restoredSer)) {
+            void handleUnbindPairedSlot(d.serial, sl.slot, true);
+          }
+        }
+      }
+    },
+    [handleUnbindPairedSlot],
   );
 
   // 全局 Pointer 拖拽跟踪（兼容桌面鼠标、触控与 VR 激光笔）
@@ -1093,7 +1268,7 @@ export function DevicesView({
             const mappedName = mappedId ? TARKOV_SLOT_BY_ID[mappedId].shortName : '';
             return {
               slot: s.slot,
-              name: mappedName || s.nickname || s.model || s.serial || s.pairId || 'Empty',
+              name: mappedName || s.model || s.serial || s.pairId || 'Empty',
               rssi: s.rssiDongle,
               relayPerSec: s.relayPerSec,
               active: s.active,
@@ -1210,18 +1385,6 @@ export function DevicesView({
     }
   };
 
-  const equippedCount = Object.values(slotStatuses).filter((s) => s?.bound).length;
-  const batterySamples = [
-    ...(hmdHudStatus.online && hmdHudStatus.battery !== null ? [hmdHudStatus.battery] : []),
-    ...Object.values(slotStatuses).flatMap((s) =>
-      s?.bound && s.online && s.battery !== null ? [s.battery] : [],
-    ),
-  ];
-  const avgBattery =
-    batterySamples.length > 0
-      ? Math.round(batterySamples.reduce((a, b) => a + b, 0) / batterySamples.length)
-      : null;
-
   return (
     <div className="flex h-full flex-col gap-3.5 overflow-y-auto pr-0.5">
       {/* 1. 顶部接收器与配对工具栏（无 Doorman 时自动置灰专属操作） */}
@@ -1259,395 +1422,465 @@ export function DevicesView({
 
         <div className="flex items-center gap-2">
           <HButton
-            variant={dongle?.pairing ? 'amber' : 'primary'}
-            size="sm"
-            disabled={!dongle && !telemetryConnected}
-            title={
-              !dongle && !telemetryConnected
-                ? '需接入 Doorman 接收器或启动 SteamVR 定位驱动后方可配对'
-                : undefined
+            variant={
+              dongle?.pairing
+                ? 'amber'
+                : wiredBootloaderDevices.length > 0
+                  ? 'danger'
+                  : 'primary'
             }
-            onClick={async () => {
-              if (dongle) {
-                try {
-                  await callBridge(dongle.pairing ? 'dongles.stop_pair' : 'dongles.pair', {
-                    serial: dongle.serial,
-                    seconds: 30,
-                    slot: -1,
-                  });
-                  await refreshDongles();
-                } catch (e) {
-                  toast(String(e), true);
-                }
-              } else if (telemetryConnected) {
-                try {
-                  await sendTelemetryCmd({ cmd: 'pair', seconds: 30 });
-                  toast('已通过 SteamVR 原装接收器开启 30s 配对');
-                } catch (e) {
-                  toast(String(e), true);
-                }
-              }
-            }}
-          >
-            <WifiIcon className="size-3.5" />
-            {dongle?.pairing ? '停止配对' : '开启 30s 配对'}
-          </HButton>
-
-          <HButton
-            variant="danger"
             size="sm"
-            disabled={!dongle}
-            title={!dongle ? '仅 Doorman 接收器支持一键清空硬件槽位配对' : undefined}
-            onClick={(e) => {
-              setForgetTriggerEl(e.currentTarget);
-              setConfirmForgetOpen(true);
+            onClick={() => {
+              const hasPaired = Boolean((dongle?.slots ?? []).some((s) => s?.used));
+              const nextTab =
+                wiredBootloaderDevices.length > 0
+                  ? 'add'
+                  : hasPaired
+                    ? 'paired'
+                    : usbFlashableCount > 0
+                      ? 'add'
+                      : 'paired';
+              setManageTab(nextTab);
+              setManageModalOpen(true);
+              void scanUsb(true);
             }}
           >
-            <TrashIcon className="size-3.5" />
-            清空全部配对
+            {dongle?.pairing ? (
+              <WifiIcon className="size-3.5 animate-pulse" />
+            ) : wiredBootloaderDevices.length > 0 ? (
+              <WrenchScrewdriverIcon className="size-3.5" />
+            ) : (
+              <PlusIcon className="size-3.5" />
+            )}
+            <span>
+              {dongle?.pairing
+                ? '配对中 · 管理设备'
+                : wiredBootloaderDevices.length > 0
+                  ? '管理设备 · 需修复'
+                  : '管理设备'}
+            </span>
+            {!dongle?.pairing && usbFlashableCount > 0 && (
+              <span className="rounded-md bg-black/15 px-1.5 py-0.5 font-mono text-[10.5px] leading-none font-bold tabular-nums dark:bg-white/20">
+                {usbFlashableCount}
+              </span>
+            )}
           </HButton>
         </div>
       </HCard>
 
-      {/* 1.5 USB 待刷写设备卡片（检测到任意 USB 可刷写/待修复设备时显示） */}
-      {usbFlashableCount > 0 && (
-        <div
-          ref={usbCardRef}
-          className={`shrink-0 rounded-2xl transition-shadow duration-300 ${
-            usbCardHighlight ? 'ring-2 ring-amber-500/75 dark:ring-amber-400/75' : ''
-          }`}
-        >
-          <HCard className="flex flex-col gap-2.5 p-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-900/[0.08] pb-2 dark:border-white/10">
-              <div className="flex items-center gap-2">
-                <span className="text-sm font-bold text-zinc-900 dark:text-white">
-                  USB 待刷写
-                </span>
-                <HBadge tone="amber" className="font-mono tabular-nums">
-                  检测到 {usbFlashableCount} 台
-                </HBadge>
-              </div>
-              <HButton
-                variant="secondary"
-                size="xs"
-                disabled={scanningUsb || flashTarget !== null}
-                onClick={() => void scanUsb(true)}
-              >
-                <ArrowPathIcon
-                  className={`size-3.5 text-zinc-500 dark:text-zinc-300 ${
-                    scanningUsb ? 'animate-spin' : ''
-                  }`}
-                />
-                刷新 USB
-              </HButton>
-            </div>
-
-            <div className="grid grid-cols-1 gap-2 lg:grid-cols-2">
-              {/* 1) Watchman v3 Bootloader (28de:2301) — 优先置顶显示 */}
-              {wiredBootloaderDevices.map((w) => (
-                <div
-                  key={`boot:${w.serial}:${w.pid}`}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-rose-500/[0.06] px-3 py-2 ring-1 ring-inset ring-rose-500/22 dark:bg-rose-400/[0.08] dark:ring-rose-400/24"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-zinc-900 dark:text-white">
-                      <span className="rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10.5px] text-rose-800 dark:text-rose-200">
-                        Bootloader
-                      </span>
-                      <span className="truncate font-mono">
-                        {w.modelName || 'Watchman v3 设备'} · {w.serial}
-                      </span>
-                    </div>
-                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-rose-700/90 dark:text-rose-300/90">
-                      PID {fmtPidHex(w.pid)} · 停留在 Watchman v3 Bootloader 模式
-                    </div>
-                  </div>
-                  <HBadge
-                    tone="rose"
-                    dot
-                    title="点击打开修复弹窗退出 Bootloader"
-                    onClick={() => {
-                      if (flashRunning) return;
-                      openFlashTarget({
-                        kind: 'wiredBootloader',
-                        device: w,
-                        bootloaderCount: wiredBootloaderDevices.length,
-                      });
-                    }}
-                    className="shrink-0 font-semibold"
-                  >
-                    需修复
-                  </HBadge>
-                </div>
-              ))}
-
-              {/* 2) 有线 TK / 手柄 */}
-              {wiredNormalDevices.map((w) => (
-                <div
-                  key={`wired:${w.serial}:${w.pid}`}
-                  className="glass-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-zinc-900 dark:text-white">
-                      <span className="rounded bg-zinc-900/[0.07] px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-700 dark:bg-white/[0.08] dark:text-zinc-200">
-                        有线
-                      </span>
-                      <span className="truncate font-mono">
-                        {w.modelName || '追踪器 / 手柄'} · {w.serial}
-                      </span>
-                    </div>
-                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-zinc-500 dark:text-zinc-400">
-                      PID {fmtPidHex(w.pid)} · 可刷入 XJBHouse 无线电或恢复原厂
-                    </div>
-                  </div>
-                  <HBadge
-                    tone="amber"
-                    dot
-                    title="点击打开有线无线电刷写弹窗"
-                    onClick={() => {
-                      if (flashRunning) return;
-                      openFlashTarget({
-                        kind: 'wired',
-                        device: w,
-                      });
-                    }}
-                    className="shrink-0 font-semibold"
-                  >
-                    可刷写
-                  </HBadge>
-                </div>
-              ))}
-
-              {/* 3a) UF2 刷机盘 */}
-              {usbUf2Drives.map((u) => (
-                <div
-                  key={`uf2:${u.mount}`}
-                  className="glass-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-zinc-900 dark:text-white">
-                      <span className="rounded bg-sky-500/12 px-1.5 py-0.5 font-mono text-[10.5px] text-sky-800 dark:text-sky-200">
-                        UF2
-                      </span>
-                      <span className="truncate font-mono">
-                        {u.name} ({u.mount})
-                      </span>
-                    </div>
-                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-zinc-500 dark:text-zinc-400">
-                      {u.model || u.board || 'UF2 Bootloader'} ·{' '}
-                      {u.softDeviceText || (u.softDevice ? 'SoftDevice' : '无 SoftDevice')}
-                    </div>
-                  </div>
-                  <HBadge
-                    tone="sky"
-                    dot
-                    title="点击选择板型并刷入 Doorman 接收器固件"
-                    onClick={() => {
-                      if (flashRunning) return;
-                      openFlashTarget({
-                        kind: 'uf2',
-                        drive: u,
-                        boards: usbBoards,
-                        initialBoardId: preferredBoardIdRef.current,
-                      });
-                    }}
-                    className="shrink-0 font-semibold"
-                  >
-                    待刷入接收器固件
-                  </HBadge>
-                </div>
-              ))}
-
-              {/* 3b) Nordic DFU 串口 */}
-              {normalizedDfuDevices.map((d) => (
-                <div
-                  key={`dfu:${d.port}`}
-                  className="glass-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-zinc-900 dark:text-white">
-                      <span className="rounded bg-indigo-500/12 px-1.5 py-0.5 font-mono text-[10.5px] text-indigo-800 dark:text-indigo-200">
-                        DFU
-                      </span>
-                      <span className="truncate font-mono">Nordic DFU · {d.port}</span>
-                    </div>
-                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-zinc-500 dark:text-zinc-400">
-                      {d.serial || d.location || '串口刷机模式'}
-                    </div>
-                  </div>
-                  <HBadge
-                    tone="indigo"
-                    dot
-                    title="点击选择板型并通过串口 DFU 刷入 Doorman 接收器固件"
-                    onClick={() => {
-                      if (flashRunning) return;
-                      openFlashTarget({
-                        kind: 'dfu',
-                        device: d,
-                        boards: usbBoards,
-                        initialBoardId: preferredBoardIdRef.current,
-                      });
-                    }}
-                    className="shrink-0 font-semibold"
-                  >
-                    待刷入接收器固件
-                  </HBadge>
-                </div>
-              ))}
-
-              {/* 4) SlimeVR 接收器 */}
-              {usbSlimevrReceivers.map((sv) => (
-                <div
-                  key={`slimevr:${sv.port}:${sv.serial}`}
-                  className="glass-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-zinc-900 dark:text-white">
-                      <span className="rounded bg-sky-500/12 px-1.5 py-0.5 font-mono text-[10.5px] text-sky-800 dark:text-sky-200">
-                        SlimeVR
-                      </span>
-                      <span className="truncate font-mono">
-                        {sv.boardDisplay || sv.board} · {sv.port}
-                      </span>
-                    </div>
-                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-zinc-500 dark:text-zinc-400">
-                      {sv.soc || 'nRF52'}
-                      {sv.serial ? ` · ${sv.serial}` : ''}
-                    </div>
-                  </div>
-                  {sv.supported ? (
-                    <HBadge
-                      tone="sky"
-                      dot
-                      title="点击一键转为 Doorman 接收器"
-                      onClick={() => {
-                        if (flashRunning) return;
-                        openFlashTarget({
-                          kind: 'slimevr',
-                          receiver: sv,
-                        });
-                      }}
-                      className="shrink-0 font-semibold"
-                    >
-                      可转为 Doorman
-                    </HBadge>
-                  ) : (
-                    <HBadge
-                      tone="zinc"
-                      title={sv.unsupportedReason || '该 SlimeVR 接收器暂不支持转换'}
-                      className="shrink-0"
-                    >
-                      暂不支持
-                    </HBadge>
-                  )}
-                </div>
-              ))}
-
-              {/* 5) 1.0 基站 CRP DISABLD */}
-              {usbBaseStations.map((b) => (
-                <div
-                  key={`bs:${b.mount}`}
-                  className="glass-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-zinc-900 dark:text-white">
-                      <span className="rounded bg-amber-500/14 px-1.5 py-0.5 font-mono text-[10.5px] text-amber-800 dark:text-amber-200">
-                        1.0 基站
-                      </span>
-                      <span className="truncate font-mono">
-                        {b.name} ({b.mount})
-                      </span>
-                    </div>
-                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-zinc-500 dark:text-zinc-400">
-                      {b.usbSerial || b.usbPort || 'CRP DISABLD 刷机盘'}
-                    </div>
-                  </div>
-                  <HBadge
-                    tone="amber"
-                    dot
-                    title="点击打开 1.0 基站四基站/原厂固件刷写弹窗"
-                    onClick={() => {
-                      if (flashRunning) return;
-                      openFlashTarget({
-                        kind: 'basestation',
-                        drive: b,
-                        hasLhbsImage: usbScan?.hasLhbsImage !== false,
-                        hasStockBaseImage: usbScan?.hasStockBaseImage !== false,
-                      });
-                    }}
-                    className="shrink-0 font-semibold"
-                  >
-                    1.0 基站刷机模式
-                  </HBadge>
-                </div>
-              ))}
-            </div>
-          </HCard>
-        </div>
-      )}
-
-      {/* 2. 上半主交互区：左侧塔科夫躯体电量小人 HUD + 右侧可拖拽槽位列表 */}
-      <div className="grid shrink-0 grid-cols-12 gap-3.5">
-        {/* 左侧：逃离塔科夫同款战术人体电量 HUD */}
-        <HCard className="col-span-6 flex min-h-[430px] flex-col p-4">
-          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+      {/* 2. 主双栏交互区：左列（设备状态 HUD + 整合后的中继与无线链路）+ 右列（全高度 10 槽位设备列表） */}
+      <div className="grid shrink-0 grid-cols-12 items-stretch gap-3.5">
+        {/* 左列：设备状态 + 中继与无线链路（拓扑图与中继开关整合） */}
+        <div className="col-span-6 flex flex-col gap-3.5">
+          {/* 左上：逃离塔科夫同款战术人体电量 HUD */}
+          <HCard className="flex h-[396px] flex-col p-3.5">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
               <span className="text-sm font-bold text-zinc-900 dark:text-white">
                 设备状态
               </span>
-              <HBadge tone="zinc" className="font-mono tabular-nums">
-                已装备 {equippedCount} / 11
-              </HBadge>
-              {avgBattery !== null && (
-                <HBadge tone={batteryTone(avgBattery)} dot className="font-mono tabular-nums">
-                  均值 {avgBattery}%
-                </HBadge>
-              )}
             </div>
-          </div>
 
-          <TarkovBodyHud
-            isDark={isDark}
-            hmdStatus={hmdHudStatus}
-            slotStatuses={slotStatuses}
-            draggingActive={Boolean(activeDrag)}
-            hoverSlot={hoverBodySlot}
-            showSkinToggle
-            onUnbindSlot={(slotId) => void handleUnbindSlot(slotId)}
-          />
-        </HCard>
+            <TarkovBodyHud
+              isDark={isDark}
+              hmdStatus={hmdHudStatus}
+              slotStatuses={slotStatuses}
+              draggingActive={Boolean(activeDrag)}
+              hoverSlot={hoverBodySlot}
+              showSkinToggle
+              onUnbindSlot={(slotId) => void handleUnbindSlot(slotId)}
+              className="min-h-0 flex-1"
+              svgClassName="h-full w-full"
+            />
+          </HCard>
 
-        {/* 右侧：接收器槽位与原装设备列表（按住拖至左侧部位自动命名，已去除手动改名框） */}
-        <HCard className="col-span-6 flex max-h-[490px] min-h-[430px] flex-col p-4">
-          <div className="mb-2.5 flex items-center justify-between border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
+          {/* 左下：中继与无线链路（左侧链路拓扑图 + 右侧中继开关整合） */}
+          <HCard
+            className={`flex flex-1 flex-col gap-2.5 p-3.5 transition-opacity ${
+              !dongle ? 'opacity-55' : ''
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-sm font-bold text-zinc-900 dark:text-white">
+                中继与无线链路
+              </span>
+              <div className="flex items-center gap-2">
+                {dongle && dongle.role === 'main' && dongle.firmware >= 0x0036 && (
+                  <label
+                    className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-600 dark:text-zinc-300"
+                    title="启用后可自动接受附近 Doorman 无线中继器接入 (cmd 0x31)"
+                  >
+                    <span>自动中继</span>
+                    <HSwitch
+                      ariaLabel="自动中继"
+                      checked={dongle.repeaterEnabled !== false}
+                      disabled={linkingRepeater}
+                      onChange={async (next) => {
+                        setLinkingRepeater(true);
+                        try {
+                          await callBridge('dongles.set_repeater_mode', {
+                            serial: dongle.serial,
+                            enabled: next,
+                          });
+                          toast(next ? '已开启自动中继接收模式' : '已关闭自动中继接收模式');
+                          await refreshDongles();
+                        } catch (e) {
+                          toast(String(e), true);
+                        } finally {
+                          setLinkingRepeater(false);
+                        }
+                      }}
+                    />
+                  </label>
+                )}
+                {dongle ? (
+                  <HBadge tone="zinc" className="font-mono">
+                    {dongle.role === 'repeater'
+                      ? `中继 Sat#${dongle.satId}`
+                      : `主收 · ${dongle.netBase}`}
+                  </HBadge>
+                ) : (
+                  <HBadge tone="zinc">仅限 Doorman</HBadge>
+                )}
+              </div>
+            </div>
+
+            <div className="grid min-h-0 flex-1 grid-cols-1 gap-2.5 lg:grid-cols-[minmax(0,1.25fr)_minmax(215px,1fr)]">
+              <div className="glass-well relative min-h-[178px] overflow-hidden rounded-2xl">
+                <canvas
+                  ref={topoCanvasRef}
+                  className={`h-full w-full ${!dongle ? 'invisible' : ''}`}
+                />
+              </div>
+
+              <div className="flex min-w-0 flex-col justify-between gap-2">
+                {!dongle ? (
+                  <div className="pointer-events-none flex flex-1 flex-col justify-between gap-2 opacity-60 select-none">
+                    {[0, 1].map((id) => (
+                      <div
+                        key={id}
+                        className="glass-well flex flex-1 items-center justify-between gap-2 rounded-2xl px-3 py-2"
+                      >
+                        <div>
+                          <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                            中继槽 #{id}
+                          </div>
+                          <div className="mt-0.5 font-mono text-[11px] text-zinc-400">未接入</div>
+                        </div>
+                        <HSwitch ariaLabel={`启用中继槽 #${id}`} checked={false} disabled onChange={() => {}} />
+                      </div>
+                    ))}
+                  </div>
+                ) : dongle.role === 'repeater' ? (
+                  <div className="glass-well flex flex-1 flex-col justify-between gap-2.5 rounded-2xl p-3">
+                    <div className="min-w-0 text-xs leading-relaxed text-zinc-700 dark:text-zinc-200">
+                      <div className="text-[11px] text-zinc-500 dark:text-zinc-400">当前为中继器模式</div>
+                      <div className="mt-1">
+                        目标主收{' '}
+                        <span className="font-mono font-bold text-zinc-900 dark:text-white">
+                          {dongle.mainBase}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                        {dongle.satSynced ? `已同步 (${dongle.satMainRssi} dBm)` : '未同步'}
+                      </div>
+                    </div>
+                    <HButton
+                      variant="soft"
+                      size="sm"
+                      disabled={linkingRepeater}
+                      onClick={async () => {
+                        setLinkingRepeater(true);
+                        try {
+                          await callBridge('dongles.set_role', {
+                            serial: dongle.serial,
+                            role: 0,
+                            satId: 0,
+                            mainBase: '0',
+                          });
+                          const matchedMain = dongles.find(
+                            (m) =>
+                              m.serial !== dongle.serial &&
+                              m.role === 'main' &&
+                              Boolean(m.netBase) &&
+                              Boolean(dongle.mainBase) &&
+                              m.netBase.toLowerCase() === dongle.mainBase.toLowerCase(),
+                          );
+                          if (matchedMain && dongle.satId >= 0 && dongle.satId <= 1) {
+                            const nextMask = (matchedMain.satMask & ~(1 << dongle.satId)) & 0x03;
+                            if (nextMask !== matchedMain.satMask) {
+                              await callBridge('dongles.set_repeaters', {
+                                serial: matchedMain.serial,
+                                mask: nextMask,
+                                save: true,
+                              });
+                            }
+                          }
+                          toast('已切回主接收器角色');
+                          await refreshDongles();
+                        } catch (e) {
+                          toast(String(e), true);
+                        } finally {
+                          setLinkingRepeater(false);
+                        }
+                      }}
+                    >
+                      切回主接收器
+                    </HButton>
+                  </div>
+                ) : (
+                  <div className="flex flex-1 flex-col justify-between gap-2">
+                    {[0, 1].map((id) => {
+                      const enabled = ((dongle.satMask >> id) & 1) !== 0;
+                      const relaySats = dongle.relaySats ?? [];
+                      const rs = relaySats.find((r) => r?.id === id) ?? relaySats[id];
+                      const rssiVal =
+                        rs && rs.hearsMainRssi < 0
+                          ? rs.hearsMainRssi
+                          : rs && rs.heardRssi < 0
+                            ? rs.heardRssi
+                            : 0;
+                      return (
+                        <div
+                          key={id}
+                          className="glass-well flex flex-1 items-center justify-between gap-2 rounded-2xl px-3 py-2"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs font-semibold text-zinc-800 dark:text-zinc-100">
+                              中继槽 #{id}
+                            </div>
+                            <div className="mt-0.5 font-mono text-[11px] tabular-nums text-zinc-500 dark:text-zinc-400">
+                              {rs && Number.isFinite(rs.acceptedPerSec)
+                                ? `${rs.acceptedPerSec.toFixed(0)} pkt/s`
+                                : '0 pkt/s'}
+                              {rssiVal < 0 ? ` · ${rssiVal} dBm` : ''}
+                            </div>
+                            {rs?.autoSerial && (
+                              <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className="truncate font-mono text-[10px] text-zinc-500 dark:text-zinc-400"
+                                  title={`${rs.autoSerial}${rs.autoBoardName ? ` · ${rs.autoBoardName}` : ''}`}
+                                >
+                                  {rs.autoSerial}
+                                  {rs.autoFirmware ? ` · ${fmtFwHex(rs.autoFirmware)}` : ''}
+                                </span>
+                                {(rs.updateAvailable === true ||
+                                  (rs.updateAvailable === undefined &&
+                                    rs.autoFirmware >= 0x0035 &&
+                                    dongle.firmware > rs.autoFirmware)) && (
+                                  <HBadge
+                                    tone="amber"
+                                    dot
+                                    title={`点击通过主接收器无线升级中继器 ${rs.autoSerial}`}
+                                    onClick={() => {
+                                      if (flashRunning) return;
+                                      openFlashTarget({
+                                        kind: 'repeater',
+                                        dongle,
+                                        satId: id,
+                                        sat: rs,
+                                      });
+                                    }}
+                                    className="px-2 py-0.5 text-[10.5px] font-semibold"
+                                  >
+                                    可更新
+                                  </HBadge>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                          <HSwitch ariaLabel={`启用中继槽 #${id}`} checked={enabled} onChange={() => void toggleSatMask(id)} />
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {!dongle ? (
+              <div className="glass-well pointer-events-none flex items-center justify-end gap-2 rounded-2xl px-3 py-1.5 text-[11px] text-zinc-500 opacity-60 select-none dark:text-zinc-400">
+                <HButton variant="secondary" size="xs" disabled>
+                  手动输入主收地址
+                </HButton>
+              </div>
+            ) : dongle.role === 'main' ? (
+              <div>
+                <HCollapse open={!manualMainMode}>
+                  {mainCandidates.length > 0 && targetMain ? (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-2">
+                        <HSelect
+                          value={targetMain.serial}
+                          options={mainCandidateOptions}
+                          onChange={(ser) => {
+                            setSelectedMainSerial(ser);
+                            const nextMain = mainCandidates.find((m) => m.serial === ser);
+                            if (nextMain) {
+                              setRepSatId(pickFreeSatSlot(nextMain.satMask));
+                            }
+                          }}
+                          className="min-w-0 flex-1"
+                        />
+                        <HSelect
+                          value={repSatId}
+                          options={[
+                            { value: 0, label: 'Sat #0' },
+                            { value: 1, label: 'Sat #1' },
+                          ]}
+                          onChange={setRepSatId}
+                          className="w-24 shrink-0"
+                        />
+                        <HButton
+                          variant="primary"
+                          size="sm"
+                          disabled={linkingRepeater}
+                          onClick={async () => {
+                            setLinkingRepeater(true);
+                            try {
+                              await callBridge('dongles.set_role', {
+                                serial: dongle.serial,
+                                role: 1,
+                                satId: repSatId,
+                                mainBase: targetMain.netBase,
+                              });
+                              await callBridge('dongles.set_repeaters', {
+                                serial: targetMain.serial,
+                                mask: (targetMain.satMask | (1 << repSatId)) & 0x03,
+                                save: true,
+                              });
+                              toast(`已自动绑定至主接收器 ${targetMain.serial} (Sat #${repSatId})`);
+                              await refreshDongles();
+                            } catch (e) {
+                              toast(String(e), true);
+                            } finally {
+                              setLinkingRepeater(false);
+                            }
+                          }}
+                        >
+                          一键设为中继
+                        </HButton>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] text-zinc-500 dark:text-zinc-400">
+                        <span>已自动发现 {mainCandidates.length} 台本机主接收器</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRepMainHex(targetMain.netBase);
+                            setManualMainMode(true);
+                          }}
+                          className="cursor-pointer font-medium text-zinc-600 underline-offset-2 transition-colors hover:text-zinc-900 hover:underline dark:text-zinc-400 dark:hover:text-zinc-100"
+                        >
+                          手动填地址
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="glass-well flex items-center justify-between gap-2 rounded-2xl px-3 py-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+                      <span className="truncate">未检测到本机其他主接收器 · 插上两根棒可自动发现绑定</span>
+                      <button
+                        type="button"
+                        onClick={() => setManualMainMode(true)}
+                        className="shrink-0 cursor-pointer font-medium text-zinc-700 underline-offset-2 transition-colors hover:text-zinc-950 hover:underline dark:text-zinc-300 dark:hover:text-white"
+                      >
+                        手动输入主收地址
+                      </button>
+                    </div>
+                  )}
+                </HCollapse>
+
+                <HCollapse open={manualMainMode}>
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-2">
+                      <HInput
+                        mono
+                        value={repMainHex}
+                        onChange={setRepMainHex}
+                        placeholder="主收 NetBase (8位HEX)"
+                        className="min-w-0 flex-1"
+                      />
+                      <HSelect
+                        value={repSatId}
+                        options={[
+                          { value: 0, label: 'Sat #0' },
+                          { value: 1, label: 'Sat #1' },
+                        ]}
+                        onChange={setRepSatId}
+                        className="w-24 shrink-0"
+                      />
+                      <HButton
+                        variant="secondary"
+                        size="sm"
+                        disabled={linkingRepeater}
+                        onClick={async () => {
+                          const hex = repMainHex.trim();
+                          if (!/^[0-9a-fA-F]{6,8}$/.test(hex) || /^0+$/.test(hex)) {
+                            toast('请输入有效的主接收器 NetBase 地址', true);
+                            return;
+                          }
+                          setLinkingRepeater(true);
+                          try {
+                            await callBridge('dongles.set_role', {
+                              serial: dongle.serial,
+                              role: 1,
+                              satId: repSatId,
+                              mainBase: hex,
+                            });
+                            toast('已切换为无线中继器');
+                            await refreshDongles();
+                          } catch (e) {
+                            toast(String(e), true);
+                          } finally {
+                            setLinkingRepeater(false);
+                          }
+                        }}
+                      >
+                        设为中继
+                      </HButton>
+                    </div>
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => setManualMainMode(false)}
+                        className="cursor-pointer text-[11px] font-medium text-zinc-600 underline-offset-2 transition-colors hover:text-zinc-900 hover:underline dark:text-zinc-400 dark:hover:text-zinc-100"
+                      >
+                        {mainCandidates.length > 0 ? '返回自动发现' : '收起手动输入'}
+                      </button>
+                    </div>
+                  </div>
+                </HCollapse>
+              </div>
+            ) : null}
+          </HCard>
+        </div>
+
+        {/* 右列：全高度接收器 10 槽位与原装设备列表（按住拖至左侧部位绑定，全部直接展示） */}
+        <HCard className="col-span-6 flex flex-col p-3.5">
+          <div className="mb-2 flex items-center justify-between border-b border-zinc-900/[0.08] pb-2 dark:border-white/10">
             <div className="flex items-center gap-2">
               <span className="text-sm font-bold text-zinc-900 dark:text-white">
                 {dongle ? 'Doorman 接收器槽位' : '已连接追踪设备'}
               </span>
               <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                拖至左侧小人自动命名
+                拖至左侧小人绑定部位
               </span>
             </div>
-            {dongle && (
-              <HBadge tone="zinc" className="font-mono tabular-nums">
-                在线 {dongle.joined} / 配对 {dongle.paired}
-              </HBadge>
-            )}
           </div>
 
-          <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
+          <div className="flex flex-1 flex-col gap-1.5">
             {dongle ? (
               <>
                 {(dongle.slots ?? []).map((sl) => {
                   const itemKey = `slot:${dongle.serial}:${sl.slot}`;
-                  const boundSlotId = itemToBodySlot[itemKey];
-                  const partShort = boundSlotId
-                    ? TARKOV_SLOT_BY_ID[boundSlotId].shortName
-                    : matchSlotByNickname(sl.nickname)
-                      ? TARKOV_SLOT_BY_ID[matchSlotByNickname(sl.nickname)!].shortName
-                      : (sl.nickname ?? '').trim();
-
                   const tel = resolveSlotTelemetry(dongle.serial, sl, liveState);
+                  const liveSlotSerial = sl.serial || tel.device?.serial || '';
+                  const boundSlotId =
+                    itemToBodySlot[itemKey] ??
+                    (liveSlotSerial ? itemToBodySlot[`lh:${liveSlotSerial}`] : undefined);
+                  const partShort = boundSlotId ? TARKOV_SLOT_BY_ID[boundSlotId].shortName : '';
+                  const rememberedSerial = boundSlotId
+                    ? (writerRef.current?.confirmed[boundSlotId]?.serial?.trim() ?? '')
+                    : '';
+
                   const batPct = tel.battery;
                   const rx = tel.receiver;
                   const rxUpdating = Boolean(
@@ -1665,7 +1898,7 @@ export function DevicesView({
                     Math.max(0, Math.min(1, rx?.updateProgress ?? 0)) * 100,
                   );
                   const idLabel = sl.used
-                    ? sl.serial || sl.pairId || sl.model || '已配对设备'
+                    ? liveSlotSerial || rememberedSerial || sl.pairId || sl.model || '已配对设备'
                     : '空槽位';
                   const lossVal = Math.max(
                     0,
@@ -1690,12 +1923,14 @@ export function DevicesView({
                               })
                           : undefined
                       }
-                      className={`flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2.5 ring-1 ring-inset transition select-none ${
-                        sl.used ? 'cursor-grab active:cursor-grabbing' : 'opacity-55'
+                      className={`flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 ring-1 ring-inset transition select-none ${
+                        sl.used ? 'cursor-grab active:cursor-grabbing' : 'opacity-45'
                       } ${isBeingDragged ? 'opacity-40 ring-emerald-500/50' : ''} ${
                         sl.active
                           ? 'bg-zinc-900/[0.055] ring-zinc-900/15 hover:bg-zinc-900/[0.08] dark:bg-white/[0.065] dark:ring-white/15 dark:hover:bg-white/[0.095]'
-                          : 'bg-white/55 ring-zinc-900/[0.08] dark:bg-white/[0.035] dark:ring-white/10'
+                          : sl.used
+                            ? 'bg-zinc-900/[0.025] ring-zinc-900/[0.07] opacity-55 saturate-0 hover:opacity-80 dark:bg-white/[0.02] dark:ring-white/[0.07]'
+                            : 'bg-zinc-900/[0.02] ring-zinc-900/[0.06] dark:bg-white/[0.015] dark:ring-white/[0.06]'
                       }`}
                     >
                       <div className="min-w-0 flex-1">
@@ -1709,14 +1944,22 @@ export function DevicesView({
                               ⋮⋮
                             </span>
                           )}
-                          <span className="rounded-md bg-zinc-900/[0.07] px-1.5 py-0.5 font-mono text-[11px] text-zinc-700 dark:bg-white/[0.08] dark:text-zinc-200">
+                          <span
+                            className={`rounded-md px-1.5 py-0.5 font-mono text-[11px] ${
+                              sl.active
+                                ? 'bg-zinc-900/[0.07] text-zinc-700 dark:bg-white/[0.08] dark:text-zinc-200'
+                                : 'bg-zinc-900/[0.05] text-zinc-400 dark:bg-white/[0.05] dark:text-zinc-500'
+                            }`}
+                          >
                             S{sl.slot}
                           </span>
                           <span
                             className={`truncate font-mono ${
-                              sl.used
+                              sl.active
                                 ? 'text-zinc-900 dark:text-zinc-100'
-                                : 'font-sans font-medium text-zinc-400 dark:text-zinc-500'
+                                : sl.used
+                                  ? 'text-zinc-400 dark:text-zinc-500'
+                                  : 'font-sans font-medium text-zinc-400 dark:text-zinc-500'
                             }`}
                           >
                             {idLabel}
@@ -1724,29 +1967,10 @@ export function DevicesView({
 
                           {sl.used && partShort && (
                             <HBadge
-                              tone={sl.active ? 'emerald' : 'amber'}
+                              tone={sl.active ? 'emerald' : 'zinc'}
                               className="px-2 py-0.5 font-bold"
                             >
                               ({partShort})
-                            </HBadge>
-                          )}
-
-                          {sl.active ? (
-                            <HBadge tone="emerald" dot className="px-2 py-0.5 text-[11px]">
-                              在线
-                            </HBadge>
-                          ) : sl.used ? (
-                            <HBadge tone="zinc" dot className="px-2 py-0.5 text-[11px]">
-                              离线
-                            </HBadge>
-                          ) : null}
-
-                          {sl.active && batPct !== null && (
-                            <HBadge
-                              tone={batteryTone(batPct)}
-                              className="px-2 py-0.5 font-mono text-[11px] tabular-nums"
-                            >
-                              {batPct}%{tel.charging ? '⚡' : ''}
                             </HBadge>
                           )}
 
@@ -1783,6 +2007,14 @@ export function DevicesView({
 
                         {sl.active && (
                           <div className="mt-1 flex flex-wrap items-center gap-1.5 pl-4 font-mono text-[10.5px] tabular-nums text-zinc-500 dark:text-zinc-400">
+                            {batPct !== null && (
+                              <>
+                                <span className={`font-semibold ${batteryTextClass(batPct)}`}>
+                                  电量 {batPct}%{tel.charging ? '⚡' : ''}
+                                </span>
+                                <span>·</span>
+                              </>
+                            )}
                             <span
                               className={
                                 lossVal >= 5
@@ -1801,22 +2033,20 @@ export function DevicesView({
                           </div>
                         )}
 
-                        {rxUpdating && (
-                          <div className="mt-1.5 pl-4 pr-2">
-                            <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-zinc-900/12 dark:bg-white/10">
-                              <div
-                                className="xjb-progress-fill h-full w-full origin-left transition-transform duration-150"
-                                style={{ transform: `scaleX(${rxOtaPct / 100})` }}
-                              />
-                            </div>
+                        <HCollapse open={Boolean(rxUpdating)} innerClassName="pt-1.5 pl-4 pr-2">
+                          <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-zinc-900/12 dark:bg-white/10">
+                            <div
+                              className="xjb-progress-fill h-full w-full origin-left transition-transform duration-150"
+                              style={{ transform: `scaleX(${rxOtaPct / 100})` }}
+                            />
                           </div>
-                        )}
+                        </HCollapse>
 
-                        {rx?.updateError && (
-                          <div className="mt-1 truncate pl-4 text-[10.5px] text-rose-600 dark:text-rose-400">
-                            无线电升级失败：{rx.updateError}
+                        <HCollapse open={Boolean(rx?.updateError)} innerClassName="pt-1 pl-4">
+                          <div className="truncate text-[10.5px] text-rose-600 dark:text-rose-400">
+                            无线电升级失败：{rx?.updateError}
                           </div>
-                        )}
+                        </HCollapse>
                       </div>
 
                       <div className="flex shrink-0 items-center gap-1.5" data-no-drag>
@@ -1825,55 +2055,42 @@ export function DevicesView({
                             <HButton
                               variant="secondary"
                               size="xs"
-                              onClick={() =>
+                              onClick={() => {
+                                if (telemetryConnected && liveSlotSerial) {
+                                  void sendTelemetryCmd({
+                                    cmd: 'identify',
+                                    serial: liveSlotSerial,
+                                  }).catch((e) => toast(String(e), true));
+                                  return;
+                                }
                                 void callBridge('dongles.identify', {
                                   serial: dongle.serial,
                                   slot: sl.slot,
-                                }).catch((e) => toast(String(e), true))
-                              }
+                                }).catch((e) => toast(String(e), true));
+                              }}
                             >
                               闪灯
                             </HButton>
                             <HButton
                               variant="secondary"
                               size="xs"
-                              onClick={() =>
+                              onClick={() => {
+                                if (telemetryConnected && liveSlotSerial) {
+                                  void sendTelemetryCmd({
+                                    cmd: 'powerOff',
+                                    serial: liveSlotSerial,
+                                  }).catch((e) => toast(String(e), true));
+                                  return;
+                                }
                                 void callBridge('dongles.power_off', {
                                   serial: dongle.serial,
                                   slot: sl.slot,
-                                }).catch((e) => toast(String(e), true))
-                              }
+                                }).catch((e) => toast(String(e), true));
+                              }}
                             >
                               关机
                             </HButton>
                           </>
-                        )}
-                        {sl.used && (
-                          <HButton
-                            variant="danger"
-                            size="xs"
-                            onClick={async () => {
-                              try {
-                                await callBridge('dongles.forget', {
-                                  serial: dongle.serial,
-                                  slot: sl.slot,
-                                });
-                                if (boundSlotId) {
-                                  setBodyMap((prev) => {
-                                    const next = { ...prev };
-                                    delete next[boundSlotId];
-                                    saveBodyMap(next);
-                                    return next;
-                                  });
-                                }
-                                await refreshDongles();
-                              } catch (e) {
-                                toast(String(e), true);
-                              }
-                            }}
-                          >
-                            解绑
-                          </HButton>
                         )}
                       </div>
                     </div>
@@ -1907,26 +2124,50 @@ export function DevicesView({
                                 battery: batPct,
                               })
                             }
-                            className="flex cursor-grab flex-wrap items-center justify-between gap-2 rounded-xl bg-white/55 px-3 py-2.5 ring-1 ring-inset ring-zinc-900/[0.08] select-none active:cursor-grabbing dark:bg-white/[0.04] dark:ring-white/10"
+                            className={`flex cursor-grab flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2.5 ring-1 ring-inset transition select-none active:cursor-grabbing ${
+                              dv.connected
+                                ? 'bg-white/55 ring-zinc-900/[0.08] dark:bg-white/[0.04] dark:ring-white/10'
+                                : 'bg-zinc-900/[0.025] ring-zinc-900/[0.07] opacity-55 saturate-0 hover:opacity-80 dark:bg-white/[0.02] dark:ring-white/[0.07]'
+                            }`}
                           >
-                            <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-zinc-900 dark:text-white">
-                              <span className="font-mono text-zinc-400">⋮⋮</span>
-                              <HBadge tone="zinc" className="px-1.5 py-0.5 text-[10.5px]">
-                                原装
-                              </HBadge>
-                              <span className="font-mono">{dv.serial}</span>
-                              {partShort && (
-                                <HBadge tone="emerald" className="px-2 py-0.5 font-bold">
-                                  ({partShort})
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-zinc-900 dark:text-white">
+                                <span className="font-mono text-zinc-400">⋮⋮</span>
+                                <HBadge tone="zinc" className="px-1.5 py-0.5 text-[10.5px]">
+                                  原装
                                 </HBadge>
-                              )}
-                              {batPct !== null && (
-                                <HBadge
-                                  tone={batteryTone(batPct)}
-                                  className="px-2 py-0.5 font-mono text-[11px] tabular-nums"
+                                <span
+                                  className={`truncate font-mono ${
+                                    dv.connected
+                                      ? 'text-zinc-900 dark:text-zinc-100'
+                                      : 'text-zinc-400 dark:text-zinc-500'
+                                  }`}
                                 >
-                                  {batPct}%{dv.charging ? '⚡' : ''}
-                                </HBadge>
+                                  {dv.serial}
+                                </span>
+                                {partShort && (
+                                  <HBadge
+                                    tone={dv.connected ? 'emerald' : 'zinc'}
+                                    className="px-2 py-0.5 font-bold"
+                                  >
+                                    ({partShort})
+                                  </HBadge>
+                                )}
+                              </div>
+                              {dv.connected && (
+                                <div className="mt-1 flex flex-wrap items-center gap-1.5 pl-4 font-mono text-[10.5px] tabular-nums text-zinc-500 dark:text-zinc-400">
+                                  {batPct !== null && (
+                                    <>
+                                      <span className={`font-semibold ${batteryTextClass(batPct)}`}>
+                                        电量 {batPct}%{dv.charging ? '⚡' : ''}
+                                      </span>
+                                      <span>·</span>
+                                    </>
+                                  )}
+                                  <span className="font-sans">
+                                    {dv.model || 'Lighthouse 设备'} · 观测基站 {dv.basesSeen} 台
+                                  </span>
+                                </div>
                               )}
                             </div>
 
@@ -1987,8 +2228,12 @@ export function DevicesView({
                         battery: batPct,
                       })
                     }
-                    className={`flex cursor-grab flex-wrap items-center justify-between gap-2 rounded-xl bg-white/60 px-3 py-2.5 ring-1 ring-inset ring-zinc-900/[0.09] transition select-none active:cursor-grabbing dark:bg-white/[0.05] dark:ring-white/12 ${
+                    className={`flex cursor-grab flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2.5 ring-1 ring-inset transition select-none active:cursor-grabbing ${
                       isBeingDragged ? 'opacity-40 ring-emerald-500/50' : ''
+                    } ${
+                      dv.connected
+                        ? 'bg-white/60 ring-zinc-900/[0.09] dark:bg-white/[0.05] dark:ring-white/12'
+                        : 'bg-zinc-900/[0.025] ring-zinc-900/[0.07] opacity-55 saturate-0 hover:opacity-80 dark:bg-white/[0.02] dark:ring-white/[0.07]'
                     }`}
                   >
                     <div className="min-w-0 flex-1">
@@ -1997,30 +2242,36 @@ export function DevicesView({
                         <span className="rounded-md bg-zinc-900/[0.07] px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-600 dark:bg-white/[0.08] dark:text-zinc-300">
                           原装无线
                         </span>
-                        <span className="truncate font-mono">{dv.serial}</span>
+                        <span
+                          className={`truncate font-mono ${
+                            dv.connected
+                              ? 'text-zinc-900 dark:text-zinc-100'
+                              : 'text-zinc-400 dark:text-zinc-500'
+                          }`}
+                        >
+                          {dv.serial}
+                        </span>
                         {partShort && (
-                          <HBadge tone="emerald" className="px-2 py-0.5 font-bold">
+                          <HBadge
+                            tone={dv.connected ? 'emerald' : 'zinc'}
+                            className="px-2 py-0.5 font-bold"
+                          >
                             ({partShort})
                           </HBadge>
                         )}
-                        <HBadge
-                          tone={dv.connected ? 'emerald' : 'zinc'}
-                          dot
-                          className="px-2 py-0.5 text-[11px]"
-                        >
-                          {dv.connected ? '在线' : '离线'}
-                        </HBadge>
-                        {batPct !== null && (
-                          <HBadge
-                            tone={batteryTone(batPct)}
-                            className="px-2 py-0.5 font-mono text-[11px] tabular-nums"
-                          >
-                            {batPct}%{dv.charging ? '⚡' : ''}
-                          </HBadge>
-                        )}
                       </div>
-                      <div className="mt-1 pl-4 text-[11px] text-zinc-500 dark:text-zinc-400">
-                        {dv.model || 'Lighthouse 设备'} · 观测基站 {dv.basesSeen} 台
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 pl-4 font-mono text-[11px] tabular-nums text-zinc-500 dark:text-zinc-400">
+                        {dv.connected && batPct !== null && (
+                          <>
+                            <span className={`font-semibold ${batteryTextClass(batPct)}`}>
+                              电量 {batPct}%{dv.charging ? '⚡' : ''}
+                            </span>
+                            <span>·</span>
+                          </>
+                        )}
+                        <span className="font-sans">
+                          {dv.model || 'Lighthouse 设备'} · 观测基站 {dv.basesSeen} 台
+                        </span>
                       </div>
                     </div>
 
@@ -2049,14 +2300,6 @@ export function DevicesView({
                       >
                         关机
                       </HButton>
-                      <HButton
-                        variant="danger"
-                        size="xs"
-                        disabled
-                        title="原装 Watchman 接收器不支持单槽硬件解绑（仅 Doorman 支持）"
-                      >
-                        解绑
-                      </HButton>
                     </div>
                   </div>
                 );
@@ -2064,373 +2307,6 @@ export function DevicesView({
             ) : (
               <div className="glass-well flex h-full min-h-[260px] items-center justify-center rounded-2xl px-6 text-center">
                 <HBadge tone="zinc">暂无可用追踪设备</HBadge>
-              </div>
-            )}
-          </div>
-        </HCard>
-      </div>
-
-      {/* 3. 下移并排区：中继链路拓扑图 + 无线中继器角色设置（无 Doorman 时整体置灰禁用） */}
-      <div className="grid shrink-0 grid-cols-12 gap-3.5">
-        {/* 左下：中继链路拓扑图 */}
-        <HCard
-          className={`col-span-6 flex h-[228px] flex-col p-4 transition-opacity ${
-            !dongle ? 'opacity-55' : ''
-          }`}
-        >
-          <div className="mb-2.5 flex items-center justify-between">
-            <span className="text-sm font-bold text-zinc-900 dark:text-white">中继与无线链路拓扑</span>
-            {dongle ? (
-              <HBadge tone="zinc" className="font-mono tabular-nums">
-                已连接 {dongle.joined} / 已配对 {dongle.paired}
-              </HBadge>
-            ) : (
-              <HBadge tone="zinc">仅限 Doorman</HBadge>
-            )}
-          </div>
-          <div className="glass-well relative min-h-0 flex-1 overflow-hidden rounded-2xl">
-            <canvas
-              ref={topoCanvasRef}
-              className={`h-full w-full ${!dongle ? 'invisible' : ''}`}
-            />
-          </div>
-        </HCard>
-
-        {/* 右下：无线中继器角色设置 */}
-        <HCard
-          className={`col-span-6 flex min-h-[228px] flex-col justify-between p-4 transition-opacity ${
-            !dongle ? 'opacity-55' : ''
-          }`}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
-            <span className="text-sm font-bold text-zinc-900 dark:text-white">
-              无线中继器角色
-            </span>
-            <div className="flex items-center gap-2">
-              {dongle && dongle.role === 'main' && dongle.firmware >= 0x0036 && (
-                <label
-                  className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-600 dark:text-zinc-300"
-                  title="启用后可自动接受附近 Doorman 无线中继器接入 (cmd 0x31)"
-                >
-                  <span>自动中继</span>
-                  <HSwitch
-                    ariaLabel="自动中继"
-                    checked={dongle.repeaterEnabled !== false}
-                    disabled={linkingRepeater}
-                    onChange={async (next) => {
-                      setLinkingRepeater(true);
-                      try {
-                        await callBridge('dongles.set_repeater_mode', {
-                          serial: dongle.serial,
-                          enabled: next,
-                        });
-                        toast(next ? '已开启自动中继接收模式' : '已关闭自动中继接收模式');
-                        await refreshDongles();
-                      } catch (e) {
-                        toast(String(e), true);
-                      } finally {
-                        setLinkingRepeater(false);
-                      }
-                    }}
-                  />
-                </label>
-              )}
-              {dongle ? (
-                <HBadge tone="zinc" className="font-mono">
-                  {dongle.role === 'repeater'
-                    ? `中继 Sat#${dongle.satId}`
-                    : `主收 · ${dongle.netBase}`}
-                </HBadge>
-              ) : (
-                <HBadge tone="zinc">仅限 Doorman</HBadge>
-              )}
-            </div>
-          </div>
-
-          <div className="mt-3 flex-1">
-            {!dongle ? (
-              <div className="space-y-3 pointer-events-none select-none">
-                <div className="grid grid-cols-2 gap-2.5 opacity-60">
-                  {[0, 1].map((id) => (
-                    <div
-                      key={id}
-                      className="glass-well flex items-center justify-between gap-2 rounded-2xl p-3"
-                    >
-                      <div>
-                        <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                          中继槽 #{id}
-                        </div>
-                        <div className="mt-0.5 font-mono text-[11px] text-zinc-400">未接入</div>
-                      </div>
-                      <HSwitch ariaLabel={`启用中继槽 #${id}`} checked={false} disabled onChange={() => {}} />
-                    </div>
-                  ))}
-                </div>
-                <div className="glass-well flex items-center justify-end gap-2 rounded-2xl px-3 py-2.5 text-[11px] text-zinc-500 dark:text-zinc-400">
-                  <HButton variant="secondary" size="xs" disabled>
-                    手动输入主收地址
-                  </HButton>
-                </div>
-              </div>
-            ) : dongle.role === 'repeater' ? (
-              <div className="glass-well flex items-center justify-between gap-2 rounded-2xl p-3.5">
-                <div className="min-w-0 text-xs text-zinc-700 dark:text-zinc-200">
-                  目标主收{' '}
-                  <span className="font-mono font-bold text-zinc-600 dark:text-zinc-300">
-                    {dongle.mainBase}
-                  </span>{' '}
-                  · {dongle.satSynced ? `已同步 (${dongle.satMainRssi}dBm)` : '未同步'}
-                </div>
-                <HButton
-                  variant="soft"
-                  size="sm"
-                  disabled={linkingRepeater}
-                  onClick={async () => {
-                    setLinkingRepeater(true);
-                    try {
-                      await callBridge('dongles.set_role', {
-                        serial: dongle.serial,
-                        role: 0,
-                        satId: 0,
-                        mainBase: '0',
-                      });
-                      const matchedMain = dongles.find(
-                        (m) =>
-                          m.serial !== dongle.serial &&
-                          m.role === 'main' &&
-                          Boolean(m.netBase) &&
-                          Boolean(dongle.mainBase) &&
-                          m.netBase.toLowerCase() === dongle.mainBase.toLowerCase(),
-                      );
-                      if (matchedMain && dongle.satId >= 0 && dongle.satId <= 1) {
-                        const nextMask = (matchedMain.satMask & ~(1 << dongle.satId)) & 0x03;
-                        if (nextMask !== matchedMain.satMask) {
-                          await callBridge('dongles.set_repeaters', {
-                            serial: matchedMain.serial,
-                            mask: nextMask,
-                            save: true,
-                          });
-                        }
-                      }
-                      toast('已切回主接收器角色');
-                      await refreshDongles();
-                    } catch (e) {
-                      toast(String(e), true);
-                    } finally {
-                      setLinkingRepeater(false);
-                    }
-                  }}
-                >
-                  切回主接收器
-                </HButton>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <div className="grid grid-cols-2 gap-2.5">
-                  {[0, 1].map((id) => {
-                    const enabled = ((dongle.satMask >> id) & 1) !== 0;
-                    const relaySats = dongle.relaySats ?? [];
-                    const rs = relaySats.find((r) => r?.id === id) ?? relaySats[id];
-                    const rssiVal =
-                      rs && rs.hearsMainRssi < 0
-                        ? rs.hearsMainRssi
-                        : rs && rs.heardRssi < 0
-                          ? rs.heardRssi
-                          : 0;
-                    return (
-                      <div
-                        key={id}
-                        className="glass-well flex items-center justify-between gap-2 rounded-2xl p-3"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-semibold text-zinc-800 dark:text-zinc-100">
-                            中继槽 #{id}
-                          </div>
-                          <div className="mt-0.5 font-mono text-[11px] tabular-nums text-zinc-500 dark:text-zinc-400">
-                            {rs && Number.isFinite(rs.acceptedPerSec)
-                              ? `${rs.acceptedPerSec.toFixed(0)} pkt/s`
-                              : '0 pkt/s'}
-                            {rssiVal < 0 ? ` · ${rssiVal} dBm` : ''}
-                          </div>
-                          {rs?.autoSerial && (
-                            <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                              <span
-                                className="truncate font-mono text-[10px] text-zinc-500 dark:text-zinc-400"
-                                title={`${rs.autoSerial}${rs.autoBoardName ? ` · ${rs.autoBoardName}` : ''}`}
-                              >
-                                {rs.autoSerial}
-                                {rs.autoFirmware ? ` · ${fmtFwHex(rs.autoFirmware)}` : ''}
-                              </span>
-                              {(rs.updateAvailable === true ||
-                                (rs.updateAvailable === undefined &&
-                                  rs.autoFirmware >= 0x0035 &&
-                                  dongle.firmware > rs.autoFirmware)) && (
-                                <HBadge
-                                  tone="amber"
-                                  dot
-                                  title={`点击通过主接收器无线升级中继器 ${rs.autoSerial}`}
-                                  onClick={() => {
-                                    if (flashRunning) return;
-                                    openFlashTarget({
-                                      kind: 'repeater',
-                                      dongle,
-                                      satId: id,
-                                      sat: rs,
-                                    });
-                                  }}
-                                  className="px-2 py-0.5 text-[10.5px] font-semibold"
-                                >
-                                  可更新
-                                </HBadge>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                        <HSwitch ariaLabel={`启用中继槽 #${id}`} checked={enabled} onChange={() => void toggleSatMask(id)} />
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {!manualMainMode && mainCandidates.length > 0 && targetMain ? (
-                  <div className="space-y-2">
-                    <div className="flex items-center gap-2">
-                      <HSelect
-                        value={targetMain.serial}
-                        options={mainCandidateOptions}
-                        onChange={(ser) => {
-                          setSelectedMainSerial(ser);
-                          const nextMain = mainCandidates.find((m) => m.serial === ser);
-                          if (nextMain) {
-                            setRepSatId(pickFreeSatSlot(nextMain.satMask));
-                          }
-                        }}
-                        className="min-w-0 flex-1"
-                      />
-                      <HSelect
-                        value={repSatId}
-                        options={[
-                          { value: 0, label: 'Sat #0' },
-                          { value: 1, label: 'Sat #1' },
-                        ]}
-                        onChange={setRepSatId}
-                        className="w-24 shrink-0"
-                      />
-                      <HButton
-                        variant="primary"
-                        size="sm"
-                        disabled={linkingRepeater}
-                        onClick={async () => {
-                          setLinkingRepeater(true);
-                          try {
-                            await callBridge('dongles.set_role', {
-                              serial: dongle.serial,
-                              role: 1,
-                              satId: repSatId,
-                              mainBase: targetMain.netBase,
-                            });
-                            await callBridge('dongles.set_repeaters', {
-                              serial: targetMain.serial,
-                              mask: (targetMain.satMask | (1 << repSatId)) & 0x03,
-                              save: true,
-                            });
-                            toast(`已自动绑定至主接收器 ${targetMain.serial} (Sat #${repSatId})`);
-                            await refreshDongles();
-                          } catch (e) {
-                            toast(String(e), true);
-                          } finally {
-                            setLinkingRepeater(false);
-                          }
-                        }}
-                      >
-                        一键设为中继
-                      </HButton>
-                    </div>
-                    <div className="flex items-center justify-between text-[11px] text-zinc-500 dark:text-zinc-400">
-                      <span>已自动发现 {mainCandidates.length} 台本机主接收器</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRepMainHex(targetMain.netBase);
-                          setManualMainMode(true);
-                        }}
-                        className="cursor-pointer font-medium text-zinc-600 underline-offset-2 transition-colors hover:text-zinc-900 hover:underline dark:text-zinc-400 dark:hover:text-zinc-100"
-                      >
-                        手动填地址
-                      </button>
-                    </div>
-                  </div>
-                ) : !manualMainMode ? (
-                  <div className="glass-well flex items-center justify-between gap-2 rounded-2xl px-3 py-2.5 text-[11px] text-zinc-500 dark:text-zinc-400">
-                    <span>未检测到本机其他主接收器 · 插上两根棒可自动发现绑定</span>
-                    <button
-                      type="button"
-                      onClick={() => setManualMainMode(true)}
-                      className="shrink-0 cursor-pointer font-medium text-zinc-700 underline-offset-2 transition-colors hover:text-zinc-950 hover:underline dark:text-zinc-300 dark:hover:text-white"
-                    >
-                      手动输入主收地址
-                    </button>
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    <div className="flex items-center gap-2">
-                      <HInput
-                        mono
-                        value={repMainHex}
-                        onChange={setRepMainHex}
-                        placeholder="主收 NetBase (8位HEX)"
-                        className="min-w-0 flex-1"
-                      />
-                      <HSelect
-                        value={repSatId}
-                        options={[
-                          { value: 0, label: 'Sat #0' },
-                          { value: 1, label: 'Sat #1' },
-                        ]}
-                        onChange={setRepSatId}
-                        className="w-24 shrink-0"
-                      />
-                      <HButton
-                        variant="secondary"
-                        size="sm"
-                        disabled={linkingRepeater}
-                        onClick={async () => {
-                          const hex = repMainHex.trim();
-                          if (!/^[0-9a-fA-F]{6,8}$/.test(hex) || /^0+$/.test(hex)) {
-                            toast('请输入有效的主接收器 NetBase 地址', true);
-                            return;
-                          }
-                          setLinkingRepeater(true);
-                          try {
-                            await callBridge('dongles.set_role', {
-                              serial: dongle.serial,
-                              role: 1,
-                              satId: repSatId,
-                              mainBase: hex,
-                            });
-                            toast('已切换为无线中继器');
-                            await refreshDongles();
-                          } catch (e) {
-                            toast(String(e), true);
-                          } finally {
-                            setLinkingRepeater(false);
-                          }
-                        }}
-                      >
-                        设为中继
-                      </HButton>
-                    </div>
-                    <div className="flex justify-end">
-                      <button
-                        type="button"
-                        onClick={() => setManualMainMode(false)}
-                        className="cursor-pointer text-[11px] font-medium text-zinc-600 underline-offset-2 transition-colors hover:text-zinc-900 hover:underline dark:text-zinc-400 dark:hover:text-zinc-100"
-                      >
-                        {mainCandidates.length > 0 ? '返回自动发现' : '收起手动输入'}
-                      </button>
-                    </div>
-                  </div>
-                )}
               </div>
             )}
           </div>
@@ -2458,6 +2334,689 @@ export function DevicesView({
         </div>
       )}
 
+      {/* 管理设备弹窗：配对与已绑定设备（解绑/恢复固件） + USB 添加新设备 */}
+      {(() => {
+        const manageVisible = manageModalOpen && flashTarget === null;
+        const pairedSlots = dongle ? (dongle.slots ?? []).filter((s) => Boolean(s?.used)) : [];
+        const wiredLhCount = wiredBootloaderDevices.length + wiredNormalDevices.length;
+        const otherUsbCount =
+          usbUf2Drives.length +
+          normalizedDfuDevices.length +
+          usbSlimevrReceivers.length +
+          usbBaseStations.length;
+
+        const resolveSlotSerial = (sl: BridgeDongleSlot): string => {
+          const direct = (sl.serial ?? '').trim();
+          if (direct) return direct;
+          if (!dongle) return '';
+          return resolveSlotTelemetry(dongle.serial, sl, liveState).device?.serial?.trim() ?? '';
+        };
+
+        const unmatchedWiredForRestore = wiredNormalDevices.filter(
+          (w) =>
+            !pairedSlots.some((sl) => {
+              const sSer = resolveSlotSerial(sl);
+              return sSer && serialMatches(sSer, w.serial);
+            }),
+        );
+
+        return (
+          <Dialog
+            open={manageVisible}
+            onClose={() => setManageModalOpen(false)}
+            className={`fixed inset-0 z-50 ${manageVisible ? '' : 'pointer-events-none'}`}
+          >
+            <DialogBackdrop
+              className={`fixed inset-0 bg-zinc-950/50 backdrop-blur-sm data-closed:pointer-events-none dark:bg-black/70 ${
+                manageVisible ? '' : 'pointer-events-none'
+              }`}
+            />
+
+            <div
+              className={`fixed inset-0 z-50 flex items-center justify-center p-4 ${
+                manageVisible ? '' : 'pointer-events-none'
+              }`}
+            >
+              <DialogPanel className="glass-modal flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl shadow-2xl dark:shadow-[0_24px_64px_rgba(0,0,0,0.85)]">
+                <div className="h-[3px] w-full shrink-0 bg-[var(--xjb-accent)]" />
+
+                {/* Header + Tab Switcher */}
+                <div className="shrink-0 space-y-3 border-b border-zinc-900/[0.08] px-5 pt-4 pb-3.5 dark:border-white/10">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <div className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-zinc-900/[0.05] text-zinc-800 ring-1 ring-inset ring-zinc-900/10 dark:bg-white/[0.07] dark:text-zinc-100 dark:ring-white/12">
+                        <CpuChipIcon className="size-4.5" />
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <DialogTitle className="text-[15px] font-bold tracking-tight text-zinc-900 dark:text-white">
+                          管理设备
+                        </DialogTitle>
+                        {dongle?.pairing && (
+                          <HBadge tone="amber" dot className="px-2 py-0.5 text-[11px]">
+                            配对中
+                          </HBadge>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-2">
+                      <HButton
+                        variant="secondary"
+                        size="xs"
+                        disabled={scanningUsb || flashRunning}
+                        onClick={() => {
+                          void scanUsb(true);
+                          void refreshDongles();
+                        }}
+                      >
+                        <ArrowPathIcon
+                          className={`size-3.5 text-zinc-500 dark:text-zinc-300 ${
+                            scanningUsb ? 'animate-spin' : ''
+                          }`}
+                        />
+                        刷新
+                      </HButton>
+                      <button
+                        type="button"
+                        aria-label="关闭管理设备窗口"
+                        onClick={() => setManageModalOpen(false)}
+                        className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-zinc-500 transition-colors hover:bg-zinc-900/[0.06] hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-white/[0.08] dark:hover:text-white"
+                      >
+                        <XMarkIcon className="size-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3">
+                    <HSegmented<'paired' | 'add'>
+                      value={manageTab}
+                      items={[
+                        {
+                          id: 'paired',
+                          label:
+                            pairedSlots.length > 0
+                              ? `配对与已绑定 (${pairedSlots.length})`
+                              : '配对与已绑定',
+                        },
+                        {
+                          id: 'add',
+                          label:
+                            usbFlashableCount > 0
+                              ? `USB 添加新设备 (${usbFlashableCount})`
+                              : 'USB 添加新设备',
+                        },
+                      ]}
+                      onChange={setManageTab}
+                    />
+
+                    {dongle && (
+                      <span className="truncate font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+                        {dongle.boardName} · {dongle.serial}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Scrollable Body */}
+                <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
+                  {manageTab === 'paired' ? (
+                    <>
+                      {/* 1. 无线配对控制 */}
+                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-900/[0.08] bg-white/80 px-4 py-3 dark:border-white/[0.08] dark:bg-white/[0.025]">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-bold text-zinc-900 dark:text-white">
+                            无线配对窗口
+                          </span>
+                          {dongle ? (
+                            <HBadge tone="zinc" className="font-mono text-[11px] tabular-nums">
+                              在线 {dongle.joined} / 配对 {dongle.paired}
+                            </HBadge>
+                          ) : (
+                            <HBadge tone="zinc" className="text-[11px]">
+                              {telemetryConnected ? 'SteamVR 原装模式' : '未接入接收器'}
+                            </HBadge>
+                          )}
+                        </div>
+
+                        <HButton
+                          variant={dongle?.pairing ? 'amber' : 'primary'}
+                          size="sm"
+                          disabled={!dongle && !telemetryConnected}
+                          title={
+                            !dongle && !telemetryConnected
+                              ? '需接入 Doorman 接收器或启动 SteamVR 定位驱动后方可配对'
+                              : undefined
+                          }
+                          onClick={async () => {
+                            if (dongle) {
+                              try {
+                                await callBridge(
+                                  dongle.pairing ? 'dongles.stop_pair' : 'dongles.pair',
+                                  {
+                                    serial: dongle.serial,
+                                    seconds: 30,
+                                    slot: -1,
+                                  },
+                                );
+                                await refreshDongles();
+                              } catch (e) {
+                                toast(String(e), true);
+                              }
+                            } else if (telemetryConnected) {
+                              try {
+                                await sendTelemetryCmd({ cmd: 'pair', seconds: 30 });
+                                toast('已通过 SteamVR 原装接收器开启 30s 配对');
+                              } catch (e) {
+                                toast(String(e), true);
+                              }
+                            }
+                          }}
+                        >
+                          <WifiIcon className="size-3.5" />
+                          {dongle?.pairing ? '停止配对' : '开启 30s 配对'}
+                        </HButton>
+                      </div>
+
+                      {/* 2. 已配对设备列表（单槽解绑 + USB 有线恢复原厂固件） */}
+                      <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
+                        <div className="flex items-center justify-between gap-2 px-4 py-2.5">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-bold text-zinc-900 dark:text-white">
+                              已配对设备
+                            </span>
+                            <HBadge tone="zinc" className="font-mono text-[10.5px] tabular-nums">
+                              {pairedSlots.length > 0 ? `${pairedSlots.length} 台` : '暂无记录'}
+                            </HBadge>
+                          </div>
+                          <span className="text-[11px] text-zinc-400 dark:text-zinc-500">
+                            恢复原厂固件需连接 USB 数据线
+                          </span>
+                        </div>
+
+                        {!dongle ? (
+                          <div className="px-4 py-5 text-center text-xs text-zinc-500 dark:text-zinc-400">
+                            当前未接入 Doorman 接收器（若需恢复设备原厂固件，可直接插入 USB 数据线）
+                          </div>
+                        ) : pairedSlots.length === 0 ? (
+                          <div className="px-4 py-5 text-center text-xs text-zinc-500 dark:text-zinc-400">
+                            当前接收器尚无已配对设备，可在「USB 添加新设备」刷入固件后开启上方配对
+                          </div>
+                        ) : (
+                          <div className="divide-y divide-zinc-900/[0.06] dark:divide-white/[0.07]">
+                            {pairedSlots.map((sl) => {
+                              const itemKey = `slot:${dongle.serial}:${sl.slot}`;
+                              const boundSlotId = itemToBodySlot[itemKey];
+                              const partShort = boundSlotId
+                                ? TARKOV_SLOT_BY_ID[boundSlotId].shortName
+                                : '';
+                              const resolvedSer = resolveSlotSerial(sl);
+                              const displayId =
+                                resolvedSer || sl.pairId || sl.model || '已配对设备';
+                              const matchedWired = resolvedSer
+                                ? wiredNormalDevices.find((w) =>
+                                    serialMatches(w.serial, resolvedSer),
+                                  )
+                                : undefined;
+
+                              return (
+                                <div
+                                  key={sl.slot}
+                                  className={`flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 transition ${
+                                    sl.active ? '' : 'opacity-55 saturate-0 hover:opacity-80'
+                                  }`}
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                                      <span className="rounded bg-zinc-900/[0.07] px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-zinc-700 dark:bg-white/[0.08] dark:text-zinc-200">
+                                        S{sl.slot}
+                                      </span>
+                                      <span
+                                        className={`truncate font-mono font-semibold ${
+                                          sl.active
+                                            ? 'text-zinc-900 dark:text-white'
+                                            : 'text-zinc-400 dark:text-zinc-500'
+                                        }`}
+                                      >
+                                        {displayId}
+                                      </span>
+                                      {sl.model && sl.model !== displayId && (
+                                        <span className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
+                                          {sl.model}
+                                        </span>
+                                      )}
+                                      {partShort && (
+                                        <HBadge tone="zinc" className="px-1.5 py-0.5 text-[10.5px]">
+                                          {partShort}
+                                        </HBadge>
+                                      )}
+                                      {matchedWired && (
+                                        <HBadge tone="sky" className="px-1.5 py-0.5 text-[10.5px]">
+                                          USB 已连线
+                                        </HBadge>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  <div className="flex shrink-0 items-center gap-1.5">
+                                    <HButton
+                                      variant={matchedWired ? 'amber' : 'secondary'}
+                                      size="xs"
+                                      disabled={flashRunning || scanningUsb}
+                                      title={
+                                        matchedWired
+                                          ? '通过 USB 数据线恢复 SteamVR 原厂固件并自动解绑该槽位'
+                                          : '请使用 USB 数据线将该设备连接电脑后点击恢复原厂固件'
+                                      }
+                                      onClick={async () => {
+                                        if (matchedWired) {
+                                          openFlashTarget({
+                                            kind: 'wired',
+                                            device: matchedWired,
+                                            defaultRestore: true,
+                                            lockMode: true,
+                                            pairedSlotRef: {
+                                              dongleSerial: dongle.serial,
+                                              slot: sl.slot,
+                                            },
+                                          });
+                                          return;
+                                        }
+
+                                        if (!resolvedSer) {
+                                          toast(
+                                            `槽位 S${sl.slot + 1} 未记录设备序列号，请切至「新增 / 待刷写设备」手动核对目标 USB 设备后再恢复固件`,
+                                            true,
+                                          );
+                                          return;
+                                        }
+                                        const freshScan = await scanUsb(true);
+                                        const freshList = (freshScan?.wiredDevices ?? []).filter(
+                                          (w) => !w.bootloader,
+                                        );
+                                        const freshHit = freshList.find((w) =>
+                                          serialMatches(w.serial, resolvedSer),
+                                        );
+                                        if (freshHit) {
+                                          openFlashTarget({
+                                            kind: 'wired',
+                                            device: freshHit,
+                                            defaultRestore: true,
+                                            lockMode: true,
+                                            pairedSlotRef: {
+                                              dongleSerial: dongle.serial,
+                                              slot: sl.slot,
+                                            },
+                                          });
+                                        } else {
+                                          toast(
+                                            `请先使用 USB 数据线将 ${displayId} 连接电脑，再点击「恢复固件」`,
+                                            true,
+                                          );
+                                        }
+                                      }}
+                                    >
+                                      <ArrowUturnLeftIcon className="size-3.5" />
+                                      恢复固件
+                                    </HButton>
+
+                                    <HButton
+                                      variant="danger"
+                                      size="xs"
+                                      disabled={flashRunning}
+                                      onClick={() =>
+                                        void handleUnbindPairedSlot(dongle.serial, sl.slot)
+                                      }
+                                    >
+                                      解绑
+                                    </HButton>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 3. 已插入 USB 但未在当前槽位中的设备（解绑后插线同样可直接恢复原厂） */}
+                      {unmatchedWiredForRestore.length > 0 && (
+                        <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
+                          <div className="flex items-center justify-between gap-2 px-4 py-2.5">
+                            <span className="text-xs font-bold text-zinc-900 dark:text-white">
+                              其他已连接 USB 设备
+                            </span>
+                            <HBadge tone="sky" className="font-mono text-[10.5px]">
+                              {unmatchedWiredForRestore.length} 台
+                            </HBadge>
+                          </div>
+                          <div className="divide-y divide-zinc-900/[0.06] dark:divide-white/[0.07]">
+                            {unmatchedWiredForRestore.map((w) => (
+                              <div
+                                key={`unmatched-restore:${w.serial}`}
+                                className="flex items-center justify-between gap-2 px-4 py-2.5"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-2 text-xs">
+                                    <span className="truncate font-semibold text-zinc-900 dark:text-white">
+                                      {w.modelName || '追踪器 / 手柄'}
+                                    </span>
+                                    <span className="shrink-0 font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+                                      {w.serial}
+                                    </span>
+                                  </div>
+                                </div>
+                                <HButton
+                                  variant="amber"
+                                  size="xs"
+                                  disabled={flashRunning}
+                                  onClick={() =>
+                                    openFlashTarget({
+                                      kind: 'wired',
+                                      device: w,
+                                      defaultRestore: true,
+                                      lockMode: true,
+                                    })
+                                  }
+                                >
+                                  <ArrowUturnLeftIcon className="size-3.5" />
+                                  恢复固件
+                                </HButton>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      {/* Tab 2 Section 1: Lighthouse 设备首次有线刷写 */}
+                      <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
+                        <div className="flex items-center justify-between gap-2 px-4 py-2.5">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-bold text-zinc-900 dark:text-white">
+                              追踪器 / 手柄 · 首次有线刷写
+                            </span>
+                            <HBadge
+                              tone={
+                                wiredBootloaderDevices.length > 0
+                                  ? 'rose'
+                                  : wiredLhCount > 0
+                                    ? 'sky'
+                                    : 'zinc'
+                              }
+                              className="font-mono text-[10.5px] tabular-nums"
+                            >
+                              {wiredLhCount > 0 ? `已接入 ${wiredLhCount} 台` : '等待 USB 接入'}
+                            </HBadge>
+                          </div>
+                        </div>
+
+                        {wiredLhCount === 0 ? (
+                          <div className="px-4 py-5 text-center text-xs text-zinc-500 dark:text-zinc-400">
+                            将原厂追踪器或手柄通过 USB 数据线直连电脑，刷入固件后拔线即可无线配对
+                          </div>
+                        ) : (
+                          <div className="divide-y divide-zinc-900/[0.06] dark:divide-white/[0.07]">
+                            {wiredBootloaderDevices.map((w) => (
+                              <div
+                                key={`boot:${w.serial}:${w.pid}`}
+                                className="flex flex-wrap items-center justify-between gap-2 bg-rose-500/[0.05] px-4 py-2.5 dark:bg-rose-400/[0.07]"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-zinc-900 dark:text-white">
+                                    <span className="rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10.5px] text-rose-800 dark:text-rose-200">
+                                      Bootloader
+                                    </span>
+                                    <span className="truncate font-mono">
+                                      {w.modelName || 'Watchman v3 设备'} · {w.serial}
+                                    </span>
+                                  </div>
+                                  <div className="mt-0.5 truncate font-mono text-[10.5px] text-rose-700/90 dark:text-rose-300/90">
+                                    PID {fmtPidHex(w.pid)} · 停留在 Bootloader 模式，需先有线修复退出
+                                  </div>
+                                </div>
+                                <HButton
+                                  variant="danger"
+                                  size="xs"
+                                  disabled={flashRunning}
+                                  onClick={() => {
+                                    openFlashTarget({
+                                      kind: 'wiredBootloader',
+                                      device: w,
+                                      bootloaderCount: wiredBootloaderDevices.length,
+                                    });
+                                  }}
+                                >
+                                  修复退出
+                                </HButton>
+                              </div>
+                            ))}
+
+                            {wiredNormalDevices.map((w) => (
+                              <div
+                                key={`wired:${w.serial}:${w.pid}`}
+                                className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-zinc-900 dark:text-white">
+                                    <span>{w.modelName || '追踪器 / 手柄'}</span>
+                                    <span className="font-mono text-[11px] font-normal text-zinc-500 dark:text-zinc-400">
+                                      {w.serial}
+                                    </span>
+                                  </div>
+                                </div>
+                                <HButton
+                                  variant="primary"
+                                  size="xs"
+                                  disabled={flashRunning}
+                                  onClick={() => {
+                                    openFlashTarget({
+                                      kind: 'wired',
+                                      device: w,
+                                      defaultRestore: false,
+                                      lockMode: true,
+                                    });
+                                  }}
+                                >
+                                  <BoltIcon className="size-3.5" />
+                                  首次刷入
+                                </HButton>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Tab 2 Section 2: 新接收器开发板与基站 USB 初始化 */}
+                      <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
+                        <div className="flex items-center justify-between gap-2 px-4 py-2.5">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-bold text-zinc-900 dark:text-white">
+                              新接收器开发板 / 1.0 基站初始化
+                            </span>
+                            <HBadge
+                              tone={otherUsbCount > 0 ? 'sky' : 'zinc'}
+                              className="font-mono text-[10.5px] tabular-nums"
+                            >
+                              {otherUsbCount > 0 ? `已识别 ${otherUsbCount} 台` : '无待刷设备'}
+                            </HBadge>
+                          </div>
+                        </div>
+
+                        {otherUsbCount === 0 ? (
+                          <div className="px-4 py-5 text-center text-xs text-zinc-500 dark:text-zinc-400">
+                            支持接入 UF2 / Nordic DFU 刷机模式接收器、SlimeVR 接收器或 1.0 基站刷机盘
+                          </div>
+                        ) : (
+                          <div className="divide-y divide-zinc-900/[0.06] dark:divide-white/[0.07]">
+                            {usbUf2Drives.map((u) => (
+                              <div
+                                key={`uf2:${u.mount}`}
+                                className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-zinc-900 dark:text-white">
+                                    <HBadge tone="zinc" className="font-mono text-[10px]">
+                                      UF2
+                                    </HBadge>
+                                    <span className="truncate font-mono">
+                                      {u.name} ({u.mount})
+                                    </span>
+                                    <span className="font-mono text-[11px] font-normal text-zinc-500 dark:text-zinc-400">
+                                      {u.softDeviceText ||
+                                        (u.softDevice ? 'SoftDevice' : '无 SoftDevice')}
+                                    </span>
+                                  </div>
+                                </div>
+                                <HButton
+                                  variant="secondary"
+                                  size="xs"
+                                  disabled={flashRunning}
+                                  onClick={() => {
+                                    const initialBoardId = preferredBoardIdRef.current;
+                                    preferredBoardIdRef.current = undefined;
+                                    openFlashTarget({
+                                      kind: 'uf2',
+                                      drive: u,
+                                      boards: usbBoards,
+                                      initialBoardId,
+                                    });
+                                  }}
+                                >
+                                  刷接收器
+                                </HButton>
+                              </div>
+                            ))}
+
+                            {normalizedDfuDevices.map((d) => (
+                              <div
+                                key={`dfu:${d.port}`}
+                                className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-zinc-900 dark:text-white">
+                                    <HBadge tone="zinc" className="font-mono text-[10px]">
+                                      DFU
+                                    </HBadge>
+                                    <span className="truncate font-mono">{d.port}</span>
+                                    {(d.serial || d.location) && (
+                                      <span className="truncate font-mono text-[11px] font-normal text-zinc-500 dark:text-zinc-400">
+                                        {d.serial || d.location}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                <HButton
+                                  variant="secondary"
+                                  size="xs"
+                                  disabled={flashRunning}
+                                  onClick={() => {
+                                    const initialBoardId = preferredBoardIdRef.current;
+                                    preferredBoardIdRef.current = undefined;
+                                    openFlashTarget({
+                                      kind: 'dfu',
+                                      device: d,
+                                      boards: usbBoards,
+                                      initialBoardId,
+                                    });
+                                  }}
+                                >
+                                  刷接收器
+                                </HButton>
+                              </div>
+                            ))}
+
+                            {usbSlimevrReceivers.map((sv) => (
+                              <div
+                                key={`slimevr:${sv.port}:${sv.serial}`}
+                                className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-zinc-900 dark:text-white">
+                                    <HBadge tone="sky" className="font-mono text-[10px]">
+                                      SlimeVR
+                                    </HBadge>
+                                    <span className="truncate font-mono">
+                                      {sv.boardDisplay || sv.board} · {sv.port}
+                                    </span>
+                                  </div>
+                                </div>
+                                {sv.supported ? (
+                                  <HButton
+                                    variant="secondary"
+                                    size="xs"
+                                    disabled={flashRunning}
+                                    onClick={() => {
+                                      openFlashTarget({
+                                        kind: 'slimevr',
+                                        receiver: sv,
+                                      });
+                                    }}
+                                  >
+                                    转为 Doorman
+                                  </HButton>
+                                ) : (
+                                  <HBadge
+                                    tone="zinc"
+                                    title={sv.unsupportedReason || '该 SlimeVR 接收器暂不支持转换'}
+                                    className="shrink-0"
+                                  >
+                                    暂不支持
+                                  </HBadge>
+                                )}
+                              </div>
+                            ))}
+
+                            {usbBaseStations.map((b) => (
+                              <div
+                                key={`bs:${b.mount}`}
+                                className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-zinc-900 dark:text-white">
+                                    <HBadge tone="amber" className="font-mono text-[10px]">
+                                      1.0 基站
+                                    </HBadge>
+                                    <span className="truncate font-mono">
+                                      {b.name} ({b.mount})
+                                    </span>
+                                  </div>
+                                </div>
+                                <HButton
+                                  variant="amber"
+                                  size="xs"
+                                  disabled={flashRunning}
+                                  onClick={() => {
+                                    openFlashTarget({
+                                      kind: 'basestation',
+                                      drive: b,
+                                      hasLhbsImage: usbScan?.hasLhbsImage !== false,
+                                      hasStockBaseImage: usbScan?.hasStockBaseImage !== false,
+                                    });
+                                  }}
+                                >
+                                  刷写基站
+                                </HButton>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {/* Footer */}
+                <div className="flex shrink-0 items-center justify-end border-t border-zinc-900/[0.08] px-5 py-3 dark:border-white/10">
+                  <HButton variant="secondary" size="sm" onClick={() => setManageModalOpen(false)}>
+                    完成
+                  </HButton>
+                </div>
+              </DialogPanel>
+            </div>
+          </Dialog>
+        );
+      })()}
+
       <FlashUpdateModal
         target={flashTarget}
         installerStatus={installerStatus}
@@ -2472,29 +3031,8 @@ export function DevicesView({
         pushLocalLogsBatch={pushLocalLogsBatch}
         toast={toast}
         onBusyChange={handleFlashBusyChange}
+        onJobComplete={handleFlashJobComplete}
         onClose={handleCloseFlashModal}
-      />
-
-      <HConfirmDialog
-        open={confirmForgetOpen}
-        triggerEl={forgetTriggerEl}
-        title="清空全部配对记录"
-        description={`确定要清空接收器 ${dongle?.serial ?? ''} 上的所有已绑定槽位吗？清空后需要重新为手柄和追踪器配对。`}
-        confirmLabel="确认清空"
-        danger
-        onClose={() => setConfirmForgetOpen(false)}
-        onConfirm={async () => {
-          if (!dongle) return;
-          try {
-            await callBridge('dongles.forget', { serial: dongle.serial, slot: -1 });
-            setBodyMap({});
-            saveBodyMap({});
-            toast('已清空全部配对记录');
-            await refreshDongles();
-          } catch (e) {
-            toast(String(e), true);
-          }
-        }}
       />
     </div>
   );

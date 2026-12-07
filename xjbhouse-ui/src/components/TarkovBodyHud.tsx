@@ -108,7 +108,7 @@ export type TarkovHudSlotKey = TarkovBodySlotId | 'hmd';
 
 export interface BodySlotMeta {
   id: TarkovBodySlotId;
-  /** 自动写入接收器槽位与界面的标准部位短名 */
+  /** 界面的标准部位短名 */
   shortName: string;
   /** 面板方框显示的部位标题 */
   hudTitle: string;
@@ -324,7 +324,7 @@ const BOX_H = 43;
  * 紧凑精致型战术状态框（142 x 43），留出充裕呼吸感突出中心荧光小人剪影
  */
 const HUD_BOXES: ReadonlyArray<BoxLayout> = [
-  // 左侧 6 栏 (x = 12..154，垂直间距 21px)
+  // 左侧 6 栏 (x = 12..154，正面朝向观察者：画面左侧对应人体右侧肢体)
   {
     slotId: 'hmd',
     title: '头显',
@@ -342,39 +342,39 @@ const HUD_BOXES: ReadonlyArray<BoxLayout> = [
     anchorDot: [276, 114],
   },
   {
-    slotId: 'left_elbow',
-    title: '左肘',
+    slotId: 'right_elbow',
+    title: '右肘',
     x: 12,
     y: 146,
     leaderPoints: '154,167.5 212,167.5 242,136',
     anchorDot: [242, 136],
   },
   {
-    slotId: 'left_hand',
-    title: '左手',
+    slotId: 'right_hand',
+    title: '右手',
     x: 12,
     y: 210,
     leaderPoints: '154,231.5 198,231.5 224,212',
     anchorDot: [224, 212],
   },
   {
-    slotId: 'left_knee',
-    title: '左膝',
+    slotId: 'right_knee',
+    title: '右膝',
     x: 12,
     y: 274,
     leaderPoints: '154,295.5 218,295.5 258,254',
     anchorDot: [258, 254],
   },
   {
-    slotId: 'left_foot',
-    title: '左足',
+    slotId: 'right_foot',
+    title: '右足',
     x: 12,
     y: 338,
     leaderPoints: '154,359.5 216,359.5 244,362',
     anchorDot: [244, 362],
   },
 
-  // 右侧 6 栏 (x = 446..588，垂直间距 21px)
+  // 右侧 6 栏 (x = 446..588，正面朝向观察者：画面右侧对应人体左侧肢体)
   {
     slotId: 'head_tk',
     title: '头部追踪器',
@@ -384,16 +384,16 @@ const HUD_BOXES: ReadonlyArray<BoxLayout> = [
     anchorDot: [316, 52],
   },
   {
-    slotId: 'right_elbow',
-    title: '右肘',
+    slotId: 'left_elbow',
+    title: '左肘',
     x: 446,
     y: 82,
     leaderPoints: '446,103.5 390,103.5 358,130',
     anchorDot: [358, 130],
   },
   {
-    slotId: 'right_hand',
-    title: '右手',
+    slotId: 'left_hand',
+    title: '左手',
     x: 446,
     y: 146,
     leaderPoints: '446,167.5 404,167.5 373,206',
@@ -408,16 +408,16 @@ const HUD_BOXES: ReadonlyArray<BoxLayout> = [
     anchorDot: [318, 174],
   },
   {
-    slotId: 'right_knee',
-    title: '右膝',
+    slotId: 'left_knee',
+    title: '左膝',
     x: 446,
     y: 274,
     leaderPoints: '446,295.5 384,295.5 334,258',
     anchorDot: [334, 258],
   },
   {
-    slotId: 'right_foot',
-    title: '右足',
+    slotId: 'left_foot',
+    title: '左足',
     x: 446,
     y: 338,
     leaderPoints: '446,359.5 386,359.5 347,362',
@@ -446,36 +446,36 @@ const LIMB_PATHS: Record<TarkovBodySlotId, string> = {
   waist:
     'M 235 140 C 251 132, 275 132, 292 141 C 295 144, 295 162, 292 170 C 285 174, 273 181, 264 187 C 255 181, 242 173, 234 169 C 231 161, 232 143, 235 140 Z',
 
-  // 画面左侧上臂 (厚实外弧，肘部切口平齐不收腰)
-  left_elbow:
+  // 画面左侧上臂（人体右上臂：厚实外弧，肘部切口平齐不收腰）
+  right_elbow:
     'M 231 80 C 235 80, 236 86, 233 99 C 230 115, 226 132, 222 147 C 215 148, 207 146, 202 143 C 208 122, 217 97, 227 83 C 229 81, 230 80, 231 80 Z',
 
-  // 画面左侧前臂 + 内扣握拳 (顶部平齐承接上臂，浑然一体)
-  left_hand:
+  // 画面左侧前臂 + 内扣握拳（人体右前臂/右手：顶部平齐承接上臂，浑然一体）
+  right_hand:
     'M 201 148 C 207 151, 214 153, 221 152 C 216 169, 212 187, 211 201 C 216 204, 218 212, 213 218 C 206 225, 193 222, 190 211 C 188 201, 191 185, 195 169 C 197 160, 199 153, 201 148 Z',
 
-  // 画面右侧上臂 (饱满三角肌嵌入胸腔肩窝，肘部平齐切口)
-  right_elbow:
+  // 画面右侧上臂（人体左上臂：饱满三角肌嵌入胸腔肩窝，肘部平齐切口）
+  left_elbow:
     'M 295 82 C 304 78, 316 86, 325 104 C 333 120, 339 136, 342 151 C 335 154, 327 154, 320 151 C 316 137, 310 123, 301 111 C 292 99, 290 86, 295 82 Z',
 
-  // 画面右侧前臂 + 内扣握拳 (顶部平齐承接上臂)
-  right_hand:
+  // 画面右侧前臂 + 内扣握拳（人体左前臂/左手：顶部平齐承接上臂）
+  left_hand:
     'M 321 156 C 328 159, 336 159, 343 156 C 346 173, 346 193, 343 210 C 340 222, 328 228, 319 221 C 314 216, 316 207, 323 204 C 326 191, 325 173, 321 156 Z',
 
-  // 画面左侧厚实大腿 (紧贴盆腔左侧，内侧窄腿缝，膝部平齐切口)
-  left_knee:
+  // 画面左侧厚实大腿（人体右大腿：紧贴盆腔左侧，内侧窄腿缝，膝部平齐切口）
+  right_knee:
     'M 232 176 C 242 178, 253 185, 260 192 C 260 212, 254 244, 248 272 C 239 274, 229 273, 221 269 C 223 239, 225 204, 229 181 C 230 177, 231 176, 232 176 Z',
 
-  // 画面左侧小腿 + 向左外撇脚掌 (平齐承接大腿)
-  left_foot:
+  // 画面左侧小腿 + 向左外撇脚掌（人体右小腿/右足：平齐承接大腿）
+  right_foot:
     'M 221 274 C 229 278, 239 279, 247 277 C 243 302, 237 328, 234 348 C 234 355, 226 361, 214 366 C 203 370, 195 366, 198 358 C 200 351, 210 347, 215 339 C 217 319, 219 295, 221 274 Z',
 
-  // 画面右侧厚实前景大腿 (紧贴盆腔右侧，膝部平齐切口)
-  right_knee:
+  // 画面右侧厚实前景大腿（人体左大腿：紧贴盆腔右侧，膝部平齐切口）
+  left_knee:
     'M 268 192 C 276 185, 287 178, 295 177 C 299 181, 306 232, 312 276 C 304 280, 293 280, 285 277 C 278 248, 270 214, 268 196 C 268 194, 268 193, 268 192 Z',
 
-  // 画面右侧前景小腿 + 偏低朝前踏地脚掌 (经典塔科夫前后脚透视差)
-  right_foot:
+  // 画面右侧前景小腿 + 偏低朝前踏地脚掌（人体左小腿/左足：经典塔科夫前后脚透视差）
+  left_foot:
     'M 286 282 C 294 285, 305 285, 313 281 C 320 308, 323 338, 322 364 C 323 376, 320 385, 311 386 C 302 386, 299 377, 302 365 C 301 340, 293 310, 286 282 Z',
 };
 
@@ -498,7 +498,7 @@ function opticalDotColor(state: TarkovSlotStatus['opticalState']): string | null
   return null;
 }
 
-export function TarkovBodyHud({
+export const TarkovBodyHud = React.memo(function TarkovBodyHud({
   isDark,
   hmdStatus,
   slotStatuses,
@@ -606,22 +606,20 @@ export function TarkovBodyHud({
                       d={d}
                       fill="none"
                       stroke={pal.glowColor}
-                      strokeWidth={isGirl ? 6.6 : isCat ? 7.8 : 9.5}
+                      strokeWidth={isGirl ? 8.0 : isCat ? 9.4 : 11.2}
                       strokeLinejoin="round"
                       strokeLinecap="round"
-                      opacity={pal.glowOpacity * (isGirl ? 0.25 : 0.28)}
-                      style={{ filter: isGirl ? 'blur(4px)' : isCat ? 'blur(4.5px)' : 'blur(5px)' }}
+                      opacity={pal.glowOpacity * (isGirl ? 0.14 : 0.16)}
                       pointerEvents="none"
                     />
                     <path
                       d={d}
                       fill="none"
                       stroke={pal.glowColor}
-                      strokeWidth={isGirl ? 3.5 : isCat ? 4.2 : 5.2}
+                      strokeWidth={isGirl ? 4.4 : isCat ? 5.2 : 6.4}
                       strokeLinejoin="round"
                       strokeLinecap="round"
-                      opacity={pal.glowOpacity * (isGirl ? 0.42 : 0.46)}
-                      style={{ filter: isGirl ? 'blur(1.6px)' : isCat ? 'blur(1.8px)' : 'blur(2px)' }}
+                      opacity={pal.glowOpacity * (isGirl ? 0.28 : 0.32)}
                       pointerEvents="none"
                     />
                   </>
@@ -732,7 +730,7 @@ export function TarkovBodyHud({
                       : undefined
                 }
               >
-                {/* 外层柔和磷光扩散晕 (模拟参考图浓郁绿色霓虹边缘光晕) */}
+                {/* 外层柔和磷光扩散晕（轻量双层半透描边，免去每帧 22 次高斯模糊重光栅化） */}
                 {pal.glowOpacity > 0.05 && (
                   <>
                     <path
@@ -742,20 +740,19 @@ export function TarkovBodyHud({
                       strokeWidth={
                         isGirl
                           ? isHover || isSelected
-                            ? 8.2
-                            : 6.4
+                            ? 9.6
+                            : 7.8
                           : isCat
                             ? isHover || isSelected
-                              ? 9.8
-                              : 7.8
+                              ? 11.4
+                              : 9.2
                             : isHover || isSelected
-                              ? 12
-                              : 9.5
+                              ? 13.6
+                              : 11.0
                       }
                       strokeLinejoin="round"
                       strokeLinecap="round"
-                      opacity={pal.glowOpacity * (isSelected ? 0.34 : isGirl ? 0.22 : 0.24)}
-                      style={{ filter: isGirl ? 'blur(4px)' : isCat ? 'blur(4.5px)' : 'blur(5px)' }}
+                      opacity={pal.glowOpacity * (isSelected ? 0.20 : isGirl ? 0.13 : 0.15)}
                       pointerEvents="none"
                     />
                     <path
@@ -765,20 +762,19 @@ export function TarkovBodyHud({
                       strokeWidth={
                         isGirl
                           ? isHover || isSelected
-                            ? 4.4
-                            : 3.4
+                            ? 5.2
+                            : 4.2
                           : isCat
                             ? isHover || isSelected
-                              ? 5.2
-                              : 4.2
+                              ? 6.2
+                              : 5.0
                             : isHover || isSelected
-                              ? 6.5
-                              : 5.2
+                              ? 7.4
+                              : 6.2
                       }
                       strokeLinejoin="round"
                       strokeLinecap="round"
-                      opacity={pal.glowOpacity * (isSelected ? 0.52 : isGirl ? 0.38 : 0.42)}
-                      style={{ filter: isGirl ? 'blur(1.6px)' : isCat ? 'blur(1.8px)' : 'blur(2px)' }}
+                      opacity={pal.glowOpacity * (isSelected ? 0.36 : isGirl ? 0.26 : 0.29)}
                       pointerEvents="none"
                     />
                   </>
@@ -872,7 +868,7 @@ export function TarkovBodyHud({
 
           // 非 Doorman 在线设备的底部遥测降级展示（光学点亮站数 / 刷新率 / 串流 / 离线）
           const fallbackLeft = (() => {
-            if (!st?.bound) return draggingActive && !isHmd ? '松手自动命名' : '';
+            if (!st?.bound) return draggingActive && !isHmd ? '松手绑定部位' : '';
             if (!st.online) return '离线';
             if (st.detailLeft) return st.detailLeft;
             if (st.opticalState === 'ok') {
@@ -1365,4 +1361,4 @@ export function TarkovBodyHud({
       </svg>
     </div>
   );
-}
+});

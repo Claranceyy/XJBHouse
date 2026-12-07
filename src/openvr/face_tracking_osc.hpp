@@ -14,10 +14,10 @@
 
 namespace lh::face {
 
-// Zero-heap-allocation OSC 1.0 Bundle writer (fits inside single UDP datagram).
+// Zero-heap-allocation OSC 1.0 Bundle writer (sized safely under VRChat OscCore's 4096 B UDP buffer).
 class OscBundleWriter {
  public:
-  static constexpr size_t kCapacity = 8192;
+  static constexpr size_t kCapacity = 3840;
 
   OscBundleWriter();
   void Reset();
@@ -95,12 +95,15 @@ class AvatarOscTable {
   void InvalidateDelta();
 
   // Emits changed parameters into writer using UE v2 values + optional custom rules.
+  // When `onFlush` is provided and the current bundle reaches capacity, `onFlush(writer)` is called
+  // to transmit & reset `writer` so large full-sync frames never drop messages or overflow VRChat's UDP buffer.
   void EmitFrame(
       const std::array<float, kUeCount>& values,
       float deadband,
       bool allowBinary,
       const std::vector<FaceCustomRule>& customRules,
-      OscBundleWriter& writer);
+      OscBundleWriter& writer,
+      const std::function<void(OscBundleWriter&)>& onFlush = nullptr);
 
   const std::string& AvatarId() const { return avatarId_; }
   const std::string& AvatarName() const { return avatarName_; }

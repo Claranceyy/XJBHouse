@@ -48,7 +48,10 @@ export function PixelAuroraBackdrop({
   const rgbKey = accentRgb ? `${accentRgb[0]},${accentRgb[1]},${accentRgb[2]}` : 'default';
 
   useEffect(() => {
-    drawOnceRef.current?.(performance.now());
+    if (!isDark) {
+      drawOnceRef.current?.(performance.now());
+    }
+    syncRunStateRef.current?.();
   }, [isDark, rgbKey]);
 
   useEffect(() => {
@@ -237,7 +240,7 @@ export function PixelAuroraBackdrop({
 
     const tick = (nowMs: number) => {
       raf = 0;
-      if (disposed || document.hidden || pausedRef.current || reduced) return;
+      if (disposed || document.hidden || pausedRef.current || darkRef.current || reduced) return;
       if (nowMs - lastDrawMs >= FRAME_INTERVAL_MS) {
         drawFrame(nowMs);
       }
@@ -246,13 +249,17 @@ export function PixelAuroraBackdrop({
 
     const syncRunState = () => {
       if (disposed) return;
-      const shouldAnimate = !document.hidden && !pausedRef.current && !reduced;
+      // Pixel stream canvas is hidden (opacity-0) in dark mode / VR overlay: sleep at 0 FPS.
+      const shouldAnimate = !document.hidden && !pausedRef.current && !darkRef.current && !reduced;
       if (shouldAnimate) {
         if (raf === 0) {
           raf = window.requestAnimationFrame(tick);
         }
       } else {
         stopLoop();
+        if (darkRef.current && stripW > 0 && stripH > 0) {
+          ctx.clearRect(0, 0, stripW, stripH);
+        }
       }
     };
 
@@ -260,7 +267,9 @@ export function PixelAuroraBackdrop({
     syncRunStateRef.current = syncRunState;
 
     rebuildGeometry();
-    drawFrame(performance.now());
+    if (!darkRef.current) {
+      drawFrame(performance.now());
+    }
     syncRunState();
 
     let resizeRaf = 0;

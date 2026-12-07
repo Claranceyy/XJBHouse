@@ -3,10 +3,68 @@ import type { BridgeDongle } from './types';
 const BINS = 81; // 2400..2480 MHz
 const ALIGNED_SLOTS = 80; // 16 hop channels × 5 MHz (2402..2481 MHz), bin index = 2 + slot
 const WF_ROWS = 48;
+const MAX_LINK_SAMPLES = 90;
+
+export interface RfLinkSample {
+  tMs: number;
+  avgLoss: number | null;
+  avgRssi: number | null;
+  activeCount: number;
+}
+
+export function computeDongleLinkMetrics(dongle: BridgeDongle | null): {
+  avgLoss: number | null;
+  avgRssi: number | null;
+  activeCount: number;
+} {
+  if (!dongle || !Array.isArray(dongle.slots)) {
+    return { avgLoss: null, avgRssi: null, activeCount: 0 };
+  }
+  const activeSlots = dongle.slots.filter((s) => Boolean(s && s.active));
+  if (activeSlots.length === 0) {
+    return { avgLoss: null, avgRssi: null, activeCount: 0 };
+  }
+  let lossSum = 0;
+  let lossCount = 0;
+  let rssiSum = 0;
+  let rssiCount = 0;
+  for (const s of activeSlots) {
+    if (typeof s.lossPercent === 'number' && Number.isFinite(s.lossPercent) && s.lossPercent >= 0) {
+      lossSum += Math.min(100, s.lossPercent);
+      lossCount += 1;
+    }
+    const rssi =
+      typeof s.rssiDongle === 'number' && Number.isFinite(s.rssiDongle) && s.rssiDongle < 0
+        ? s.rssiDongle
+        : typeof s.rssiDevice === 'number' && Number.isFinite(s.rssiDevice) && s.rssiDevice < 0
+          ? s.rssiDevice
+          : 0;
+    if (rssi < 0) {
+      rssiSum += rssi;
+      rssiCount += 1;
+    }
+  }
+  return {
+    avgLoss: lossCount > 0 ? lossSum / lossCount : null,
+    avgRssi: rssiCount > 0 ? rssiSum / rssiCount : null,
+    activeCount: activeSlots.length,
+  };
+}
 
 function negDbmToNorm(negDbm: number | undefined): number {
   if (negDbm === undefined || negDbm >= 250) return 0;
   return Math.max(0.04, Math.min(1.0, (98 - negDbm) / 54));
+}
+
+function syncCanvasBackingSize(canvas: HTMLCanvasElement, dpr: number): void {
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const tw = Math.max(1, Math.round(rect.width * dpr));
+  const th = Math.max(1, Math.round(rect.height * dpr));
+  if (canvas.width !== tw || canvas.height !== th) {
+    canvas.width = tw;
+    canvas.height = th;
+  }
 }
 
 export class RfAndTopologyRenderer {
@@ -36,6 +94,256 @@ export class RfAndTopologyRenderer {
   private lastSeq = 0;
   private lastDrawMs = 0;
   private scanBeamPhase = 0;
+
+  // Per-dongle rolling link quality history (avg loss % & avg RSSI dBm)
+  private linkHistory = new Map<string, RfLinkSample[]>();
+
+  public pushLinkSample(dongle: BridgeDongle | null, nowMs = performance.now()): RfLinkSample | null {
+    if (!dongle?.serial) return null;
+    const metrics = computeDongleLinkMetrics(dongle);
+    const list = this.linkHistory.get(dongle.serial) ?? [];
+    const prev = list.length > 0 ? list[list.length - 1] : null;
+    if (prev && nowMs - prev.tMs < 250 && prev.activeCount === metrics.activeCount) {
+      prev.avgLoss = metrics.avgLoss;
+      prev.avgRssi = metrics.avgRssi;
+      return prev;
+    }
+    const sample: RfLinkSample = {
+      tMs: nowMs,
+      avgLoss: metrics.avgLoss,
+      avgRssi: metrics.avgRssi,
+      activeCount: metrics.activeCount,
+    };
+    list.push(sample);
+    if (list.length > MAX_LINK_SAMPLES) {
+      list.splice(0, list.length - MAX_LINK_SAMPLES);
+    }
+    this.linkHistory.set(dongle.serial, list);
+    return sample;
+  }
+
+  public clearLinkHistory(serial?: string): void {
+    if (serial) {
+      this.linkHistory.delete(serial);
+    } else {
+      this.linkHistory.clear();
+    }
+  }
+
+  public drawLinkTrend(
+    canvas: HTMLCanvasElement,
+    dongle: BridgeDongle | null,
+    isDark: boolean,
+  ): void {
+    const dpr = window.devicePixelRatio || 1;
+    syncCanvasBackingSize(canvas, dpr);
+    const w = canvas.width;
+    const h = canvas.height;
+    if (!w || !h) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.clearRect(0, 0, w, h);
+
+    const padL = Math.round(30 * dpr);
+    const padR = Math.round(28 * dpr);
+    const padT = Math.round(18 * dpr);
+    const padB = Math.round(6 * dpr);
+    const plotW = Math.max(20, w - padL - padR);
+    const plotH = Math.max(20, h - padT - padB);
+
+    const samples = dongle?.serial ? (this.linkHistory.get(dongle.serial) ?? []) : [];
+    let peakLoss = 0;
+    let hasAnySignal = false;
+    let hasAnyLoss = false;
+    for (const s of samples) {
+      if (s.avgLoss !== null) {
+        hasAnyLoss = true;
+        if (s.avgLoss > peakLoss) peakLoss = s.avgLoss;
+      }
+      if (s.avgRssi !== null) {
+        hasAnySignal = true;
+      }
+    }
+
+    const rssiMin = -95;
+    const rssiMax = -35;
+    const lossMax = Math.min(100, Math.max(10, Math.ceil(peakLoss / 5) * 5));
+
+    const yForRssi = (dbm: number) => {
+      const t = Math.max(0, Math.min(1, (dbm - rssiMin) / (rssiMax - rssiMin)));
+      return padT + plotH * (1 - t);
+    };
+    const yForLoss = (pct: number) => {
+      const t = Math.max(0, Math.min(1, pct / lossMax));
+      return padT + plotH * (1 - t);
+    };
+    const xForIndex = (idx: number, count: number) => {
+      const slotFromRight = count - 1 - idx;
+      const frac = 1 - slotFromRight / Math.max(1, MAX_LINK_SAMPLES - 1);
+      return padL + frac * plotW;
+    };
+
+    // Subtle horizontal grid lines (3 ticks) & vertical 15s time markers
+    ctx.strokeStyle = isDark ? 'rgba(255, 255, 255, 0.06)' : 'rgba(24, 24, 27, 0.08)';
+    ctx.lineWidth = Math.max(1, Math.round(1 * dpr));
+    ctx.beginPath();
+    for (const frac of [0, 0.5, 1]) {
+      const gy = Math.round(padT + plotH * frac) + 0.5;
+      ctx.moveTo(padL, gy);
+      ctx.lineTo(padL + plotW, gy);
+    }
+    for (let step = 15; step < MAX_LINK_SAMPLES; step += 15) {
+      const gx = Math.round(padL + (1 - step / (MAX_LINK_SAMPLES - 1)) * plotW) + 0.5;
+      ctx.moveTo(gx, padT);
+      ctx.lineTo(gx, padT + plotH);
+    }
+    ctx.stroke();
+
+    // Axis scale labels: Left = RSSI dBm (Teal), Right = Loss % (Amber/Coral)
+    const axisFont = `600 ${Math.round(9 * dpr)}px ui-monospace, SFMono-Regular, Consolas, monospace`;
+    ctx.font = axisFont;
+    ctx.textBaseline = 'middle';
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = isDark ? 'rgba(104, 174, 162, 0.78)' : 'rgba(13, 148, 136, 0.85)';
+    ctx.fillText(`${rssiMax}`, padL - 4 * dpr, padT + 2 * dpr);
+    ctx.fillText(`${Math.round((rssiMin + rssiMax) / 2)}`, padL - 4 * dpr, padT + plotH * 0.5);
+    ctx.fillText(`${rssiMin}`, padL - 4 * dpr, padT + plotH - 2 * dpr);
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = isDark ? 'rgba(251, 146, 60, 0.80)' : 'rgba(217, 119, 6, 0.88)';
+    ctx.fillText(`${lossMax}%`, padL + plotW + 4 * dpr, padT + 2 * dpr);
+    ctx.fillText(`${Math.round(lossMax / 2)}%`, padL + plotW + 4 * dpr, padT + plotH * 0.5);
+    ctx.fillText('0%', padL + plotW + 4 * dpr, padT + plotH - 2 * dpr);
+
+    // Compact top legend strip
+    const legendY = Math.round(9 * dpr);
+    const sigColor = isDark ? '#5eead4' : '#0d9488';
+    const lossColor = peakLoss >= 8 ? (isDark ? '#fb7185' : '#e11d48') : isDark ? '#fbbf24' : '#d97706';
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = sigColor;
+    ctx.fillRect(padL, legendY - 1 * dpr, 10 * dpr, 2 * dpr);
+    ctx.fillStyle = isDark ? 'rgba(212, 212, 216, 0.82)' : 'rgba(63, 63, 70, 0.88)';
+    ctx.fillText('信号 dBm', padL + 13 * dpr, legendY);
+
+    const lossLegendX = padL + 66 * dpr;
+    ctx.fillStyle = lossColor;
+    ctx.fillRect(lossLegendX, legendY - 1 * dpr, 10 * dpr, 2 * dpr);
+    ctx.fillStyle = isDark ? 'rgba(212, 212, 216, 0.82)' : 'rgba(63, 63, 70, 0.88)';
+    ctx.fillText('平均丢包 %', lossLegendX + 13 * dpr, legendY);
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = isDark ? 'rgba(161, 161, 170, 0.72)' : 'rgba(113, 113, 122, 0.82)';
+    ctx.fillText(`近 ${MAX_LINK_SAMPLES}s`, padL + plotW, legendY);
+
+    if (!dongle || (!hasAnySignal && !hasAnyLoss)) {
+      ctx.textAlign = 'center';
+      ctx.font = `500 ${Math.round(10.5 * dpr)}px Inter, "Segoe UI", sans-serif`;
+      ctx.fillStyle = isDark ? 'rgba(161, 161, 170, 0.65)' : 'rgba(113, 113, 122, 0.78)';
+      ctx.fillText(
+        dongle ? '等待追踪器在线信号…' : '未连接 Doorman 接收器',
+        padL + plotW * 0.5,
+        padT + plotH * 0.5,
+      );
+      ctx.textAlign = 'start';
+      ctx.textBaseline = 'alphabetic';
+      return;
+    }
+
+    const drawSeries = (
+      pick: (s: RfLinkSample) => number | null,
+      toY: (v: number) => number,
+      strokeColor: string,
+      fillTop: string,
+      fillBottom: string,
+    ) => {
+      const n = samples.length;
+      if (n === 0) return;
+
+      // Split into contiguous valid segments
+      const segments: Array<Array<{ x: number; y: number }>> = [];
+      let cur: Array<{ x: number; y: number }> = [];
+      for (let i = 0; i < n; i += 1) {
+        const val = pick(samples[i]);
+        if (val === null || !Number.isFinite(val)) {
+          if (cur.length > 0) {
+            segments.push(cur);
+            cur = [];
+          }
+          continue;
+        }
+        cur.push({ x: xForIndex(i, n), y: toY(val) });
+      }
+      if (cur.length > 0) segments.push(cur);
+      if (segments.length === 0) return;
+
+      const baseY = padT + plotH;
+      const grad = ctx.createLinearGradient(0, padT, 0, baseY);
+      grad.addColorStop(0, fillTop);
+      grad.addColorStop(1, fillBottom);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padL, padT - 2 * dpr, plotW + 2 * dpr, plotH + 4 * dpr);
+      ctx.clip();
+
+      for (const seg of segments) {
+        if (seg.length >= 2) {
+          ctx.beginPath();
+          ctx.moveTo(seg[0].x, baseY);
+          for (const pt of seg) ctx.lineTo(pt.x, pt.y);
+          ctx.lineTo(seg[seg.length - 1].x, baseY);
+          ctx.closePath();
+          ctx.fillStyle = grad;
+          ctx.fill();
+
+          ctx.beginPath();
+          ctx.moveTo(seg[0].x, seg[0].y);
+          for (let j = 1; j < seg.length; j += 1) {
+            ctx.lineTo(seg[j].x, seg[j].y);
+          }
+          ctx.strokeStyle = strokeColor;
+          ctx.lineWidth = 1.65 * dpr;
+          ctx.lineJoin = 'round';
+          ctx.lineCap = 'round';
+          ctx.stroke();
+        }
+        const last = seg[seg.length - 1];
+        ctx.beginPath();
+        ctx.arc(last.x, last.y, 2.5 * dpr, 0, Math.PI * 2);
+        ctx.fillStyle = strokeColor;
+        ctx.fill();
+      }
+      ctx.restore();
+    };
+
+    // Draw Signal first (soft backdrop), then Loss on top (warning priority)
+    drawSeries(
+      (s) => s.avgRssi,
+      yForRssi,
+      sigColor,
+      isDark ? 'rgba(94, 234, 212, 0.22)' : 'rgba(13, 148, 136, 0.16)',
+      isDark ? 'rgba(94, 234, 212, 0.01)' : 'rgba(13, 148, 136, 0.01)',
+    );
+    drawSeries(
+      (s) => s.avgLoss,
+      yForLoss,
+      lossColor,
+      peakLoss >= 8
+        ? isDark
+          ? 'rgba(251, 113, 133, 0.24)'
+          : 'rgba(225, 29, 72, 0.16)'
+        : isDark
+          ? 'rgba(251, 191, 36, 0.20)'
+          : 'rgba(217, 119, 6, 0.14)',
+      'rgba(251, 191, 36, 0.0)',
+    );
+
+    ctx.textAlign = 'start';
+    ctx.textBaseline = 'alphabetic';
+  }
 
   public clearWaterfall(): void {
     for (let r = 0; r < WF_ROWS; r++) {
@@ -74,13 +382,7 @@ export class RfAndTopologyRenderer {
     this.lastDrawMs = nowMs;
 
     const dpr = window.devicePixelRatio || 1;
-    if (!canvas.width || !canvas.height) {
-      const rect = canvas.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        canvas.width = Math.round(rect.width * dpr);
-        canvas.height = Math.round(rect.height * dpr);
-      }
-    }
+    syncCanvasBackingSize(canvas, dpr);
     const w = canvas.width;
     const h = canvas.height;
     if (!w || !h) return;
@@ -193,11 +495,11 @@ export class RfAndTopologyRenderer {
       this.scanBeamPhase = (this.scanBeamPhase + 0.14) % 1.0;
     }
 
-    const padY = 18 * dpr;
-    const topH = h * 0.45;
-    const axisH = 18 * dpr;
+    const padY = Math.round(20 * dpr);
+    const topH = Math.round(h * 0.45);
+    const axisH = Math.round(20 * dpr);
     const wfTop = topH + axisH;
-    const wfH = Math.max(24, h - wfTop - 4 * dpr);
+    const wfH = Math.max(24, h - wfTop - Math.round(4 * dpr));
     const laneW = w / 16;
     const cw = w / ALIGNED_SLOTS;
 
@@ -239,8 +541,10 @@ export class RfAndTopologyRenderer {
     }
 
     // Standard 2.4 GHz Wi-Fi 1 / 6 / 11 (20 MHz around 2412 / 2437 / 2462 MHz) subtle reference markers
-    ctx.font = `600 ${Math.round(8.5 * dpr)}px ui-monospace, SFMono-Regular, Consolas, monospace`;
+    ctx.font = `600 ${Math.round(10 * dpr)}px ui-monospace, SFMono-Regular, Consolas, monospace`;
     ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const bandLabelY = Math.round(11 * dpr);
     for (const band of [
       { label: 'Wi-Fi 1', centerMHz: 2412 },
       { label: 'Wi-Fi 6', centerMHz: 2437 },
@@ -248,16 +552,17 @@ export class RfAndTopologyRenderer {
     ]) {
       const s0 = Math.max(0, band.centerMHz - 10 - 2402);
       const s1 = Math.min(ALIGNED_SLOTS, band.centerMHz + 10 - 2402);
-      const x0 = s0 * cw;
-      const bwBand = (s1 - s0) * cw;
+      const x0 = Math.round(s0 * cw);
+      const bwBand = Math.round((s1 - s0) * cw);
       ctx.fillStyle = isDark ? 'rgba(255, 255, 255, 0.018)' : 'rgba(24, 24, 27, 0.028)';
       ctx.fillRect(x0, 0, bwBand, topH);
       ctx.fillStyle = isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(24, 24, 27, 0.16)';
-      ctx.fillRect(x0 + 2 * dpr, 2 * dpr, bwBand - 4 * dpr, 1 * dpr);
-      ctx.fillStyle = isDark ? 'rgba(212, 212, 216, 0.48)' : 'rgba(82, 82, 91, 0.65)';
-      ctx.fillText(band.label, x0 + bwBand * 0.5, 13 * dpr);
+      ctx.fillRect(x0 + Math.round(2 * dpr), Math.round(2 * dpr), bwBand - Math.round(4 * dpr), Math.max(1, Math.round(1 * dpr)));
+      ctx.fillStyle = isDark ? 'rgba(212, 212, 216, 0.62)' : 'rgba(82, 82, 91, 0.78)';
+      ctx.fillText(band.label, Math.round(x0 + bwBand * 0.5), bandLabelY);
     }
     ctx.textAlign = 'start';
+    ctx.textBaseline = 'alphabetic';
 
     // Whisper-subtle monochrome scan cursor while continuous diagnostics is active
     if (dongle.diag.active) {
@@ -387,13 +692,15 @@ export class RfAndTopologyRenderer {
 
     // 2. Centered Channel Lane Header Strip (C0..C15) + Active Firmware Channel Marker + Disabled Red Tag
     ctx.fillStyle = isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(24, 24, 27, 0.08)';
-    ctx.fillRect(0, topH + 1 * dpr, w, 1 * dpr);
+    ctx.fillRect(0, topH + Math.round(1 * dpr), w, Math.max(1, Math.round(1 * dpr)));
 
-    ctx.font = `600 ${Math.round(9.5 * dpr)}px ui-monospace, SFMono-Regular, Consolas, monospace`;
+    ctx.font = `600 ${Math.round(10.5 * dpr)}px ui-monospace, SFMono-Regular, Consolas, monospace`;
     ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const axisMidY = Math.round(topH + axisH * 0.5 + 0.5 * dpr);
     const curRfCh = dongle.currentChannel ?? 0;
     for (let k = 0; k < 16; k++) {
-      const cx = (k + 0.5) * laneW;
+      const cx = Math.round((k + 0.5) * laneW);
       const enabled = ((dongle.homeMask >> k) & 1) !== 0;
       const activeOn = ((dongle.channelMask >> k) & 1) !== 0;
       const hc = dongle.hopChannels[k];
@@ -401,23 +708,27 @@ export class RfAndTopologyRenderer {
       const isCurrent = curRfCh > 0 && curRfCh === hopRf && activeOn;
       const hovered = hoveredHop === k;
       if (!enabled) {
+        const rx = Math.round(k * laneW + 2 * dpr);
+        const ry = Math.round(topH + 2 * dpr);
+        const rw = Math.round(laneW - 4 * dpr);
+        const rhBox = Math.round(axisH - 4 * dpr);
         ctx.fillStyle = isDark ? 'rgba(244, 63, 94, 0.24)' : 'rgba(225, 29, 72, 0.16)';
-        ctx.fillRect(k * laneW + 2 * dpr, topH + 2 * dpr, laneW - 4 * dpr, axisH - 4 * dpr);
+        ctx.fillRect(rx, ry, rw, rhBox);
         ctx.strokeStyle = isDark ? 'rgba(251, 113, 133, 0.48)' : 'rgba(225, 29, 72, 0.38)';
-        ctx.lineWidth = 1 * dpr;
-        ctx.strokeRect(
-          k * laneW + 2.5 * dpr,
-          topH + 2.5 * dpr,
-          laneW - 5 * dpr,
-          axisH - 5 * dpr,
-        );
+        ctx.lineWidth = Math.max(1, Math.round(1 * dpr));
+        ctx.strokeRect(rx + 0.5, ry + 0.5, rw - 1, rhBox - 1);
         ctx.fillStyle = isDark ? '#fda4af' : '#be123c';
-        ctx.fillText(`✕C${k}`, cx, topH + 13 * dpr);
+        ctx.fillText(`✕C${k}`, cx, axisMidY);
         continue;
       }
       if (isCurrent) {
         ctx.fillStyle = isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(24, 24, 27, 0.12)';
-        ctx.fillRect(k * laneW + 2 * dpr, topH + 2 * dpr, laneW - 4 * dpr, axisH - 4 * dpr);
+        ctx.fillRect(
+          Math.round(k * laneW + 2 * dpr),
+          Math.round(topH + 2 * dpr),
+          Math.round(laneW - 4 * dpr),
+          Math.round(axisH - 4 * dpr),
+        );
       }
       ctx.fillStyle =
         hovered || isCurrent
@@ -426,14 +737,15 @@ export class RfAndTopologyRenderer {
             : '#09090b'
           : activeOn
             ? isDark
-              ? 'rgba(212, 212, 216, 0.85)'
-              : 'rgba(39, 39, 42, 0.85)'
+              ? 'rgba(228, 228, 231, 0.92)'
+              : 'rgba(39, 39, 42, 0.90)'
             : isDark
-              ? '#d8a856'
+              ? '#e2b566'
               : '#b88026';
-      ctx.fillText(`C${k}`, cx, topH + 13 * dpr);
+      ctx.fillText(`C${k}`, cx, axisMidY);
     }
     ctx.textAlign = 'start';
+    ctx.textBaseline = 'alphabetic';
 
     // 3. Smooth Sub-Pixel Continuous Pixel Waterfall (Calibrated Studio Palette)
     ctx.save();
@@ -507,13 +819,7 @@ export class RfAndTopologyRenderer {
     isDark: boolean,
   ): void {
     const dpr = window.devicePixelRatio || 1;
-    if (!canvas.width || !canvas.height) {
-      const rect = canvas.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        canvas.width = Math.round(rect.width * dpr);
-        canvas.height = Math.round(rect.height * dpr);
-      }
-    }
+    syncCanvasBackingSize(canvas, dpr);
     const w = canvas.width;
     const h = canvas.height;
     if (!w || !h) return;

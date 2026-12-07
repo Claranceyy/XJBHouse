@@ -1503,32 +1503,39 @@ void Ui::SettingsPage() {
     if (ImGui::Checkbox(label, &v)) set(key, v, label);
     if (help) Tip(help);
   };
-  auto slider = [&](const char* key, const char* label, const char* help) {
+  auto pctSlider = [&](const char* key, const char* label) {
     static std::map<std::string, float> editing;
-    float v = editing.count(key) ? editing[key] : st.value(key, 60.f);
+    float v = editing.count(key) ? editing[key] : st.value(key, 50.f);
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 20);
-    if (ImGui::SliderFloat(label, &v, 0, 150, "%.0f ms")) editing[key] = std::round(v / 5) * 5;
-    Tip(help);
-    if (ImGui::IsItemDeactivatedAfterEdit()) { set(key, editing[key], label); editing.erase(key); }
+    if (ImGui::SliderFloat(label, &v, 0, 100, "%.0f%%")) editing[key] = std::clamp(std::round(v / 5.f) * 5.f, 0.f, 100.f);
+    if (ImGui::IsItemDeactivatedAfterEdit()) { set(key, int(std::lround(editing[key])), label); editing.erase(key); }
   };
-  ImGui::SeparatorText("Output");
-  slider("positionSmoothingMs", "Position smoothing", "Higher is steadier, lower reacts faster");
-  slider("rotationSmoothingMs", "Rotation smoothing", "Higher is steadier, lower reacts faster");
-  toggle("predictWithAcceleration", "Acceleration prediction", "Less lag on fast moves");
+  auto applyPreset = [&](int pred, int jitter, int fly, const char* label) {
+    set("predictionLevel", pred, label);
+    set("antiJitterLevel", jitter, label);
+    set("antiFlyLevel", fly, label);
+  };
+  ImGui::SeparatorText("Tracking parameters");
+  if (ImGui::Button("Pure stock")) applyPreset(100, 0, 0, "Pure stock");
+  ImGui::SameLine();
+  if (ImGui::Button("Balanced default")) applyPreset(50, 50, 50, "Balanced default");
+  pctSlider("predictionLevel", "Prediction");
+  pctSlider("antiJitterLevel", "Anti-jitter");
+  pctSlider("antiFlyLevel", "Anti-fly");
   ImGui::SeparatorText("Mixed basestations (experimental)");
   toggle("mixedLight", "Enabled");
   ImGui::BeginDisabled(!st.value("mixedLight", false));
   ImGui::Indent();
   toggle("mixedLightControllers", "Controllers use both kinds");
   toggle("mixedLightTrackers", "Trackers use both kinds");
-  toggle("mixedLightScout", "Headset times the 2.0 stations", "Fewer blips");
-  toggle("mixedLightRotorReference", "Rotor reference", "The headset measures the 2.0 rotor wobble for the other devices");
-  toggle("mixedLightPreferLh2", "1.0 as fallback only", "Use 1.0 light only when 2.0 doesn't see a device well");
+  toggle("mixedLightScout", "Headset times the 2.0 stations");
+  toggle("mixedLightRotorReference", "Rotor reference");
+  toggle("mixedLightPreferLh2", "1.0 as fallback only");
   ImGui::Unindent();
   ImGui::EndDisabled();
   ImGui::SeparatorText("Room");
   ImGui::BeginDisabled(!steamvr);
-  toggle("useSteamVRRooms", "Use SteamVR's rooms", "Restart SteamVR after changing it");
+  toggle("useSteamVRRooms", "SteamVR room calibration (PCVR headsets only)", "Restart SteamVR after changing it");
   ImGui::EndDisabled();
 }
 

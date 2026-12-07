@@ -1645,3 +1645,122 @@ export function HConfirmDialog({
     </Dialog>
   );
 }
+
+export function HCollapse({
+  open,
+  children,
+  className = '',
+  innerClassName = '',
+  unmountOnExit = false,
+  allowOverflowWhenOpen = true,
+  onExpanded,
+}: {
+  open: boolean;
+  children: React.ReactNode;
+  className?: string;
+  innerClassName?: string;
+  unmountOnExit?: boolean;
+  allowOverflowWhenOpen?: boolean;
+  onExpanded?: () => void;
+}) {
+  const [mounted, setMounted] = useState(() => (unmountOnExit ? open : true));
+  const mountedRef = useRef(mounted);
+  mountedRef.current = mounted;
+  const [visualOpen, setVisualOpen] = useState(open);
+  const [settledOpen, setSettledOpen] = useState(open);
+  const prevOpenRef = useRef(open);
+  const expandNotifiedRef = useRef(open);
+  const onExpandedRef = useRef(onExpanded);
+  onExpandedRef.current = onExpanded;
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  const finishOpenSettle = () => {
+    setSettledOpen(true);
+    if (!expandNotifiedRef.current) {
+      expandNotifiedRef.current = true;
+      onExpandedRef.current?.();
+    }
+  };
+
+  useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+
+    if (open) {
+      if (!wasOpen) {
+        expandNotifiedRef.current = false;
+      }
+      let raf = 0;
+      if (!mountedRef.current) {
+        mountedRef.current = true;
+        setMounted(true);
+        setSettledOpen(false);
+        setVisualOpen(false);
+        raf = window.requestAnimationFrame(() => {
+          if (rootRef.current) {
+            void rootRef.current.offsetHeight;
+          }
+          setVisualOpen(true);
+        });
+      } else {
+        setVisualOpen(true);
+      }
+
+      // Fallback timer for prefers-reduced-motion or backgrounded tabs where transitionend may not fire
+      const fallbackMs = prefersReducedMotion() ? 170 : 450;
+      const timer = window.setTimeout(() => {
+        finishOpenSettle();
+      }, fallbackMs);
+
+      return () => {
+        if (raf) window.cancelAnimationFrame(raf);
+        window.clearTimeout(timer);
+      };
+    }
+
+    expandNotifiedRef.current = false;
+    setSettledOpen(false);
+    setVisualOpen(false);
+    if (!unmountOnExit) return;
+
+    const unmountMs = prefersReducedMotion() ? 170 : 320;
+    const timer = window.setTimeout(() => {
+      mountedRef.current = false;
+      setMounted(false);
+    }, unmountMs);
+    return () => window.clearTimeout(timer);
+  }, [open, unmountOnExit]);
+
+  const isExpanded = open && visualOpen;
+  const overflowCls =
+    isExpanded && settledOpen && allowOverflowWhenOpen ? 'overflow-visible' : 'overflow-hidden';
+
+  return (
+    <div
+      ref={rootRef}
+      data-open={isExpanded ? 'true' : 'false'}
+      aria-hidden={!open || undefined}
+      inert={!open ? true : undefined}
+      onTransitionEnd={(e) => {
+        if (e.target !== e.currentTarget || e.propertyName !== 'grid-template-rows') return;
+        if (open) {
+          finishOpenSettle();
+        } else if (unmountOnExit) {
+          mountedRef.current = false;
+          setMounted(false);
+        }
+      }}
+      className={`xjb-collapse ${!open ? 'pointer-events-none' : ''} ${className}`}
+    >
+      <div className={`min-h-0 ${overflowCls}`}>
+        {mounted ? (
+          innerClassName ? (
+            <div className={innerClassName}>{children}</div>
+          ) : (
+            children
+          )
+        ) : null}
+      </div>
+    </div>
+  );
+}

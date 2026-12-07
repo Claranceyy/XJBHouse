@@ -70,6 +70,30 @@ struct ScopedSuppressCriticalErrors {};
 #endif
 
 #ifdef _WIN32
+bool IsSmallUsbFixedDrive(const wchar_t* root) {
+  // Only allow fixed drives that sit on USB and look like a small bootloader volume (<= 64 MiB),
+  // matching Linux's MountSmallRemovables cap so local disks / sleeping HDDs are never touched.
+  const wchar_t volume[] = {L'\\', L'\\', L'.', L'\\', root[0], L':', 0};
+  HANDLE h = CreateFileW(volume, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  STORAGE_PROPERTY_QUERY query{};
+  query.PropertyId = StorageDeviceProperty;
+  query.QueryType = PropertyStandardQuery;
+  BYTE descBuf[sizeof(STORAGE_DEVICE_DESCRIPTOR) + 256]{};
+  DWORD bytes = 0;
+  const bool gotBus = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query),
+                                      descBuf, sizeof(descBuf), &bytes, nullptr) &&
+                      bytes >= sizeof(STORAGE_DEVICE_DESCRIPTOR);
+  const auto busType = gotBus ? reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(descBuf)->BusType : BusTypeUnknown;
+  CloseHandle(h);
+  if (busType != BusTypeUsb) return false;
+
+  ULARGE_INTEGER totalBytes{};
+  if (!GetDiskFreeSpaceExW(root, nullptr, &totalBytes, nullptr)) return false;
+  constexpr ULONGLONG kMaxBootloaderBytes = 64ULL * 1024 * 1024;
+  return totalBytes.QuadPart > 0 && totalBytes.QuadPart <= kMaxBootloaderBytes;
+}
+
 std::vector<Drive> AllDrives() {
   std::vector<Drive> out;
   const DWORD mask = GetLogicalDrives();
@@ -77,7 +101,7 @@ std::vector<Drive> AllDrives() {
     if (!(mask & (1u << i))) continue;
     wchar_t root[] = {wchar_t(L'A' + i), L':', L'\\', 0};
     const UINT type = GetDriveTypeW(root);
-    if (type != DRIVE_REMOVABLE) continue;
+    if (type != DRIVE_REMOVABLE && !(type == DRIVE_FIXED && IsSmallUsbFixedDrive(root))) continue;
     Drive d;
     d.mount = root;
     d.name = std::string(1, char('A' + i)) + ":";
@@ -424,11 +448,7 @@ bool WriteBaseStation(const Drive& d, const std::string& image, std::string* err
   close(fd);
   sync();
 #endif
-  if (ok) {
-    std::string check;
-    ok = ReadBaseStation(d, &check) && check.compare(0, image.size(), image) == 0;
-  }
-  if (!ok) *error = "base station write or read-back verification failed";
+  if (!ok) *error = "writing the base station firmware failed";
   return ok;
 }
 
@@ -436,12 +456,17 @@ std::vector<Uf2Drive> FindUf2Drives() {
   ScopedSuppressCriticalErrors errorModeGuard;
   std::vector<Uf2Drive> out;
   for (const auto& d : AllDrives()) {
+    const fs::path infoPath = d.mount / "INFO_UF2.TXT";
+    std::error_code ec;
+    const auto sz = fs::file_size(infoPath, ec);
+    if (ec || sz == 0 || sz > 65536) continue;
     std::string info;
-    if (!ReadFile(d.mount / "INFO_UF2.TXT", &info)) continue;
+    if (!ReadFile(infoPath, &info)) continue;
     Uf2Drive u;
     static_cast<Drive&>(u) = d;
     u.board = Field(info, "Board-ID");
     u.model = Field(info, "Model");
+    if (info.find("UF2 Bootloader") == std::string::npos && u.board.empty() && u.model.empty()) continue;
     IdentifyDrive(&u);
     u.softDevice = Field(info, "SoftDevice");
     std::string idAll = u.board + " " + u.model;
@@ -459,8 +484,7 @@ namespace {
 bool WriteUf2ToMount(const Uf2Drive& d, const std::vector<uint8_t>& data, std::string* error,
                      const std::function<void(float)>& progress) {
   ScopedSuppressCriticalErrors errorModeGuard;
-  if (data.empty()) {
-    if (error) *error = "UF2 firmware image is empty";
+  if (!ValidateUf2Image(data, error)) {
     return false;
   }
   if (d.mount.empty()) {

@@ -2,8 +2,6 @@ import type { TelemetryHmd, TelemetryState } from './types';
 
 export interface RoomRenderOptions {
   showCones: boolean;
-  showRays: boolean;
-  showTrails: boolean;
   isDark: boolean;
   accentRgb?: [number, number, number] | null;
   baseNames?: Record<string, string>;
@@ -79,19 +77,6 @@ function rgbCss(rgb: RGB): string {
   return `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`;
 }
 
-function wrapPi(angle: number): number {
-  let a = angle;
-  while (a > Math.PI) a -= Math.PI * 2;
-  while (a < -Math.PI) a += Math.PI * 2;
-  return a;
-}
-
-/** Local unit ray pointing down base station -Z at horizontal azimuth az and vertical elevation el */
-function localOpticalDir(az: number, el: number): V3 {
-  const ce = Math.cos(el);
-  return [ce * Math.sin(az), Math.sin(el), -ce * Math.cos(az)];
-}
-
 /** Sutherland-Hodgman polygon clipping in camera space against z >= NEAR_Z */
 function clipPolyNear(pts: V3[]): V3[] {
   const out: V3[] = [];
@@ -120,54 +105,6 @@ function clipPolyNear(pts: V3[]): V3[] {
   return out;
 }
 
-/**
- * Solve elevation interval [elA, elB] inside [-halfV, +halfV] where a ray at azimuth `az`
- * intersects the floor plane y = floorY within `reach` meters (valid for any 3D base quaternion,
- * including tilted or upside-down mounts).
- */
-function floorElevationSpan(
-  q: Quat,
-  az: number,
-  halfV: number,
-  heightAboveFloor: number,
-  reach: number,
-): [number, number] | null {
-  if (heightAboveFloor <= 0.02 || reach <= heightAboveFloor) return null;
-  const hWorld = rotateByQuat(q, [Math.sin(az), 0, -Math.cos(az)]);
-  const yWorld = rotateByQuat(q, [0, 1, 0]);
-  const A = hWorld[1];
-  const B = yWorld[1];
-  const targetDy = -heightAboveFloor / reach;
-  const M = Math.hypot(A, B);
-
-  const evalDy = (el: number) => A * Math.cos(el) + B * Math.sin(el);
-  const splits: number[] = [-halfV, halfV];
-
-  if (M > 1e-6 && Math.abs(targetDy) <= M) {
-    const phi = Math.atan2(B, A);
-    const alpha = Math.acos(Math.max(-1, Math.min(1, targetDy / M)));
-    const r1 = wrapPi(phi + alpha);
-    const r2 = wrapPi(phi - alpha);
-    if (r1 > -halfV + 1e-5 && r1 < halfV - 1e-5) splits.push(r1);
-    if (r2 > -halfV + 1e-5 && r2 < halfV - 1e-5 && Math.abs(r2 - r1) > 1e-5) splits.push(r2);
-  }
-
-  splits.sort((u, v) => u - v);
-
-  let elMin = Infinity;
-  let elMax = -Infinity;
-  for (let i = 0; i < splits.length - 1; i++) {
-    const mid = (splits[i] + splits[i + 1]) * 0.5;
-    if (evalDy(mid) <= targetDy + 1e-6) {
-      if (splits[i] < elMin) elMin = splits[i];
-      if (splits[i + 1] > elMax) elMax = splits[i + 1];
-    }
-  }
-
-  if (!Number.isFinite(elMin) || !Number.isFinite(elMax)) return null;
-  return [elMin, elMax];
-}
-
 export class HolographicRoomRenderer {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -185,7 +122,6 @@ export class HolographicRoomRenderer {
   private lastX = 0;
   private lastY = 0;
   private lastState: TelemetryState | null = null;
-  private trailMap = new Map<string, Array<V3>>();
 
   constructor(canvas: HTMLCanvasElement, onInvalidate?: () => void) {
     this.canvas = canvas;
@@ -495,7 +431,7 @@ export class HolographicRoomRenderer {
     this.ctx.fill();
   }
 
-  /** Render real static optical FOV coverage volume & floor footprint for a placed base station */
+  /** Render horizontal optical FOV as a clean ground sector + two lens-to-floor boundary lines */
   private drawBaseOpticalFov(
     tip: V3,
     q: Quat,
@@ -508,115 +444,60 @@ export class HolographicRoomRenderer {
     cam: CameraFrame,
   ): void {
     const ctx = this.ctx;
-    // Lighthouse 2.0: 150° H (±75°), 48° center half-V with elliptical curved-window taper, reach 3.6m
-    // Lighthouse 1.0: 120° H (±60°), 55° center half-V with gentle rounded-corner taper, reach 3.2m
+    // Lighthouse 2.0: 150° H (±75°), floor radius 3.2m; Lighthouse 1.0: 120° H (±60°), floor radius 2.8m
     const halfH = (lh2 ? 75 : 60) * DEG2RAD;
-    const halfV = (lh2 ? 48 : 55) * DEG2RAD;
-    const reach = lh2 ? 3.6 : 3.2;
-    const segH = 10;
-    const segV = 4;
+    const radius = lh2 ? 3.2 : 2.8;
+    const segH = 24;
     const dim = seen ? 1 : 0.55;
-    const ceilY = Math.max(tip[1] + 0.35, floorY + 2.55);
 
-    const elLimit = (az: number): number => {
-      const u = az / halfH;
-      const factor = lh2
-        ? Math.sqrt(Math.max(0.28, 1 - 0.65 * u * u))
-        : Math.sqrt(Math.max(0.45, 1 - 0.4 * u * u));
-      return halfV * factor;
-    };
+    // Project base station optical axis (-Z) onto the horizontal floor plane
+    const optFwd = rotateByQuat(q, [0, 0, -1]);
+    let hx = optFwd[0];
+    let hz = optFwd[2];
+    let hLen = Math.hypot(hx, hz);
+    if (hLen < 1e-4) {
+      const upWorld = rotateByQuat(q, [0, 1, 0]);
+      const s = optFwd[1] < 0 ? 1 : -1;
+      hx = upWorld[0] * s;
+      hz = upWorld[2] * s;
+      hLen = Math.hypot(hx, hz);
+    }
+    if (hLen < 1e-4) return;
+    hx /= hLen;
+    hz /= hLen;
 
-    const castRay = (az: number, el: number): V3 => {
-      const d = rotateByQuat(q, localOpticalDir(az, el));
-      let t = reach;
-      if (d[1] < -1e-4 && tip[1] > floorY) {
-        const tFloor = (floorY - tip[1]) / d[1];
-        if (tFloor > 0 && tFloor < t) {
-          t = tFloor;
-        }
-      } else if (d[1] > 1e-4 && tip[1] < ceilY) {
-        const tCeil = (ceilY - tip[1]) / d[1];
-        if (tCeil > 0 && tCeil < t) {
-          t = tCeil;
-        }
-      }
-      return [tip[0] + d[0] * t, tip[1] + d[1] * t, tip[2] + d[2] * t];
-    };
-
-    // Sample upper (+elLimit(az)) and lower (-elLimit(az)) horizontal arcs from front glass center (tip)
-    const upperArc: V3[] = [];
-    const lowerArc: V3[] = [];
+    const foot: V3 = [tip[0], floorY, tip[2]];
+    const arcPts: V3[] = [];
     for (let i = 0; i <= segH; i++) {
       const az = -halfH + (2 * halfH * i) / segH;
-      const vLim = elLimit(az);
-      upperArc.push(castRay(az, vLim));
-      lowerArc.push(castRay(az, -vLim));
+      const ca = Math.cos(az);
+      const sa = Math.sin(az);
+      const dx = hx * ca - hz * sa;
+      const dz = hx * sa + hz * ca;
+      arcPts.push([foot[0] + dx * radius, floorY, foot[2] + dz * radius]);
     }
 
-    // Sample left (-halfH) and right (+halfH) vertical boundary arcs matching edge elLimit
-    const leftArc: V3[] = [];
-    const rightArc: V3[] = [];
-    const edgeHalfV = elLimit(halfH);
-    for (let j = 0; j <= segV; j++) {
-      const el = -edgeHalfV + (2 * edgeHalfV * j) / segV;
-      leftArc.push(castRay(-halfH, el));
-      rightArc.push(castRay(halfH, el));
-    }
+    const leftEnd = arcPts[0];
+    const rightEnd = arcPts[segH];
 
-    // 1. Floor illumination footprint polygon on y = floorY (1:1 with elLimit(az) taper)
-    const heightAboveFloor = tip[1] - floorY;
-    if (heightAboveFloor > 0.02) {
-      const floorSegs = 12;
-      const edgeA: V3[] = [];
-      const edgeB: V3[] = [];
-      const floorPointAt = (az: number, el: number): V3 => {
-        const d = rotateByQuat(q, localOpticalDir(az, el));
-        const t = d[1] < -1e-4 ? Math.min(reach, heightAboveFloor / -d[1]) : reach;
-        return [tip[0] + d[0] * t, floorY, tip[2] + d[2] * t];
-      };
+    // 1. Ground sector translucent fill + crisp radial & outer-arc borders
+    ctx.fillStyle = rgba(rgb, (dark ? 0.095 : 0.085) * dim);
+    this.fillPoly3([foot, ...arcPts], cam);
 
-      for (let i = 0; i <= floorSegs; i++) {
-        const az = -halfH + (2 * halfH * i) / floorSegs;
-        const span = floorElevationSpan(q, az, elLimit(az), heightAboveFloor, reach);
-        if (!span) continue;
-        edgeA.push(floorPointAt(az, span[0]));
-        edgeB.push(floorPointAt(az, span[1]));
-      }
-
-      if (edgeA.length >= 2) {
-        const floorPoly: V3[] = [...edgeA];
-        for (let i = edgeB.length - 1; i >= 0; i--) {
-          floorPoly.push(edgeB[i]);
-        }
-        ctx.fillStyle = rgba(rgb, (dark ? 0.095 : 0.085) * dim);
-        this.fillPoly3(floorPoly, cam);
-
-        ctx.lineWidth = 1.0 * dpr;
-        ctx.strokeStyle = rgba(rgb, (dark ? 0.48 : 0.44) * dim);
-        this.drawPolyline3(floorPoly, cam, true);
-      }
-    }
-
-    // 2. Translucent side faces (top arc fan, bottom arc fan, left & right side fans)
-    ctx.fillStyle = rgba(rgb, (dark ? 0.055 : 0.05) * dim);
-    this.fillPoly3([tip, ...upperArc], cam);
-    this.fillPoly3([tip, ...lowerArc], cam);
-    this.fillPoly3([tip, ...leftArc], cam);
-    this.fillPoly3([tip, ...rightArc], cam);
-
-    // 3. Crisp thin outer boundary rays (4 corner edges + top/bottom boundary arcs + side arcs)
     ctx.lineWidth = 1.0 * dpr;
-    ctx.strokeStyle = rgba(rgb, (dark ? 0.42 : 0.38) * dim);
-    this.drawLine3(tip, upperArc[0], cam);
-    this.drawLine3(tip, upperArc[segH], cam);
-    this.drawLine3(tip, lowerArc[0], cam);
-    this.drawLine3(tip, lowerArc[segH], cam);
-    this.drawPolyline3(upperArc, cam, false);
-    this.drawPolyline3(lowerArc, cam, false);
+    ctx.strokeStyle = rgba(rgb, (dark ? 0.32 : 0.28) * dim);
+    this.drawLine3(foot, leftEnd, cam);
+    this.drawLine3(foot, rightEnd, cam);
 
-    ctx.strokeStyle = rgba(rgb, (dark ? 0.28 : 0.24) * dim);
-    this.drawPolyline3(leftArc, cam, false);
-    this.drawPolyline3(rightArc, cam, false);
+    ctx.lineWidth = 1.15 * dpr;
+    ctx.strokeStyle = rgba(rgb, (dark ? 0.5 : 0.45) * dim);
+    this.drawPolyline3(arcPts, cam, false);
+
+    // 2. Two crisp 3D rays from base station lens down to the ground sector's left & right corners
+    ctx.lineWidth = 1.2 * dpr;
+    ctx.strokeStyle = rgba(rgb, (dark ? 0.5 : 0.45) * dim);
+    this.drawLine3(tip, leftEnd, cam);
+    this.drawLine3(tip, rightEnd, cam);
   }
 
   /** Render 3D wireframe HMD visor (~17x9x9cm) + ~45cm forward (-Z) gaze cone & ray */
@@ -847,7 +728,6 @@ export class HolographicRoomRenderer {
     this.drawLine3([0, floorY, 0], [0, floorY, 0.42], cam);
 
     if (!liveState) {
-      this.trailMap.clear();
       return '未连接';
     }
 
@@ -881,7 +761,7 @@ export class HolographicRoomRenderer {
       : allValidDevices;
     const extDevices = (liveState.externalDevices ?? []).filter((ed) => ed.connected && ed.valid);
 
-    // 1. Static Base Station Optical FOV Coverage Volumes (drawn underneath markers & rays)
+    // 1. Static Base Station Optical FOV Coverage (drawn underneath markers)
     if (opts.showCones) {
       bases.forEach((b, idx) => {
         if (!b.placed) return;
@@ -889,55 +769,6 @@ export class HolographicRoomRenderer {
         const q = normalizeQuat(b.q);
         this.drawBaseOpticalFov(b.p, q, Boolean(b.lh2), b.seen, floorY, rgb, dark, dpr, cam);
       });
-    }
-
-    // 2. Optical Rays (Base -> Lighthouse Tracked Devices, tinted per base station)
-    if (opts.showRays) {
-      ctx.lineWidth = 1.0 * dpr;
-      bases.forEach((b, idx) => {
-        if (!b.seen) return;
-        const rgb = paletteRgb[idx % paletteRgb.length];
-        ctx.strokeStyle = rgba(rgb, dark ? 0.24 : 0.22);
-        for (const d of allValidDevices) {
-          this.drawLine3(b.p, d.p, cam);
-        }
-      });
-    }
-
-    // 3. Device Pixel Motion Trails (Lighthouse devices + HMD + external controllers)
-    if (opts.showTrails) {
-      const pushTrail = (key: string, pos: V3, rgbTone?: RGB) => {
-        let hist = this.trailMap.get(key);
-        if (!hist) {
-          hist = [];
-          this.trailMap.set(key, hist);
-        }
-        hist.push([pos[0], pos[1], pos[2]]);
-        if (hist.length > 28) hist.shift();
-
-        for (let i = 0; i < hist.length; i++) {
-          const pt = this.project(hist[i], cam);
-          if (!pt) continue;
-          const alpha = ((i + 1) / hist.length) * 0.45;
-          const sz = (1.8 + (i / hist.length) * 2.0) * dpr;
-          ctx.fillStyle = rgbTone
-            ? rgba(rgbTone, alpha)
-            : dark
-              ? `rgba(228, 228, 231, ${alpha})`
-              : `rgba(39, 39, 42, ${alpha})`;
-          ctx.fillRect(pt.sx - sz * 0.5, pt.sy - sz * 0.5, sz, sz);
-        }
-      };
-
-      if (activeHmd) {
-        pushTrail(`hmd:${activeHmd.serial || '0'}`, activeHmd.p, dark ? [56, 189, 248] : [2, 132, 199]);
-      }
-      for (const ed of extDevices) {
-        pushTrail(`ext:${ed.serial}`, ed.p, dark ? [167, 139, 250] : [124, 58, 237]);
-      }
-      for (const d of devices) {
-        pushTrail(d.serial, d.p, dark ? accentRgb : undefined);
-      }
     }
 
     // Per-frame 2D screen-space label collision avoidance across bases, HMD, TKs & controllers

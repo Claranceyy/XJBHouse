@@ -12,7 +12,7 @@ import {
   XMarkIcon,
 } from '@heroicons/react/20/solid';
 import { callBridge, sendTelemetryCmd } from '../backend';
-import { HBadge, HButton, HCard, HSegmented, HSelect, HSwitch } from '../components/ui';
+import { HBadge, HButton, HCard, HCollapse, HSegmented, HSelect, HSwitch } from '../components/ui';
 import { useBaseNames } from '../lib/baseNames';
 import {
   EASE_MORPH,
@@ -515,7 +515,7 @@ export function BasesView({
 
   return (
     <div ref={viewRootRef} className="flex h-full flex-col gap-3.5">
-      <HCard className="flex shrink-0 flex-col gap-3 p-4">
+      <HCard className="flex shrink-0 flex-col p-4">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex size-8 items-center justify-center rounded-xl bg-zinc-900/[0.06] text-zinc-700 ring-1 ring-inset ring-zinc-900/8 dark:bg-white/[0.07] dark:text-zinc-200 dark:ring-white/10">
@@ -536,11 +536,7 @@ export function BasesView({
               <HBadge tone="rose">缺少蓝牙组件</HBadge>
             ) : !bleStatus?.adapter ? (
               <HBadge tone="amber">未检测到蓝牙适配器</HBadge>
-            ) : (
-              <HBadge tone="emerald" dot>
-                {bleStatus.adapterInfo ? `蓝牙就绪 · ${bleStatus.adapterInfo}` : '系统蓝牙已就绪'}
-              </HBadge>
-            )}
+            ) : null}
 
             {bleStatus?.scanning && <HBadge tone="sky">扫描中...</HBadge>}
             {bleStatus?.waking && <HBadge tone="amber">正在唤醒基站...</HBadge>}
@@ -610,7 +606,7 @@ export function BasesView({
         </div>
 
         {/* BLE Auto Power & Sleep Settings Row */}
-        {liveState && (
+        <HCollapse open={Boolean(liveState)} innerClassName="pt-3">
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-900/[0.08] pt-2.5 text-xs dark:border-white/10">
             <div className="flex flex-wrap items-center gap-4">
               <label className="inline-flex items-center gap-2 text-zinc-700 dark:text-zinc-200">
@@ -649,14 +645,14 @@ export function BasesView({
               />
             </div>
           </div>
-        )}
+        </HCollapse>
 
-        {bleStatus?.error && (
+        <HCollapse open={Boolean(bleStatus?.error)} innerClassName="pt-2.5">
           <div className="flex items-center gap-2 rounded-xl bg-amber-500/[0.10] px-3 py-1.5 text-xs text-amber-900 ring-1 ring-inset ring-amber-500/25 dark:bg-amber-400/[0.09] dark:text-amber-200 dark:ring-amber-300/22">
             <ExclamationTriangleIcon className="size-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
-            <span className="truncate">{bleStatus.error}</span>
+            <span className="truncate">{bleStatus?.error}</span>
           </div>
-        )}
+        </HCollapse>
       </HCard>
 
       {unifiedBases.length === 0 ? (
@@ -682,14 +678,19 @@ export function BasesView({
             const isEditing = editingSerial === item.serial;
             const canPowerBle = bleManageOn;
             const canChannelBle = item.lh2 && (bleServiceRunning ? bleManageOn : true);
+            const isOnline = Boolean(b && b.seen);
 
             return (
               <div key={item.key} data-base-id={item.key} className="flex flex-col">
-                <HCard className="flex h-full flex-1 flex-col justify-between gap-3.5 p-4.5">
+                <HCard
+                  className={`flex h-full flex-1 flex-col justify-between gap-3.5 p-4.5 transition-all ${
+                    isOnline ? '' : 'opacity-60 saturate-0 hover:opacity-85'
+                  }`}
+                >
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0 flex-1">
-                      {isEditing ? (
-                        <div className="space-y-2">
+                      <HCollapse open={isEditing} unmountOnExit>
+                        <div className="space-y-2 p-0.5">
                           <div className="flex items-center gap-1.5">
                             <input
                               type="text"
@@ -748,8 +749,10 @@ export function BasesView({
                             )}
                           </div>
                         </div>
-                      ) : (
-                        <>
+                      </HCollapse>
+
+                      <HCollapse open={!isEditing}>
+                        <div>
                           <div className="flex flex-wrap items-center gap-2">
                             <button
                               type="button"
@@ -758,9 +761,11 @@ export function BasesView({
                               className="group inline-flex min-w-0 cursor-pointer items-center gap-1.5 text-left"
                             >
                               <span
-                                className={`truncate text-base font-bold text-zinc-900 transition-colors group-hover:text-[var(--xjb-accent)] dark:text-white ${
-                                  remark ? '' : 'font-mono'
-                                }`}
+                                className={`truncate text-base font-bold transition-colors group-hover:text-[var(--xjb-accent)] ${
+                                  isOnline
+                                    ? 'text-zinc-900 dark:text-white'
+                                    : 'text-zinc-400 dark:text-zinc-500'
+                                } ${remark ? '' : 'font-mono'}`}
                               >
                                 {remark || item.serial}
                               </span>
@@ -778,35 +783,17 @@ export function BasesView({
                                 ? 'Lighthouse 2.0'
                                 : `Lighthouse 1.0${b?.mode || b?.channel ? ` (${b.mode || b.channel})` : ''}`}
                             </HBadge>
-                            {b ? (
-                              <HBadge tone={b.seen ? 'emerald' : 'zinc'} dot={b.seen}>
-                                {b.seen ? '光学观测中' : '光学离线'}
-                              </HBadge>
-                            ) : (
-                              <HBadge tone="sky" dot>
-                                蓝牙已发现
-                              </HBadge>
-                            )}
-                            {st && (
-                              <HBadge
-                                tone={st.busy ? 'amber' : st.error ? 'rose' : 'emerald'}
-                                className="font-mono text-[10.5px]"
-                                title={st.error || st.name}
-                              >
-                                {st.busy
-                                  ? 'BLE 处理中...'
-                                  : st.error
-                                    ? 'BLE 异常'
-                                    : st.action
-                                      ? `BLE: ${st.action}`
-                                      : `BLE ${st.name}`}
-                              </HBadge>
-                            )}
                           </div>
-                        </>
-                      )}
+                        </div>
+                      </HCollapse>
                     </div>
-                    <span className="shrink-0 rounded-xl bg-zinc-900/[0.06] px-3 py-1 font-mono text-sm font-bold text-zinc-900 ring-1 ring-inset ring-zinc-900/12 dark:bg-white/[0.08] dark:text-zinc-100 dark:ring-white/14">
+                    <span
+                      className={`shrink-0 rounded-xl px-3 py-1 font-mono text-sm font-bold ring-1 ring-inset ${
+                        isOnline
+                          ? 'bg-zinc-900/[0.06] text-zinc-900 ring-zinc-900/12 dark:bg-white/[0.08] dark:text-zinc-100 dark:ring-white/14'
+                          : 'bg-zinc-500/10 text-zinc-400 ring-zinc-500/15 dark:bg-white/[0.04] dark:text-zinc-500 dark:ring-white/[0.08]'
+                      }`}
+                    >
                       {b ? `Ch ${b.channel || '?'}` : '休眠'}
                     </span>
                   </div>
@@ -815,7 +802,13 @@ export function BasesView({
                     <div className="glass-well grid grid-cols-3 gap-2 rounded-2xl p-3 font-mono text-xs tabular-nums">
                       <div>
                         <div className="text-[11px] text-zinc-500 dark:text-zinc-400">空间位置</div>
-                        <div className="mt-0.5 font-semibold text-zinc-800 dark:text-zinc-100">
+                        <div
+                          className={`mt-0.5 font-semibold ${
+                            isOnline
+                              ? 'text-zinc-800 dark:text-zinc-100'
+                              : 'text-zinc-400 dark:text-zinc-500'
+                          }`}
+                        >
                           {Array.isArray(b.p) && b.p.length >= 3 && b.p.every(Number.isFinite)
                             ? `${b.p[0].toFixed(2)}, ${b.p[1].toFixed(2)}, ${b.p[2].toFixed(2)}`
                             : '--'}
@@ -823,13 +816,25 @@ export function BasesView({
                       </div>
                       <div>
                         <div className="text-[11px] text-zinc-500 dark:text-zinc-400">收敛误差</div>
-                        <div className="mt-0.5 font-semibold text-zinc-800 dark:text-zinc-100">
+                        <div
+                          className={`mt-0.5 font-semibold ${
+                            isOnline
+                              ? 'text-zinc-800 dark:text-zinc-100'
+                              : 'text-zinc-400 dark:text-zinc-500'
+                          }`}
+                        >
                           {Number.isFinite(b.sigma) ? `${(b.sigma * 1000).toFixed(2)} mm` : '--'}
                         </div>
                       </div>
                       <div>
                         <div className="text-[11px] text-zinc-500 dark:text-zinc-400">有效观测</div>
-                        <div className="mt-0.5 font-semibold text-zinc-800 dark:text-zinc-100">
+                        <div
+                          className={`mt-0.5 font-semibold ${
+                            isOnline
+                              ? 'text-zinc-800 dark:text-zinc-100'
+                              : 'text-zinc-400 dark:text-zinc-500'
+                          }`}
+                        >
                           {b.observations}
                         </div>
                       </div>
@@ -847,28 +852,28 @@ export function BasesView({
                   )}
 
                   {/* Per-Station BLE Power & LH2 Channel Controls */}
-                  <div className="space-y-2 border-t border-zinc-900/[0.08] pt-3 dark:border-white/10">
-                    {canPowerBle && (
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="mr-1 text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
-                          蓝牙电源
-                        </span>
-                        <HButton
-                          variant="soft"
-                          size="xs"
-                          disabled={isBusy}
-                          onClick={() =>
-                            void sendPowerTo(
-                              item.bleTarget,
-                              remark ? `${remark} (${item.serial})` : item.serial,
-                              'on',
-                            )
-                          }
-                        >
-                          <BoltIcon className="size-3" />
-                          开机
-                        </HButton>
-                        {item.lh2 && (
+                  {item.lh2 ? (
+                    <div className="border-t border-zinc-900/[0.08] pt-3 dark:border-white/10">
+                      <HCollapse open={canPowerBle} innerClassName="pb-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="mr-1 text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
+                            蓝牙电源
+                          </span>
+                          <HButton
+                            variant="soft"
+                            size="xs"
+                            disabled={isBusy}
+                            onClick={() =>
+                              void sendPowerTo(
+                                item.bleTarget,
+                                remark ? `${remark} (${item.serial})` : item.serial,
+                                'on',
+                              )
+                            }
+                          >
+                            <BoltIcon className="size-3" />
+                            开机
+                          </HButton>
                           <HButton
                             variant="secondary"
                             size="xs"
@@ -884,26 +889,24 @@ export function BasesView({
                             <MoonIcon className="size-3" />
                             待机
                           </HButton>
-                        )}
-                        <HButton
-                          variant="secondary"
-                          size="xs"
-                          disabled={isBusy}
-                          onClick={() =>
-                            void sendPowerTo(
-                              item.bleTarget,
-                              remark ? `${remark} (${item.serial})` : item.serial,
-                              'off',
-                            )
-                          }
-                        >
-                          <PowerIcon className="size-3" />
-                          关机
-                        </HButton>
-                      </div>
-                    )}
+                          <HButton
+                            variant="secondary"
+                            size="xs"
+                            disabled={isBusy}
+                            onClick={() =>
+                              void sendPowerTo(
+                                item.bleTarget,
+                                remark ? `${remark} (${item.serial})` : item.serial,
+                                'off',
+                              )
+                            }
+                          >
+                            <PowerIcon className="size-3" />
+                            关机
+                          </HButton>
+                        </div>
+                      </HCollapse>
 
-                    {item.lh2 && (
                       <div className="flex flex-wrap items-center gap-2">
                         <HSelect
                           value={chosenCh}
@@ -951,8 +954,46 @@ export function BasesView({
                           </span>
                         )}
                       </div>
-                    )}
-                  </div>
+                    </div>
+                  ) : (
+                    <HCollapse open={canPowerBle}>
+                      <div className="flex flex-wrap items-center gap-1.5 border-t border-zinc-900/[0.08] pt-3 dark:border-white/10">
+                        <span className="mr-1 text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
+                          蓝牙电源
+                        </span>
+                        <HButton
+                          variant="soft"
+                          size="xs"
+                          disabled={isBusy}
+                          onClick={() =>
+                            void sendPowerTo(
+                              item.bleTarget,
+                              remark ? `${remark} (${item.serial})` : item.serial,
+                              'on',
+                            )
+                          }
+                        >
+                          <BoltIcon className="size-3" />
+                          开机
+                        </HButton>
+                        <HButton
+                          variant="secondary"
+                          size="xs"
+                          disabled={isBusy}
+                          onClick={() =>
+                            void sendPowerTo(
+                              item.bleTarget,
+                              remark ? `${remark} (${item.serial})` : item.serial,
+                              'off',
+                            )
+                          }
+                        >
+                          <PowerIcon className="size-3" />
+                          关机
+                        </HButton>
+                      </div>
+                    </HCollapse>
+                  )}
                 </HCard>
               </div>
             );

@@ -237,22 +237,35 @@ inline void SleepFor(std::chrono::microseconds duration) {
 }
 inline bool VrserverRunning() {
 #ifdef _WIN32
+  const DWORD selfPid = GetCurrentProcessId();
   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
   if (snapshot == INVALID_HANDLE_VALUE) return false;
   PROCESSENTRY32W entry{}; entry.dwSize = sizeof(entry);
   bool found = false;
   if (Process32FirstW(snapshot, &entry)) do {
-    if (_wcsicmp(entry.szExeFile, L"vrserver.exe") == 0) { found = true; break; }
+    if (entry.th32ProcessID == selfPid) continue;
+    if (_wcsicmp(entry.szExeFile, L"vrserver.exe") == 0 ||
+        _wcsicmp(entry.szExeFile, L"monado-service.exe") == 0 ||
+        _wcsicmp(entry.szExeFile, L"lhsession.exe") == 0) {
+      found = true;
+      break;
+    }
   } while (Process32NextW(snapshot, &entry));
   CloseHandle(snapshot);
   return found;
 #else
+  const int selfPid = int(getpid());
   std::error_code error;
   for (const auto& entry : std::filesystem::directory_iterator("/proc", error)) {
     if (!entry.is_directory(error)) continue;
+    const int pid = std::atoi(entry.path().filename().c_str());
+    if (pid <= 0 || pid == selfPid) continue;
     // Name from the executable symlink avoids parsing /proc text with extra includes.
     const auto exe = std::filesystem::read_symlink(entry.path() / "exe", error);
-    if (!error && exe.filename() == "vrserver") return true;
+    if (!error) {
+      const auto name = exe.filename();
+      if (name == "vrserver" || name == "monado-service" || name == "wivrn-server" || name == "lhsession") return true;
+    }
     error.clear();
   }
   return false;
@@ -267,6 +280,12 @@ class FirmwareFlashLock {
   FirmwareFlashLock(const FirmwareFlashLock&) = delete;
   FirmwareFlashLock& operator=(const FirmwareFlashLock&) = delete;
   ~FirmwareFlashLock() { Release(); }
+
+  // Non-blocking probe: returns true if ANY process/holder currently holds the exclusive flash lock.
+  static bool IsLocked() {
+    FirmwareFlashLock probe;
+    return !probe.TryAcquire();
+  }
 
   bool TryAcquire() {
 #ifdef _WIN32
