@@ -58,8 +58,8 @@ class ScopedHighResTimer {
   ScopedHighResTimer() {
     winmm_ = ::LoadLibraryA("winmm.dll");
     if (winmm_) {
-      beginFn_ = reinterpret_cast<PeriodFn>(::GetProcAddress(winmm_, "timeBeginPeriod"));
-      endFn_ = reinterpret_cast<PeriodFn>(::GetProcAddress(winmm_, "timeEndPeriod"));
+      beginFn_ = reinterpret_cast<PeriodFn>(reinterpret_cast<void*>(::GetProcAddress(winmm_, "timeBeginPeriod")));
+      endFn_ = reinterpret_cast<PeriodFn>(reinterpret_cast<void*>(::GetProcAddress(winmm_, "timeEndPeriod")));
     }
   }
   ~ScopedHighResTimer() {

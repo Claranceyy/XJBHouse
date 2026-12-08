@@ -730,7 +730,7 @@ bool AvatarOscTable::LoadFromOscQueryJson(const nlohmann::json& j, const std::st
   std::unordered_map<std::string, bool> seenTrackingBools;
   int paramCount = 0;
 
-  auto walk = [&](auto&& self, const nlohmann::json& node, int depth) -> void {
+  std::function<void(const nlohmann::json&, int)> walk = [&](const nlohmann::json& node, int depth) {
     if (!node.is_object() || depth > 16) return;
     std::string fullPath;
     if (auto it = node.find("FULL_PATH"); it != node.end() && it->is_string()) {
@@ -818,12 +818,12 @@ bool AvatarOscTable::LoadFromOscQueryJson(const nlohmann::json& j, const std::st
 
     if (hasContents) {
       for (auto it = node["CONTENTS"].begin(); it != node["CONTENTS"].end(); ++it) {
-        self(self, it.value(), depth + 1);
+        walk(it.value(), depth + 1);
       }
     }
   };
 
-  walk(walk, j, 0);
+  walk(j, 0);
 
   for (auto& [key, entry] : binaryMap) {
     if (entry.grp.bitCount > 0) {

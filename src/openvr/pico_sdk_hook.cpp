@@ -433,7 +433,7 @@ bool VerifyReleaseSharedCrtAndResolveFree(
   if (resolvedFree == nullptr) {
     HMODULE ucrt = ::GetModuleHandleA("ucrtbase.dll");
     if (ucrt != nullptr) {
-      resolvedFree = reinterpret_cast<CrtFreeFn>(::GetProcAddress(ucrt, "free"));
+      resolvedFree = reinterpret_cast<CrtFreeFn>(reinterpret_cast<void*>(::GetProcAddress(ucrt, "free")));
     }
   }
   if (outFreeFn) *outFreeFn = resolvedFree;
