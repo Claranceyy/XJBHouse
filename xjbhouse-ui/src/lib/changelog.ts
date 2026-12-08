@@ -25,6 +25,16 @@ export type InlineRun =
  */
 export const BUILTIN_CHANGELOG_ENTRIES: ReadonlyArray<ChangelogEntry> = [
   {
+    tag: 'v1.3.6.01',
+    releaseName: 'v1.3.6.01',
+    publishedAt: '2026-12-08',
+    releasePageUrl: `${RELEASE_TAG_BASE_URL}v1.3.6.01`,
+    notes: [
+      '### 本次更新亮点',
+      '- **补齐 1.0 基站与 1.0 仙女棒刷机图文指引与防呆**：在「向导」与「管理设备 → USB 添加新设备」新增可折叠的 1.0 基站 `CRP DISABLD` 背面按键图解、1.0 仙女棒单支连接与自动重连 Bootloader 指引、多台同插前置防呆，并将无线电架构直观标注为 `nRF51` / `nRF52`。',
+    ].join('\n'),
+  },
+  {
     tag: 'v1.3.6',
     releaseName: 'v1.3.6',
     publishedAt: '2026-12-08',

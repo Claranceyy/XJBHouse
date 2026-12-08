@@ -28,6 +28,7 @@ import {
   isInstalledDriverOutdated,
   type BridgeDongle,
   type FirmwareScanAll,
+  type FirmwareWiredDevice,
   type InstallerStatus,
   type JobStatus,
 } from '../types';
@@ -45,6 +46,22 @@ import {
   HSwitchRow,
   PixelBrandMark,
 } from './ui';
+
+function fmtPidHexGuide(v: number): string {
+  return v ? `0x${v.toString(16).toUpperCase().padStart(4, '0')}` : '--';
+}
+
+function isGuideViveWand10(w: FirmwareWiredDevice): boolean {
+  return w.hwid === 0x81010500 || w.pid === 0x2011 || w.pid === 0x2012;
+}
+
+function isGuideWandBootloader(w: FirmwareWiredDevice): boolean {
+  return w.pid === 0x2011 || w.serial === '(controller in bootloader)';
+}
+
+function isGuideTracker10(w: FirmwareWiredDevice): boolean {
+  return w.family === 'tracker10' && !isGuideViveWand10(w);
+}
 
 export type GuideStepId =
   | 'hello'
@@ -463,7 +480,7 @@ function SetupGuideModalInner({
   refreshInstallerStatus,
   steamvrRunning = false,
   telemetryConnected = false,
-  appVersion = '1.3.6',
+  appVersion = '1.3.6.01',
   dongles,
   refreshDongles,
   pushLocalLog,
@@ -1430,7 +1447,7 @@ function SetupGuideModalInner({
         // Pre-flash driver sync
         const st = liveSt ?? installerStatusRef.current;
         if (st && (st.installed || st.replaced)) {
-          const curAppVer = appVersionRef.current || st.version || '1.3.6';
+          const curAppVer = appVersionRef.current || st.version || '1.3.6.01';
           const replaced = Boolean(st.replaced);
           const outdated = !replaced && isInstalledDriverOutdated(st, curAppVer);
           if (replaced || outdated) {
@@ -1575,7 +1592,7 @@ function SetupGuideModalInner({
       const needsClose =
         liveRunning.length > 0 || steamvrRunningRef.current || telemetryConnectedRef.current;
       if (needsClose) {
-        const curAppVer = appVersionRef.current || liveSt?.version || '1.3.6';
+        const curAppVer = appVersionRef.current || liveSt?.version || '1.3.6.01';
         const willSyncDriver = Boolean(
           liveSt &&
             (liveSt.replaced ||
@@ -2517,6 +2534,20 @@ function SetupGuideModalInner({
                             const allWired = fwScan?.wiredDevices ?? [];
                             const bootDevices = allWired.filter((w) => Boolean(w.bootloader));
                             const normalWired = allWired.filter((w) => !w.bootloader);
+                            const wand10Count = normalWired.filter(isGuideViveWand10).length;
+                            const tk10Count = normalWired.filter(isGuideTracker10).length;
+                            const hasDupWand10 = wand10Count > 1;
+                            const hasDupTk10 = tk10Count > 1;
+                            const hasSingleGen1 =
+                              !hasDupWand10 && !hasDupTk10 && (wand10Count === 1 || tk10Count === 1);
+                            const selectedNormal = normalWired.filter(
+                              (w) => wiredSel[w.serial] ?? true,
+                            );
+                            const selectedBlockedByDup = selectedNormal.some(
+                              (w) =>
+                                (isGuideViveWand10(w) && hasDupWand10) ||
+                                (isGuideTracker10(w) && hasDupTk10),
+                            );
 
                             return (
                               <>
@@ -2575,12 +2606,18 @@ function SetupGuideModalInner({
                                     <HButton
                                       variant="primary"
                                       size="xs"
-                                      disabled={flashBusy || normalWired.length === 0}
+                                      disabled={
+                                        flashBusy ||
+                                        normalWired.length === 0 ||
+                                        selectedBlockedByDup
+                                      }
+                                      title={
+                                        selectedBlockedByDup
+                                          ? '请先拔掉其余同型号 1.0 设备（仅保留 1 台）后再刷入'
+                                          : undefined
+                                      }
                                       onClick={() => {
-                                        const selected = normalWired.filter(
-                                          (w) => wiredSel[w.serial] ?? true,
-                                        );
-                                        const serials = selected.map((w) => w.serial);
+                                        const serials = selectedNormal.map((w) => w.serial);
                                         if (serials.length === 0) {
                                           toast('请至少勾选一台有线设备', true);
                                           return;
@@ -2596,26 +2633,88 @@ function SetupGuideModalInner({
                                     </HButton>
                                   </div>
 
+                                  {(hasDupWand10 || hasDupTk10) && (
+                                    <div className="flex items-start gap-2 bg-amber-500/[0.10] px-4 py-2.5 text-[11.5px] leading-relaxed text-amber-950 dark:bg-amber-400/[0.10] dark:text-amber-100">
+                                      <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-300" />
+                                      <div>
+                                        <span className="font-bold">检测到多台 1.0 设备同时连接：</span>
+                                        SteamVR 工具无法按序列号区分
+                                        {hasDupWand10 && hasDupTk10
+                                          ? ` 1.0 仙女棒（${wand10Count} 支）与 1.0 追踪器（${tk10Count} 台）`
+                                          : hasDupWand10
+                                            ? ` VIVE 1.0 仙女棒（当前 ${wand10Count} 支）`
+                                            : ` VIVE Tracker 1.0（当前 ${tk10Count} 台）`}
+                                        ，请先拔掉多余的同型号 1.0 设备、<strong className="font-semibold">仅保留 1 台连接</strong>并点击右上角「扫描」后再刷入。
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {hasSingleGen1 && (
+                                    <div className="flex items-start gap-2 bg-sky-500/[0.07] px-4 py-2 text-[11px] leading-relaxed text-zinc-700 dark:bg-sky-400/[0.08] dark:text-zinc-200">
+                                      <ExclamationTriangleIcon className="mt-0.5 size-3.5 shrink-0 text-sky-600 dark:text-sky-300" />
+                                      <div>
+                                        {wand10Count === 1 ? (
+                                          <>
+                                            <span className="font-semibold text-zinc-900 dark:text-white">
+                                              1.0 仙女棒刷写须知：
+                                            </span>
+                                            一次请仅插 1 支；点击「刷入选中」后手柄会先自动重启进入 Bootloader 重连一次（听到电脑 USB 提示音属正常现象），请全程保持数据线连接切勿拔出。
+                                          </>
+                                        ) : (
+                                          <>
+                                            <span className="font-semibold text-zinc-900 dark:text-white">
+                                              1.0 追踪器刷写须知：
+                                            </span>
+                                            一次请仅连接 1 台 VIVE Tracker 1.0，刷写期间请勿拔掉 USB 数据线。
+                                          </>
+                                        )}
+                                      </div>
+                                    </div>
+                                  )}
+
                                   {normalWired.length === 0 ? (
-                                    <div className="px-4 py-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
-                                      请用 USB 数据线将追踪器或手柄连接电脑，再点右上角「扫描」
+                                    <div className="space-y-1.5 px-4 py-5 text-center">
+                                      <div className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
+                                        请用 USB 数据线将追踪器或手柄（含 1.0 / 2.0 仙女棒）连接电脑，再点右上角「扫描」
+                                      </div>
+                                      <div className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                                        提示：老款 Micro-USB 设备若插线后扫描不到，请更换<strong className="font-semibold text-zinc-700 dark:text-zinc-200">带数据传输功能</strong>的 USB 线（非纯充电线）；1.0 设备请每次仅连接 1 台。
+                                      </div>
                                     </div>
                                   ) : (
                                     <div className="max-h-48 divide-y divide-zinc-900/[0.06] overflow-y-auto dark:divide-white/[0.07]">
                                       {normalWired.map((w) => {
                                         const on = wiredSel[w.serial] ?? true;
+                                        const isWandBoot = isGuideWandBootloader(w);
                                         return (
                                           <div
                                             key={w.serial}
-                                            className="flex items-center justify-between gap-3 px-4 py-2.5"
+                                            className={`flex items-center justify-between gap-3 px-4 py-2.5 ${
+                                              isWandBoot ? 'bg-amber-500/[0.05] dark:bg-amber-400/[0.06]' : ''
+                                            }`}
                                           >
-                                            <div className="flex min-w-0 items-center gap-2">
-                                              <span className="truncate text-xs font-medium text-zinc-900 dark:text-zinc-100">
-                                                {w.modelName}
-                                              </span>
-                                              <span className="shrink-0 font-mono text-[11px] text-zinc-400 dark:text-zinc-500">
-                                                {w.serial}
-                                              </span>
+                                            <div className="min-w-0 flex-1">
+                                              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                                {isWandBoot && (
+                                                  <HBadge tone="amber" className="font-mono text-[10px]">
+                                                    手柄 Bootloader
+                                                  </HBadge>
+                                                )}
+                                                <span className="truncate text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                                                  {w.modelName}
+                                                </span>
+                                                <HBadge tone="zinc" className="font-mono text-[10px]">
+                                                  {w.family === 'tracker10' ? 'nRF51 · 1.0' : 'nRF52 · 2.0'}
+                                                </HBadge>
+                                                <span className="shrink-0 font-mono text-[11px] text-zinc-400 dark:text-zinc-500">
+                                                  {isWandBoot ? `PID ${fmtPidHexGuide(w.pid)}` : w.serial}
+                                                </span>
+                                              </div>
+                                              {isWandBoot && (
+                                                <div className="mt-0.5 text-[11px] text-amber-800 dark:text-amber-200/90">
+                                                  1.0 仙女棒处于 Bootloader 模式，保持勾选点击「刷入选中」即可直接完成写入
+                                                </div>
+                                              )}
                                             </div>
                                             <HSwitch
                                               ariaLabel={`刷写有线设备 ${w.serial}`}
@@ -2668,6 +2767,13 @@ function SetupGuideModalInner({
                                         variant="primary"
                                         size="xs"
                                         disabled={flashBusy || !bsConfirm || !fwScan?.hasLhbsImage}
+                                        title={
+                                          !bsConfirm
+                                            ? '请先开启上方「确认接入的是平前面板 1.0 基站」开关'
+                                            : !fwScan?.hasLhbsImage
+                                              ? '未找到内置 lhbs 四基站固件文件'
+                                              : undefined
+                                        }
                                         onClick={() =>
                                           void startJob('firmware.flash_basestation', {
                                             restore: false,
@@ -2684,6 +2790,13 @@ function SetupGuideModalInner({
                                         disabled={
                                           flashBusy || !bsConfirm || !fwScan?.hasStockBaseImage
                                         }
+                                        title={
+                                          !bsConfirm
+                                            ? '请先开启上方「确认接入的是平前面板 1.0 基站」开关'
+                                            : !fwScan?.hasStockBaseImage
+                                              ? '未在本地 SteamVR 目录找到原厂 1.0 基站固件'
+                                              : undefined
+                                        }
                                         onClick={() =>
                                           void startJob('firmware.flash_basestation', {
                                             restore: true,
@@ -2697,6 +2810,15 @@ function SetupGuideModalInner({
                                     </div>
                                   </div>
                                 ))}
+                                {!bsConfirm ? (
+                                  <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                                    请先开启上方「确认接入的是平前面板 1.0 基站」防呆开关以解锁刷写按钮
+                                  </div>
+                                ) : !fwScan?.hasStockBaseImage ? (
+                                  <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                                    提示：未在本地 SteamVR 目录找到原厂 1.0 基站固件，当前仅可刷入内置四基站固件
+                                  </div>
+                                ) : null}
                               </div>
                             ) : (
                               <div className="text-xs text-zinc-500 dark:text-zinc-400">

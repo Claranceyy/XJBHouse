@@ -5,9 +5,12 @@ import {
   ArrowPathIcon,
   ArrowUturnLeftIcon,
   BoltIcon,
+  ChevronDownIcon,
   CpuChipIcon,
+  ExclamationTriangleIcon,
   PlusIcon,
   PowerIcon,
+  QuestionMarkCircleIcon,
   WifiIcon,
   WrenchScrewdriverIcon,
   XMarkIcon,
@@ -23,6 +26,10 @@ import {
   receiverBaseDongleSerial,
   receiverMatchesDongleSlot,
 } from '../lib/mergeDongleTelemetry';
+import {
+  BaseStationCrpGuide,
+  BoardBootloaderGuide,
+} from '../components/BoardBootloaderGuide';
 import { FlashUpdateModal, type FlashTarget } from '../components/FlashUpdateModal';
 import {
   TARKOV_BODY_SLOTS,
@@ -46,8 +53,10 @@ import { RfAndTopologyRenderer } from '../render_rf';
 import type {
   BridgeDongle,
   BridgeDongleSlot,
+  FirmwareBoardInfo,
   FirmwareDfuDevice,
   FirmwareScanUsb,
+  FirmwareWiredDevice,
   InstallerStatus,
   SharedBodyMapEntry,
   SharedBodyMapPayload,
@@ -66,6 +75,61 @@ function fmtFwHex(v: number): string {
 function fmtPidHex(v: number): string {
   return v ? `0x${v.toString(16).toUpperCase().padStart(4, '0')}` : '--';
 }
+
+function isWiredViveWand10(w: FirmwareWiredDevice): boolean {
+  return w.hwid === 0x81010500 || w.pid === 0x2011 || w.pid === 0x2012;
+}
+
+function isWiredWandBootloader(w: FirmwareWiredDevice): boolean {
+  return w.pid === 0x2011 || w.serial === '(controller in bootloader)';
+}
+
+function isWiredTracker10(w: FirmwareWiredDevice): boolean {
+  return w.family === 'tracker10' && !isWiredViveWand10(w);
+}
+
+const GUIDE_FALLBACK_BOARDS: readonly FirmwareBoardInfo[] = [
+  {
+    id: 1,
+    name: 'holyiot_21017',
+    display: 'Holyiot 21017',
+    soc: 'nrf52840',
+    bootloader: 'nordic_dfu',
+    note: '',
+    indexRadio: false,
+    dfuByPads: false,
+  },
+  {
+    id: 2,
+    name: 'pca10059',
+    display: 'Nordic PCA10059',
+    soc: 'nrf52840',
+    bootloader: 'nordic_dfu',
+    note: '',
+    indexRadio: false,
+    dfuByPads: false,
+  },
+  {
+    id: 0,
+    name: 'promicro_nrf52840',
+    display: 'ProMicro nRF52840',
+    soc: 'nrf52840',
+    bootloader: 'uf2',
+    note: '',
+    indexRadio: false,
+    dfuByPads: false,
+  },
+  {
+    id: 3,
+    name: 'kuroshin',
+    display: 'Kuroshin',
+    soc: 'nrf52840',
+    bootloader: 'nordic_dfu',
+    note: '',
+    indexRadio: false,
+    dfuByPads: true,
+  },
+];
 
 function normalizeSerial(raw: string | null | undefined): string {
   const u = (raw ?? '').trim().toUpperCase();
@@ -323,6 +387,9 @@ export function DevicesView({
   const [scanningUsb, setScanningUsb] = useState(false);
   const [manageModalOpen, setManageModalOpen] = useState(false);
   const [manageTab, setManageTab] = useState<'paired' | 'add'>('paired');
+  const [usbGuideOpen, setUsbGuideOpen] = useState(false);
+  const [usbGuideKind, setUsbGuideKind] = useState<'basestation' | 'board'>('basestation');
+  const [usbGuideBoardId, setUsbGuideBoardId] = useState<number>(1);
   const preferredBoardIdRef = useRef<number | undefined>(undefined);
   const usbScanInFlightRef = useRef<Promise<FirmwareScanUsb | null> | null>(null);
   const handledActionIdRef = useRef<number>(0);
@@ -518,6 +585,14 @@ export function DevicesView({
           (scanData?.baseStations?.length ?? 0);
 
         setManageTab('add');
+        if (devicesAction.prefer === 'basestation') {
+          setUsbGuideKind('basestation');
+          setUsbGuideOpen(true);
+        } else if (devicesAction.boardId !== undefined) {
+          setUsbGuideKind('board');
+          setUsbGuideBoardId(devicesAction.boardId);
+          setUsbGuideOpen(true);
+        }
         setManageModalOpen(true);
         if (count === 0) {
           toastRef.current(
@@ -2729,124 +2804,275 @@ export function DevicesView({
                   ) : (
                     <>
                       {/* Tab 2 Section 1: Lighthouse 设备首次有线刷写 */}
-                      <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
-                        <div className="flex items-center justify-between gap-2 px-4 py-2.5">
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs font-bold text-zinc-900 dark:text-white">
-                              追踪器 / 手柄 · 首次有线刷写
-                            </span>
-                            <HBadge
-                              tone={
-                                wiredBootloaderDevices.length > 0
-                                  ? 'rose'
-                                  : wiredLhCount > 0
-                                    ? 'sky'
-                                    : 'zinc'
-                              }
-                              className="font-mono text-[10.5px] tabular-nums"
-                            >
-                              {wiredLhCount > 0 ? `已接入 ${wiredLhCount} 台` : '等待 USB 接入'}
-                            </HBadge>
-                          </div>
-                        </div>
+                      {(() => {
+                        const wand10Count = wiredNormalDevices.filter(isWiredViveWand10).length;
+                        const tk10Count = wiredNormalDevices.filter(isWiredTracker10).length;
+                        const hasDupWand10 = wand10Count > 1;
+                        const hasDupTk10 = tk10Count > 1;
+                        const hasSingleGen1 = !hasDupWand10 && !hasDupTk10 && (wand10Count === 1 || tk10Count === 1);
 
-                        {wiredLhCount === 0 ? (
-                          <div className="px-4 py-5 text-center text-xs text-zinc-500 dark:text-zinc-400">
-                            将原厂追踪器或手柄通过 USB 数据线直连电脑，刷入固件后拔线即可无线配对
-                          </div>
-                        ) : (
-                          <div className="divide-y divide-zinc-900/[0.06] dark:divide-white/[0.07]">
-                            {wiredBootloaderDevices.map((w) => (
-                              <div
-                                key={`boot:${w.serial}:${w.pid}`}
-                                className="flex flex-wrap items-center justify-between gap-2 bg-rose-500/[0.05] px-4 py-2.5 dark:bg-rose-400/[0.07]"
-                              >
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-zinc-900 dark:text-white">
-                                    <span className="rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10.5px] text-rose-800 dark:text-rose-200">
-                                      Bootloader
-                                    </span>
-                                    <span className="truncate font-mono">
-                                      {w.modelName || 'Watchman v3 设备'} · {w.serial}
-                                    </span>
-                                  </div>
-                                  <div className="mt-0.5 truncate font-mono text-[10.5px] text-rose-700/90 dark:text-rose-300/90">
-                                    PID {fmtPidHex(w.pid)} · 停留在 Bootloader 模式，需先有线修复退出
-                                  </div>
-                                </div>
-                                <HButton
-                                  variant="danger"
-                                  size="xs"
-                                  disabled={flashRunning}
-                                  onClick={() => {
-                                    openFlashTarget({
-                                      kind: 'wiredBootloader',
-                                      device: w,
-                                      bootloaderCount: wiredBootloaderDevices.length,
-                                    });
-                                  }}
+                        return (
+                          <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
+                            <div className="flex items-center justify-between gap-2 px-4 py-2.5">
+                              <div className="flex items-center gap-2">
+                                <span className="text-xs font-bold text-zinc-900 dark:text-white">
+                                  追踪器 / 手柄 · 首次有线刷写
+                                </span>
+                                <HBadge
+                                  tone={
+                                    wiredBootloaderDevices.length > 0
+                                      ? 'rose'
+                                      : wiredLhCount > 0
+                                        ? 'sky'
+                                        : 'zinc'
+                                  }
+                                  className="font-mono text-[10.5px] tabular-nums"
                                 >
-                                  修复退出
-                                </HButton>
+                                  {wiredLhCount > 0 ? `已接入 ${wiredLhCount} 台` : '等待 USB 接入'}
+                                </HBadge>
                               </div>
-                            ))}
+                            </div>
 
-                            {wiredNormalDevices.map((w) => (
-                              <div
-                                key={`wired:${w.serial}:${w.pid}`}
-                                className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
-                              >
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-zinc-900 dark:text-white">
-                                    <span>{w.modelName || '追踪器 / 手柄'}</span>
-                                    <span className="font-mono text-[11px] font-normal text-zinc-500 dark:text-zinc-400">
-                                      {w.serial}
-                                    </span>
-                                  </div>
+                            {wiredLhCount === 0 ? (
+                              <div className="space-y-1.5 px-4 py-4 text-center">
+                                <div className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
+                                  将原厂追踪器或手柄（含 1.0 / 2.0 仙女棒）通过 USB 数据线直连电脑，刷入固件后拔线即可无线配对
                                 </div>
-                                <HButton
-                                  variant="primary"
-                                  size="xs"
-                                  disabled={flashRunning}
-                                  onClick={() => {
-                                    openFlashTarget({
-                                      kind: 'wired',
-                                      device: w,
-                                      defaultRestore: false,
-                                      lockMode: true,
-                                    });
-                                  }}
-                                >
-                                  <BoltIcon className="size-3.5" />
-                                  首次刷入
-                                </HButton>
+                                <div className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                                  提示：老款 Micro-USB 设备若插线无反应，请确认使用<strong className="font-semibold text-zinc-700 dark:text-zinc-200">带数据传输功能</strong>的数据线（非纯充电线）；1.0 仙女棒与 1.0 追踪器请<strong className="font-semibold text-zinc-700 dark:text-zinc-200">每次仅连接 1 台</strong>逐个刷写。
+                                </div>
                               </div>
-                            ))}
+                            ) : (
+                              <div className="divide-y divide-zinc-900/[0.06] dark:divide-white/[0.07]">
+                                {(hasDupWand10 || hasDupTk10) && (
+                                  <div className="flex items-start gap-2 bg-amber-500/[0.10] px-4 py-2.5 text-[11.5px] leading-relaxed text-amber-950 dark:bg-amber-400/[0.10] dark:text-amber-100">
+                                    <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-300" />
+                                    <div>
+                                      <span className="font-bold">检测到多台 1.0 设备同时连接：</span>
+                                      SteamVR 工具无法按序列号区分
+                                      {hasDupWand10 && hasDupTk10
+                                        ? ` 1.0 仙女棒（${wand10Count} 支）与 1.0 追踪器（${tk10Count} 台）`
+                                        : hasDupWand10
+                                          ? ` VIVE 1.0 仙女棒（当前 ${wand10Count} 支）`
+                                          : ` VIVE Tracker 1.0（当前 ${tk10Count} 台）`}
+                                      ，请先拔掉其余同型号 1.0 设备、<strong className="font-semibold">仅保留 1 台</strong>后再点击刷入。
+                                    </div>
+                                  </div>
+                                )}
+
+                                {hasSingleGen1 && (
+                                  <div className="flex items-start gap-2 bg-sky-500/[0.07] px-4 py-2 text-[11px] leading-relaxed text-zinc-700 dark:bg-sky-400/[0.08] dark:text-zinc-200">
+                                    <ExclamationTriangleIcon className="mt-0.5 size-3.5 shrink-0 text-sky-600 dark:text-sky-300" />
+                                    <div>
+                                      {wand10Count === 1 ? (
+                                        <>
+                                          <span className="font-semibold text-zinc-900 dark:text-white">
+                                            1.0 仙女棒刷写指引：
+                                          </span>
+                                          一次请仅插 1 支；开始刷写后手柄会自动重启进 Bootloader 重连一次（听到系统 USB 拔插音属正常现象），请全程保持连线切勿拔出。
+                                        </>
+                                      ) : (
+                                        <>
+                                          <span className="font-semibold text-zinc-900 dark:text-white">
+                                            1.0 追踪器刷写指引：
+                                          </span>
+                                          一次请仅连接 1 台 VIVE Tracker 1.0，刷写期间请勿拔掉 USB 数据线。
+                                        </>
+                                      )}
+                                    </div>
+                                  </div>
+                                )}
+
+                                {wiredBootloaderDevices.map((w) => (
+                                  <div
+                                    key={`boot:${w.serial}:${w.pid}`}
+                                    className="flex flex-wrap items-center justify-between gap-2 bg-rose-500/[0.05] px-4 py-2.5 dark:bg-rose-400/[0.07]"
+                                  >
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-zinc-900 dark:text-white">
+                                        <span className="rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10.5px] text-rose-800 dark:text-rose-200">
+                                          Bootloader
+                                        </span>
+                                        <span className="truncate font-mono">
+                                          {w.modelName || 'Watchman v3 设备'} · {w.serial}
+                                        </span>
+                                      </div>
+                                      <div className="mt-0.5 truncate font-mono text-[10.5px] text-rose-700/90 dark:text-rose-300/90">
+                                        PID {fmtPidHex(w.pid)} · 停留在 Bootloader 模式，需先有线修复退出
+                                      </div>
+                                    </div>
+                                    <HButton
+                                      variant="danger"
+                                      size="xs"
+                                      disabled={flashRunning}
+                                      onClick={() => {
+                                        openFlashTarget({
+                                          kind: 'wiredBootloader',
+                                          device: w,
+                                          bootloaderCount: wiredBootloaderDevices.length,
+                                        });
+                                      }}
+                                    >
+                                      修复退出
+                                    </HButton>
+                                  </div>
+                                ))}
+
+                                {wiredNormalDevices.map((w) => {
+                                  const isWandBoot = isWiredWandBootloader(w);
+                                  const isWand10 = isWiredViveWand10(w);
+                                  const isTk10 = isWiredTracker10(w);
+                                  const blockedByDup =
+                                    (isWand10 && hasDupWand10) || (isTk10 && hasDupTk10);
+                                  return (
+                                    <div
+                                      key={`wired:${w.serial}:${w.pid}`}
+                                      className={`flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 ${
+                                        isWandBoot ? 'bg-amber-500/[0.05] dark:bg-amber-400/[0.06]' : ''
+                                      }`}
+                                    >
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-zinc-900 dark:text-white">
+                                          {isWandBoot && (
+                                            <HBadge tone="amber" className="font-mono text-[10px]">
+                                              手柄 Bootloader
+                                            </HBadge>
+                                          )}
+                                          <span>{w.modelName || '追踪器 / 手柄'}</span>
+                                          <HBadge tone="zinc" className="font-mono text-[10px]">
+                                            {w.family === 'tracker10' ? 'nRF51 · 1.0' : 'nRF52 · 2.0'}
+                                          </HBadge>
+                                          <span className="font-mono text-[11px] font-normal text-zinc-500 dark:text-zinc-400">
+                                            {isWandBoot ? `PID ${fmtPidHex(w.pid)}` : w.serial}
+                                          </span>
+                                        </div>
+                                        {isWandBoot && (
+                                          <div className="mt-0.5 text-[11px] text-amber-800 dark:text-amber-200/90">
+                                            1.0 仙女棒当前处于 Bootloader 模式，直接点击右侧按钮即可继续刷入固件
+                                          </div>
+                                        )}
+                                      </div>
+                                      <HButton
+                                        variant={isWandBoot ? 'amber' : 'primary'}
+                                        size="xs"
+                                        disabled={flashRunning || blockedByDup}
+                                        title={
+                                          blockedByDup
+                                            ? '请先拔掉其余同型号 1.0 设备，仅保留 1 台后再刷写'
+                                            : undefined
+                                        }
+                                        onClick={() => {
+                                          openFlashTarget({
+                                            kind: 'wired',
+                                            device: w,
+                                            defaultRestore: false,
+                                            lockMode: true,
+                                          });
+                                        }}
+                                      >
+                                        <BoltIcon className="size-3.5" />
+                                        {isWandBoot ? '继续刷入' : '首次刷入'}
+                                      </HButton>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </div>
-                        )}
-                      </div>
+                        );
+                      })()}
 
                       {/* Tab 2 Section 2: 新接收器开发板与基站 USB 初始化 */}
-                      <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
-                        <div className="flex items-center justify-between gap-2 px-4 py-2.5">
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs font-bold text-zinc-900 dark:text-white">
-                              新接收器开发板 / 1.0 基站初始化
-                            </span>
-                            <HBadge
-                              tone={otherUsbCount > 0 ? 'sky' : 'zinc'}
-                              className="font-mono text-[10.5px] tabular-nums"
-                            >
-                              {otherUsbCount > 0 ? `已识别 ${otherUsbCount} 台` : '无待刷设备'}
-                            </HBadge>
-                          </div>
-                        </div>
+                      {(() => {
+                        const guideBoardPool = (
+                          usbBoards.length > 0 ? usbBoards : GUIDE_FALLBACK_BOARDS
+                        ).filter((b) => !b.indexRadio);
+                        const activeGuideBoard =
+                          guideBoardPool.find((b) => b.id === usbGuideBoardId) ??
+                          guideBoardPool[0] ??
+                          GUIDE_FALLBACK_BOARDS[0];
 
-                        {otherUsbCount === 0 ? (
-                          <div className="px-4 py-5 text-center text-xs text-zinc-500 dark:text-zinc-400">
-                            支持接入 UF2 / Nordic DFU 刷机模式接收器、SlimeVR 接收器或 1.0 基站刷机盘
-                          </div>
-                        ) : (
+                        return (
+                          <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
+                            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
+                              <div className="flex items-center gap-2">
+                                <span className="text-xs font-bold text-zinc-900 dark:text-white">
+                                  新接收器开发板 / 1.0 基站初始化
+                                </span>
+                                <HBadge
+                                  tone={otherUsbCount > 0 ? 'sky' : 'zinc'}
+                                  className="font-mono text-[10.5px] tabular-nums"
+                                >
+                                  {otherUsbCount > 0 ? `已识别 ${otherUsbCount} 台` : '无待刷设备'}
+                                </HBadge>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => setUsbGuideOpen((v) => !v)}
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-semibold text-zinc-600 transition-colors hover:bg-zinc-900/[0.06] hover:text-zinc-900 dark:text-zinc-300 dark:hover:bg-white/[0.08] dark:hover:text-white"
+                              >
+                                <QuestionMarkCircleIcon className="size-3.5 text-amber-500 dark:text-amber-400" />
+                                <span>如何进入刷机模式</span>
+                                <ChevronDownIcon
+                                  className={`size-3.5 transition-transform duration-200 ${
+                                    usbGuideOpen ? 'rotate-180' : ''
+                                  }`}
+                                />
+                              </button>
+                            </div>
+
+                            <HCollapse open={usbGuideOpen}>
+                              <div className="space-y-3 bg-zinc-900/[0.025] px-4 py-3.5 dark:bg-black/25">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <HSegmented<'basestation' | 'board'>
+                                    value={usbGuideKind}
+                                    items={[
+                                      { id: 'basestation', label: '1.0 基站 (CRP 刷机盘)' },
+                                      { id: 'board', label: '接收器开发板 (DFU / UF2)' },
+                                    ]}
+                                    onChange={setUsbGuideKind}
+                                  />
+                                  {usbGuideKind === 'board' && guideBoardPool.length > 0 && (
+                                    <HSelect
+                                      value={activeGuideBoard.id}
+                                      options={guideBoardPool.map((b) => ({
+                                        value: b.id,
+                                        label: b.display,
+                                        sublabel: `${(b.soc ?? '').toUpperCase()} · ${
+                                          b.bootloader === 'nordic_dfu' ? 'Nordic DFU' : 'UF2'
+                                        }`,
+                                      }))}
+                                      onChange={setUsbGuideBoardId}
+                                      className="w-48"
+                                    />
+                                  )}
+                                </div>
+
+                                {usbGuideKind === 'basestation' ? (
+                                  <BaseStationCrpGuide frameless />
+                                ) : (
+                                  <BoardBootloaderGuide
+                                    board={activeGuideBoard}
+                                    compact
+                                    frameless
+                                  />
+                                )}
+                              </div>
+                            </HCollapse>
+
+                            {otherUsbCount === 0 ? (
+                              <div className="space-y-1 px-4 py-4 text-center">
+                                <div className="text-xs text-zinc-500 dark:text-zinc-400">
+                                  支持接入 UF2 / Nordic DFU 刷机模式接收器、SlimeVR 接收器或 1.0 基站 CRP DISABLD 刷机盘
+                                </div>
+                                {!usbGuideOpen && (
+                                  <div className="text-[11px] text-zinc-400 dark:text-zinc-500">
+                                    1.0 基站直接插 USB 不会弹出刷机盘，可点击右上方「如何进入刷机模式」查看背面按键上电图解
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
                           <div className="divide-y divide-zinc-900/[0.06] dark:divide-white/[0.07]">
                             {usbUf2Drives.map((u) => (
                               <div
@@ -2998,9 +3224,11 @@ export function DevicesView({
                                 </HButton>
                               </div>
                             ))}
+                              </div>
+                            )}
                           </div>
-                        )}
-                      </div>
+                        );
+                      })()}
                     </>
                   )}
                 </div>

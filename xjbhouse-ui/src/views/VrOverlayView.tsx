@@ -652,7 +652,7 @@ export function VrOverlayView({
   initialVisible,
   isUrlPreview,
   accentRgb = null,
-  appVersion = '1.3.6',
+  appVersion = '1.3.6.01',
   liveStateRef,
   subscribeTelemetry,
 }: {

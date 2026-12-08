@@ -475,13 +475,13 @@ export function getWebPreviewState(): WebPreviewState {
     runningRuntimes: ['vrserver.exe', 'vrmonitor.exe', 'steam.exe'],
     installer: {
       product: 'XJBHouse',
-      version: '1.3.6-web',
+      version: '1.3.6.01-web',
       steamvrRoot: 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR',
       steamvrSaved: true,
       steamvrValid: true,
       driverFound: true,
       installed: true,
-      installedVersion: isOutdatedMock ? '1.3.0' : '1.3.6',
+      installedVersion: isOutdatedMock ? '1.3.0' : '1.3.6.01',
       driverOutdated: isOutdatedMock,
       buildTime: 0,
       hasStockBackup: true,
@@ -610,6 +610,17 @@ export function getWebPreviewState(): WebPreviewState {
         },
       ],
       wiredDevices: [
+        {
+          serial: 'LHR-FF105001',
+          pid: 0x2012,
+          hwid: 0x81010500,
+          modelName: 'VIVE Controller',
+          known: true,
+          family: 'tracker10',
+          hasOurImage: true,
+          hasStockImage: true,
+          bootloader: false,
+        },
         {
           serial: 'LHR-4B7A3AB9',
           pid: 0x2300,

@@ -172,6 +172,20 @@ function fmtPidHex(v: number | undefined): string {
   return `0x${v.toString(16).toUpperCase().padStart(4, '0')}`;
 }
 
+function fmtWiredRadioSpec(dev: FirmwareWiredDevice): string {
+  if (dev.family === 'tracker10') return 'nRF51（1.0 一代无线电）';
+  if (dev.family === 'newer') return 'nRF52（2.0 / Watchman v3）';
+  return dev.family || '未知';
+}
+
+function isModalViveWand10(dev: FirmwareWiredDevice): boolean {
+  return dev.hwid === 0x81010500 || dev.pid === 0x2011 || dev.pid === 0x2012;
+}
+
+function isModalWandBootloader(dev: FirmwareWiredDevice): boolean {
+  return dev.pid === 0x2011 || dev.serial === '(controller in bootloader)';
+}
+
 function filterUf2BoardsBySoc(
   boards: readonly FirmwareBoardInfo[],
   drive: FirmwareUf2Drive,
@@ -339,7 +353,7 @@ export function FlashUpdateModal({
   const effectiveSteamvrRoot = effectiveStatus?.steamvrRoot ?? '';
   const effectiveSteamvrRootRef = useRef(effectiveSteamvrRoot);
   effectiveSteamvrRootRef.current = effectiveSteamvrRoot;
-  const effectiveAppVersion = appVersion || effectiveStatus?.version || '1.3.6';
+  const effectiveAppVersion = appVersion || effectiveStatus?.version || '1.3.6.01';
   const effectiveAppVersionRef = useRef(effectiveAppVersion);
   effectiveAppVersionRef.current = effectiveAppVersion;
 
@@ -755,7 +769,7 @@ export function FlashUpdateModal({
       return { ok: true, steamvrRoot: baseRoot };
     }
 
-    const curAppVer = effectiveAppVersionRef.current || st.version || '1.3.6';
+    const curAppVer = effectiveAppVersionRef.current || st.version || '1.3.6.01';
     const replaced = Boolean(st.replaced);
     const outdated = !replaced && isInstalledDriverOutdated(st, curAppVer);
     if (!replaced && !outdated) {
@@ -1298,8 +1312,16 @@ export function FlashUpdateModal({
     if (target.kind === 'slimevr' && !target.receiver.supported) {
       return target.receiver.unsupportedReason || '该 SlimeVR 接收器暂不支持一键转换';
     }
+    if (target.kind === 'basestation') {
+      if (!bsConfirm) {
+        return '请先开启上方「确认当前接入的是平前面板 1.0 基站」防呆开关以解锁刷写按钮';
+      }
+      if (!target.hasLhbsImage && !target.hasStockBaseImage) {
+        return '未找到可用的 1.0 基站固件镜像文件';
+      }
+    }
     return '';
-  }, [target, steamvrRootMissing, wiredMode, selectedBoardInfo, dfuBoardConfirm]);
+  }, [target, steamvrRootMissing, wiredMode, selectedBoardInfo, dfuBoardConfirm, bsConfirm]);
 
   const primaryActionLabel = useMemo(() => {
     if (!target) return '开始刷写';
@@ -1577,9 +1599,9 @@ export function FlashUpdateModal({
                 {target.kind === 'wired' && (
                   <div className="glass-well space-y-3 rounded-xl p-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="text-zinc-500 dark:text-zinc-400">设备标识</span>
+                      <span className="text-zinc-500 dark:text-zinc-400">无线电架构</span>
                       <span className="font-mono font-semibold text-zinc-800 dark:text-zinc-100">
-                        PID {fmtPidHex(target.device.pid)} · 家族 {target.device.family || '未知'}
+                        PID {fmtPidHex(target.device.pid)} · {fmtWiredRadioSpec(target.device)}
                       </span>
                     </div>
 
@@ -1607,6 +1629,33 @@ export function FlashUpdateModal({
                         </span>
                       </div>
                     )}
+
+                    {isModalViveWand10(target.device) ? (
+                      <div className="flex items-start gap-2 rounded-lg bg-amber-500/[0.10] px-3 py-2 text-[11px] leading-relaxed text-amber-950 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-400/[0.09] dark:text-amber-100 dark:ring-amber-300/20">
+                        <ExclamationTriangleIcon className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
+                        <div>
+                          {isModalWandBootloader(target.device) ? (
+                            <>
+                              <span className="font-semibold">手柄当前已在 Bootloader 模式 (0x2011)：</span>
+                              请确认电脑仅插着这一支 1.0 仙女棒，点击下方按钮即可直接完成写入。
+                            </>
+                          ) : (
+                            <>
+                              <span className="font-semibold">1.0 仙女棒刷写须知：</span>
+                              请确认电脑当前<strong>仅连接 1 支</strong> 1.0 手柄；点击开始后手柄会先自动重启进入 Bootloader 重连一次（听到系统 USB 拔插音属正常现象），请全程保持数据线连接切勿拔出。
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    ) : target.device.family === 'tracker10' ? (
+                      <div className="flex items-start gap-2 rounded-lg bg-amber-500/[0.10] px-3 py-2 text-[11px] leading-relaxed text-amber-950 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-400/[0.09] dark:text-amber-100 dark:ring-amber-300/20">
+                        <ExclamationTriangleIcon className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
+                        <div>
+                          <span className="font-semibold">1.0 追踪器刷写须知：</span>
+                          请确认电脑当前<strong>仅连接 1 台</strong> VIVE Tracker 1.0，刷写期间切勿拔掉 USB 数据线。
+                        </div>
+                      </div>
+                    ) : null}
 
                     <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
                       {wiredMode === 'restore'
@@ -1711,12 +1760,17 @@ export function FlashUpdateModal({
                         checked={bsConfirm}
                         onChange={setBsConfirm}
                       />
+                      {bsConfirm && !target.hasStockBaseImage && target.hasLhbsImage && (
+                        <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                          提示：未在本地 SteamVR 目录找到原厂 1.0 基站固件，「还原原厂 1.0 固件」暂不可用，仍可直接点击刷入内置四基站固件。
+                        </p>
+                      )}
                     </div>
                   </div>
                 )}
 
                 {/* Disabled Reason Hint */}
-                <HCollapse open={Boolean(startDisabledReason && target.kind !== 'basestation')}>
+                <HCollapse open={Boolean(startDisabledReason)}>
                   <div className="rounded-xl bg-zinc-900/[0.045] px-3.5 py-2.5 text-xs font-medium text-zinc-700 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-white/[0.045] dark:text-zinc-300 dark:ring-white/10">
                     {startDisabledReason}
                   </div>
@@ -1837,15 +1891,24 @@ export function FlashUpdateModal({
                   </div>
                 </div>
 
-                {isWiredKind && (
-                  <div className="flex items-start gap-2.5 rounded-xl bg-amber-500/[0.10] px-3.5 py-2.5 text-xs leading-relaxed text-amber-950 ring-1 ring-inset ring-amber-600/25 dark:bg-amber-400/[0.09] dark:text-amber-200 dark:ring-amber-300/25">
-                    <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-300" />
-                    <div>
-                      <span className="font-semibold">建议改用无线 OTA 刷写：</span>
-                      若设备当前运行旧版 <span className="font-mono font-semibold">0x2C</span> 无线电，USB 有线刷写会因暂存校验被拒而停留在 Bootloader。请先执行「退出 Bootloader」或长按电源重启设备，然后连接至 Doorman 接收器，在设备页槽位点击「可更新」走无线 OTA 升级至新版无线电。
+                {isWiredKind &&
+                  (target?.kind === 'wired' && target.device.family === 'tracker10' ? (
+                    <div className="flex items-start gap-2.5 rounded-xl bg-amber-500/[0.10] px-3.5 py-2.5 text-xs leading-relaxed text-amber-950 ring-1 ring-inset ring-amber-600/25 dark:bg-amber-400/[0.09] dark:text-amber-200 dark:ring-amber-300/25">
+                      <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-300" />
+                      <div>
+                        <span className="font-semibold">1.0 有线刷写排查建议：</span>
+                        请确认电脑当前仅连接了 1 台同型号 1.0 手柄/追踪器，并使用带数据传输的 Micro-USB 线直插主板 USB 口。若 1.0 仙女棒首次切入 Bootloader 时因系统安装驱动较慢导致超时，保持连线直接点击下方「重试」即可继续完成刷入。
+                      </div>
                     </div>
-                  </div>
-                )}
+                  ) : (
+                    <div className="flex items-start gap-2.5 rounded-xl bg-amber-500/[0.10] px-3.5 py-2.5 text-xs leading-relaxed text-amber-950 ring-1 ring-inset ring-amber-600/25 dark:bg-amber-400/[0.09] dark:text-amber-200 dark:ring-amber-300/25">
+                      <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-300" />
+                      <div>
+                        <span className="font-semibold">建议改用无线 OTA 刷写：</span>
+                        若设备当前运行旧版 <span className="font-mono font-semibold">0x2C</span> 无线电，USB 有线刷写会因暂存校验被拒而停留在 Bootloader。请先执行「退出 Bootloader」或长按电源重启设备，然后连接至 Doorman 接收器，在设备页槽位点击「可更新」走无线 OTA 升级至新版无线电。
+                      </div>
+                    </div>
+                  ))}
 
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">

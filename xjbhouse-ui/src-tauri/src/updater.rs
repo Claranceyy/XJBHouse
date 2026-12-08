@@ -2949,7 +2949,9 @@ mod tests {
         assert!(is_newer_version("1.3.5", "v1.3.5.03"));
         assert!(is_newer_version("1.3.5.02", "v1.3.6"));
         assert!(is_newer_version("1.3.5.03", "v1.3.6"));
+        assert!(is_newer_version("1.3.6", "v1.3.6.01"));
         assert!(!is_newer_version("1.3.6", "v1.3.6"));
+        assert!(!is_newer_version("1.3.6.01", "v1.3.6.01"));
         assert!(!is_newer_version("1.3.5.01", "v1.3.5.01"));
         assert!(!is_newer_version("1.3.5.02", "v1.3.5.02"));
         assert!(!is_newer_version("1.3.5.03", "v1.3.5.03"));

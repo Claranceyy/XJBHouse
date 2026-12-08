@@ -724,10 +724,12 @@ export function BoardBootloaderGuide({
 export function BaseStationCrpGuide({ frameless = false }: { frameless?: boolean } = {}) {
   const [zoomOpen, setZoomOpen] = useState(false);
   const steps = [
-    '拔掉 1.0 基站背面 12V 电源线',
-    '按住背面「模式键」不放，先插 Micro-USB 再插电源',
-    '松开按键，出现 CRP DISABLD 盘后点「扫描」刷入',
+    '拔掉 1.0 基站背面 12V 电源线（需使用带数据传输的 Micro-USB 数据线）',
+    '按住背面「模式键 (Channel)」不放，先插 Micro-USB 连电脑，再插回 12V 电源',
+    '松开按键，电脑弹出 CRP DISABLD 刷机盘后在列表点击刷入；刷完拔掉 USB 并重插 12V 电源生效',
   ];
+  const tip =
+    '严禁对曲面前面板的 2.0 基站执行此操作！刷入四基站固件后，多台 1.0 基站请通过背面模式键分别切换为不同字母频道（如 b / c 等）。';
 
   return (
     <div
@@ -739,7 +741,7 @@ export function BaseStationCrpGuide({ frameless = false }: { frameless?: boolean
     >
       <div className="mb-2.5 flex items-center justify-between gap-2">
         <span className="text-xs font-semibold text-zinc-900 dark:text-white">
-          HTC Vive 1.0 基站 · 进入刷机盘
+          HTC Vive 1.0 基站 · 进入 CRP DISABLD 刷机盘
         </span>
         <HBadge tone="rose">仅限 1.0 平前面板</HBadge>
       </div>
@@ -758,16 +760,21 @@ export function BaseStationCrpGuide({ frameless = false }: { frameless?: boolean
           </span>
         </button>
 
-        <ol className="col-span-7 space-y-2 text-xs leading-snug text-zinc-700 dark:text-zinc-300">
-          {steps.map((text, idx) => (
-            <li key={idx} className="flex items-start gap-2.5">
-              <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded bg-zinc-900/[0.06] font-mono text-[10px] font-semibold text-zinc-700 dark:bg-white/[0.08] dark:text-zinc-200">
-                {idx + 1}
-              </span>
-              <span>{text}</span>
-            </li>
-          ))}
-        </ol>
+        <div className="col-span-7 space-y-2">
+          <ol className="space-y-2 text-xs leading-snug text-zinc-700 dark:text-zinc-300">
+            {steps.map((text, idx) => (
+              <li key={idx} className="flex items-start gap-2.5">
+                <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded bg-zinc-900/[0.06] font-mono text-[10px] font-semibold text-zinc-700 dark:bg-white/[0.08] dark:text-zinc-200">
+                  {idx + 1}
+                </span>
+                <span>{text}</span>
+              </li>
+            ))}
+          </ol>
+          <div className="rounded-xl bg-zinc-900/[0.04] px-2.5 py-1.5 text-[11px] leading-snug text-zinc-600 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-white/[0.035] dark:text-zinc-300 dark:ring-white/8">
+            {tip}
+          </div>
+        </div>
       </div>
 
       <SchematicZoomDialog
@@ -776,7 +783,7 @@ export function BaseStationCrpGuide({ frameless = false }: { frameless?: boolean
         title="HTC Vive 1.0 基站 · 进入刷机盘图解"
         badgeText="仅限 1.0 平前面板"
         steps={steps}
-        tip="严禁对曲面面板的 2.0 基站执行此操作。"
+        tip={tip}
       >
         <BaseStationSvg heightClass="h-[240px] sm:h-[300px]" />
       </SchematicZoomDialog>

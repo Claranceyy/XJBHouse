@@ -489,7 +489,7 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
 
     case 'installer.install': {
       st.installer.installed = true;
-      st.installer.installedVersion = '1.3.6';
+      st.installer.installedVersion = '1.3.6.01';
       st.installer.driverOutdated = false;
       st.installer.replaced = false;
       st.installer.hasStockBackup = true;
@@ -501,7 +501,7 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
         logs: [
           `目标目录: ${st.installer.steamvrRoot}`,
           '已校验原厂驱动备份 (driver_lighthouse.stock.dll)',
-          '已写入 XJBHouse 驱动 v1.3.6 并同步配置文件',
+          '已写入 XJBHouse 驱动 v1.3.6.01 并同步配置文件',
         ],
         status,
       } as unknown as T;
