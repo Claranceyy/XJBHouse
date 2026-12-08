@@ -3,15 +3,18 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
 #include "openvr/face_tracking_osc.hpp"
 #include "openvr/face_tracking_types.hpp"
+#include "openvr/pico_eye_proto.hpp"
 
 namespace lh::face {
 
@@ -37,6 +40,11 @@ struct EyeGazePair {
   bool hasOpenness = false;
   float leftOpen = 1.0f;   // [0, 1], 1 = open, 0 = closed
   float rightOpen = 1.0f;
+  bool hasDilation = false;
+  float dilation = 0.5f;   // [0, 1] normalized pupil dilation
+  bool hasRawVec = false;
+  float leftVecUnity[3]{0.0f, 0.0f, 1.0f};   // +Z forward (VRChat / Unity /tracking/eye/LeftRightVec)
+  float rightVecUnity[3]{0.0f, 0.0f, 1.0f};
 };
 
 // Binary-exact Virtual Desktop shared memory FaceState ("VirtualDesktop.BodyState").
@@ -119,6 +127,10 @@ bool DecodeMeowFaceUdpPacket(
     std::array<float, 52>& outArkit,
     EyeGazePair* outEye);
 
+// Converts a PICO Connect 20.x native 3D eye sample into normalized EyeGazePair + Unity +Z rays.
+// Pure physical normalization (zero expressive enhancement or smoothing).
+bool PicoEyeSampleToGazePair(const PicoEyeSample& sample, EyeGazePair& out);
+
 // Combines an optional eye-region UE snapshot with an optional face/mouth UE snapshot.
 void MixDualSourceUe(
     const std::array<float, kUeCount>* eyeUe,
@@ -140,6 +152,13 @@ class FaceTrackingEngine {
 
   void UpdateConfig(const FaceTrackingConfig& cfg);
   FaceTrackingConfig Config() const;
+
+  using SteamVrEyeGazeSink = std::function<void(const PicoOpenVrGazeSample&)>;
+  using SteamVrEyeGazeStatusFn = std::function<bool()>;
+
+  // Optional SteamVR-only pure native `/eyetracking` passthrough sink (registered by driver_lighthouse).
+  // Never registered in XJBXR (XJBMocap reads OpenXR eye gaze natively for ETFR).
+  void SetSteamVrEyeGazeSink(SteamVrEyeGazeSink sink, SteamVrEyeGazeStatusFn statusFn = nullptr);
 
   void SetHmdContext(
       const std::string& model,
@@ -198,8 +217,20 @@ class FaceTrackingEngine {
       bool eyeValid,
       bool faceValid,
       const std::array<float, kUeCount>& rawUe,
+      const EyeGazePair* nativeEyeVec,
       double dtSec,
       double processStartUs);
+  void SyncDiscoveredOscTargets();
+  static void OnPicoNativeEyeSampleStatic(
+      const PicoEyeSample& sample,
+      const PicoOpenVrGazeSample& openVrSample,
+      bool hasValidGaze,
+      void* userData);
+  void OnPicoNativeEyeSample(
+      const PicoEyeSample& sample,
+      const PicoOpenVrGazeSample& openVrSample,
+      bool hasValidGaze);
+  void EmitSteamVrEyeGaze(const PicoOpenVrGazeSample& sample);
   void SendOscUdp(const std::string& host, int port, const uint8_t* data, size_t len);
   void HandleAvatarChange(const std::string& avatarId);
   bool CheckVrcftConflict();
@@ -290,8 +321,39 @@ class FaceTrackingEngine {
   float lastNativeYawL_ = -999.0f;
   float lastNativePitchR_ = -999.0f;
   float lastNativeYawR_ = -999.0f;
+  float lastNativeVec_[6]{-999.0f, -999.0f, -999.0f, -999.0f, -999.0f, -999.0f};
+  bool lastNativeWasVec_ = false;
   float lastNativeClosed_ = -999.0f;
   bool hasSentNativeEye_ = false;
+
+  // Discovered OSCQuery peer targets (worker-thread-only)
+  struct DiscoveredTarget {
+    std::string serviceName;
+    uint16_t oscPort = 0;
+    AvatarOscTable table;
+  };
+  uint64_t syncedOscClientsGen_ = 0;
+  std::vector<DiscoveredTarget> discoveredTargets_;
+
+  // PICO UDP 29765 last shapes (also fused for EyeWide/EyeSquint alongside native 3D eye)
+  std::array<float, 52> lastPicoShapes_{};
+  bool hasLastPicoShapes_ = false;
+  int64_t lastPicoShapesMs_ = 0;
+
+  // PICO Space Pro native 3D eye sample handoff (written on PICO RPC thread, read on worker_)
+  mutable std::mutex picoNativeMu_;
+  PicoEyeSample latestPicoNative_{};
+  bool latestPicoNativeValid_ = false;
+  int64_t latestPicoNativeMs_ = 0;
+  uint64_t picoNativeSeq_ = 0;
+  EyeGazePair workerPicoNativeEye_{};
+  bool workerHasPicoNativeEye_ = false;
+
+  // Optional SteamVR `/eyetracking` pure native passthrough sink
+  mutable std::mutex steamVrSinkMu_;
+  SteamVrEyeGazeSink steamVrEyeSink_;
+  SteamVrEyeGazeStatusFn steamVrEyeStatusFn_;
+  std::atomic<bool> steamVrEyeForwardEnabled_{false};
 
   // Pending avatar change from OscQueryServer thread
   std::mutex pendingAvatarMu_;

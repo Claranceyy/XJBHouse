@@ -1,4 +1,5 @@
 #include "openvr/face_tracking_engine.hpp"
+#include "openvr/pico_sdk_hook.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -648,6 +649,7 @@ struct SourcePlan {
   bool wantVd = false;
   bool wantSl = false;
   bool wantPico = false;
+  bool wantPicoNative = false;
   bool wantMobile = false;
   bool wantBabble = false;
   bool wantOsc = false;
@@ -667,6 +669,9 @@ SourcePlan ResolveSourcePlan(const FaceTrackingConfig& cfg) {
     p.effFace = cfg.faceSource;
   } else if (cfg.sourceMode == "auto" || cfg.sourceMode == "diy") {
     p.effFace = "auto";
+  } else if (cfg.sourceMode == "pico_space_pro") {
+    // Pico Space Pro uses native 3D SDK eye tracking + UDP 29765 face blendshapes.
+    p.effFace = "pico";
   } else {
     p.effFace = cfg.sourceMode;
   }
@@ -676,7 +681,9 @@ SourcePlan ResolveSourcePlan(const FaceTrackingConfig& cfg) {
   };
   p.wantVd = need("vd");
   p.wantSl = need("steamlink");
-  p.wantPico = need("pico");
+  // Strictly explicit opt-in only: never enabled in "auto" mode.
+  p.wantPicoNative = (p.effEye == "pico_space_pro");
+  p.wantPico = need("pico") || p.wantPicoNative;
   p.wantMobile = need("mobile");
   p.wantBabble = (p.effFace == "auto" || p.effFace == "babble");
   p.wantOsc = need("osc") || p.effEye == "etvr";
@@ -1015,7 +1022,8 @@ void MapPico52ToUe(
   At(out, UeParam::EyeWideRight) = w(PICO_EyeWideR);
   At(out, UeParam::EyeSquintLeft) = w(PICO_EyeSquintL);
   At(out, UeParam::EyeSquintRight) = w(PICO_EyeSquintR);
-  At(out, UeParam::EyeDilation) = 0.5f;
+  At(out, UeParam::EyeDilation) =
+      (nativeEye && nativeEye->hasDilation) ? Sanitize(nativeEye->dilation) : 0.5f;
 
   // Brows
   At(out, UeParam::BrowInnerUpLeft) = w(PICO_BrowInnerUp);
@@ -1355,6 +1363,86 @@ bool DecodeMeowFaceUdpPacket(
   }
 }
 
+bool PicoEyeSampleToGazePair(const PicoEyeSample& sample, EyeGazePair& out) {
+  out = EyeGazePair{};
+  if (!sample.decoded) return false;
+
+  constexpr float kMaxGazeRad = kPi * 0.25f;  // 45 deg -> 1.0 (matches VdQuaternionToGaze & VRC PitchYaw)
+  auto dirToGaze = [](const float d[3], float& gx, float& gy) {
+    const float yaw = std::atan2(d[0], -d[2]);
+    const float pitch = std::asin(ClampF(d[1], -1.0f, 1.0f));
+    gx = ClampF(yaw / kMaxGazeRad, -1.0f, 1.0f);
+    gy = ClampF(pitch / kMaxGazeRad, -1.0f, 1.0f);
+  };
+
+  if (sample.etPicoAvailable) {
+    float leftDir[3]{};
+    float rightDir[3]{};
+    float combDir[3]{};
+    const bool hasL = TryNormalizePicoForwardDir(sample.leftVector, leftDir);
+    const bool hasR = TryNormalizePicoForwardDir(sample.rightVector, rightDir);
+    const bool hasC = TryNormalizePicoForwardDir(sample.combinedVector, combDir);
+
+    if (hasL || hasC) {
+      const float* d = hasL ? leftDir : combDir;
+      dirToGaze(d, out.leftX, out.leftY);
+      out.leftVecUnity[0] = d[0];
+      out.leftVecUnity[1] = d[1];
+      out.leftVecUnity[2] = -d[2];  // OpenVR -Z forward -> VRChat/Unity +Z forward
+      out.leftValid = true;
+    }
+    if (hasR || hasC) {
+      const float* d = hasR ? rightDir : combDir;
+      dirToGaze(d, out.rightX, out.rightY);
+      out.rightVecUnity[0] = d[0];
+      out.rightVecUnity[1] = d[1];
+      out.rightVecUnity[2] = -d[2];
+      out.rightValid = true;
+    }
+    if (out.leftValid && !out.rightValid) {
+      out.rightX = out.leftX;
+      out.rightY = out.leftY;
+      std::memcpy(out.rightVecUnity, out.leftVecUnity, sizeof(out.rightVecUnity));
+      out.rightValid = true;
+    } else if (out.rightValid && !out.leftValid) {
+      out.leftX = out.rightX;
+      out.leftY = out.rightY;
+      std::memcpy(out.leftVecUnity, out.rightVecUnity, sizeof(out.leftVecUnity));
+      out.leftValid = true;
+    }
+    out.hasRawVec = out.leftValid && out.rightValid;
+
+    if (std::isfinite(sample.leftOpenness) && std::isfinite(sample.rightOpenness)) {
+      out.hasOpenness = true;
+      out.leftOpen = ClampF(sample.leftOpenness, 0.0f, 1.0f);
+      out.rightOpen = ClampF(sample.rightOpenness, 0.0f, 1.0f);
+    }
+
+    const bool pL = std::isfinite(sample.leftPupil) && sample.leftPupil > 0.5f && sample.leftPupil < 12.0f;
+    const bool pR = std::isfinite(sample.rightPupil) && sample.rightPupil > 0.5f && sample.rightPupil < 12.0f;
+    if (pL || pR) {
+      const float avgMm = (pL && pR) ? (0.5f * (sample.leftPupil + sample.rightPupil))
+                                     : (pL ? sample.leftPupil : sample.rightPupil);
+      out.hasDilation = true;
+      out.dilation = ClampF((avgMm - 2.0f) / 6.0f, 0.0f, 1.0f);
+    }
+    return out.leftValid || out.rightValid || out.hasOpenness;
+  }
+
+  if (sample.hasGaze2D &&
+      std::isfinite(sample.leftGazeX) && std::isfinite(sample.leftGazeY) &&
+      std::isfinite(sample.rightGazeX) && std::isfinite(sample.rightGazeY)) {
+    out.leftValid = true;
+    out.rightValid = true;
+    out.leftX = ClampF(sample.leftGazeX, -1.0f, 1.0f);
+    out.leftY = ClampF(sample.leftGazeY, -1.0f, 1.0f);
+    out.rightX = ClampF(sample.rightGazeX, -1.0f, 1.0f);
+    out.rightY = ClampF(sample.rightGazeY, -1.0f, 1.0f);
+    return true;
+  }
+  return false;
+}
+
 void MixDualSourceUe(
     const std::array<float, kUeCount>* eyeUe,
     const std::array<float, kUeCount>* faceUe,
@@ -1424,12 +1512,17 @@ void FaceTrackingEngine::Start(const FaceTrackingConfig& initialConfig) {
 }
 
 void FaceTrackingEngine::Stop() {
+  steamVrEyeForwardEnabled_.store(false, std::memory_order_release);
   stop_.store(true, std::memory_order_release);
   if (worker_.joinable()) {
     worker_.join();
   }
-  // Worker thread has exited; safe to stop oscQuery_ and close sockets without races.
+  // Worker thread has exited; safe to uninstall SDK hook, stop oscQuery_, and close sockets.
+  PicoSdkHook::Uninstall();
+  EmitSteamVrEyeGaze(PicoOpenVrGazeSample{});
   oscQuery_.Stop();
+  discoveredTargets_.clear();
+  syncedOscClientsGen_ = 0;
   CloseInputSockets();
   CloseOutSocket();
   CloseVirtualDesktop();
@@ -1456,6 +1549,84 @@ void FaceTrackingEngine::UpdateConfig(const FaceTrackingConfig& cfg) {
 FaceTrackingConfig FaceTrackingEngine::Config() const {
   std::lock_guard<std::mutex> lk(cfgMu_);
   return cfg_;
+}
+
+void FaceTrackingEngine::SetSteamVrEyeGazeSink(
+    SteamVrEyeGazeSink sink,
+    SteamVrEyeGazeStatusFn statusFn) {
+  std::lock_guard<std::mutex> lk(steamVrSinkMu_);
+  steamVrEyeSink_ = std::move(sink);
+  steamVrEyeStatusFn_ = std::move(statusFn);
+}
+
+void FaceTrackingEngine::EmitSteamVrEyeGaze(const PicoOpenVrGazeSample& sample) {
+  SteamVrEyeGazeSink sink;
+  {
+    std::lock_guard<std::mutex> lk(steamVrSinkMu_);
+    sink = steamVrEyeSink_;
+  }
+  if (sink) {
+    try {
+      sink(sample);
+    } catch (...) {
+      // Never propagate sink exceptions into PICO RPC or worker threads.
+    }
+  }
+}
+
+void FaceTrackingEngine::OnPicoNativeEyeSampleStatic(
+    const PicoEyeSample& sample,
+    const PicoOpenVrGazeSample& openVrSample,
+    bool hasValidGaze,
+    void* userData) {
+  auto* self = static_cast<FaceTrackingEngine*>(userData);
+  if (self != nullptr) {
+    self->OnPicoNativeEyeSample(sample, openVrSample, hasValidGaze);
+  }
+}
+
+void FaceTrackingEngine::OnPicoNativeEyeSample(
+    const PicoEyeSample& sample,
+    const PicoOpenVrGazeSample& openVrSample,
+    bool hasValidGaze) {
+  const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  {
+    std::lock_guard<std::mutex> lk(picoNativeMu_);
+    latestPicoNative_ = sample;
+    latestPicoNativeValid_ = hasValidGaze || sample.decoded;
+    latestPicoNativeMs_ = nowMs;
+    ++picoNativeSeq_;
+  }
+  // Pure native 1:1 passthrough to SteamVR `/eyetracking` when enabled.
+  if (steamVrEyeForwardEnabled_.load(std::memory_order_acquire)) {
+    EmitSteamVrEyeGaze(openVrSample);
+  }
+}
+
+void FaceTrackingEngine::SyncDiscoveredOscTargets() {
+  const uint64_t gen = oscQuery_.ClientsGeneration();
+  if (gen == syncedOscClientsGen_) return;
+  syncedOscClientsGen_ = gen;
+
+  const auto clients = oscQuery_.DiscoveredClients();
+  std::vector<DiscoveredTarget> next;
+  next.reserve(clients.size());
+  for (const auto& c : clients) {
+    if (c.oscPort == 0) continue;
+    DiscoveredTarget dt;
+    dt.serviceName = c.serviceName;
+    dt.oscPort = c.oscPort;
+    if (c.hasAvatarJson && dt.table.LoadFromOscQueryJson(c.avatarJson, c.serviceName) &&
+        dt.table.MatchedParams() > 0) {
+      // Compiled from client's OSCQuery `/avatar` schema (e.g. XJBMocap or VRChat).
+    } else {
+      dt.table.LoadCanonicalV2Fallback(c.serviceName);
+    }
+    next.push_back(std::move(dt));
+  }
+  discoveredTargets_ = std::move(next);
+  hasSentNativeEye_ = false;
 }
 
 void FaceTrackingEngine::SetHmdContext(
@@ -1857,6 +2028,10 @@ bool FaceTrackingEngine::DrainPicoUdp(
     }
   }
   if (!gotAny) return false;
+  lastPicoShapes_ = shapes;
+  hasLastPicoShapes_ = true;
+  lastPicoShapesMs_ = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
   MapPico52ToUe(shapes.data(), nullptr, outUe);
   outEyeValid = true;
   outFaceValid = true;
@@ -2207,6 +2382,7 @@ void FaceTrackingEngine::ProcessAndSendFrame(
     bool eyeValid,
     bool faceValid,
     const std::array<float, kUeCount>& rawUe,
+    const EyeGazePair* nativeEyeVec,
     double dtSec,
     double processStartUs) {
   // Resolve tuning: per-avatar override if present and enabled, otherwise global
@@ -2305,49 +2481,103 @@ void FaceTrackingEngine::ProcessAndSendFrame(
   // Emit OSC bundle unless paused
   bool sentPacket = false;
   if (!cfg.paused) {
-    bundleWriter_.Reset();
+    // 1) Decide VRChat native eye tracking OSC delta once for all output targets this frame.
+    bool sendNativeVec = false;
+    bool sendNativePitchYaw = false;
+    bool sendNativeClosed = false;
+    float lrVec[6]{0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f};
+    float lrpy[4]{0.0f, 0.0f, 0.0f, 0.0f};
+    float closedAmt = 0.0f;
 
-    // 1) VRChat native eye tracking OSC (works on ALL standard VRChat avatars without VRCFT prefab!)
     if (cfg.sendVrcNativeEye && (cfg.eyeEnabled || offHeadMuted) && tuning.regionEyeGaze) {
-      const float lp = ClampF(-Get(cooked, UeParam::EyeLeftY) * 45.0f, -45.0f, 45.0f);
-      const float ly = ClampF(Get(cooked, UeParam::EyeLeftX) * 45.0f, -45.0f, 45.0f);
-      const float rp = ClampF(-Get(cooked, UeParam::EyeRightY) * 45.0f, -45.0f, 45.0f);
-      const float ry = ClampF(Get(cooked, UeParam::EyeRightX) * 45.0f, -45.0f, 45.0f);
-      const float closedAmt = ClampF(
+      closedAmt = ClampF(
           1.0f - 0.5f * (Get(cooked, UeParam::EyeOpennessLeft) + Get(cooked, UeParam::EyeOpennessRight)),
           0.0f, 1.0f);
 
-      const float angEps = std::max(0.15f, tuning.deadband * 45.0f);
-      if (!hasSentNativeEye_ ||
-          std::fabs(lp - lastNativePitchL_) >= angEps ||
-          std::fabs(ly - lastNativeYawL_) >= angEps ||
-          std::fabs(rp - lastNativePitchR_) >= angEps ||
-          std::fabs(ry - lastNativeYawR_) >= angEps) {
-        const float lrpy[4] = {lp, ly, rp, ry};
-        bundleWriter_.WriteFloatArray("/tracking/eye/LeftRightPitchYaw", lrpy, 4);
-        lastNativePitchL_ = lp;
-        lastNativeYawL_ = ly;
-        lastNativePitchR_ = rp;
-        lastNativeYawR_ = ry;
+      const bool useVec = (nativeEyeVec != nullptr && nativeEyeVec->hasRawVec);
+      if (useVec) {
+        if (!offHeadMuted) {
+          lrVec[0] = nativeEyeVec->leftVecUnity[0];
+          lrVec[1] = nativeEyeVec->leftVecUnity[1];
+          lrVec[2] = nativeEyeVec->leftVecUnity[2];
+          lrVec[3] = nativeEyeVec->rightVecUnity[0];
+          lrVec[4] = nativeEyeVec->rightVecUnity[1];
+          lrVec[5] = nativeEyeVec->rightVecUnity[2];
+        }
+        const float vecEps = std::max(0.002f, tuning.deadband);
+        bool changed = !hasSentNativeEye_ || !lastNativeWasVec_;
+        for (int i = 0; !changed && i < 6; ++i) {
+          if (std::fabs(lrVec[i] - lastNativeVec_[i]) >= vecEps) changed = true;
+        }
+        if (changed) {
+          sendNativeVec = true;
+          std::memcpy(lastNativeVec_, lrVec, sizeof(lrVec));
+          lastNativeWasVec_ = true;
+        }
+      } else {
+        lrpy[0] = ClampF(-Get(cooked, UeParam::EyeLeftY) * 45.0f, -45.0f, 45.0f);
+        lrpy[1] = ClampF(Get(cooked, UeParam::EyeLeftX) * 45.0f, -45.0f, 45.0f);
+        lrpy[2] = ClampF(-Get(cooked, UeParam::EyeRightY) * 45.0f, -45.0f, 45.0f);
+        lrpy[3] = ClampF(Get(cooked, UeParam::EyeRightX) * 45.0f, -45.0f, 45.0f);
+        const float angEps = std::max(0.15f, tuning.deadband * 45.0f);
+        if (!hasSentNativeEye_ || lastNativeWasVec_ ||
+            std::fabs(lrpy[0] - lastNativePitchL_) >= angEps ||
+            std::fabs(lrpy[1] - lastNativeYawL_) >= angEps ||
+            std::fabs(lrpy[2] - lastNativePitchR_) >= angEps ||
+            std::fabs(lrpy[3] - lastNativeYawR_) >= angEps) {
+          sendNativePitchYaw = true;
+          lastNativePitchL_ = lrpy[0];
+          lastNativeYawL_ = lrpy[1];
+          lastNativePitchR_ = lrpy[2];
+          lastNativeYawR_ = lrpy[3];
+          lastNativeWasVec_ = false;
+        }
       }
+
       if (!hasSentNativeEye_ || std::fabs(closedAmt - lastNativeClosed_) >= std::max(0.004f, tuning.deadband)) {
-        bundleWriter_.WriteFloat("/tracking/eye/EyesClosedAmount", closedAmt);
+        sendNativeClosed = true;
         lastNativeClosed_ = closedAmt;
       }
       hasSentNativeEye_ = true;
     }
 
-    // 2) Full Unified Expressions v2 (local Float + remote synced binary 1/2/4/8/16/Negative + custom rules)
-    auto flushBundle = [&](OscBundleWriter& w) {
-      if (!w.Empty()) {
-        SendOscUdp(cfg.oscOutHost, cfg.oscOutPort, w.Data(), w.Size());
-        sentPacket = true;
-        w.Reset();
+    auto emitToTarget = [&](const std::string& host, int port, AvatarOscTable& table) {
+      bundleWriter_.Reset();
+      if (sendNativeVec) {
+        bundleWriter_.WriteFloatArray("/tracking/eye/LeftRightVec", lrVec, 6);
+      } else if (sendNativePitchYaw) {
+        bundleWriter_.WriteFloatArray("/tracking/eye/LeftRightPitchYaw", lrpy, 4);
       }
+      if (sendNativeClosed) {
+        bundleWriter_.WriteFloat("/tracking/eye/EyesClosedAmount", closedAmt);
+      }
+      auto flushBundle = [&](OscBundleWriter& w) {
+        if (!w.Empty()) {
+          SendOscUdp(host, port, w.Data(), w.Size());
+          sentPacket = true;
+          w.Reset();
+        }
+      };
+      table.EmitFrame(
+          cooked, tuning.deadband, cfg.binaryEncoding, cfg.customRules, bundleWriter_, flushBundle,
+          eyeValid && !offHeadMuted, faceValid && !offHeadMuted);
+      flushBundle(bundleWriter_);
     };
-    avatarTable_.EmitFrame(
-        cooked, tuning.deadband, cfg.binaryEncoding, cfg.customRules, bundleWriter_, flushBundle);
-    flushBundle(bundleWriter_);
+
+    // 2) Send to all discovered loopback OSCQuery peers (e.g. VRChat-Client-XJBMocap-*, VRChat-Client-*).
+    bool configuredTargetCovered = false;
+    const bool cfgIsLoopback = (cfg.oscOutHost == "127.0.0.1" || cfg.oscOutHost == "localhost");
+    for (auto& target : discoveredTargets_) {
+      if (cfgIsLoopback && static_cast<int>(target.oscPort) == cfg.oscOutPort) {
+        configuredTargetCovered = true;
+      }
+      emitToTarget("127.0.0.1", static_cast<int>(target.oscPort), target.table);
+    }
+
+    // 3) Keep configured manual oscOutHost:oscOutPort active when not already covered by OSCQuery discovery.
+    if (!configuredTargetCovered) {
+      emitToTarget(cfg.oscOutHost, cfg.oscOutPort, avatarTable_);
+    }
   }
 
   const auto nowUs = std::chrono::duration<double, std::micro>(
@@ -2399,6 +2629,9 @@ void FaceTrackingEngine::WorkerLoop() {
 
   auto lastVdTry = Clock::now() - std::chrono::seconds(5);
   auto lastVdFrame = Clock::now();
+  auto lastPicoHookTry = Clock::now() - std::chrono::seconds(5);
+  uint64_t consumedPicoNativeSeq = 0;
+  bool steamVrGazeWasLive = false;
   std::string requestedAvatar;
   auto lastAvatarScan = Clock::now() - std::chrono::seconds(5);
   auto lastVrcftCheck = Clock::now() - std::chrono::seconds(10);
@@ -2415,13 +2648,14 @@ void FaceTrackingEngine::WorkerLoop() {
     SRC_VD,
     SRC_SL,
     SRC_PICO,
+    SRC_PICO_NATIVE,
     SRC_LIVELINK,
     SRC_MEOWFACE,
     SRC_BABBLE,
     SRC_COUNT
   };
   static constexpr const char* kSrcTags[SRC_COUNT] = {
-      "osc", "vd", "steamlink", "pico", "livelink", "meowface", "babble"
+      "osc", "vd", "steamlink", "pico", "pico_space_pro", "livelink", "meowface", "babble"
   };
   struct SourceSlot {
     std::array<float, kUeCount> ue{};
@@ -2451,10 +2685,20 @@ void FaceTrackingEngine::WorkerLoop() {
 
     // Sync config header fields to telemetry even when disabled
     if (!cfg.enabled) {
+      if (steamVrEyeForwardEnabled_.exchange(false, std::memory_order_acq_rel) || steamVrGazeWasLive) {
+        EmitSteamVrEyeGaze(PicoOpenVrGazeSample{});
+        steamVrGazeWasLive = false;
+      }
+      if (PicoSdkHook::IsInstalled()) {
+        PicoSdkHook::Uninstall();
+      }
+      workerHasPicoNativeEye_ = false;
       if (oscQueryRunning) {
         oscQuery_.Stop();
         oscQueryRunning = false;
       }
+      discoveredTargets_.clear();
+      syncedOscClientsGen_ = 0;
       CloseInputSockets();
       CloseVirtualDesktop();
       for (auto& sl : slots) sl.everReceived = false;
@@ -2473,6 +2717,11 @@ void FaceTrackingEngine::WorkerLoop() {
         tel_.oscOutHz = 0.0;
         tel_.oscQueryHttpPort = 0;
         tel_.oscQueryUdpPort = 0;
+        tel_.oscQueryClients = 0;
+        tel_.picoNativeEyeHooked = false;
+        tel_.picoNativeEyeStreaming = false;
+        tel_.picoSteamVrEyeInjected = false;
+        tel_.picoHookModule.clear();
         tel_.lastError.clear();
         tel_.config = cfg;
       }
@@ -2488,10 +2737,35 @@ void FaceTrackingEngine::WorkerLoop() {
         HandleAvatarChange(avId);
       });
     }
+    SyncDiscoveredOscTargets();
 
     // Ensure UDP input & output sockets match current config
     EnsureSockets(cfg);
     const SourcePlan plan = ResolveSourcePlan(cfg);
+
+    // Strictly explicit opt-in PICO Space Pro native 3D SDK hook lifecycle
+    if (!plan.wantPicoNative) {
+      if (steamVrEyeForwardEnabled_.exchange(false, std::memory_order_acq_rel) || steamVrGazeWasLive) {
+        EmitSteamVrEyeGaze(PicoOpenVrGazeSample{});
+        steamVrGazeWasLive = false;
+      }
+      if (PicoSdkHook::IsInstalled()) {
+        PicoSdkHook::Uninstall();
+      }
+      workerHasPicoNativeEye_ = false;
+    } else {
+      if (!PicoSdkHook::IsInstalled() && (now - lastPicoHookTry) >= std::chrono::milliseconds(1500)) {
+        lastPicoHookTry = now;
+        PicoSdkHook::SetCallback(&FaceTrackingEngine::OnPicoNativeEyeSampleStatic, this);
+        PicoSdkHook::TryInstall();
+      }
+      const bool wantSteamVr = cfg.picoSteamVrEyeGaze && PicoSdkHook::IsInstalled();
+      const bool prevForward = steamVrEyeForwardEnabled_.exchange(wantSteamVr, std::memory_order_acq_rel);
+      if (prevForward && !wantSteamVr) {
+        EmitSteamVrEyeGaze(PicoOpenVrGazeSample{});
+        steamVrGazeWasLive = false;
+      }
+    }
 
     // Handle pending /avatar/change from OSCQuery
     std::string newAvatarId;
@@ -2505,7 +2779,10 @@ void FaceTrackingEngine::WorkerLoop() {
       }
     }
     if (avatarChanged) requestedAvatar = newAvatarId;
-    if (reloadAvatar) requestedAvatar.clear();
+    if (reloadAvatar) {
+      requestedAvatar.clear();
+      oscQuery_.RequestRefreshClients();
+    }
     if (avatarChanged || reloadAvatar || (!avatarTable_.Loaded() && now - lastAvatarScan >= std::chrono::seconds(2))) {
       lastAvatarScan = now;
       avatarTable_.Clear();
@@ -2517,6 +2794,7 @@ void FaceTrackingEngine::WorkerLoop() {
 
     if (forceSync) {
       avatarTable_.InvalidateDelta();
+      for (auto& dt : discoveredTargets_) dt.table.InvalidateDelta();
       hasSentNativeEye_ = false;
     }
 
@@ -2584,7 +2862,7 @@ void FaceTrackingEngine::WorkerLoop() {
       addSock(sockLiveLink_);
       addSock(sockMeowFace_);
       addSock(sockBabble_);
-      const int waitUs = (vdView_ != nullptr) ? 4000 : 8000;
+      const int waitUs = (vdView_ != nullptr || plan.wantPicoNative) ? 4000 : 8000;
       if (hasSock) {
         timeval tv{};
         tv.tv_sec = 0;
@@ -2633,6 +2911,55 @@ void FaceTrackingEngine::WorkerLoop() {
     pollInto(SRC_LIVELINK, plan.wantMobile, [&](bool& e, bool& f, auto& u) { return DrainLiveLinkUdp(e, f, u); });
     pollInto(SRC_MEOWFACE, plan.wantMobile, [&](bool& e, bool& f, auto& u) { return DrainMeowFaceUdp(e, f, u); });
     pollInto(SRC_BABBLE, plan.wantBabble, [&](bool& e, bool& f, auto& u) { return DrainBabbleUdp(e, f, u); });
+
+    // Consume latest PICO Space Pro native 3D eye sample if explicitly selected.
+    bool picoNativeStreamAlive = false;
+    if (plan.wantPicoNative) {
+      PicoEyeSample nativeSample{};
+      uint64_t seq = 0;
+      int64_t sampleMs = 0;
+      bool sampleValid = false;
+      {
+        std::lock_guard<std::mutex> lk(picoNativeMu_);
+        seq = picoNativeSeq_;
+        sampleMs = latestPicoNativeMs_;
+        sampleValid = latestPicoNativeValid_;
+        if (seq != consumedPicoNativeSeq) {
+          nativeSample = latestPicoNative_;
+        }
+      }
+      const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+          frameNow.time_since_epoch()).count();
+      picoNativeStreamAlive = sampleValid && sampleMs > 0 && (nowMs - sampleMs) <= 500;
+      if (picoNativeStreamAlive) {
+        steamVrGazeWasLive = true;
+      } else if (steamVrGazeWasLive && steamVrEyeForwardEnabled_.load(std::memory_order_acquire)) {
+        EmitSteamVrEyeGaze(PicoOpenVrGazeSample{});
+        steamVrGazeWasLive = false;
+      }
+      if (seq != consumedPicoNativeSeq) {
+        consumedPicoNativeSeq = seq;
+        EyeGazePair gp{};
+        if (PicoEyeSampleToGazePair(nativeSample, gp)) {
+          std::array<float, 52> baseShapes{};
+          if (hasLastPicoShapes_ && (nowMs - lastPicoShapesMs_) <= 1000) {
+            baseShapes = lastPicoShapes_;
+          }
+          std::array<float, kUeCount> nativeUe{};
+          MapPico52ToUe(baseShapes.data(), &gp, nativeUe);
+          slots[SRC_PICO_NATIVE].ue = nativeUe;
+          slots[SRC_PICO_NATIVE].eyeValid = gp.leftValid || gp.rightValid || gp.hasOpenness;
+          slots[SRC_PICO_NATIVE].faceValid = false;
+          slots[SRC_PICO_NATIVE].everReceived = true;
+          slots[SRC_PICO_NATIVE].lastUpdate = frameNow;
+          workerPicoNativeEye_ = gp;
+          workerHasPicoNativeEye_ = gp.hasRawVec;
+          anyNewFrame = true;
+        }
+      }
+    } else {
+      workerHasPicoNativeEye_ = false;
+    }
     if (vdImmediateSignaled && !vdGotFrame) {
       // Kernel event stayed signaled with unchanged MMF contents (e.g. manual-reset event):
       // switch to bounded 4ms UDP select()/sleep pacing so CPU never spins at 0ms.
@@ -2655,10 +2982,19 @@ void FaceTrackingEngine::WorkerLoop() {
       return -1;
     };
 
+    auto isFreshPicoNativeEye = [&]() -> bool {
+      return slots[SRC_PICO_NATIVE].everReceived && slots[SRC_PICO_NATIVE].eyeValid &&
+             (frameNow - slots[SRC_PICO_NATIVE].lastUpdate) <= std::chrono::milliseconds(500);
+    };
+
     int chosenEye = -1;
     if (plan.effEye == "vd") chosenEye = isFreshEye(SRC_VD) ? SRC_VD : -1;
     else if (plan.effEye == "steamlink") chosenEye = isFreshEye(SRC_SL) ? SRC_SL : -1;
     else if (plan.effEye == "pico") chosenEye = isFreshEye(SRC_PICO) ? SRC_PICO : -1;
+    else if (plan.effEye == "pico_space_pro") {
+      if (isFreshPicoNativeEye()) chosenEye = SRC_PICO_NATIVE;
+      else if (isFreshEye(SRC_PICO)) chosenEye = SRC_PICO;  // Fallback to UDP 29765 when SDK hook unavailable/stale
+    }
     else if (plan.effEye == "mobile") chosenEye = pickFirst({SRC_LIVELINK, SRC_MEOWFACE}, isFreshEye);
     else if (plan.effEye == "etvr" || plan.effEye == "osc") chosenEye = isFreshEye(SRC_OSC) ? SRC_OSC : -1;
     else if (plan.effEye == "auto") {
@@ -2712,10 +3048,12 @@ void FaceTrackingEngine::WorkerLoop() {
         const double dtSec = std::chrono::duration<double>(frameNow - lastFrameTime).count();
         lastFrameTime = frameNow;
         lastSendTime = frameNow;
+        const EyeGazePair* nativeEyeVec =
+            (chosenEye == SRC_PICO_NATIVE && workerHasPicoNativeEye_) ? &workerPicoNativeEye_ : nullptr;
         ProcessAndSendFrame(
             cfg, sourceTag, eyeTag, faceTag,
             chosenEye >= 0, chosenFace >= 0,
-            rawUe, dtSec, startUs);
+            rawUe, nativeEyeVec, dtSec, startUs);
         ++outFramesWindow;
       }
     } else if (forceSync) {
@@ -2724,6 +3062,21 @@ void FaceTrackingEngine::WorkerLoop() {
       tel_.lastError = lastBindError_;
       tel_.config = cfg;
     }
+
+    const bool steamVrInjectedNow = [&]() {
+      SteamVrEyeGazeStatusFn fn;
+      {
+        std::lock_guard<std::mutex> lk(steamVrSinkMu_);
+        fn = steamVrEyeStatusFn_;
+      }
+      return fn ? fn() : false;
+    }();
+    const bool picoHookedNow = PicoSdkHook::IsInstalled();
+    const std::string picoHookModNow = PicoSdkHook::HookedModuleName();
+    const AvatarOscTable& displayTable =
+        (avatarTable_.Loaded() || discoveredTargets_.empty())
+            ? avatarTable_
+            : discoveredTargets_.front().table;
 
     // Update 1-second rate counters and stale-source timeout
     const double winSec = std::chrono::duration<double>(frameNow - hzWindowStart).count();
@@ -2743,11 +3096,16 @@ void FaceTrackingEngine::WorkerLoop() {
       tel_.vrcftConflict = lastVrcftConflict;
       tel_.oscQueryHttpPort = oscQuery_.HttpPort();
       tel_.oscQueryUdpPort = oscQuery_.UdpPort();
-      tel_.avatarId = avatarTable_.AvatarId();
-      tel_.avatarName = avatarTable_.AvatarName();
-      tel_.matchedParams = avatarTable_.MatchedParams();
-      tel_.totalAvatarParams = avatarTable_.TotalParams();
-      tel_.binaryParams = avatarTable_.BinaryParamCount();
+      tel_.oscQueryClients = static_cast<int>(discoveredTargets_.size());
+      tel_.picoNativeEyeHooked = picoHookedNow;
+      tel_.picoNativeEyeStreaming = picoNativeStreamAlive;
+      tel_.picoSteamVrEyeInjected = steamVrInjectedNow;
+      tel_.picoHookModule = picoHookModNow;
+      tel_.avatarId = displayTable.AvatarId();
+      tel_.avatarName = displayTable.AvatarName();
+      tel_.matchedParams = displayTable.MatchedParams();
+      tel_.totalAvatarParams = displayTable.TotalParams();
+      tel_.binaryParams = displayTable.BinaryParamCount();
       tel_.inputHz = inHz;
       tel_.oscOutHz = outHz;
       tel_.lastError = lastBindError_;
@@ -2770,16 +3128,24 @@ void FaceTrackingEngine::WorkerLoop() {
       tel_.vrcftConflict = lastVrcftConflict;
       tel_.oscQueryHttpPort = oscQuery_.HttpPort();
       tel_.oscQueryUdpPort = oscQuery_.UdpPort();
-      tel_.avatarId = avatarTable_.AvatarId();
-      tel_.avatarName = avatarTable_.AvatarName();
-      tel_.matchedParams = avatarTable_.MatchedParams();
-      tel_.totalAvatarParams = avatarTable_.TotalParams();
-      tel_.binaryParams = avatarTable_.BinaryParamCount();
+      tel_.oscQueryClients = static_cast<int>(discoveredTargets_.size());
+      tel_.picoNativeEyeHooked = picoHookedNow;
+      tel_.picoNativeEyeStreaming = picoNativeStreamAlive;
+      tel_.picoSteamVrEyeInjected = steamVrInjectedNow;
+      tel_.picoHookModule = picoHookModNow;
+      tel_.avatarId = displayTable.AvatarId();
+      tel_.avatarName = displayTable.AvatarName();
+      tel_.matchedParams = displayTable.MatchedParams();
+      tel_.totalAvatarParams = displayTable.TotalParams();
+      tel_.binaryParams = displayTable.BinaryParamCount();
       tel_.lastError = lastBindError_;
       tel_.config = cfg;
     }
   }
 
+  steamVrEyeForwardEnabled_.store(false, std::memory_order_release);
+  PicoSdkHook::Uninstall();
+  EmitSteamVrEyeGaze(PicoOpenVrGazeSample{});
   oscQuery_.Stop();
   CloseInputSockets();
   CloseOutSocket();

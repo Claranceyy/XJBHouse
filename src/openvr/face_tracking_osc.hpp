@@ -5,9 +5,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "openvr/face_tracking_types.hpp"
@@ -87,6 +89,10 @@ class AvatarOscTable {
   void Clear();
   // Parses a VRChat Avatar OSC JSON object (from %LOCALAPPDATA%Low/VRChat/VRChat/OSC/.../Avatars/*.json).
   bool LoadFromJson(const nlohmann::json& j);
+  // Parses an OSCQuery `/avatar` or `/` JSON tree returned by VRChat / XJBMocap.
+  bool LoadFromOscQueryJson(const nlohmann::json& j, const std::string& clientName = {});
+  // Loads canonical VRCFT v2 float addresses + EyeTrackingActive/LipTrackingActive fallback.
+  void LoadCanonicalV2Fallback(const std::string& clientName = {});
   // Locates and loads avatar JSON from VRChat's standard OSC directory.
   // If avatarId is empty, loads the most recently modified avtr_*.json found.
   bool LoadFromVrchatDir(const std::string& avatarId, const std::string& overrideOscRoot = {});
@@ -103,7 +109,9 @@ class AvatarOscTable {
       bool allowBinary,
       const std::vector<FaceCustomRule>& customRules,
       OscBundleWriter& writer,
-      const std::function<void(OscBundleWriter&)>& onFlush = nullptr);
+      const std::function<void(OscBundleWriter&)>& onFlush = nullptr,
+      bool eyeActive = true,
+      bool faceActive = true);
 
   const std::string& AvatarId() const { return avatarId_; }
   const std::string& AvatarName() const { return avatarName_; }
@@ -113,12 +121,20 @@ class AvatarOscTable {
   bool Loaded() const { return loaded_; }
 
  private:
+  struct TrackingBoolParam {
+    std::string address;
+    bool isEye = false;  // true = EyeTrackingActive, false = LipTrackingActive / ExpressionTrackingActive
+    bool lastSent = false;
+    bool hasSent = false;
+  };
+
   bool loaded_ = false;
   std::string avatarId_;
   std::string avatarName_;
   int totalAvatarParams_ = 0;
   std::vector<CompiledFloatParam> floatParams_;
   std::vector<CompiledBinaryParam> binaryParams_;
+  std::vector<TrackingBoolParam> trackingBools_;
 
   struct CustomRuleState {
     float lastFloat = -999.0f;
@@ -128,8 +144,18 @@ class AvatarOscTable {
   std::unordered_map<std::string, CustomRuleState> customDelta_;
 };
 
-// Lightweight zero-dependency OSCQuery server (ephemeral TCP HTTP + ephemeral UDP OSC + mDNS)
-// Allows VRChat to discover XJBHouse without ever conflicting with UDP 9001.
+// Discovered loopback OSCQuery peer (e.g. `VRChat-Client-XJBMocap-*` or `VRChat-Client-*`).
+struct DiscoveredOscClient {
+  std::string serviceName;
+  uint16_t httpPort = 0;
+  uint16_t oscPort = 0;
+  nlohmann::json avatarJson;
+  bool hasAvatarJson = false;
+};
+
+// Lightweight zero-dependency bidirectional OSCQuery server & client
+// (ephemeral TCP HTTP + ephemeral UDP OSC + mDNS advertise & browse).
+// Discovers VRChat & XJBMocap without ever conflicting with UDP 9001.
 class OscQueryServer {
  public:
   using AvatarChangeCallback = std::function<void(const std::string& avatarId)>;
@@ -143,25 +169,37 @@ class OscQueryServer {
   int HttpPort() const { return httpPort_.load(std::memory_order_relaxed); }
   int UdpPort() const { return udpPort_.load(std::memory_order_relaxed); }
 
-  // Helper exposed for unit testing OSCQuery JSON payload format.
+  uint64_t ClientsGeneration() const { return clientsGen_.load(std::memory_order_acquire); }
+  std::vector<DiscoveredOscClient> DiscoveredClients() const;
+  void RequestRefreshClients();
+
+  // Helpers exposed for unit testing OSCQuery JSON payload format.
   static std::string BuildHostInfoJson(int udpPort);
   static std::string BuildRootNodeJson();
 
  private:
   void Run();
-  void SendMdnsAnnouncement();
+  void SendMdnsPacket(const std::vector<uint8_t>& pkt);
+  void SendMdnsAnnouncement(uint32_t ttlSec = 120);
+  void SendMdnsDiscoveryQuery();
   void HandleHttpClient(intptr_t clientSock);
+  bool LoopbackHttpGet(uint16_t port, const char* path, int& outStatus, std::string& outBody);
 
   AvatarChangeCallback onAvatarChange_;
   std::atomic<bool> stop_{false};
+  std::atomic<bool> refreshRequested_{false};
   std::atomic<int> httpPort_{0};
   std::atomic<int> udpPort_{0};
   intptr_t tcpSock_ = -1;
   intptr_t udpSock_ = -1;
   intptr_t mdnsSock_ = -1;
+  bool mdnsBound_ = false;
 #ifdef _WIN32
   bool wsaStarted_ = false;
 #endif
+  mutable std::mutex clientsMu_;
+  std::vector<DiscoveredOscClient> discoveredClients_;
+  std::atomic<uint64_t> clientsGen_{0};
   std::thread thread_;
 };
 

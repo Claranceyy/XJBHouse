@@ -306,7 +306,7 @@ find_path(OPENVR_INCLUDE_DIR openvr_driver.h PATH_SUFFIXES openvr)
 if(LH_BUILD_OPENVR_DRIVER AND LH_BUILD_USB AND OPENVR_INCLUDE_DIR)
   # The driver's code, compiled once: the SteamVR driver below and lhsession (the same driver run
   # without SteamVR) are both built from it.
-  add_library(lh_driver_objs OBJECT src/openvr/driver_lighthouse.cpp src/openvr/hand_skeleton.cpp src/openvr/raw_alignment.cpp src/openvr/steam_rooms.cpp src/openvr/room_publisher.cpp src/openvr/host_frame.cpp src/openvr/stock_hmd.cpp src/openvr/pairing_mailbox.cpp src/openvr/telemetry_server.cpp src/openvr/base_station_service.cpp src/openvr/space_calibrator.cpp src/openvr/watchdog.cpp src/openvr/face_tracking_osc.cpp src/openvr/face_tracking_engine.cpp)
+  add_library(lh_driver_objs OBJECT src/openvr/driver_lighthouse.cpp src/openvr/hand_skeleton.cpp src/openvr/raw_alignment.cpp src/openvr/steam_rooms.cpp src/openvr/room_publisher.cpp src/openvr/host_frame.cpp src/openvr/stock_hmd.cpp src/openvr/pairing_mailbox.cpp src/openvr/telemetry_server.cpp src/openvr/base_station_service.cpp src/openvr/space_calibrator.cpp src/openvr/watchdog.cpp src/openvr/face_tracking_osc.cpp src/openvr/pico_sdk_hook.cpp src/openvr/face_tracking_engine.cpp)
   set_target_properties(lh_driver_objs PROPERTIES CXX_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON)
   target_include_directories(lh_driver_objs PRIVATE include src doorman/common ${OPENVR_INCLUDE_DIR})
   target_link_libraries(lh_driver_objs PRIVATE lh_report lh_tracking lh_usb Ceres::ceres Eigen3::Eigen nlohmann_json::nlohmann_json)
@@ -582,6 +582,7 @@ if(LH_BUILD_TESTS)
   add_executable(face_tracking_test
     tests/openvr/face_tracking_test.cpp
     src/openvr/face_tracking_osc.cpp
+    src/openvr/pico_sdk_hook.cpp
     src/openvr/face_tracking_engine.cpp)
   target_include_directories(face_tracking_test PRIVATE include src)
   target_link_libraries(face_tracking_test PRIVATE lh_common nlohmann_json::nlohmann_json GTest::gtest_main Threads::Threads)

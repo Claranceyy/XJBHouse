@@ -1117,6 +1117,7 @@ function applyMockFaceTrackingCommand(
       src.sourceMode === 'vd' ||
       src.sourceMode === 'steamlink' ||
       src.sourceMode === 'pico' ||
+      src.sourceMode === 'pico_space_pro' ||
       src.sourceMode === 'mobile' ||
       src.sourceMode === 'diy' ||
       src.sourceMode === 'osc'
@@ -1128,6 +1129,7 @@ function applyMockFaceTrackingCommand(
       src.eyeSource === 'vd' ||
       src.eyeSource === 'steamlink' ||
       src.eyeSource === 'pico' ||
+      src.eyeSource === 'pico_space_pro' ||
       src.eyeSource === 'mobile' ||
       src.eyeSource === 'etvr' ||
       src.eyeSource === 'osc' ||
@@ -1157,6 +1159,7 @@ function applyMockFaceTrackingCommand(
     if (typeof src.babblePort === 'number') cfg.babblePort = src.babblePort;
     if (typeof src.customOscAllowLan === 'boolean') cfg.customOscAllowLan = src.customOscAllowLan;
     if (typeof src.sendVrcNativeEye === 'boolean') cfg.sendVrcNativeEye = src.sendVrcNativeEye;
+    if (typeof src.picoSteamVrEyeGaze === 'boolean') cfg.picoSteamVrEyeGaze = src.picoSteamVrEyeGaze;
     if (typeof src.autoCloseOnOffHead === 'boolean') cfg.autoCloseOnOffHead = src.autoCloseOnOffHead;
     if (typeof src.binaryEncoding === 'boolean') cfg.binaryEncoding = src.binaryEncoding;
     if (typeof src.usePerAvatarConfig === 'boolean') cfg.usePerAvatarConfig = src.usePerAvatarConfig;
@@ -1192,11 +1195,13 @@ function applyMockFaceTrackingCommand(
           : cfg.faceSource
         : cfg.sourceMode === 'auto'
           ? 'vd'
-          : cfg.sourceMode === 'mobile'
-            ? 'livelink'
-            : cfg.sourceMode === 'diy'
-              ? 'babble'
-              : cfg.sourceMode;
+          : cfg.sourceMode === 'pico_space_pro'
+            ? 'pico'
+            : cfg.sourceMode === 'mobile'
+              ? 'livelink'
+              : cfg.sourceMode === 'diy'
+                ? 'babble'
+                : cfg.sourceMode;
     ft.activeEyeSource = eyeResolved;
     ft.activeFaceSource = faceResolved;
     ft.activeSource =

@@ -215,7 +215,7 @@ inline constexpr std::array<UeParamMeta, kUeCount> kUeMeta = {{
   {UeParam::EyeLidExpandedRight, "EyeLidExpandedRight", "RightEyeLidExpanded", nullptr, UeRegion::EyeLid, false},
   {UeParam::EyeLidExpandedSqueezeLeft, "EyeLidExpandedSqueezeLeft", "LeftEyeLidExpandedSqueeze", nullptr, UeRegion::EyeLid, true},
   {UeParam::EyeLidExpandedSqueezeRight, "EyeLidExpandedSqueezeRight", "RightEyeLidExpandedSqueeze", nullptr, UeRegion::EyeLid, true},
-  {UeParam::EyeDilation, "EyeDilation", "EyesDilation", nullptr, UeRegion::EyeGaze, false},
+  {UeParam::EyeDilation, "EyeDilation", "EyesDilation", "PupilDilation", UeRegion::EyeGaze, false},
 
   {UeParam::BrowPinchLeft, "BrowPinchLeft", nullptr, nullptr, UeRegion::Brow, false},
   {UeParam::BrowPinchRight, "BrowPinchRight", nullptr, nullptr, UeRegion::Brow, false},
@@ -516,8 +516,8 @@ struct FaceTrackingConfig {
   bool enabled = false;
   bool eyeEnabled = true;
   bool faceEnabled = true;
-  std::string sourceMode = "auto";    // "auto" | "vd" | "steamlink" | "pico" | "mobile" | "diy" | "osc"
-  std::string eyeSource = "auto";     // "auto" | "vd" | "steamlink" | "pico" | "mobile" | "etvr" | "osc" | "none"
+  std::string sourceMode = "auto";    // "auto" | "vd" | "steamlink" | "pico" | "pico_space_pro" | "mobile" | "diy" | "osc"
+  std::string eyeSource = "auto";     // "auto" | "vd" | "steamlink" | "pico" | "pico_space_pro" | "mobile" | "etvr" | "osc" | "none"
   std::string faceSource = "auto";    // "auto" | "vd" | "steamlink" | "pico" | "mobile" | "babble" | "osc" | "none"
   std::string oscOutHost = "127.0.0.1";
   int oscOutPort = 9000;
@@ -529,6 +529,7 @@ struct FaceTrackingConfig {
   int babblePort = 8888;
   bool customOscAllowLan = false;
   bool sendVrcNativeEye = true;
+  bool picoSteamVrEyeGaze = true;
   bool autoCloseOnOffHead = true;
   bool binaryEncoding = true;
   bool usePerAvatarConfig = true;
@@ -560,6 +561,11 @@ struct FaceTrackingTelemetry {
   int binaryParams = 0;
   int oscQueryHttpPort = 0;
   int oscQueryUdpPort = 0;
+  int oscQueryClients = 0;
+  bool picoNativeEyeHooked = false;
+  bool picoNativeEyeStreaming = false;
+  bool picoSteamVrEyeInjected = false;
+  std::string picoHookModule;
   double inputHz = 0.0;
   double oscOutHz = 0.0;
   double processLatencyMs = 0.0;
@@ -815,6 +821,7 @@ inline nlohmann::json ConfigToJson(const FaceTrackingConfig& c) {
     {"babblePort", c.babblePort},
     {"customOscAllowLan", c.customOscAllowLan},
     {"sendVrcNativeEye", c.sendVrcNativeEye},
+    {"picoSteamVrEyeGaze", c.picoSteamVrEyeGaze},
     {"autoCloseOnOffHead", c.autoCloseOnOffHead},
     {"binaryEncoding", c.binaryEncoding},
     {"usePerAvatarConfig", c.usePerAvatarConfig},
@@ -843,14 +850,14 @@ inline void ConfigFromJson(const nlohmann::json& j, FaceTrackingConfig& c) {
   if (auto it = j.find("sourceMode"); it != j.end() && it->is_string()) {
     const std::string m = it->get<std::string>();
     if (m == "auto" || m == "vd" || m == "steamlink" || m == "pico" ||
-        m == "mobile" || m == "diy" || m == "osc") {
+        m == "pico_space_pro" || m == "mobile" || m == "diy" || m == "osc") {
       c.sourceMode = m;
     }
   }
   if (auto it = j.find("eyeSource"); it != j.end() && it->is_string()) {
     const std::string m = it->get<std::string>();
     if (m == "auto" || m == "vd" || m == "steamlink" || m == "pico" ||
-        m == "mobile" || m == "etvr" || m == "osc" || m == "none") {
+        m == "pico_space_pro" || m == "mobile" || m == "etvr" || m == "osc" || m == "none") {
       c.eyeSource = m;
     }
   }
@@ -874,6 +881,7 @@ inline void ConfigFromJson(const nlohmann::json& j, FaceTrackingConfig& c) {
   port("babblePort", c.babblePort);
   flag("customOscAllowLan", c.customOscAllowLan);
   flag("sendVrcNativeEye", c.sendVrcNativeEye);
+  flag("picoSteamVrEyeGaze", c.picoSteamVrEyeGaze);
   flag("autoCloseOnOffHead", c.autoCloseOnOffHead);
   flag("binaryEncoding", c.binaryEncoding);
   flag("usePerAvatarConfig", c.usePerAvatarConfig);
@@ -956,6 +964,11 @@ inline nlohmann::json TelemetryToJson(const FaceTrackingTelemetry& t, bool inclu
     {"binaryParams", t.binaryParams},
     {"oscQueryHttpPort", t.oscQueryHttpPort},
     {"oscQueryUdpPort", t.oscQueryUdpPort},
+    {"oscQueryClients", t.oscQueryClients},
+    {"picoNativeEyeHooked", t.picoNativeEyeHooked},
+    {"picoNativeEyeStreaming", t.picoNativeEyeStreaming},
+    {"picoSteamVrEyeInjected", t.picoSteamVrEyeInjected},
+    {"picoHookModule", t.picoHookModule},
     {"inputHz", t.inputHz},
     {"oscOutHz", t.oscOutHz},
     {"processLatencyMs", t.processLatencyMs},

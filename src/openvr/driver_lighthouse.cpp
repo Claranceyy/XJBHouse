@@ -67,6 +67,7 @@ extern char** environ;
 #include "watchdog.hpp"
 #include "platform/platform.hpp"
 #include "common/driver_settings.hpp"
+#include "openvr/pico_sdk_hook.hpp"
 
 namespace {
 #ifdef _WIN32
@@ -216,6 +217,181 @@ IVRDriverInput* ComponentInput() {
   }();
   return input;
 }
+
+// Version-independent ABI-exact wrapper for SteamVR IVRDriverInput_004 eye-tracking slots (9 & 10)
+// so driver_lighthouse builds cleanly against both OpenVR 1.x and 2.x headers.
+#pragma pack(push, 8)
+struct XjbVrEyeTrackingData {
+  bool bActive;
+  bool bValid;
+  bool bTracked;
+  HmdVector3_t vGazeOrigin;
+  HmdVector3_t vGazeTarget;
+};
+#pragma pack(pop)
+static_assert(sizeof(XjbVrEyeTrackingData) == 28, "VREyeTrackingData_t ABI size mismatch");
+static_assert(offsetof(XjbVrEyeTrackingData, vGazeOrigin) == 4);
+static_assert(offsetof(XjbVrEyeTrackingData, vGazeTarget) == 16);
+
+class XjbIVRDriverInput004 {
+ public:
+  virtual EVRInputError CreateBooleanComponent(PropertyContainerHandle_t, const char*, VRInputComponentHandle_t*) = 0;
+  virtual EVRInputError UpdateBooleanComponent(VRInputComponentHandle_t, bool, double) = 0;
+  virtual EVRInputError CreateScalarComponent(PropertyContainerHandle_t, const char*, VRInputComponentHandle_t*, EVRScalarType, EVRScalarUnits) = 0;
+  virtual EVRInputError UpdateScalarComponent(VRInputComponentHandle_t, float, double) = 0;
+  virtual EVRInputError CreateHapticComponent(PropertyContainerHandle_t, const char*, VRInputComponentHandle_t*) = 0;
+  virtual EVRInputError CreateSkeletonComponent(PropertyContainerHandle_t, const char*, const char*, const char*, EVRSkeletalTrackingLevel, const VRBoneTransform_t*, uint32_t, VRInputComponentHandle_t*) = 0;
+  virtual EVRInputError UpdateSkeletonComponent(VRInputComponentHandle_t, EVRSkeletalMotionRange, const VRBoneTransform_t*, uint32_t) = 0;
+  virtual EVRInputError CreatePoseComponent(PropertyContainerHandle_t, const char*, VRInputComponentHandle_t*) = 0;
+  virtual EVRInputError UpdatePoseComponent(VRInputComponentHandle_t, const HmdMatrix34_t*, double) = 0;
+  virtual EVRInputError CreateEyeTrackingComponent(PropertyContainerHandle_t ulContainer, const char* pchName, VRInputComponentHandle_t* pHandle) = 0;
+  virtual EVRInputError UpdateEyeTrackingComponent(VRInputComponentHandle_t ulComponent, const XjbVrEyeTrackingData* pEyeTrackingData, double fTimeOffset) = 0;
+};
+
+constexpr ETrackedDeviceProperty kPropSupportsXrEyeGazeInteractionBool = static_cast<ETrackedDeviceProperty>(6009);
+
+XjbIVRDriverInput004* EyeTrackingInput004() {
+  static XjbIVRDriverInput004* input = []() -> XjbIVRDriverInput004* {
+    if (!VRDriverContext()) return nullptr;
+    EVRInitError e = VRInitError_None;
+    auto* v4 = static_cast<XjbIVRDriverInput004*>(VRDriverContext()->GetGenericInterface("IVRDriverInput_004", &e));
+    return (v4 && e == VRInitError_None) ? v4 : nullptr;
+  }();
+  return input;
+}
+
+void Log(const std::string& text);
+
+// Pure native 1:1 SteamVR `/eyetracking` passthrough injector for PICO Space Pro (ETFR).
+// Zero smoothing, zero pitch/yaw offset, zero blink-hold — matches OpenXR native gaze identically.
+class SteamVrPicoEyeInjector {
+ public:
+  void EnsureAttached(PropertyContainerHandle_t hmdContainer, const std::string& trackingSystem, bool wantInject) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!wantInject || hmdContainer == k_ulInvalidPropertyContainer) {
+      if (attached_ && eyeHandle_ != k_ulInvalidInputComponentHandle && lastPublishedActive_) {
+        PushInactiveLocked();
+      }
+      if (!wantInject) {
+        attemptedContainer_ = k_ulInvalidPropertyContainer;
+      }
+      return;
+    }
+    if (attached_ && attachedContainer_ == hmdContainer) return;
+    if (attached_ && attachedContainer_ != hmdContainer) {
+      attached_ = false;
+      attachedAtom_.store(false, std::memory_order_release);
+      attachedContainer_ = k_ulInvalidPropertyContainer;
+      eyeHandle_ = k_ulInvalidInputComponentHandle;
+      lastPublishedActive_ = false;
+      attemptedContainer_ = k_ulInvalidPropertyContainer;
+    }
+    if (attemptedContainer_ == hmdContainer) return;
+
+    std::string tsLower = trackingSystem;
+    for (char& ch : tsLower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (tsLower.find("pico") == std::string::npos) return;
+
+    attemptedContainer_ = hmdContainer;
+    if (!VRProperties()) return;
+    ETrackedPropertyError propErr = TrackedProp_Success;
+    const bool alreadySupported = VRProperties()->GetBoolProperty(
+        hmdContainer, kPropSupportsXrEyeGazeInteractionBool, &propErr);
+    if (propErr == TrackedProp_Success && alreadySupported) {
+      Log("pico_space_pro: HMD already advertises native XR eye gaze; leaving SteamVR /eyetracking untouched");
+      return;
+    }
+
+    auto* input004 = EyeTrackingInput004();
+    if (!input004) {
+      Log("pico_space_pro: IVRDriverInput_004 unavailable; skipping SteamVR /eyetracking injection");
+      return;
+    }
+
+    const ETrackedPropertyError setErr = VRProperties()->SetBoolProperty(
+        hmdContainer, kPropSupportsXrEyeGazeInteractionBool, true);
+    if (setErr != TrackedProp_Success) {
+      Log("pico_space_pro: SetBoolProperty(SupportsXrEyeGazeInteraction) failed (" + std::to_string(int(setErr)) + ")");
+      return;
+    }
+
+    VRInputComponentHandle_t handle = k_ulInvalidInputComponentHandle;
+    const EVRInputError inErr = input004->CreateEyeTrackingComponent(hmdContainer, "/eyetracking", &handle);
+    if (inErr != VRInputError_None || handle == k_ulInvalidInputComponentHandle) {
+      VRProperties()->SetBoolProperty(hmdContainer, kPropSupportsXrEyeGazeInteractionBool, false);
+      Log("pico_space_pro: CreateEyeTrackingComponent('/eyetracking') failed (" + std::to_string(int(inErr)) + "); rolled back");
+      return;
+    }
+
+    attachedContainer_ = hmdContainer;
+    eyeHandle_ = handle;
+    attached_ = true;
+    attachedAtom_.store(true, std::memory_order_release);
+    PushInactiveLocked();
+    Log("pico_space_pro: attached pure native SteamVR /eyetracking component (handle=" +
+        std::to_string(static_cast<unsigned long long>(handle)) + ")");
+  }
+
+  void PushSample(const lh::face::PicoOpenVrGazeSample& sample) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!attached_ || eyeHandle_ == k_ulInvalidInputComponentHandle) return;
+    auto* input004 = EyeTrackingInput004();
+    if (!input004) return;
+    XjbVrEyeTrackingData data{};
+    data.bActive = sample.active;
+    data.bValid = sample.valid;
+    data.bTracked = sample.tracked;
+    data.vGazeOrigin.v[0] = sample.origin[0];
+    data.vGazeOrigin.v[1] = sample.origin[1];
+    data.vGazeOrigin.v[2] = sample.origin[2];
+    data.vGazeTarget.v[0] = sample.target[0];
+    data.vGazeTarget.v[1] = sample.target[1];
+    data.vGazeTarget.v[2] = sample.target[2];
+    input004->UpdateEyeTrackingComponent(eyeHandle_, &data, 0.0);
+    lastPublishedActive_ = sample.active || sample.valid || sample.tracked;
+  }
+
+  bool IsAttached() const { return attachedAtom_.load(std::memory_order_acquire); }
+
+  void Shutdown() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (attached_ && eyeHandle_ != k_ulInvalidInputComponentHandle) {
+      PushInactiveLocked();
+    }
+    attached_ = false;
+    attachedAtom_.store(false, std::memory_order_release);
+    attachedContainer_ = k_ulInvalidPropertyContainer;
+    attemptedContainer_ = k_ulInvalidPropertyContainer;
+    eyeHandle_ = k_ulInvalidInputComponentHandle;
+    lastPublishedActive_ = false;
+  }
+
+ private:
+  void PushInactiveLocked() {
+    auto* input004 = EyeTrackingInput004();
+    if (!input004 || eyeHandle_ == k_ulInvalidInputComponentHandle) return;
+    XjbVrEyeTrackingData data{};
+    data.bActive = false;
+    data.bValid = false;
+    data.bTracked = false;
+    data.vGazeOrigin.v[0] = 0.0f;
+    data.vGazeOrigin.v[1] = 0.0f;
+    data.vGazeOrigin.v[2] = 0.0f;
+    data.vGazeTarget.v[0] = 0.0f;
+    data.vGazeTarget.v[1] = 0.0f;
+    data.vGazeTarget.v[2] = -1.0f;
+    input004->UpdateEyeTrackingComponent(eyeHandle_, &data, 0.0);
+    lastPublishedActive_ = false;
+  }
+
+  std::mutex mu_;
+  bool attached_ = false;
+  std::atomic<bool> attachedAtom_{false};
+  bool lastPublishedActive_ = false;
+  PropertyContainerHandle_t attachedContainer_ = k_ulInvalidPropertyContainer;
+  PropertyContainerHandle_t attemptedContainer_ = k_ulInvalidPropertyContainer;
+  VRInputComponentHandle_t eyeHandle_ = k_ulInvalidInputComponentHandle;
+};
 
 // LH_CAPTURE's driver.jsonl (and Record session's recording-*.driver.jsonl.gz, gzip-compressed): what the host
 // was given, on the session's host clock.
@@ -1446,6 +1622,7 @@ class Provider : public IServerTrackedDeviceProvider {
       if (reportThread_.joinable()) reportThread_.join();
       g_telemetry.Stop();
       faceTracking_.Stop();
+      picoEyeInjector_.Shutdown();
       {
         std::lock_guard lock(radioMutex_);
         radioSession_ = nullptr;
@@ -1671,6 +1848,11 @@ class Provider : public IServerTrackedDeviceProvider {
       }
     }
     if (!replay_) {
+      if (steamvrHost_) {
+        faceTracking_.SetSteamVrEyeGazeSink(
+            [this](const lh::face::PicoOpenVrGazeSample& s) { picoEyeInjector_.PushSample(s); },
+            [this]() { return picoEyeInjector_.IsAttached(); });
+      }
       faceTracking_.Start(ftCfg);
     }
     if (const int port = lh::telemetry::PortFromEnvironment(); port > 0) {
@@ -1748,7 +1930,10 @@ class Provider : public IServerTrackedDeviceProvider {
         if (reportThread_.joinable()) reportThread_.join();  // a report being saved finishes first
       });
       runStep("telemetry", [&] { g_telemetry.Stop(); });
-      runStep("face tracking", [&] { faceTracking_.Stop(); });
+      runStep("face tracking", [&] {
+        faceTracking_.Stop();
+        picoEyeInjector_.Shutdown();
+      });
       step("report, telemetry");
       runStep("radio session", [&] {
         std::lock_guard lock(radioMutex_);  // waits for a request being answered
@@ -3300,6 +3485,7 @@ class Provider : public IServerTrackedDeviceProvider {
   std::vector<std::string> lastCalibExemptSerials_;
   double nextCalibSaveRetry_ = 0;
   lh::face::FaceTrackingEngine faceTracking_;
+  SteamVrPicoEyeInjector picoEyeInjector_;
   nlohmann::json lastFaceTrackingSettingsJson_;
   std::string secondBuzzSerial_;
   double secondBuzzAt_ = -1e300;
@@ -3556,6 +3742,15 @@ class Provider : public IServerTrackedDeviceProvider {
               slot.renderHeight = int(sh);
             }
           }
+
+          // Pure native SteamVR `/eyetracking` passthrough when Pico Space Pro is explicitly selected.
+          const auto ftCfg = faceTracking_.Config();
+          const bool wantPicoEye =
+              !replay_ && ftCfg.enabled && ftCfg.picoSteamVrEyeGaze &&
+              (ftCfg.eyeSource == "pico_space_pro" ||
+               (ftCfg.eyeSource == "auto" && ftCfg.sourceMode == "pico_space_pro")) &&
+              lh::face::PicoSdkHook::IsInstalled();
+          picoEyeInjector_.EnsureAttached(c, slot.trackingSystem, wantPicoEye);
         }
       }
 

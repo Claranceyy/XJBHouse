@@ -1,6 +1,8 @@
 #include "openvr/face_tracking_engine.hpp"
 #include "openvr/face_tracking_osc.hpp"
 #include "openvr/face_tracking_types.hpp"
+#include "openvr/pico_eye_proto.hpp"
+#include "openvr/pico_sdk_hook.hpp"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -689,6 +691,168 @@ TEST(FaceTrackingTypesTest, ShapeRangesJsonRoundtripAndClamping) {
   ue[static_cast<size_t>(UeParam::EyeOpennessLeft)] = 0.0f;
   ApplyShapeRanges(t, ue, /*eyeEnabled=*/true, /*faceEnabled=*/true);
   EXPECT_NEAR(ue[static_cast<size_t>(UeParam::EyeOpennessLeft)], 0.0f, 1e-5f);
+}
+
+TEST(PicoSpaceProTest, ProtobufPurePassthroughAndGazeMapping) {
+  auto appendVarint = [](std::vector<uint8_t>& out, uint64_t v) {
+    do {
+      uint8_t b = static_cast<uint8_t>(v & 0x7Fu);
+      v >>= 7;
+      if (v != 0) b |= 0x80u;
+      out.push_back(b);
+    } while (v != 0);
+  };
+  auto appendTag = [&](std::vector<uint8_t>& out, uint32_t field, uint32_t wire) {
+    appendVarint(out, (static_cast<uint64_t>(field) << 3) | wire);
+  };
+  auto appendFloatField = [&](std::vector<uint8_t>& out, uint32_t field, float f) {
+    appendTag(out, field, 5);
+    uint8_t b[4]{};
+    WriteLEFloat(b, f);
+    out.insert(out.end(), b, b + 4);
+  };
+  auto appendLenField = [&](std::vector<uint8_t>& out, uint32_t field, const std::vector<uint8_t>& sub) {
+    appendTag(out, field, 2);
+    appendVarint(out, sub.size());
+    out.insert(out.end(), sub.begin(), sub.end());
+  };
+  auto makeVec = [&](float x, float y, float z) {
+    std::vector<uint8_t> v;
+    appendFloatField(v, 1, x);
+    appendFloatField(v, 2, y);
+    appendFloatField(v, 3, z);
+    return v;
+  };
+
+  // Construct an EyeTrackingDataEvent protobuf:
+  // combined origin (0.001, -0.002, 0.003), combined dir pointing right ~20 deg & up ~15 deg (-Z forward).
+  std::vector<uint8_t> etPico;
+  appendTag(etPico, 1, 0); appendVarint(etPico, 1);  // statusLeft
+  appendTag(etPico, 2, 0); appendVarint(etPico, 1);  // statusRight
+  appendTag(etPico, 3, 0); appendVarint(etPico, 1);  // statusCombined
+  appendLenField(etPico, 6, makeVec(0.001f, -0.002f, 0.003f));  // combinedPosition
+  const float yaw = 0.34906585f;   // 20 deg right
+  const float pitch = 0.26179939f; // 15 deg up
+  const float dx = std::sin(yaw) * std::cos(pitch);
+  const float dy = std::sin(pitch);
+  const float dz = -std::cos(yaw) * std::cos(pitch);
+  appendLenField(etPico, 7, makeVec(dx, dy, dz));  // leftVector
+  appendLenField(etPico, 8, makeVec(dx, dy, dz));  // rightVector
+  appendLenField(etPico, 9, makeVec(dx, dy, dz));  // combinedVector
+  appendFloatField(etPico, 10, 0.82f);  // leftOpenness
+  appendFloatField(etPico, 11, 0.78f);  // rightOpenness
+  appendFloatField(etPico, 12, 5.0f);   // leftPupil mm
+  appendFloatField(etPico, 13, 5.0f);   // rightPupil mm
+
+  std::vector<uint8_t> eventBytes;
+  appendTag(eventBytes, 1, 0); appendVarint(eventBytes, 123456789ULL);  // timestamp_ns
+  appendTag(eventBytes, 2001, 0); appendVarint(eventBytes, 1);          // et_pico_available = true
+  appendLenField(eventBytes, 2003, etPico);                             // et_pico
+
+  PicoEyeSample sample{};
+  ASSERT_TRUE(ParsePicoEyeTrackingEvent(eventBytes.data(), eventBytes.size(), sample));
+  EXPECT_TRUE(sample.etPicoAvailable);
+  EXPECT_EQ(sample.timestampNs, 123456789LL);
+  EXPECT_NEAR(sample.leftOpenness, 0.82f, 1e-5f);
+  EXPECT_NEAR(sample.rightOpenness, 0.78f, 1e-5f);
+
+  // Pure OpenVR passthrough: exact 1:1 ray with ZERO offset or distortion
+  PicoOpenVrGazeSample ovr{};
+  ASSERT_TRUE(BuildPurePicoOpenVrGazeSample(sample, ovr));
+  EXPECT_TRUE(ovr.active && ovr.valid && ovr.tracked);
+  EXPECT_NEAR(ovr.origin[0], 0.001f, 1e-5f);
+  EXPECT_NEAR(ovr.origin[1], -0.002f, 1e-5f);
+  EXPECT_NEAR(ovr.origin[2], 0.003f, 1e-5f);
+  EXPECT_NEAR(ovr.target[0] - ovr.origin[0], dx, 1e-4f);
+  EXPECT_NEAR(ovr.target[1] - ovr.origin[1], dy, 1e-4f);
+  EXPECT_NEAR(ovr.target[2] - ovr.origin[2], dz, 1e-4f);
+
+  // Clean physical EyeGazePair + Unity +Z-forward rays for VRChat / XJBMocap
+  EyeGazePair gp{};
+  ASSERT_TRUE(PicoEyeSampleToGazePair(sample, gp));
+  EXPECT_TRUE(gp.leftValid && gp.rightValid && gp.hasRawVec && gp.hasOpenness && gp.hasDilation);
+  EXPECT_NEAR(gp.leftX, 20.0f / 45.0f, 2e-3f);
+  EXPECT_NEAR(gp.leftY, 15.0f / 45.0f, 2e-3f);
+  EXPECT_NEAR(gp.leftVecUnity[0], dx, 1e-4f);
+  EXPECT_NEAR(gp.leftVecUnity[1], dy, 1e-4f);
+  EXPECT_NEAR(gp.leftVecUnity[2], -dz, 1e-4f);  // +Z forward
+  EXPECT_NEAR(gp.leftOpen, 0.82f, 1e-5f);
+  EXPECT_NEAR(gp.rightOpen, 0.78f, 1e-5f);
+  EXPECT_NEAR(gp.dilation, 0.5f, 1e-5f);  // (5mm - 2mm) / 6mm
+
+  // Fuse native 3D eyes with UDP 29765 52-shape face blendshapes
+  float pico52[52]{};
+  pico52[7] = 0.65f;  // PICO_JawOpen
+  std::array<float, kUeCount> ue{};
+  MapPico52ToUe(pico52, &gp, ue);
+  EXPECT_NEAR(ue[static_cast<size_t>(UeParam::EyeLeftX)], gp.leftX, 1e-4f);
+  EXPECT_NEAR(ue[static_cast<size_t>(UeParam::EyeLeftY)], gp.leftY, 1e-4f);
+  EXPECT_NEAR(ue[static_cast<size_t>(UeParam::EyeOpennessLeft)], 0.82f, 1e-4f);
+  EXPECT_NEAR(ue[static_cast<size_t>(UeParam::EyeDilation)], 0.5f, 1e-4f);
+  EXPECT_NEAR(ue[static_cast<size_t>(UeParam::JawOpen)], 0.65f, 1e-4f);
+}
+
+TEST(PicoSpaceProTest, OscQueryTreeCompilationAndConfigRoundtrip) {
+  const nlohmann::json oscQueryTree = {
+      {"FULL_PATH", "/"},
+      {"CONTENTS", {
+          {"avatar", {
+              {"FULL_PATH", "/avatar"},
+              {"CONTENTS", {
+                  {"change", {{"FULL_PATH", "/avatar/change"}, {"TYPE", "s"}, {"VALUE", {"avtr_mocap_01"}}}},
+                  {"parameters", {
+                      {"FULL_PATH", "/avatar/parameters"},
+                      {"CONTENTS", {
+                          {"EyeTrackingActive", {{"FULL_PATH", "/avatar/parameters/EyeTrackingActive"}, {"TYPE", "T"}}},
+                          {"LipTrackingActive", {{"FULL_PATH", "/avatar/parameters/LipTrackingActive"}, {"TYPE", "T"}}},
+                          {"v2", {
+                              {"FULL_PATH", "/avatar/parameters/v2"},
+                              {"CONTENTS", {
+                                  {"EyeX", {{"FULL_PATH", "/avatar/parameters/v2/EyeX"}, {"TYPE", "f"}}},
+                                  {"PupilDilation", {{"FULL_PATH", "/avatar/parameters/v2/PupilDilation"}, {"TYPE", "f"}}},
+                                  {"JawOpen", {{"FULL_PATH", "/avatar/parameters/v2/JawOpen"}, {"TYPE", "f"}}},
+                              }},
+                          }},
+                      }},
+                  }},
+              }},
+          }},
+      }},
+  };
+
+  AvatarOscTable table;
+  ASSERT_TRUE(table.LoadFromOscQueryJson(oscQueryTree, "VRChat-Client-XJBMocap-1"));
+  EXPECT_EQ(table.AvatarId(), "avtr_mocap_01");
+  EXPECT_EQ(table.MatchedParams(), 3);
+
+  std::array<float, kUeCount> ue{};
+  ue.fill(0.0f);
+  ue[static_cast<size_t>(UeParam::EyeX)] = 0.42f;
+  ue[static_cast<size_t>(UeParam::EyeDilation)] = 0.6f;
+  ue[static_cast<size_t>(UeParam::JawOpen)] = 0.55f;
+
+  OscBundleWriter writer;
+  table.EmitFrame(ue, 0.005f, true, {}, writer, nullptr, /*eyeActive=*/true, /*faceActive=*/false);
+  std::unordered_map<std::string, std::pair<char, float>> sent;
+  ASSERT_TRUE(ParseOscPacket(writer.Data(), writer.Size(), [&](const OscMessageView& m) {
+    if (m.argCount >= 1) sent[std::string(m.address)] = {m.args[0].tag, m.args[0].f};
+  }));
+  EXPECT_EQ(sent["/avatar/parameters/EyeTrackingActive"].first, 'T');
+  EXPECT_EQ(sent["/avatar/parameters/LipTrackingActive"].first, 'F');
+  EXPECT_NEAR(sent["/avatar/parameters/v2/EyeX"].second, 0.42f, 1e-4f);
+  EXPECT_NEAR(sent["/avatar/parameters/v2/PupilDilation"].second, 0.6f, 1e-4f);
+  EXPECT_NEAR(sent["/avatar/parameters/v2/JawOpen"].second, 0.55f, 1e-4f);
+
+  // Config round-trip for explicit pico_space_pro mode
+  FaceTrackingConfig cfg{};
+  cfg.sourceMode = "pico_space_pro";
+  cfg.eyeSource = "pico_space_pro";
+  cfg.picoSteamVrEyeGaze = false;
+  FaceTrackingConfig restored{};
+  ConfigFromJson(ConfigToJson(cfg), restored);
+  EXPECT_EQ(restored.sourceMode, "pico_space_pro");
+  EXPECT_EQ(restored.eyeSource, "pico_space_pro");
+  EXPECT_FALSE(restored.picoSteamVrEyeGaze);
 }
 
 }  // namespace

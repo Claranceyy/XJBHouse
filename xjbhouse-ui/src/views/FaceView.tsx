@@ -757,14 +757,20 @@ export function FaceView({
   const hasAvatarOverride = Boolean(
     currentAvatarId && activeConfig.avatarOverrides?.[currentAvatarId],
   );
+  const isPicoSpaceProSelected =
+    activeConfig.sourceMode === 'pico_space_pro' ||
+    (activeConfig.sourceMode === 'diy' && (activeConfig.eyeSource || 'auto') === 'pico_space_pro');
   const isPicoSourceVisible =
     activeConfig.sourceMode === 'pico' ||
+    isPicoSpaceProSelected ||
     (activeConfig.sourceMode === 'diy' &&
       ((activeConfig.eyeSource || 'auto') === 'pico' ||
         (activeConfig.faceSource || 'auto') === 'pico'));
   const isPicoReceiving =
     Boolean(liveFt?.enabled) &&
-    (liveFt?.activeEyeSource === 'pico' || liveFt?.activeFaceSource === 'pico');
+    (liveFt?.activeEyeSource === 'pico' ||
+      liveFt?.activeEyeSource === 'pico_space_pro' ||
+      liveFt?.activeFaceSource === 'pico');
 
   const refreshPicoStatus = useCallback(
     async (warnOnExternalReset = false) => {
@@ -1329,6 +1335,7 @@ export function FaceView({
                 {liveFt && liveFt.oscQueryHttpPort > 0 && (
                   <span className="text-emerald-600 dark:text-emerald-400">
                     OSCQuery :{liveFt.oscQueryHttpPort}
+                    {(liveFt.oscQueryClients ?? 0) > 0 ? ` · ${liveFt.oscQueryClients} 节点` : ''}
                   </span>
                 )}
               </div>
@@ -1345,7 +1352,10 @@ export function FaceView({
               const showSteamLink =
                 mode === 'steamlink' || (mode === 'diy' && (eye === 'steamlink' || face === 'steamlink'));
               const showPico =
-                mode === 'pico' || (mode === 'diy' && (eye === 'pico' || face === 'pico'));
+                mode === 'pico' ||
+                mode === 'pico_space_pro' ||
+                (mode === 'diy' &&
+                  (eye === 'pico' || eye === 'pico_space_pro' || face === 'pico'));
               const showMobile =
                 mode === 'mobile' || (mode === 'diy' && (eye === 'mobile' || face === 'mobile'));
               const showOscIn = mode === 'osc' || mode === 'diy';
@@ -1480,11 +1490,42 @@ export function FaceView({
                         nextMode === 'diy'
                           ? { sourceMode: nextMode }
                           : { sourceMode: nextMode, eyeSource: 'auto', faceSource: 'auto' },
-                        `数据源已切换为 ${nextMode}`,
+                        `数据源已切换为 ${
+                          FACE_SOURCE_OPTIONS.find((o) => o.id === nextMode)?.label ?? nextMode
+                        }`,
                       )
                     }
                     items={FACE_SOURCE_OPTIONS}
                   />
+
+                  {isPicoSpaceProSelected && (
+                    !telemetryConnected ? (
+                      <div className="rounded-lg border border-amber-300/80 bg-amber-50/80 px-3 py-2 text-[12px] text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
+                        未检测到 XJBHouse 驱动（常见于未插基站接收器），当前无法获取 PICO 原生注视点或挂载 SteamVR 眼追，仅支持普通 PICO UDP 面捕。
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-200/80 bg-zinc-50/70 px-3 py-2 text-[11.5px] dark:border-white/[0.07] dark:bg-white/[0.02]">
+                        {liveFt?.picoNativeEyeStreaming ? (
+                          <HBadge tone="emerald" dot>
+                            原生 3D 眼追收包中
+                          </HBadge>
+                        ) : liveFt?.picoNativeEyeHooked ? (
+                          <HBadge tone="accent" dot>
+                            已挂钩 {liveFt.picoHookModule || 'PICO SDK'} · 等待眼追帧
+                          </HBadge>
+                        ) : (
+                          <HBadge tone="amber" dot>
+                            未挂钩 PICO SDK · 已回退普通 UDP 29765
+                          </HBadge>
+                        )}
+                        {liveFt?.picoSteamVrEyeInjected && (
+                          <HBadge tone="emerald" dot>
+                            SteamVR /eyetracking 直通已挂载
+                          </HBadge>
+                        )}
+                      </div>
+                    )
+                  )}
 
                   <div className="pt-0.5">
                     <HCollapse open={mode === 'diy'} innerClassName="pb-2.5">
@@ -1972,6 +2013,26 @@ export function FaceView({
                       disabled={!activeConfig.enabled}
                       onChange={(v) => updateConfigPatch({ sendVrcNativeEye: v })}
                     />
+                    {isPicoSpaceProSelected && (
+                      <HSwitchRow
+                        label={
+                          <>
+                            SteamVR 原生眼追直通
+                            <span className="font-normal text-zinc-500 dark:text-zinc-400">
+                              （ETFR /eyetracking 1:1 直通）
+                            </span>
+                          </>
+                        }
+                        checked={activeConfig.picoSteamVrEyeGaze !== false}
+                        disabled={!activeConfig.enabled}
+                        onChange={(v) =>
+                          updateConfigPatch(
+                            { picoSteamVrEyeGaze: v },
+                            v ? '已开启 SteamVR 原生眼追直通' : '已关闭 SteamVR 原生眼追直通',
+                          )
+                        }
+                      />
+                    )}
                     <HSwitchRow
                       label="UE v2 二进制压缩编码"
                       checked={activeConfig.binaryEncoding}

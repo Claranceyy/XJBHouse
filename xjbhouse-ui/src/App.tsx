@@ -214,7 +214,11 @@ function hasDiscreteTelemetryChange(prev: TelemetryState | null, next: Telemetry
     pf?.avatarId !== nf?.avatarId ||
     pf?.vrcftConflict !== nf?.vrcftConflict ||
     pf?.offHeadMuted !== nf?.offHeadMuted ||
-    pf?.matchedParams !== nf?.matchedParams
+    pf?.matchedParams !== nf?.matchedParams ||
+    pf?.oscQueryClients !== nf?.oscQueryClients ||
+    pf?.picoNativeEyeHooked !== nf?.picoNativeEyeHooked ||
+    pf?.picoNativeEyeStreaming !== nf?.picoNativeEyeStreaming ||
+    pf?.picoSteamVrEyeInjected !== nf?.picoSteamVrEyeInjected
   ) {
     return true;
   }

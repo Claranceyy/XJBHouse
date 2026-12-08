@@ -1116,6 +1116,7 @@ pub(crate) fn detect_running_streamers_windows() -> Vec<String> {
                 match exe.as_str() {
                     "virtualdesktop.streamer.exe" => push_unique("virtual_desktop"),
                     "pico connect.exe"
+                    | "pico connect tmp.exe"
                     | "picoconnect.exe"
                     | "pico_connect.exe"
                     | "streaming assistant.exe"
@@ -1354,14 +1355,72 @@ async fn xjb_restore_pico_connect_ft() -> Result<Value, String> {
         .map_err(|e| format!("PICO Connect 恢复任务异常: {e}"))?
 }
 
-fn resolve_pico_connect_paths() -> Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf), String> {
-    let appdata = std::env::var_os("APPDATA")
-        .map(std::path::PathBuf::from)
-        .ok_or_else(|| "无法读取 APPDATA 环境变量".to_string())?;
-    let pico_dir = appdata.join("PICO Connect");
+fn is_pico_connect_tmp_running() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+        const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+
+        #[repr(C)]
+        struct ProcessEntry32W {
+            dw_size: u32,
+            cnt_usage: u32,
+            th32_process_id: u32,
+            th32_default_heap_id: usize,
+            th32_module_id: u32,
+            cnt_threads: u32,
+            th32_parent_process_id: u32,
+            pc_pri_class_base: i32,
+            dw_flags: u32,
+            sz_exe_file: [u16; 260],
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> HANDLE;
+            fn Process32FirstW(h_snapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
+            fn Process32NextW(h_snapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
+        }
+
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return false;
+            }
+            let mut entry: ProcessEntry32W = std::mem::zeroed();
+            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            let mut found = false;
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    let len = entry
+                        .sz_exe_file
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.sz_exe_file.len());
+                    let exe = String::from_utf16_lossy(&entry.sz_exe_file[..len]).to_ascii_lowercase();
+                    if exe == "pico connect tmp.exe" {
+                        found = true;
+                        break;
+                    }
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+            found
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+fn pick_pico_settings_in_dir(pico_dir: &std::path::Path) -> std::path::PathBuf {
     let primary = pico_dir.join("setting.json");
     let alt = pico_dir.join("settings.json");
-    let target = match (primary.exists(), alt.exists()) {
+    match (primary.exists(), alt.exists()) {
         (true, true) => {
             let pm = std::fs::metadata(&primary).and_then(|m| m.modified()).ok();
             let am = std::fs::metadata(&alt).and_then(|m| m.modified()).ok();
@@ -1370,7 +1429,37 @@ fn resolve_pico_connect_paths() -> Result<(std::path::PathBuf, std::path::PathBu
         (false, true) => alt,
         (true, false) => primary,
         (false, false) => alt,
+    }
+}
+
+fn resolve_pico_connect_paths() -> Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf), String> {
+    let appdata = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| "无法读取 APPDATA 环境变量".to_string())?;
+    let legacy_dir = appdata.join("PICO Connect");
+    let tmp_dir = appdata.join("PICO Connect TMP");
+
+    let pico_dir = match (tmp_dir.is_dir(), legacy_dir.is_dir()) {
+        (true, true) => {
+            if is_pico_connect_tmp_running() {
+                tmp_dir
+            } else {
+                let tmp_cfg = pick_pico_settings_in_dir(&tmp_dir);
+                let leg_cfg = pick_pico_settings_in_dir(&legacy_dir);
+                let tm = std::fs::metadata(&tmp_cfg).and_then(|m| m.modified()).ok();
+                let lm = std::fs::metadata(&leg_cfg).and_then(|m| m.modified()).ok();
+                if tm >= lm && tmp_cfg.exists() {
+                    tmp_dir
+                } else {
+                    legacy_dir
+                }
+            }
+        }
+        (true, false) => tmp_dir,
+        (false, _) => legacy_dir,
     };
+
+    let target = pick_pico_settings_in_dir(&pico_dir);
     let backup = target.with_extension("json.xjb.bak");
     Ok((pico_dir, target, backup))
 }

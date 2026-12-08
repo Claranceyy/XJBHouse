@@ -1,12 +1,15 @@
 #include "openvr/face_tracking_osc.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <sstream>
 
 #include "platform/platform.hpp"
@@ -207,7 +210,8 @@ std::vector<uint8_t> BuildMdnsServicePacket(
     std::string_view serviceType,
     std::string_view instanceName,
     std::string_view hostName,
-    uint16_t port) {
+    uint16_t port,
+    uint32_t ttlSec = 120) {
   std::vector<uint8_t> pkt;
   pkt.reserve(256);
   // DNS header: ID=0, Flags=0x8400 (response, authoritative), QD=0, AN=4, NS=0, AR=0
@@ -224,7 +228,7 @@ std::vector<uint8_t> BuildMdnsServicePacket(
   AppendDnsName(pkt, serviceType);
   AppendBE16(pkt, 12);     // PTR
   AppendBE16(pkt, 0x0001); // IN
-  AppendBE32Vec(pkt, 120);
+  AppendBE32Vec(pkt, ttlSec);
   std::vector<uint8_t> rdata;
   AppendDnsName(rdata, fullInstance);
   AppendBE16(pkt, static_cast<uint16_t>(rdata.size()));
@@ -234,7 +238,7 @@ std::vector<uint8_t> BuildMdnsServicePacket(
   AppendDnsName(pkt, fullInstance);
   AppendBE16(pkt, 33);     // SRV
   AppendBE16(pkt, 0x8001); // IN + cache-flush
-  AppendBE32Vec(pkt, 120);
+  AppendBE32Vec(pkt, ttlSec);
   rdata.clear();
   AppendBE16(rdata, 0);
   AppendBE16(rdata, 0);
@@ -243,19 +247,21 @@ std::vector<uint8_t> BuildMdnsServicePacket(
   AppendBE16(pkt, static_cast<uint16_t>(rdata.size()));
   pkt.insert(pkt.end(), rdata.begin(), rdata.end());
 
-  // 3) TXT record: empty (1 zero byte)
+  // 3) TXT record: txtvers=1
   AppendDnsName(pkt, fullInstance);
   AppendBE16(pkt, 16);     // TXT
   AppendBE16(pkt, 0x8001);
-  AppendBE32Vec(pkt, 120);
-  AppendBE16(pkt, 1);
-  pkt.push_back(0);
+  AppendBE32Vec(pkt, ttlSec);
+  static constexpr char kTxt[] = "txtvers=1";
+  AppendBE16(pkt, static_cast<uint16_t>(sizeof(kTxt)));
+  pkt.push_back(static_cast<uint8_t>(sizeof(kTxt) - 1));
+  pkt.insert(pkt.end(), kTxt, kTxt + sizeof(kTxt) - 1);
 
   // 4) A record: hostName -> 127.0.0.1
   AppendDnsName(pkt, hostName);
   AppendBE16(pkt, 1);      // A
   AppendBE16(pkt, 0x8001);
-  AppendBE32Vec(pkt, 120);
+  AppendBE32Vec(pkt, ttlSec);
   AppendBE16(pkt, 4);
   pkt.push_back(127);
   pkt.push_back(0);
@@ -263,6 +269,135 @@ std::vector<uint8_t> BuildMdnsServicePacket(
   pkt.push_back(1);
 
   return pkt;
+}
+
+std::vector<uint8_t> BuildMdnsPtrQuery(std::string_view serviceType) {
+  std::vector<uint8_t> pkt;
+  pkt.reserve(64);
+  AppendBE16(pkt, 0);
+  AppendBE16(pkt, 0);
+  AppendBE16(pkt, 1);  // QD=1
+  AppendBE16(pkt, 0);
+  AppendBE16(pkt, 0);
+  AppendBE16(pkt, 0);
+  AppendDnsName(pkt, serviceType);
+  AppendBE16(pkt, 12);  // PTR
+  AppendBE16(pkt, 1);   // IN
+  return pkt;
+}
+
+uint16_t ReadBE16(const uint8_t* p) {
+  return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | static_cast<uint16_t>(p[1]));
+}
+
+bool EqualsNoCaseAscii(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) !=
+        std::tolower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool StartsWithNoCaseAscii(std::string_view s, std::string_view prefix) {
+  return s.size() >= prefix.size() && EqualsNoCaseAscii(s.substr(0, prefix.size()), prefix);
+}
+
+bool EndsWithNoCaseAscii(std::string_view s, std::string_view suffix) {
+  return s.size() >= suffix.size() && EqualsNoCaseAscii(s.substr(s.size() - suffix.size()), suffix);
+}
+
+bool ReadDnsName(const uint8_t* pkt, size_t pktLen, size_t& pos, std::string& outName) {
+  outName.clear();
+  size_t cursor = pos;
+  bool jumped = false;
+  int jumps = 0;
+  while (cursor < pktLen && ++jumps < 128) {
+    const uint8_t len = pkt[cursor++];
+    if ((len & 0xC0u) == 0xC0u) {
+      if (cursor >= pktLen) return false;
+      const size_t offset = ((static_cast<size_t>(len & 0x3Fu) << 8) | pkt[cursor++]);
+      if (offset >= pktLen) return false;
+      if (!jumped) {
+        pos = cursor;
+        jumped = true;
+      }
+      cursor = offset;
+      continue;
+    }
+    if (len == 0) {
+      if (!jumped) pos = cursor;
+      return true;
+    }
+    if (len > 63 || cursor + len > pktLen) return false;
+    if (!outName.empty()) outName.push_back('.');
+    outName.append(reinterpret_cast<const char*>(pkt + cursor), len);
+    cursor += len;
+  }
+  return false;
+}
+
+bool MdnsQueryMatchesOurService(const uint8_t* pkt, size_t pktLen, bool& outUnicast) {
+  outUnicast = false;
+  if (pktLen < 12 || (pkt[2] & 0xF8u) != 0) return false;
+  const uint16_t qdCount = ReadBE16(pkt + 4);
+  size_t pos = 12;
+  bool matched = false;
+  std::string qname;
+  for (uint16_t i = 0; i < qdCount; ++i) {
+    if (!ReadDnsName(pkt, pktLen, pos, qname) || pos + 4 > pktLen) return false;
+    const uint16_t qtype = ReadBE16(pkt + pos);
+    const uint16_t qclass = ReadBE16(pkt + pos + 2);
+    pos += 4;
+    if ((qclass & 0x7FFFu) != 1) continue;
+    const bool hit =
+        (EqualsNoCaseAscii(qname, "_oscjson._tcp.local") && (qtype == 12 || qtype == 255)) ||
+        (EqualsNoCaseAscii(qname, "_osc._udp.local") && (qtype == 12 || qtype == 255)) ||
+        (EqualsNoCaseAscii(qname, "XJBHouse-FaceTracking._oscjson._tcp.local") && (qtype == 33 || qtype == 16 || qtype == 255)) ||
+        (EqualsNoCaseAscii(qname, "XJBHouse-FaceTracking._osc._udp.local") && (qtype == 33 || qtype == 16 || qtype == 255)) ||
+        (EqualsNoCaseAscii(qname, "xjbhouse-ft.local") && (qtype == 1 || qtype == 255));
+    if (hit) {
+      matched = true;
+      if ((qclass & 0x8000u) != 0) outUnicast = true;
+    }
+  }
+  return matched;
+}
+
+bool ParseHostInfoOscPort(const std::string& body, uint16_t& outOscPort) {
+  outOscPort = 0;
+  const auto j = nlohmann::json::parse(body, nullptr, false);
+  if (j.is_discarded() || !j.is_object()) return false;
+  if (!j.contains("OSC_PORT") || !j["OSC_PORT"].is_number_integer()) return false;
+  const int port = j["OSC_PORT"].get<int>();
+  if (port <= 0 || port > 65535) return false;
+  if (j.contains("OSC_IP") && j["OSC_IP"].is_string()) {
+    const std::string ip = j["OSC_IP"].get<std::string>();
+    if (!ip.empty() && ip != "127.0.0.1" && !EqualsNoCaseAscii(ip, "localhost") && ip != "::1") {
+      return false;
+    }
+  }
+  if (j.contains("OSC_TRANSPORT") && j["OSC_TRANSPORT"].is_string()) {
+    const std::string tr = j["OSC_TRANSPORT"].get<std::string>();
+    if (!tr.empty() && !EqualsNoCaseAscii(tr, "UDP")) return false;
+  }
+  outOscPort = static_cast<uint16_t>(port);
+  return true;
+}
+
+bool ClassifyTrackingBoolStem(std::string_view stem, bool& outIsEye) {
+  if (EqualsNoCaseAscii(stem, "EyeTrackingActive")) {
+    outIsEye = true;
+    return true;
+  }
+  if (EqualsNoCaseAscii(stem, "LipTrackingActive") ||
+      EqualsNoCaseAscii(stem, "ExpressionTrackingActive")) {
+    outIsEye = false;
+    return true;
+  }
+  return false;
 }
 
 }  // namespace
@@ -464,12 +599,14 @@ void AvatarOscTable::Clear() {
   totalAvatarParams_ = 0;
   floatParams_.clear();
   binaryParams_.clear();
+  trackingBools_.clear();
   customDelta_.clear();
 }
 
 void AvatarOscTable::InvalidateDelta() {
   for (auto& fp : floatParams_) fp.hasSent = false;
   for (auto& bp : binaryParams_) bp.hasSent = false;
+  for (auto& tb : trackingBools_) tb.hasSent = false;
   customDelta_.clear();
 }
 
@@ -511,6 +648,11 @@ bool AvatarOscTable::LoadFromJson(const nlohmann::json& j) {
     if (!MatchParameterPrefix(addr, stem, prio)) continue;
 
     if (type == "Bool") {
+      bool isEyeTrack = false;
+      if (ClassifyTrackingBoolStem(stem, isEyeTrack)) {
+        trackingBools_.push_back(TrackingBoolParam{addr, isEyeTrack, false, false});
+        continue;
+      }
       std::string base;
       int weight = 0;
       bool isNeg = false;
@@ -573,6 +715,148 @@ bool AvatarOscTable::LoadFromJson(const nlohmann::json& j) {
 
   loaded_ = true;
   return true;
+}
+
+bool AvatarOscTable::LoadFromOscQueryJson(const nlohmann::json& j, const std::string& clientName) {
+  Clear();
+  if (!j.is_object()) return false;
+
+  struct BinaryEntry {
+    int prio = 0;
+    CompiledBinaryParam grp{};
+  };
+  std::unordered_map<uint16_t, BinaryEntry> binaryMap;
+  std::unordered_map<uint16_t, std::pair<int, std::string>> floatMap;
+  std::unordered_map<std::string, bool> seenTrackingBools;
+  int paramCount = 0;
+
+  auto walk = [&](auto&& self, const nlohmann::json& node, int depth) -> void {
+    if (!node.is_object() || depth > 16) return;
+    std::string fullPath;
+    if (auto it = node.find("FULL_PATH"); it != node.end() && it->is_string()) {
+      fullPath = it->get<std::string>();
+    }
+    if (fullPath == "/avatar/change") {
+      if (auto vit = node.find("VALUE"); vit != node.end() && vit->is_array() &&
+          !vit->empty() && (*vit)[0].is_string()) {
+        avatarId_ = (*vit)[0].get<std::string>();
+      }
+    }
+
+    const bool hasContents = node.contains("CONTENTS") && node["CONTENTS"].is_object();
+    if (!hasContents && fullPath.rfind("/avatar/parameters/", 0) == 0) {
+      ++paramCount;
+      std::string oscType;
+      if (auto tit = node.find("TYPE"); tit != node.end() && tit->is_string()) {
+        oscType = tit->get<std::string>();
+      }
+      bool isBool = (!oscType.empty() && (oscType[0] == 'T' || oscType[0] == 'F' || oscType[0] == 'b'));
+      bool isFloat = (!oscType.empty() && (oscType[0] == 'f' || oscType[0] == 'd'));
+      if (!isBool && !isFloat) {
+        if (auto vit = node.find("VALUE"); vit != node.end() && vit->is_array() && !vit->empty()) {
+          if ((*vit)[0].is_boolean()) isBool = true;
+          else if ((*vit)[0].is_number()) isFloat = true;
+        }
+      }
+
+      std::string_view stem;
+      int prio = 1;
+      if (MatchParameterPrefix(fullPath, stem, prio)) {
+        if (isBool) {
+          bool isEyeTrack = false;
+          if (ClassifyTrackingBoolStem(stem, isEyeTrack)) {
+            if (seenTrackingBools.emplace(fullPath, true).second) {
+              trackingBools_.push_back(TrackingBoolParam{fullPath, isEyeTrack, false, false});
+            }
+          } else {
+            std::string base;
+            int weight = 0;
+            bool isNeg = false;
+            UeParam ue{};
+            if (TryParseBinarySuffix(stem, base, weight, isNeg) && FindUeParamByName(base, &ue)) {
+              auto& entry = binaryMap[static_cast<uint16_t>(ue)];
+              if (entry.prio <= prio) {
+                if (entry.prio < prio) {
+                  entry.prio = prio;
+                  entry.grp = CompiledBinaryParam{};
+                }
+                auto& grp = entry.grp;
+                grp.param = ue;
+                grp.isSigned = kUeMeta[static_cast<size_t>(ue)].isSigned;
+                if (isNeg) {
+                  grp.negativeAddress = fullPath;
+                } else if (weight > 0) {
+                  bool exists = false;
+                  for (int i = 0; i < grp.bitCount; ++i) {
+                    if (grp.bitWeights[i] == weight) {
+                      grp.bitAddresses[i] = fullPath;
+                      exists = true;
+                      break;
+                    }
+                  }
+                  if (!exists && grp.bitCount < 5) {
+                    grp.bitWeights[grp.bitCount] = weight;
+                    grp.bitAddresses[grp.bitCount] = fullPath;
+                    ++grp.bitCount;
+                  }
+                }
+              }
+            }
+          }
+        } else if (isFloat) {
+          UeParam ue{};
+          if (FindUeParamByName(std::string(stem), &ue)) {
+            const uint16_t key = static_cast<uint16_t>(ue);
+            auto it = floatMap.find(key);
+            if (it == floatMap.end() || prio > it->second.first) {
+              floatMap[key] = {prio, fullPath};
+            }
+          }
+        }
+      }
+    }
+
+    if (hasContents) {
+      for (auto it = node["CONTENTS"].begin(); it != node["CONTENTS"].end(); ++it) {
+        self(self, it.value(), depth + 1);
+      }
+    }
+  };
+
+  walk(walk, j, 0);
+
+  for (auto& [key, entry] : binaryMap) {
+    if (entry.grp.bitCount > 0) {
+      binaryParams_.push_back(std::move(entry.grp));
+    }
+  }
+  for (auto& [key, entry] : floatMap) {
+    CompiledFloatParam fp;
+    fp.param = static_cast<UeParam>(key);
+    fp.address = std::move(entry.second);
+    floatParams_.push_back(std::move(fp));
+  }
+
+  totalAvatarParams_ = paramCount;
+  avatarName_ = !clientName.empty() ? clientName : avatarId_;
+  loaded_ = (paramCount > 0 || !avatarId_.empty());
+  return loaded_;
+}
+
+void AvatarOscTable::LoadCanonicalV2Fallback(const std::string& clientName) {
+  Clear();
+  avatarName_ = clientName.empty() ? "VRCFT v2" : clientName;
+  trackingBools_.push_back(TrackingBoolParam{"/avatar/parameters/EyeTrackingActive", true, false, false});
+  trackingBools_.push_back(TrackingBoolParam{"/avatar/parameters/LipTrackingActive", false, false, false});
+  floatParams_.reserve(kUeCount);
+  for (size_t i = 0; i < kUeCount; ++i) {
+    CompiledFloatParam fp;
+    fp.param = kUeMeta[i].id;
+    fp.address = std::string("/avatar/parameters/v2/") + kUeMeta[i].name;
+    floatParams_.push_back(std::move(fp));
+  }
+  totalAvatarParams_ = static_cast<int>(floatParams_.size() + trackingBools_.size());
+  loaded_ = true;
 }
 
 bool AvatarOscTable::LoadFromVrchatDir(
@@ -697,7 +981,9 @@ void AvatarOscTable::EmitFrame(
     bool allowBinary,
     const std::vector<FaceCustomRule>& customRules,
     OscBundleWriter& writer,
-    const std::function<void(OscBundleWriter&)>& onFlush) {
+    const std::function<void(OscBundleWriter&)>& onFlush,
+    bool eyeActive,
+    bool faceActive) {
   auto writeFloatChecked = [&](std::string_view address, float value) -> bool {
     if (writer.WriteFloat(address, value)) return true;
     if (onFlush && !writer.Empty()) {
@@ -714,6 +1000,17 @@ void AvatarOscTable::EmitFrame(
     }
     return false;
   };
+
+  // 0) Emit VRCFT-standard tracking status flags when present on the avatar/client.
+  for (auto& tb : trackingBools_) {
+    const bool b = tb.isEye ? eyeActive : faceActive;
+    if (!tb.hasSent || b != tb.lastSent) {
+      if (writeBoolChecked(tb.address, b)) {
+        tb.lastSent = b;
+        tb.hasSent = true;
+      }
+    }
+  }
 
   // 1) Always emit Float parameters even when binaryEncoding is enabled:
   //    standard VRChat VRCFT UE v2 templates (Jerry's / ADJB) drive the local avatar/mirror
@@ -844,9 +1141,36 @@ std::string OscQueryServer::BuildRootNodeJson() {
           }},
         }},
       }},
+      {"vrcft", {
+        {"FULL_PATH", "/vrcft"},
+        {"ACCESS", 0},
+        {"CONTENTS", {
+          {"settings", {
+            {"FULL_PATH", "/vrcft/settings"},
+            {"ACCESS", 0},
+            {"CONTENTS", {
+              {"forceRelevant", {
+                {"FULL_PATH", "/vrcft/settings/forceRelevant"},
+                {"TYPE", "T"},
+                {"ACCESS", 2},
+                {"VALUE", nlohmann::json::array({false})},
+              }},
+            }},
+          }},
+        }},
+      }},
     }},
   };
   return j.dump();
+}
+
+std::vector<DiscoveredOscClient> OscQueryServer::DiscoveredClients() const {
+  std::lock_guard<std::mutex> lk(clientsMu_);
+  return discoveredClients_;
+}
+
+void OscQueryServer::RequestRefreshClients() {
+  refreshRequested_.store(true, std::memory_order_release);
 }
 
 bool OscQueryServer::Start(AvatarChangeCallback onAvatarChange) {
@@ -905,15 +1229,55 @@ bool OscQueryServer::Start(AvatarChangeCallback onAvatarChange) {
   udpPort_.store(ntohs(uaddr.sin_port), std::memory_order_relaxed);
   udpSock_ = static_cast<intptr_t>(udp);
 
-  // 3) Best-effort mDNS announcer socket (UDP multicast 224.0.0.251:5353)
+  // 3) Bidirectional mDNS socket (UDP multicast 224.0.0.251:5353):
+  //    advertises XJBHouse-FaceTracking AND discovers VRChat / XJBMocap OSCQuery peers.
+  mdnsBound_ = false;
   NativeSocket mdns = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   if (mdns != kInvalidSock) {
     int reuse = 1;
     ::setsockopt(mdns, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#if !defined(_WIN32) && defined(SO_REUSEPORT)
+    ::setsockopt(mdns, SOL_SOCKET, SO_REUSEPORT, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#endif
     unsigned char ttl = 255;
     ::setsockopt(mdns, IPPROTO_IP, IP_MULTICAST_TTL, reinterpret_cast<const char*>(&ttl), sizeof(ttl));
     unsigned char loop = 1;
     ::setsockopt(mdns, IPPROTO_IP, IP_MULTICAST_LOOP, reinterpret_cast<const char*>(&loop), sizeof(loop));
+    SetNonBlocking(mdns);
+
+    sockaddr_in mbind{};
+    mbind.sin_family = AF_INET;
+    mbind.sin_addr.s_addr = htonl(INADDR_ANY);
+    mbind.sin_port = htons(5353);
+    if (::bind(mdns, reinterpret_cast<sockaddr*>(&mbind), sizeof(mbind)) == 0) {
+      mdnsBound_ = true;
+      auto joinGroup = [&](in_addr ifAddr) {
+        ip_mreq mreq{};
+        ::inet_pton(AF_INET, "224.0.0.251", &mreq.imr_multiaddr);
+        mreq.imr_interface = ifAddr;
+        ::setsockopt(mdns, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq));
+      };
+      in_addr anyIf{};
+      anyIf.s_addr = htonl(INADDR_ANY);
+      joinGroup(anyIf);
+      in_addr loopIf{};
+      loopIf.s_addr = htonl(INADDR_LOOPBACK);
+      joinGroup(loopIf);
+#ifdef _WIN32
+      INTERFACE_INFO ifaces[32]{};
+      DWORD bytesRet = 0;
+      if (::WSAIoctl(mdns, SIO_GET_INTERFACE_LIST, nullptr, 0, ifaces, sizeof(ifaces), &bytesRet, nullptr, nullptr) == 0) {
+        const size_t cnt = bytesRet / sizeof(INTERFACE_INFO);
+        for (size_t i = 0; i < cnt; ++i) {
+          const u_long fl = ifaces[i].iiFlags;
+          if ((fl & IFF_UP) && (fl & IFF_MULTICAST) && !(fl & IFF_LOOPBACK) &&
+              ifaces[i].iiAddress.Address.sa_family == AF_INET) {
+            joinGroup(ifaces[i].iiAddress.AddressIn.sin_addr);
+          }
+        }
+      }
+#endif
+    }
     mdnsSock_ = static_cast<intptr_t>(mdns);
   }
 
@@ -944,8 +1308,14 @@ void OscQueryServer::Stop() {
     CloseNativeSock(static_cast<NativeSocket>(mdnsSock_));
     mdnsSock_ = -1;
   }
+  mdnsBound_ = false;
   httpPort_.store(0, std::memory_order_relaxed);
   udpPort_.store(0, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lk(clientsMu_);
+    discoveredClients_.clear();
+  }
+  clientsGen_.fetch_add(1, std::memory_order_release);
 #ifdef _WIN32
   if (wsaStarted_) {
     ::WSACleanup();
@@ -954,41 +1324,24 @@ void OscQueryServer::Stop() {
 #endif
 }
 
-void OscQueryServer::SendMdnsAnnouncement() {
-  if (mdnsSock_ == -1) return;
-  const int hp = httpPort_.load(std::memory_order_relaxed);
-  const int up = udpPort_.load(std::memory_order_relaxed);
-  if (hp <= 0 || up <= 0) return;
+void OscQueryServer::SendMdnsPacket(const std::vector<uint8_t>& pkt) {
+  if (mdnsSock_ == -1 || pkt.empty()) return;
 
   sockaddr_in dst{};
   dst.sin_family = AF_INET;
   dst.sin_port = htons(5353);
   ::inet_pton(AF_INET, "224.0.0.251", &dst.sin_addr);
 
-  const auto p1 = BuildMdnsServicePacket(
-      "_oscjson._tcp.local", "XJBHouse-FaceTracking", "xjbhouse-ft.local", static_cast<uint16_t>(hp));
-  const auto p2 = BuildMdnsServicePacket(
-      "_osc._udp.local", "XJBHouse-FaceTracking", "xjbhouse-ft.local", static_cast<uint16_t>(up));
-
-  auto sendPair = [&]() {
+  auto sendOnce = [&]() {
     ::sendto(
         static_cast<NativeSocket>(mdnsSock_),
-        reinterpret_cast<const char*>(p1.data()),
-        static_cast<int>(p1.size()),
-        0,
-        reinterpret_cast<const sockaddr*>(&dst),
-        sizeof(dst));
-    ::sendto(
-        static_cast<NativeSocket>(mdnsSock_),
-        reinterpret_cast<const char*>(p2.data()),
-        static_cast<int>(p2.size()),
+        reinterpret_cast<const char*>(pkt.data()),
+        static_cast<int>(pkt.size()),
         0,
         reinterpret_cast<const sockaddr*>(&dst),
         sizeof(dst));
   };
 
-  // Send on default route AND explicitly on 127.0.0.1 loopback so VPN/TUN adapters
-  // (Mihomo, Tailscale, WSL) do not swallow local VRChat OSCQuery mDNS discovery.
   in_addr ifAny{};
   ifAny.s_addr = htonl(INADDR_ANY);
   ::setsockopt(
@@ -997,7 +1350,7 @@ void OscQueryServer::SendMdnsAnnouncement() {
       IP_MULTICAST_IF,
       reinterpret_cast<const char*>(&ifAny),
       sizeof(ifAny));
-  sendPair();
+  sendOnce();
 
   in_addr ifLoop{};
   ifLoop.s_addr = htonl(INADDR_LOOPBACK);
@@ -1007,8 +1360,146 @@ void OscQueryServer::SendMdnsAnnouncement() {
           IP_MULTICAST_IF,
           reinterpret_cast<const char*>(&ifLoop),
           sizeof(ifLoop)) == 0) {
-    sendPair();
+    sendOnce();
   }
+}
+
+void OscQueryServer::SendMdnsAnnouncement(uint32_t ttlSec) {
+  if (mdnsSock_ == -1) return;
+  const int hp = httpPort_.load(std::memory_order_relaxed);
+  const int up = udpPort_.load(std::memory_order_relaxed);
+  if (hp <= 0 || up <= 0) return;
+
+  SendMdnsPacket(BuildMdnsServicePacket(
+      "_oscjson._tcp.local", "XJBHouse-FaceTracking", "xjbhouse-ft.local", static_cast<uint16_t>(hp), ttlSec));
+  SendMdnsPacket(BuildMdnsServicePacket(
+      "_osc._udp.local", "XJBHouse-FaceTracking", "xjbhouse-ft.local", static_cast<uint16_t>(up), ttlSec));
+}
+
+void OscQueryServer::SendMdnsDiscoveryQuery() {
+  if (mdnsSock_ == -1) return;
+  SendMdnsPacket(BuildMdnsPtrQuery("_oscjson._tcp.local"));
+}
+
+bool OscQueryServer::LoopbackHttpGet(
+    uint16_t port,
+    const char* path,
+    int& outStatus,
+    std::string& outBody) {
+  outStatus = 0;
+  outBody.clear();
+  if (port == 0 || !path || stop_.load(std::memory_order_acquire)) return false;
+
+  NativeSocket s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (s == kInvalidSock) return false;
+#ifndef _WIN32
+  if (s < 0 || s >= FD_SETSIZE) {
+    CloseNativeSock(s);
+    return false;
+  }
+#endif
+  SetNonBlocking(s);
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons(port);
+
+  const int rc = ::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+  if (rc != 0) {
+    const auto connDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    bool connected = false;
+    while (!stop_.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < connDeadline) {
+      fd_set wfds;
+      FD_ZERO(&wfds);
+      FD_SET(s, &wfds);
+      timeval tv{0, 50000};
+#ifdef _WIN32
+      const int ready = ::select(0, nullptr, &wfds, nullptr, &tv);
+#else
+      const int ready = ::select(s + 1, nullptr, &wfds, nullptr, &tv);
+#endif
+      if (ready < 0) break;
+      if (ready == 0) continue;
+      int soErr = 0;
+      socklen_t errLen = sizeof(soErr);
+      if (::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &errLen) == 0 && soErr == 0) {
+        connected = true;
+      }
+      break;
+    }
+    if (!connected) {
+      CloseNativeSock(s);
+      return false;
+    }
+  }
+
+  std::ostringstream req;
+  req << "GET " << path << " HTTP/1.0\r\n"
+      << "Host: 127.0.0.1:" << port << "\r\n"
+      << "Connection: close\r\n\r\n";
+  const std::string reqStr = req.str();
+  size_t sent = 0;
+  const auto sendDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+  while (sent < reqStr.size() && !stop_.load(std::memory_order_acquire) &&
+         std::chrono::steady_clock::now() < sendDeadline) {
+    fd_set wfds;
+    FD_ZERO(&wfds);
+    FD_SET(s, &wfds);
+    timeval tv{0, 50000};
+#ifdef _WIN32
+    const int ready = ::select(0, nullptr, &wfds, nullptr, &tv);
+#else
+    const int ready = ::select(s + 1, nullptr, &wfds, nullptr, &tv);
+#endif
+    if (ready < 0) break;
+    if (ready == 0) continue;
+    const int n = ::send(s, reqStr.data() + sent, static_cast<int>(reqStr.size() - sent), 0);
+    if (n <= 0) break;
+    sent += static_cast<size_t>(n);
+  }
+  if (sent < reqStr.size()) {
+    CloseNativeSock(s);
+    return false;
+  }
+
+  std::string raw;
+  raw.reserve(16384);
+  char buf[4096];
+  constexpr size_t kMaxResponseBytes = 512 * 1024;
+  const auto recvDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(450);
+  while (!stop_.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < recvDeadline) {
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(s, &rfds);
+    timeval tv{0, 50000};
+#ifdef _WIN32
+    const int ready = ::select(0, &rfds, nullptr, nullptr, &tv);
+#else
+    const int ready = ::select(s + 1, &rfds, nullptr, nullptr, &tv);
+#endif
+    if (ready < 0) break;
+    if (ready == 0) continue;
+    const int n = ::recv(s, buf, sizeof(buf), 0);
+    if (n <= 0) break;
+    if (raw.size() + static_cast<size_t>(n) > kMaxResponseBytes) {
+      CloseNativeSock(s);
+      return false;
+    }
+    raw.append(buf, static_cast<size_t>(n));
+  }
+  CloseNativeSock(s);
+
+  const size_t headerEnd = raw.find("\r\n\r\n");
+  if (headerEnd == std::string::npos) return false;
+  const size_t sp1 = raw.find(' ');
+  if (sp1 == std::string::npos || sp1 + 4 > headerEnd) return false;
+  int code = 0;
+  auto parsed = std::from_chars(raw.data() + sp1 + 1, raw.data() + sp1 + 4, code);
+  if (parsed.ec != std::errc()) return false;
+  outStatus = code;
+  outBody = raw.substr(headerEnd + 4);
+  return true;
 }
 
 void OscQueryServer::HandleHttpClient(intptr_t clientSock) {
@@ -1088,13 +1579,53 @@ void OscQueryServer::HandleHttpClient(intptr_t clientSock) {
 }
 
 void OscQueryServer::Run() {
+  struct TrackedPeer {
+    std::string serviceName;
+    uint16_t httpPort = 0;
+    uint16_t oscPort = 0;
+    bool needsAvatarQuery = true;
+    int64_t nextQueryAttemptMs = 0;
+    int64_t expiresMs = 0;
+    nlohmann::json avatarJson;
+    bool hasAvatarJson = false;
+  };
+
+  std::map<std::string, TrackedPeer> peers;
+  auto publishPeers = [&]() {
+    std::vector<DiscoveredOscClient> out;
+    out.reserve(peers.size());
+    for (const auto& [name, p] : peers) {
+      if (p.oscPort == 0) continue;
+      DiscoveredOscClient c;
+      c.serviceName = p.serviceName;
+      c.httpPort = p.httpPort;
+      c.oscPort = p.oscPort;
+      c.avatarJson = p.avatarJson;
+      c.hasAvatarJson = p.hasAvatarJson;
+      out.push_back(std::move(c));
+    }
+    {
+      std::lock_guard<std::mutex> lk(clientsMu_);
+      discoveredClients_ = std::move(out);
+    }
+    clientsGen_.fetch_add(1, std::memory_order_release);
+  };
+
+  auto nowMsFn = []() -> int64_t {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+  };
+
   auto lastAnnounce = std::chrono::steady_clock::now() - std::chrono::seconds(10);
   std::array<uint8_t, 4096> udpBuf{};
+  std::vector<uint8_t> mdnsBuf(8192);
 
   while (!stop_.load(std::memory_order_acquire)) {
     const auto now = std::chrono::steady_clock::now();
+    const int64_t nowMs = nowMsFn();
     if (now - lastAnnounce >= std::chrono::seconds(5)) {
-      SendMdnsAnnouncement();
+      SendMdnsAnnouncement(120);
+      SendMdnsDiscoveryQuery();
       lastAnnounce = now;
     }
 
@@ -1105,34 +1636,24 @@ void OscQueryServer::Run() {
 #endif
     bool tcpAdded = false;
     bool udpAdded = false;
+    bool mdnsAdded = false;
     const NativeSocket tcp = static_cast<NativeSocket>(tcpSock_);
     const NativeSocket udp = static_cast<NativeSocket>(udpSock_);
-    if (tcp != kInvalidSock) {
+    const NativeSocket mdns = static_cast<NativeSocket>(mdnsSock_);
+    auto addFd = [&](NativeSocket s, bool& flag) {
+      if (s == kInvalidSock) return;
 #ifndef _WIN32
-      if (tcp >= 0 && tcp < FD_SETSIZE) {
-        FD_SET(tcp, &rfds);
-        if (tcp > maxFd) maxFd = tcp;
-        tcpAdded = true;
-      }
-#else
-      FD_SET(tcp, &rfds);
-      tcpAdded = true;
+      if (s < 0 || s >= FD_SETSIZE) return;
+      if (s > maxFd) maxFd = s;
 #endif
-    }
-    if (udp != kInvalidSock) {
-#ifndef _WIN32
-      if (udp >= 0 && udp < FD_SETSIZE) {
-        FD_SET(udp, &rfds);
-        if (udp > maxFd) maxFd = udp;
-        udpAdded = true;
-      }
-#else
-      FD_SET(udp, &rfds);
-      udpAdded = true;
-#endif
-    }
+      FD_SET(s, &rfds);
+      flag = true;
+    };
+    addFd(tcp, tcpAdded);
+    addFd(udp, udpAdded);
+    if (mdnsBound_) addFd(mdns, mdnsAdded);
 
-    if (!tcpAdded && !udpAdded) {
+    if (!tcpAdded && !udpAdded && !mdnsAdded) {
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
       continue;
     }
@@ -1145,32 +1666,180 @@ void OscQueryServer::Run() {
 #else
     const int ready = ::select(maxFd + 1, &rfds, nullptr, nullptr, &tv);
 #endif
-    if (ready <= 0) continue;
+    if (ready > 0) {
+      if (tcpAdded && FD_ISSET(tcp, &rfds)) {
+        NativeSocket client = ::accept(tcp, nullptr, nullptr);
+        if (client != kInvalidSock) {
+          HandleHttpClient(static_cast<intptr_t>(client));
+        }
+      }
 
-    if (tcpAdded && FD_ISSET(tcp, &rfds)) {
-      NativeSocket client = ::accept(tcp, nullptr, nullptr);
-      if (client != kInvalidSock) {
-        HandleHttpClient(static_cast<intptr_t>(client));
+      if (udpAdded && FD_ISSET(udp, &rfds)) {
+        for (int burst = 0; burst < 16; ++burst) {
+          const int n = ::recv(udp, reinterpret_cast<char*>(udpBuf.data()), static_cast<int>(udpBuf.size()), 0);
+          if (n <= 0) break;
+          try {
+            ParseOscPacket(udpBuf.data(), static_cast<size_t>(n), [this](const OscMessageView& m) {
+              if (m.address == "/avatar/change" && m.argCount >= 1 && m.args[0].tag == 's') {
+                refreshRequested_.store(true, std::memory_order_release);
+                if (onAvatarChange_) {
+                  onAvatarChange_(std::string(m.args[0].s));
+                }
+              }
+            });
+          } catch (...) {
+            // Malformed packet must never terminate OSCQuery thread
+          }
+        }
+      }
+
+      if (mdnsAdded && FD_ISSET(mdns, &rfds)) {
+        bool peersChanged = false;
+        for (int burst = 0; burst < 16; ++burst) {
+          sockaddr_in peerAddr{};
+          socklen_t peerLen = sizeof(peerAddr);
+          const int n = ::recvfrom(
+              mdns,
+              reinterpret_cast<char*>(mdnsBuf.data()),
+              static_cast<int>(mdnsBuf.size()),
+              0,
+              reinterpret_cast<sockaddr*>(&peerAddr),
+              &peerLen);
+          if (n < 12) break;
+          const size_t pktLen = static_cast<size_t>(n);
+          if ((mdnsBuf[2] & 0x80u) == 0) {
+            bool wantUnicast = false;
+            if (MdnsQueryMatchesOurService(mdnsBuf.data(), pktLen, wantUnicast)) {
+              const int hp = httpPort_.load(std::memory_order_relaxed);
+              if (hp > 0) {
+                if (wantUnicast || ntohs(peerAddr.sin_port) != 5353) {
+                  auto reply = BuildMdnsServicePacket(
+                      "_oscjson._tcp.local", "XJBHouse-FaceTracking", "xjbhouse-ft.local",
+                      static_cast<uint16_t>(hp), 120);
+                  if (ntohs(peerAddr.sin_port) != 5353) {
+                    reply[0] = mdnsBuf[0];
+                    reply[1] = mdnsBuf[1];
+                  }
+                  ::sendto(
+                      mdns,
+                      reinterpret_cast<const char*>(reply.data()),
+                      static_cast<int>(reply.size()),
+                      0,
+                      reinterpret_cast<const sockaddr*>(&peerAddr),
+                      sizeof(peerAddr));
+                } else {
+                  SendMdnsAnnouncement(120);
+                }
+              }
+            }
+          } else {
+            // mDNS response: scan for SRV records of `VRChat-Client-*._oscjson._tcp.local`
+            const uint16_t qdCount = ReadBE16(mdnsBuf.data() + 4);
+            const uint32_t rrCount = static_cast<uint32_t>(ReadBE16(mdnsBuf.data() + 6)) +
+                                     static_cast<uint32_t>(ReadBE16(mdnsBuf.data() + 8)) +
+                                     static_cast<uint32_t>(ReadBE16(mdnsBuf.data() + 10));
+            size_t pos = 12;
+            std::string name;
+            bool ok = true;
+            for (uint16_t qi = 0; qi < qdCount; ++qi) {
+              if (!ReadDnsName(mdnsBuf.data(), pktLen, pos, name) || pos + 4 > pktLen) {
+                ok = false;
+                break;
+              }
+              pos += 4;
+            }
+            for (uint32_t ri = 0; ok && ri < rrCount; ++ri) {
+              if (!ReadDnsName(mdnsBuf.data(), pktLen, pos, name) || pos + 10 > pktLen) break;
+              const uint16_t rrType = ReadBE16(mdnsBuf.data() + pos);
+              const uint32_t rrTtl = ReadBE32(mdnsBuf.data() + pos + 4);
+              const uint16_t rdLen = ReadBE16(mdnsBuf.data() + pos + 8);
+              pos += 10;
+              if (pos + rdLen > pktLen) break;
+              if (rrType == 33 && rdLen >= 6 &&
+                  StartsWithNoCaseAscii(name, "VRChat-Client-") &&
+                  EndsWithNoCaseAscii(name, "._oscjson._tcp.local")) {
+                const uint16_t srvPort = ReadBE16(mdnsBuf.data() + pos + 4);
+                if (rrTtl == 0 || srvPort == 0) {
+                  if (peers.erase(name) > 0) peersChanged = true;
+                } else {
+                  auto& entry = peers[name];
+                  if (entry.serviceName.empty()) {
+                    const size_t dot = name.find("._oscjson");
+                    entry.serviceName = (dot != std::string::npos) ? name.substr(0, dot) : name;
+                  }
+                  if (entry.httpPort != srvPort) {
+                    entry.httpPort = srvPort;
+                    entry.oscPort = 0;
+                    entry.needsAvatarQuery = true;
+                    entry.nextQueryAttemptMs = 0;
+                  }
+                  entry.expiresMs = nowMs + static_cast<int64_t>(std::min<uint32_t>(rrTtl, 120u)) * 1000;
+                }
+              }
+              pos += rdLen;
+            }
+          }
+        }
+        if (peersChanged) publishPeers();
       }
     }
 
-    if (udpAdded && FD_ISSET(udp, &rfds)) {
-      for (int burst = 0; burst < 16; ++burst) {
-        const int n = ::recv(udp, reinterpret_cast<char*>(udpBuf.data()), static_cast<int>(udpBuf.size()), 0);
-        if (n <= 0) break;
-        try {
-          ParseOscPacket(udpBuf.data(), static_cast<size_t>(n), [this](const OscMessageView& m) {
-            if (m.address == "/avatar/change" && m.argCount >= 1 && m.args[0].tag == 's') {
-              if (onAvatarChange_) {
-                onAvatarChange_(std::string(m.args[0].s));
-              }
-            }
-          });
-        } catch (...) {
-          // Malformed packet must never terminate OSCQuery thread
+    if (stop_.load(std::memory_order_acquire)) break;
+
+    if (refreshRequested_.exchange(false, std::memory_order_acq_rel)) {
+      for (auto& [k, p] : peers) {
+        p.needsAvatarQuery = true;
+        p.nextQueryAttemptMs = 0;
+      }
+    }
+
+    bool changed = false;
+    for (auto it = peers.begin(); it != peers.end();) {
+      if (nowMs >= it->second.expiresMs) {
+        it = peers.erase(it);
+        changed = true;
+      } else {
+        ++it;
+      }
+    }
+
+    for (auto& [k, p] : peers) {
+      if (stop_.load(std::memory_order_acquire)) break;
+      if ((p.oscPort != 0 && !p.needsAvatarQuery) || nowMs < p.nextQueryAttemptMs) continue;
+      p.nextQueryAttemptMs = nowMs + 2000;
+
+      int status = 0;
+      std::string body;
+      if (p.oscPort == 0) {
+        if (!LoopbackHttpGet(p.httpPort, "/?HOST_INFO", status, body) || status != 200) continue;
+        uint16_t oscPort = 0;
+        if (!ParseHostInfoOscPort(body, oscPort)) continue;
+        p.oscPort = oscPort;
+        changed = true;
+      }
+      if (p.needsAvatarQuery) {
+        bool gotAvatar = LoopbackHttpGet(p.httpPort, "/avatar", status, body) && status == 200;
+        if (!gotAvatar) {
+          gotAvatar = LoopbackHttpGet(p.httpPort, "/", status, body) && status == 200;
+        }
+        if (gotAvatar) {
+          auto parsed = nlohmann::json::parse(body, nullptr, false);
+          if (!parsed.is_discarded() && parsed.is_object()) {
+            p.avatarJson = std::move(parsed);
+            p.hasAvatarJson = true;
+            p.needsAvatarQuery = false;
+            changed = true;
+          }
         }
       }
     }
+
+    if (changed) publishPeers();
+  }
+
+  // Send mDNS goodbye (TTL=0) on clean shutdown.
+  if (mdnsSock_ != -1 && httpPort_.load(std::memory_order_relaxed) > 0) {
+    SendMdnsAnnouncement(0);
   }
 }
 

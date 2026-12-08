@@ -288,8 +288,8 @@ export interface TelemetryState {
   };
 }
 
-export type FaceSourceMode = 'auto' | 'vd' | 'steamlink' | 'pico' | 'mobile' | 'diy' | 'osc';
-export type FaceEyeSource = 'auto' | 'vd' | 'steamlink' | 'pico' | 'mobile' | 'etvr' | 'osc' | 'none';
+export type FaceSourceMode = 'auto' | 'vd' | 'steamlink' | 'pico' | 'pico_space_pro' | 'mobile' | 'diy' | 'osc';
+export type FaceEyeSource = 'auto' | 'vd' | 'steamlink' | 'pico' | 'pico_space_pro' | 'mobile' | 'etvr' | 'osc' | 'none';
 export type FaceMouthSource = 'auto' | 'vd' | 'steamlink' | 'pico' | 'mobile' | 'babble' | 'osc' | 'none';
 
 export interface FaceShapeRange {
@@ -351,6 +351,7 @@ export interface FaceTrackingConfig {
   babblePort?: number;
   customOscAllowLan?: boolean;
   sendVrcNativeEye: boolean;
+  picoSteamVrEyeGaze?: boolean;
   autoCloseOnOffHead: boolean;
   binaryEncoding: boolean;
   usePerAvatarConfig: boolean;
@@ -400,6 +401,11 @@ export interface FaceTrackingState {
   binaryParams: number;
   oscQueryHttpPort: number;
   oscQueryUdpPort: number;
+  oscQueryClients?: number;
+  picoNativeEyeHooked?: boolean;
+  picoNativeEyeStreaming?: boolean;
+  picoSteamVrEyeInjected?: boolean;
+  picoHookModule?: string;
   inputHz: number;
   oscOutHz: number;
   processLatencyMs: number;
