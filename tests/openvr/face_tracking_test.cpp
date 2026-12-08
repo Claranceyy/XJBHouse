@@ -855,4 +855,105 @@ TEST(PicoSpaceProTest, OscQueryTreeCompilationAndConfigRoundtrip) {
   EXPECT_FALSE(restored.picoSteamVrEyeGaze);
 }
 
+TEST(FaceTrackingEngineTest, FrameSendPacerHolds90HzUnderJitterAndDualStreams) {
+  using Clock = FrameSendPacer::Clock;
+  const auto t0 = Clock::now();
+  const auto us = [](int64_t v) { return std::chrono::microseconds(v); };
+
+  // 1) 90 Hz source with +/- 1.8 ms arrival jitter at maxSendHz = 90 must NOT drop to ~60 Hz.
+  {
+    FrameSendPacer pacer;
+    int emitted = 0;
+    constexpr int kFrames = 270;  // 3.0 s @ 90 Hz
+    for (int i = 0; i < kFrames; ++i) {
+      // Deterministic +/- 1800 us jitter pattern
+      const int64_t jitterUs = ((i % 4) == 1) ? -1700 : ((i % 4) == 2 ? 1700 : ((i % 4) == 3 ? -900 : 800));
+      const auto t = t0 + us(static_cast<int64_t>(std::llround(i * (1000000.0 / 90.0))) + jitterUs);
+      pacer.MarkPending();
+      if (pacer.TryConsume(t, 90, false)) {
+        ++emitted;
+      } else {
+        // Deferred frame must flush cleanly at its deadline.
+        const int64_t wait = pacer.PendingWaitUs(t, 90);
+        EXPECT_GT(wait, 0);
+        EXPECT_TRUE(pacer.TryConsume(t + us(wait), 90, false));
+        ++emitted;
+      }
+    }
+    EXPECT_EQ(emitted, kFrames);
+  }
+
+  // 2) Dual asynchronous 90 Hz streams (PSP UDP 29765 + native 3D eye offset by 4.5 ms) at maxSendHz = 90
+  //    must lock cleanly near 90 Hz (neither dropping to 60 Hz nor doubling to 180 Hz).
+  {
+    FrameSendPacer pacer;
+    struct Ev { int64_t tUs; };
+    std::vector<Ev> events;
+    constexpr int kFrames = 270;  // 3.0 s
+    for (int i = 0; i < kFrames; ++i) {
+      const int64_t baseUs = static_cast<int64_t>(std::llround(i * (1000000.0 / 90.0)));
+      const int64_t jitterA = ((i % 3) == 1) ? -1200 : ((i % 3) == 2 ? 1100 : 0);
+      const int64_t jitterB = ((i % 5) == 2) ? -1000 : ((i % 5) == 4 ? 900 : 0);
+      events.push_back({baseUs + jitterA});
+      events.push_back({baseUs + 4500 + jitterB});
+    }
+    std::sort(events.begin(), events.end(), [](const Ev& a, const Ev& b) { return a.tUs < b.tUs; });
+
+    int emitted = 0;
+    for (size_t idx = 0; idx < events.size(); ++idx) {
+      const auto t = t0 + us(events[idx].tUs);
+      // If a previously deferred frame became due before this event, flush it at its deadline.
+      if (pacer.pending) {
+        const int64_t wait = pacer.PendingWaitUs(t0 + us(idx > 0 ? events[idx - 1].tUs : 0), 90);
+        const auto flushT = t0 + us((idx > 0 ? events[idx - 1].tUs : 0) + std::max<int64_t>(0, wait));
+        if (flushT < t && pacer.TryConsume(flushT, 90, false)) {
+          ++emitted;
+        }
+      }
+      pacer.MarkPending();
+      if (pacer.TryConsume(t, 90, false)) {
+        ++emitted;
+      }
+    }
+    if (pacer.pending) {
+      const auto lastT = t0 + us(events.back().tUs);
+      const int64_t wait = pacer.PendingWaitUs(lastT, 90);
+      EXPECT_TRUE(pacer.TryConsume(lastT + us(std::max<int64_t>(0, wait)), 90, false));
+      ++emitted;
+    }
+    // 3.0 s @ 90 Hz = 270 frames (+/- 3 frames across window boundaries)
+    EXPECT_GE(emitted, 267);
+    EXPECT_LE(emitted, 273);
+  }
+
+  // 3) 240 Hz flood at maxSendHz = 90 stays strictly capped around 90 Hz.
+  {
+    FrameSendPacer pacer;
+    int emitted = 0;
+    for (int i = 0; i < 720; ++i) {  // 3.0 s @ 240 Hz
+      const auto t = t0 + us(static_cast<int64_t>(std::llround(i * (1000000.0 / 240.0))));
+      pacer.MarkPending();
+      if (pacer.TryConsume(t, 90, false)) {
+        ++emitted;
+      }
+    }
+    EXPECT_GE(emitted, 268);
+    EXPECT_LE(emitted, 272);
+  }
+
+  // 4) 60 Hz source at maxSendHz = 90 passes through with 0 deferred frames.
+  {
+    FrameSendPacer pacer;
+    int emitted = 0;
+    for (int i = 0; i < 120; ++i) {
+      const auto t = t0 + us(static_cast<int64_t>(std::llround(i * (1000000.0 / 60.0))));
+      pacer.MarkPending();
+      EXPECT_TRUE(pacer.TryConsume(t, 90, false));
+      ++emitted;
+    }
+    EXPECT_EQ(emitted, 120);
+    EXPECT_FALSE(pacer.pending);
+  }
+}
+
 }  // namespace

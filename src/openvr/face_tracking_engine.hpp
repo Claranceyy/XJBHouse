@@ -137,6 +137,68 @@ void MixDualSourceUe(
     const std::array<float, kUeCount>* faceUe,
     std::array<float, kUeCount>& out);
 
+// Pure phase-tracking deadline pacer for FaceTrackingEngine OSC emission.
+// Decouples input consumption from rate limiting: incoming frames mark `pending`,
+// jittered frames within ±20% of `maxSendHz` (~±2.2ms at 90Hz) emit immediately
+// without dropping or ratcheting phase, deferred frames flush on deadline, and
+// long-term emission rate stays strictly <= maxSendHz even under dual-stream floods.
+struct FrameSendPacer {
+  using Clock = std::chrono::steady_clock;
+
+  bool initialized = false;
+  bool pending = false;
+  Clock::time_point nextSend{};
+
+  void Reset() {
+    initialized = false;
+    pending = false;
+    nextSend = Clock::time_point{};
+  }
+
+  void MarkPending() { pending = true; }
+
+  static Clock::duration IntervalForHz(int maxSendHz) {
+    const int hz = std::clamp(maxSendHz, 30, 120);
+    return std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double>(1.0 / static_cast<double>(hz)));
+  }
+
+  static Clock::duration JitterSlackForHz(int maxSendHz) {
+    return IntervalForHz(maxSendHz) / 5;
+  }
+
+  bool TryConsume(Clock::time_point now, int maxSendHz, bool forceSync) {
+    if (!pending && !forceSync) return false;
+    const auto interval = IntervalForHz(maxSendHz);
+    const auto slack = interval / 5;
+    if (!initialized || forceSync) {
+      initialized = true;
+      pending = false;
+      nextSend = now + interval;
+      return true;
+    }
+    if (now + slack >= nextSend) {
+      pending = false;
+      if (now > nextSend + slack) {
+        nextSend = now + interval;
+      } else {
+        nextSend += interval;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  int64_t PendingWaitUs(Clock::time_point now, int maxSendHz) const {
+    if (!pending) return -1;
+    if (!initialized) return 0;
+    const auto slack = JitterSlackForHz(maxSendHz);
+    if (now + slack >= nextSend) return 0;
+    const auto rem = nextSend - now;
+    return std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(rem).count());
+  }
+};
+
 // Main background engine hosted inside driver_lighthouse.
 // Zero blocking on OpenVR RunFrame/Main threads; all I/O and OSC emission happen on worker thread.
 class FaceTrackingEngine {
@@ -179,6 +241,10 @@ class FaceTrackingEngine {
   void EnsureSockets(const FaceTrackingConfig& cfg);
   void CloseInputSockets();
   void CloseOutSocket();
+  void OpenWakeSocket();
+  void CloseWakeSocket();
+  void SignalWake();
+  void DrainWakeSocket();
   void TryOpenVirtualDesktop();
   void CloseVirtualDesktop();
   bool PollVirtualDesktop(
@@ -291,6 +357,13 @@ class FaceTrackingEngine {
   int boundBabblePort_ = 0;
   intptr_t sockOut_ = -1;
   std::string lastBindError_;
+
+  // Loopback self-wake socket so native SDK eye callbacks, Stop(), and config updates
+  // wake WorkerLoop's select() immediately instead of waiting on polling timeouts.
+  std::mutex wakeMu_;
+  intptr_t sockWake_ = -1;
+  uint16_t wakePort_ = 0;
+  std::atomic<bool> wakeSignaled_{false};
 
   // Per-port bind retry backoff (prevents 125-250/s bind() thrash when occupied)
   struct UdpRetryState {

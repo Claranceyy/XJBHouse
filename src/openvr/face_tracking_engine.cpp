@@ -49,6 +49,45 @@ void SetSocketNonBlocking(NativeSocket s) {
   u_long nb = 1;
   ::ioctlsocket(s, FIONBIO, &nb);
 }
+
+// Dynamically requests 1 ms OS timer resolution while face tracking is active
+// (avoids Windows' 15.625 ms / 64 Hz quantization of short select() waits without
+// adding a winmm link dependency).
+class ScopedHighResTimer {
+ public:
+  ScopedHighResTimer() {
+    winmm_ = ::LoadLibraryA("winmm.dll");
+    if (winmm_) {
+      beginFn_ = reinterpret_cast<PeriodFn>(::GetProcAddress(winmm_, "timeBeginPeriod"));
+      endFn_ = reinterpret_cast<PeriodFn>(::GetProcAddress(winmm_, "timeEndPeriod"));
+    }
+  }
+  ~ScopedHighResTimer() {
+    SetActive(false);
+    if (winmm_) {
+      ::FreeLibrary(winmm_);
+      winmm_ = nullptr;
+    }
+  }
+  void SetActive(bool active) {
+    if (active == active_) return;
+    if (active) {
+      if (beginFn_ && beginFn_(1) == 0) {
+        active_ = true;
+      }
+    } else {
+      if (endFn_) endFn_(1);
+      active_ = false;
+    }
+  }
+
+ private:
+  using PeriodFn = UINT(WINAPI*)(UINT);
+  HMODULE winmm_ = nullptr;
+  PeriodFn beginFn_ = nullptr;
+  PeriodFn endFn_ = nullptr;
+  bool active_ = false;
+};
 #else
 using NativeSocket = int;
 constexpr NativeSocket kInvalidSock = -1;
@@ -59,6 +98,11 @@ void CloseNativeSock(intptr_t& s) {
   }
   s = -1;
 }
+
+class ScopedHighResTimer {
+ public:
+  void SetActive(bool) {}
+};
 
 void SetSocketNonBlocking(NativeSocket s) {
   const int flags = ::fcntl(s, F_GETFL, 0);
@@ -1514,6 +1558,7 @@ void FaceTrackingEngine::Start(const FaceTrackingConfig& initialConfig) {
 void FaceTrackingEngine::Stop() {
   steamVrEyeForwardEnabled_.store(false, std::memory_order_release);
   stop_.store(true, std::memory_order_release);
+  SignalWake();
   if (worker_.joinable()) {
     worker_.join();
   }
@@ -1523,6 +1568,7 @@ void FaceTrackingEngine::Stop() {
   oscQuery_.Stop();
   discoveredTargets_.clear();
   syncedOscClientsGen_ = 0;
+  CloseWakeSocket();
   CloseInputSockets();
   CloseOutSocket();
   CloseVirtualDesktop();
@@ -1540,10 +1586,13 @@ void FaceTrackingEngine::Stop() {
 }
 
 void FaceTrackingEngine::UpdateConfig(const FaceTrackingConfig& cfg) {
-  std::lock_guard<std::mutex> lk(cfgMu_);
-  cfg_ = cfg;
-  ++cfgVersion_;
-  forceFullSyncRequested_ = true;
+  {
+    std::lock_guard<std::mutex> lk(cfgMu_);
+    cfg_ = cfg;
+    ++cfgVersion_;
+    forceFullSyncRequested_ = true;
+  }
+  SignalWake();
 }
 
 FaceTrackingConfig FaceTrackingEngine::Config() const {
@@ -1598,6 +1647,7 @@ void FaceTrackingEngine::OnPicoNativeEyeSample(
     latestPicoNativeMs_ = nowMs;
     ++picoNativeSeq_;
   }
+  SignalWake();
   // Pure native 1:1 passthrough to SteamVR `/eyetracking` when enabled.
   if (steamVrEyeForwardEnabled_.load(std::memory_order_acquire)) {
     EmitSteamVrEyeGaze(openVrSample);
@@ -1665,92 +1715,93 @@ bool FaceTrackingEngine::HandleCommand(
     currentAvatarId = tel_.avatarId;
   }
 
-  std::lock_guard<std::mutex> lk(cfgMu_);
-  if (action == "set_config") {
-    const nlohmann::json& src = j.contains("config") && j["config"].is_object() ? j["config"] : j;
-    if (!ApplyConfigPatch(src, cfg_, errorOut)) return false;
-    ++cfgVersion_;
-    forceFullSyncRequested_ = true;
-    if (configDirtyOut) *configDirtyOut = true;
-    return true;
-  }
-  if (action == "set_tuning") {
-    const std::string scope = GetJsonString(j, "scope", "global");
-    const nlohmann::json& patch = j.contains("tuning") && j["tuning"].is_object() ? j["tuning"] : j;
-    if (scope == "avatar") {
-      const std::string avId = GetJsonString(j, "avatarId", currentAvatarId);
-      if (avId.empty()) {
-        if (errorOut) *errorOut = "no active avatar for avatar-scoped tuning";
-        return false;
-      }
-      auto it = cfg_.avatarOverrides.find(avId);
-      if (it == cfg_.avatarOverrides.end()) {
-        FaceTuningParams copy = cfg_.globalTuning;
-        TuningFromJson(patch, copy);
-        cfg_.avatarOverrides[avId] = copy;
-      } else {
-        TuningFromJson(patch, it->second);
-      }
-    } else {
-      TuningFromJson(patch, cfg_.globalTuning);
-    }
-    ++cfgVersion_;
-    forceFullSyncRequested_ = true;
-    if (configDirtyOut) *configDirtyOut = true;
-    return true;
-  }
-  if (action == "clear_avatar_override") {
-    const std::string avId = GetJsonString(j, "avatarId", currentAvatarId);
-    if (!avId.empty()) {
-      cfg_.avatarOverrides.erase(avId);
+  bool handled = false;
+  {
+    std::lock_guard<std::mutex> lk(cfgMu_);
+    if (action == "set_config") {
+      const nlohmann::json& src = j.contains("config") && j["config"].is_object() ? j["config"] : j;
+      if (!ApplyConfigPatch(src, cfg_, errorOut)) return false;
       ++cfgVersion_;
       forceFullSyncRequested_ = true;
       if (configDirtyOut) *configDirtyOut = true;
-    }
-    return true;
-  }
-  if (action == "reset_tuning") {
-    const std::string scope = GetJsonString(j, "scope", "global");
-    if (scope == "avatar" && !currentAvatarId.empty()) {
-      cfg_.avatarOverrides[currentAvatarId] = FaceTuningParams{};
-    } else {
-      cfg_.globalTuning = FaceTuningParams{};
-    }
-    ++cfgVersion_;
-    forceFullSyncRequested_ = true;
-    if (configDirtyOut) *configDirtyOut = true;
-    return true;
-  }
-  if (action == "set_paused") {
-    cfg_.paused = GetJsonBool(j, "paused", !cfg_.paused);
-    ++cfgVersion_;
-    if (configDirtyOut) *configDirtyOut = true;
-    return true;
-  }
-  if (action == "set_custom_rules") {
-    if (!j.contains("customRules") || !j["customRules"].is_array()) {
-      if (errorOut) *errorOut = "customRules array required";
-      return false;
-    }
-    cfg_.customRules.clear();
-    for (const auto& item : j["customRules"]) {
-      FaceCustomRule r;
-      if (CustomRuleFromJson(item, r)) {
-        cfg_.customRules.push_back(std::move(r));
+      handled = true;
+    } else if (action == "set_tuning") {
+      const std::string scope = GetJsonString(j, "scope", "global");
+      const nlohmann::json& patch = j.contains("tuning") && j["tuning"].is_object() ? j["tuning"] : j;
+      if (scope == "avatar") {
+        const std::string avId = GetJsonString(j, "avatarId", currentAvatarId);
+        if (avId.empty()) {
+          if (errorOut) *errorOut = "no active avatar for avatar-scoped tuning";
+          return false;
+        }
+        auto it = cfg_.avatarOverrides.find(avId);
+        if (it == cfg_.avatarOverrides.end()) {
+          FaceTuningParams copy = cfg_.globalTuning;
+          TuningFromJson(patch, copy);
+          cfg_.avatarOverrides[avId] = copy;
+        } else {
+          TuningFromJson(patch, it->second);
+        }
+      } else {
+        TuningFromJson(patch, cfg_.globalTuning);
       }
+      ++cfgVersion_;
+      forceFullSyncRequested_ = true;
+      if (configDirtyOut) *configDirtyOut = true;
+      handled = true;
+    } else if (action == "clear_avatar_override") {
+      const std::string avId = GetJsonString(j, "avatarId", currentAvatarId);
+      if (!avId.empty()) {
+        cfg_.avatarOverrides.erase(avId);
+        ++cfgVersion_;
+        forceFullSyncRequested_ = true;
+        if (configDirtyOut) *configDirtyOut = true;
+      }
+      handled = true;
+    } else if (action == "reset_tuning") {
+      const std::string scope = GetJsonString(j, "scope", "global");
+      if (scope == "avatar" && !currentAvatarId.empty()) {
+        cfg_.avatarOverrides[currentAvatarId] = FaceTuningParams{};
+      } else {
+        cfg_.globalTuning = FaceTuningParams{};
+      }
+      ++cfgVersion_;
+      forceFullSyncRequested_ = true;
+      if (configDirtyOut) *configDirtyOut = true;
+      handled = true;
+    } else if (action == "set_paused") {
+      cfg_.paused = GetJsonBool(j, "paused", !cfg_.paused);
+      ++cfgVersion_;
+      if (configDirtyOut) *configDirtyOut = true;
+      handled = true;
+    } else if (action == "set_custom_rules") {
+      if (!j.contains("customRules") || !j["customRules"].is_array()) {
+        if (errorOut) *errorOut = "customRules array required";
+        return false;
+      }
+      cfg_.customRules.clear();
+      for (const auto& item : j["customRules"]) {
+        FaceCustomRule r;
+        if (CustomRuleFromJson(item, r)) {
+          cfg_.customRules.push_back(std::move(r));
+        }
+      }
+      ++cfgVersion_;
+      forceFullSyncRequested_ = true;
+      if (configDirtyOut) *configDirtyOut = true;
+      handled = true;
+    } else if (action == "reload_avatar") {
+      reloadAvatarRequested_ = true;
+      forceFullSyncRequested_ = true;
+      handled = true;
+    } else if (action == "sync_now") {
+      forceFullSyncRequested_ = true;
+      handled = true;
     }
-    ++cfgVersion_;
-    forceFullSyncRequested_ = true;
-    if (configDirtyOut) *configDirtyOut = true;
-    return true;
   }
-  if (action == "reload_avatar") {
-    reloadAvatarRequested_ = true;
-    forceFullSyncRequested_ = true;
-    return true;
-  }
-  if (action == "sync_now") {
-    forceFullSyncRequested_ = true;
+
+  if (handled) {
+    SignalWake();
     return true;
   }
 
@@ -1759,9 +1810,12 @@ bool FaceTrackingEngine::HandleCommand(
 }
 
 void FaceTrackingEngine::HandleAvatarChange(const std::string& avatarId) {
-  std::lock_guard<std::mutex> lk(pendingAvatarMu_);
-  pendingAvatarId_ = avatarId;
-  hasPendingAvatar_ = true;
+  {
+    std::lock_guard<std::mutex> lk(pendingAvatarMu_);
+    pendingAvatarId_ = avatarId;
+    hasPendingAvatar_ = true;
+  }
+  SignalWake();
 }
 
 void FaceTrackingEngine::CloseInputSockets() {
@@ -1789,6 +1843,81 @@ void FaceTrackingEngine::CloseInputSockets() {
 
 void FaceTrackingEngine::CloseOutSocket() {
   CloseNativeSock(sockOut_);
+}
+
+void FaceTrackingEngine::OpenWakeSocket() {
+  std::lock_guard<std::mutex> lk(wakeMu_);
+  if (sockWake_ != -1) return;
+  NativeSocket s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (s == kInvalidSock) return;
+  SetSocketNonBlocking(s);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  if (::bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+    intptr_t tmp = static_cast<intptr_t>(s);
+    CloseNativeSock(tmp);
+    return;
+  }
+  sockaddr_in bound{};
+#ifdef _WIN32
+  int len = sizeof(bound);
+#else
+  socklen_t len = sizeof(bound);
+#endif
+  if (::getsockname(s, reinterpret_cast<sockaddr*>(&bound), &len) != 0) {
+    intptr_t tmp = static_cast<intptr_t>(s);
+    CloseNativeSock(tmp);
+    return;
+  }
+  sockWake_ = static_cast<intptr_t>(s);
+  wakePort_ = ntohs(bound.sin_port);
+  wakeSignaled_.store(false, std::memory_order_release);
+}
+
+void FaceTrackingEngine::CloseWakeSocket() {
+  std::lock_guard<std::mutex> lk(wakeMu_);
+  CloseNativeSock(sockWake_);
+  wakePort_ = 0;
+  wakeSignaled_.store(false, std::memory_order_release);
+}
+
+void FaceTrackingEngine::SignalWake() {
+  if (wakeSignaled_.exchange(true, std::memory_order_acq_rel)) return;
+  std::lock_guard<std::mutex> lk(wakeMu_);
+  if (sockWake_ == -1 || wakePort_ == 0) {
+    wakeSignaled_.store(false, std::memory_order_release);
+    return;
+  }
+  sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  dst.sin_port = htons(wakePort_);
+  const uint8_t b = 1;
+  ::sendto(
+      static_cast<NativeSocket>(sockWake_),
+      reinterpret_cast<const char*>(&b),
+      1,
+      0,
+      reinterpret_cast<const sockaddr*>(&dst),
+      sizeof(dst));
+}
+
+void FaceTrackingEngine::DrainWakeSocket() {
+  // Reset coalescing flag BEFORE polling latest state so concurrent SignalWake()
+  // calls either trigger a new wake byte or have their data picked up right below.
+  wakeSignaled_.store(false, std::memory_order_release);
+  if (sockWake_ == -1) return;
+  uint8_t buf[64];
+  for (int i = 0; i < 16; ++i) {
+    const int n = ::recv(
+        static_cast<NativeSocket>(sockWake_),
+        reinterpret_cast<char*>(buf),
+        static_cast<int>(sizeof(buf)),
+        0);
+    if (n <= 0) break;
+  }
 }
 
 void FaceTrackingEngine::EnsureSockets(const FaceTrackingConfig& cfg) {
@@ -2623,6 +2752,8 @@ void FaceTrackingEngine::WorkerLoop() {
   using Clock = std::chrono::steady_clock;
   running_.store(true, std::memory_order_release);
 
+  ScopedHighResTimer highResTimer;
+  FrameSendPacer pacer;
   bool oscQueryRunning = false;
   uint64_t appliedCfgVersion = 0;
   FaceTrackingConfig cfg{};
@@ -2635,7 +2766,6 @@ void FaceTrackingEngine::WorkerLoop() {
   std::string requestedAvatar;
   auto lastAvatarScan = Clock::now() - std::chrono::seconds(5);
   auto lastVrcftCheck = Clock::now() - std::chrono::seconds(10);
-  auto lastSendTime = Clock::now() - std::chrono::seconds(1);
   auto lastFrameTime = Clock::now();
   auto lastSourceActiveTime = Clock::now() - std::chrono::seconds(10);
   auto hzWindowStart = Clock::now();
@@ -2685,6 +2815,8 @@ void FaceTrackingEngine::WorkerLoop() {
 
     // Sync config header fields to telemetry even when disabled
     if (!cfg.enabled) {
+      highResTimer.SetActive(false);
+      pacer.Reset();
       if (steamVrEyeForwardEnabled_.exchange(false, std::memory_order_acq_rel) || steamVrGazeWasLive) {
         EmitSteamVrEyeGaze(PicoOpenVrGazeSample{});
         steamVrGazeWasLive = false;
@@ -2699,6 +2831,7 @@ void FaceTrackingEngine::WorkerLoop() {
       }
       discoveredTargets_.clear();
       syncedOscClientsGen_ = 0;
+      CloseWakeSocket();
       CloseInputSockets();
       CloseVirtualDesktop();
       for (auto& sl : slots) sl.everReceived = false;
@@ -2730,6 +2863,9 @@ void FaceTrackingEngine::WorkerLoop() {
       }
       continue;
     }
+
+    highResTimer.SetActive(true);
+    OpenWakeSocket();
 
     // Start OSCQuery discovery server when enabled (worker thread exclusively owns oscQuery_)
     if (!oscQueryRunning && !stop_.load(std::memory_order_acquire)) {
@@ -2816,11 +2952,19 @@ void FaceTrackingEngine::WorkerLoop() {
       if (vdView_) lastVdFrame = now;
     }
 
-    // Wait briefly for either Virtual Desktop kernel event or UDP socket readability
-    bool waited = false;
+    // Wait briefly for Virtual Desktop kernel event, UDP socket readability, self-wake, or pacer deadline
+    const int64_t pendingWaitUs = pacer.PendingWaitUs(now, cfg.maxSendHz);
+    int waitUs = (vdView_ != nullptr || plan.wantPicoNative) ? 4000 : 8000;
+    if (pendingWaitUs == 0 || forceSync) {
+      waitUs = 0;
+    } else if (pendingWaitUs > 0) {
+      waitUs = static_cast<int>(std::clamp<int64_t>(pendingWaitUs, 500, waitUs));
+    }
+
+    bool waited = (waitUs == 0);
     bool vdImmediateSignaled = false;
 #ifdef _WIN32
-    if (vdEventHandle_) {
+    if (!waited && vdEventHandle_) {
       if (vdEventStuckSignaled_) {
         // Re-enable kernel event waiting only once the event actually becomes unsignaled.
         if (::WaitForSingleObject(static_cast<HANDLE>(vdEventHandle_), 0) == WAIT_TIMEOUT) {
@@ -2828,8 +2972,9 @@ void FaceTrackingEngine::WorkerLoop() {
         }
       }
       if (!vdEventStuckSignaled_) {
+        const DWORD vdWaitMs = static_cast<DWORD>(std::clamp(waitUs / 1000, 1, 4));
         const auto waitStart = Clock::now();
-        const DWORD wr = ::WaitForSingleObject(static_cast<HANDLE>(vdEventHandle_), 4);
+        const DWORD wr = ::WaitForSingleObject(static_cast<HANDLE>(vdEventHandle_), vdWaitMs);
         const auto waitElapsedUs =
             std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - waitStart).count();
         if (wr == WAIT_OBJECT_0 && waitElapsedUs < 500) {
@@ -2856,13 +3001,13 @@ void FaceTrackingEngine::WorkerLoop() {
           hasSock = true;
         }
       };
+      addSock(sockWake_);
       addSock(sockSteamLink_);
       addSock(sockPico_);
       addSock(sockCustomOsc_);
       addSock(sockLiveLink_);
       addSock(sockMeowFace_);
       addSock(sockBabble_);
-      const int waitUs = (vdView_ != nullptr || plan.wantPicoNative) ? 4000 : 8000;
       if (hasSock) {
         timeval tv{};
         tv.tv_sec = 0;
@@ -2876,6 +3021,7 @@ void FaceTrackingEngine::WorkerLoop() {
         std::this_thread::sleep_for(std::chrono::microseconds(waitUs));
       }
     }
+    DrainWakeSocket();
 
     if (stop_.load(std::memory_order_acquire)) break;
 
@@ -3016,9 +3162,20 @@ void FaceTrackingEngine::WorkerLoop() {
       }
     }
 
-    const bool gotFrame = anyNewFrame && (chosenEye >= 0 || chosenFace >= 0);
+    const bool hasActiveSource = (chosenEye >= 0 || chosenFace >= 0);
+    const bool gotFrame = anyNewFrame && hasActiveSource;
 
     if (gotFrame) {
+      ++inFramesWindow;
+      lastSourceActiveTime = frameNow;
+      pacer.MarkPending();
+      {
+        std::lock_guard<std::mutex> lk(telMu_);
+        ++tel_.packetsIn;
+      }
+    }
+
+    if (hasActiveSource && pacer.TryConsume(frameNow, cfg.maxSendHz, forceSync)) {
       std::array<float, kUeCount> rawUe{};
       MixDualSourceUe(
           chosenEye >= 0 ? &slots[static_cast<size_t>(chosenEye)].ue : nullptr,
@@ -3035,32 +3192,23 @@ void FaceTrackingEngine::WorkerLoop() {
         sourceTag = faceTag;
       }
 
-      ++inFramesWindow;
-      lastSourceActiveTime = frameNow;
-      {
+      const double dtSec = std::chrono::duration<double>(frameNow - lastFrameTime).count();
+      lastFrameTime = frameNow;
+      const EyeGazePair* nativeEyeVec =
+          (chosenEye == SRC_PICO_NATIVE && workerHasPicoNativeEye_) ? &workerPicoNativeEye_ : nullptr;
+      ProcessAndSendFrame(
+          cfg, sourceTag, eyeTag, faceTag,
+          chosenEye >= 0, chosenFace >= 0,
+          rawUe, nativeEyeVec, dtSec, startUs);
+      ++outFramesWindow;
+    } else if (!hasActiveSource) {
+      pacer.pending = false;
+      if (forceSync) {
+        // Push updated config snapshot immediately even if idle
         std::lock_guard<std::mutex> lk(telMu_);
-        ++tel_.packetsIn;
+        tel_.lastError = lastBindError_;
+        tel_.config = cfg;
       }
-
-      const double minIntervalSec = 1.0 / static_cast<double>(std::clamp(cfg.maxSendHz, 30, 120));
-      const double sinceLastSend = std::chrono::duration<double>(frameNow - lastSendTime).count();
-      if (sinceLastSend >= minIntervalSec || forceSync) {
-        const double dtSec = std::chrono::duration<double>(frameNow - lastFrameTime).count();
-        lastFrameTime = frameNow;
-        lastSendTime = frameNow;
-        const EyeGazePair* nativeEyeVec =
-            (chosenEye == SRC_PICO_NATIVE && workerHasPicoNativeEye_) ? &workerPicoNativeEye_ : nullptr;
-        ProcessAndSendFrame(
-            cfg, sourceTag, eyeTag, faceTag,
-            chosenEye >= 0, chosenFace >= 0,
-            rawUe, nativeEyeVec, dtSec, startUs);
-        ++outFramesWindow;
-      }
-    } else if (forceSync) {
-      // Push updated config snapshot immediately even if idle
-      std::lock_guard<std::mutex> lk(telMu_);
-      tel_.lastError = lastBindError_;
-      tel_.config = cfg;
     }
 
     const bool steamVrInjectedNow = [&]() {
@@ -3143,10 +3291,12 @@ void FaceTrackingEngine::WorkerLoop() {
     }
   }
 
+  highResTimer.SetActive(false);
   steamVrEyeForwardEnabled_.store(false, std::memory_order_release);
   PicoSdkHook::Uninstall();
   EmitSteamVrEyeGaze(PicoOpenVrGazeSample{});
   oscQuery_.Stop();
+  CloseWakeSocket();
   CloseInputSockets();
   CloseOutSocket();
   CloseVirtualDesktop();
