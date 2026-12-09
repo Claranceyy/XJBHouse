@@ -55,6 +55,11 @@ class PicoSdkHook {
   static bool IsInstalled();
   static std::string HookedModuleName();
   static std::string LastDiagnostic();
+
+  // Executes `fn(ctx)` inside the Windows x64 hardware-fault SEH guard (`__try` on MSVC,
+  // table-driven `.pdata`/`.xdata` `__C_specific_handler` trampoline on MinGW-w64).
+  // Returns 0 if a hardware exception is caught; lets C++ exceptions unwind normally.
+  static int RunHardwareFaultProtected(int (*fn)(void*), void* ctx);
 };
 
 }  // namespace lh::face

@@ -1918,6 +1918,9 @@ class Provider : public IServerTrackedDeviceProvider {
       }
     }
     if (!replay_) {
+      faceTracking_.SetLogCallback([](int level, const std::string& text) {
+        Log(level == 2 ? lh::LogLevel::Error : level == 1 ? lh::LogLevel::Warn : lh::LogLevel::Info, text);
+      });
       if (steamvrHost_) {
         faceTracking_.SetSteamVrEyeGazeSink(
             [this](const lh::face::PicoOpenVrGazeSample& s) { picoEyeInjector_.PushSample(s); },

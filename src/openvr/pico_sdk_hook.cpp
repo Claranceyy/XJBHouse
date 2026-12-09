@@ -127,6 +127,7 @@ __asm__(
     "  movq %rcx, %rax\n"
     "  movq %rdx, %rcx\n"
     "  call *%rax\n"
+    "  nop\n"
     ".Lpico_seh_end:\n"
     "  addq $40, %rsp\n"
     "  ret\n"
@@ -1468,7 +1469,8 @@ PicoSdkHookStatus PicoSdkHook::TryInstall() {
 
     DWORD oldProt = 0;
     if (::VirtualProtect(s.slotAddress, sizeof(void*), PAGE_READWRITE, &oldProt) == 0) {
-      g_lastDiag = modName + ": VirtualProtect failed";
+      const DWORD err = ::GetLastError();
+      g_lastDiag = modName + ": VirtualProtect failed (err=" + std::to_string(err) + ")";
       break;
     }
 
@@ -1533,6 +1535,7 @@ void PicoSdkHook::Uninstall() {
     std::lock_guard<std::mutex> lock(g_hookMu);
     g_lastIncompatibleModule = nullptr;
     if (g_installedCount == 0) {
+      g_lastDiag.clear();
       return;
     }
     targetModName = g_hookedModuleName;
@@ -1575,6 +1578,7 @@ void PicoSdkHook::Uninstall() {
     g_isInstalled.store(false, std::memory_order_release);
     g_hookedModule = nullptr;
     g_hookedModuleName.clear();
+    g_lastDiag.clear();
   }
 
   // Drain any in-flight RPC callback cleanly before clearing originals.
@@ -1609,6 +1613,11 @@ std::string PicoSdkHook::LastDiagnostic() {
   return g_lastDiag;
 }
 
+int PicoSdkHook::RunHardwareFaultProtected(int (*fn)(void*), void* ctx) {
+  if (fn == nullptr) return 0;
+  return PicoSehCallProtected(fn, ctx);
+}
+
 #else
 
 bool PicoSdkHook::IsAddressRangeWithinPeImage(const void*, const void*, size_t) { return false; }
@@ -1630,6 +1639,9 @@ void PicoSdkHook::Uninstall() {}
 bool PicoSdkHook::IsInstalled() { return false; }
 std::string PicoSdkHook::HookedModuleName() { return {}; }
 std::string PicoSdkHook::LastDiagnostic() { return "Unsupported platform"; }
+int PicoSdkHook::RunHardwareFaultProtected(int (*fn)(void*), void* ctx) {
+  return fn != nullptr ? fn(ctx) : 0;
+}
 
 #endif
 

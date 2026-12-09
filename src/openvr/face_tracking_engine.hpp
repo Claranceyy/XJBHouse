@@ -217,10 +217,13 @@ class FaceTrackingEngine {
 
   using SteamVrEyeGazeSink = std::function<void(const PicoOpenVrGazeSample&)>;
   using SteamVrEyeGazeStatusFn = std::function<bool()>;
+  // level: 0=Info, 1=Warn, 2=Error
+  using LogCallback = std::function<void(int level, const std::string& text)>;
 
   // Optional SteamVR-only pure native `/eyetracking` passthrough sink (registered by driver_lighthouse).
   // Never registered in XJBXR (XJBMocap reads OpenXR eye gaze natively for ETFR).
   void SetSteamVrEyeGazeSink(SteamVrEyeGazeSink sink, SteamVrEyeGazeStatusFn statusFn = nullptr);
+  void SetLogCallback(LogCallback cb);
 
   void SetHmdContext(
       const std::string& model,
@@ -297,6 +300,7 @@ class FaceTrackingEngine {
       const PicoOpenVrGazeSample& openVrSample,
       bool hasValidGaze);
   void EmitSteamVrEyeGaze(const PicoOpenVrGazeSample& sample);
+  void EmitLog(int level, const std::string& text) const;
   void SendOscUdp(const std::string& host, int port, const uint8_t* data, size_t len);
   void HandleAvatarChange(const std::string& avatarId);
   bool CheckVrcftConflict();
@@ -427,6 +431,9 @@ class FaceTrackingEngine {
   SteamVrEyeGazeSink steamVrEyeSink_;
   SteamVrEyeGazeStatusFn steamVrEyeStatusFn_;
   std::atomic<bool> steamVrEyeForwardEnabled_{false};
+
+  mutable std::mutex logMu_;
+  LogCallback logCb_;
 
   // Pending avatar change from OscQueryServer thread
   std::mutex pendingAvatarMu_;

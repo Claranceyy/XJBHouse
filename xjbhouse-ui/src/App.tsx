@@ -218,7 +218,9 @@ function hasDiscreteTelemetryChange(prev: TelemetryState | null, next: Telemetry
     pf?.oscQueryClients !== nf?.oscQueryClients ||
     pf?.picoNativeEyeHooked !== nf?.picoNativeEyeHooked ||
     pf?.picoNativeEyeStreaming !== nf?.picoNativeEyeStreaming ||
-    pf?.picoSteamVrEyeInjected !== nf?.picoSteamVrEyeInjected
+    pf?.picoSteamVrEyeInjected !== nf?.picoSteamVrEyeInjected ||
+    pf?.picoHookModule !== nf?.picoHookModule ||
+    pf?.picoHookDiag !== nf?.picoHookDiag
   ) {
     return true;
   }
