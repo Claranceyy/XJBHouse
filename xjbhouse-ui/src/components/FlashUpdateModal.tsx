@@ -101,7 +101,7 @@ export interface FlashUpdateModalProps {
   pushLocalLogsBatch?: (entries: Array<{ level: string; text: string }>) => void;
   toast: (msg: string, err?: boolean) => void;
   onBusyChange?: (busy: boolean) => void;
-  onJobComplete?: (target: FlashTarget, detail?: { restore?: boolean }) => void;
+  onJobComplete?: (target: FlashTarget, detail?: { restore?: boolean }) => void | Promise<void>;
   onClose: () => void;
 }
 
@@ -249,12 +249,24 @@ function buildSuccessSummary(
   target: FlashTarget,
   jobLogs: string[],
   jobStatusText: string,
+  actualWiredMode?: 'flash' | 'restore',
 ): string {
   if (target.kind === 'basestation') {
     const imgLog = jobLogs.find((l) => typeof l === 'string' && /\.bin\b/i.test(l));
     return imgLog
       ? `1.0 基站固件写入完成（${(imgLog ?? '').trim()}）。请断开 USB 并重新插拔 12V 电源使新固件生效。`
       : `${jobStatusText || '1.0 基站固件写入完成'}。请断开 USB 并重新插拔 12V 电源使新固件生效。`;
+  }
+  if (target.kind === 'wired') {
+    const devLabel = `${target.device.modelName || '有线设备'} (${target.device.serial})`;
+    const isRestore = actualWiredMode ? actualWiredMode === 'restore' : Boolean(target.defaultRestore);
+    if (isRestore) {
+      return `${devLabel} 已恢复 SteamVR 原厂无线电固件。请拔掉 USB 数据线后再连接原厂接收器使用。`;
+    }
+    const wandHint = isModalViveWand10(target.device)
+      ? '（1.0 手柄刷写后请拔线并按电源键开机）'
+      : '';
+    return `${devLabel} 已刷入 Doorman 无线电固件。请先拔掉 USB 数据线并确保设备开机，再点击开启 30s 无线配对${wandHint}。`;
   }
   if (jobStatusText) return jobStatusText;
   switch (target.kind) {
@@ -264,10 +276,6 @@ function buildSuccessSummary(
       return `中继槽 #${target.satId} (${target.sat.autoSerial || '无线中继器'}) 无线升级完成，设备重启后将自动重连。`;
     case 'slotRadio':
       return `槽位 S${target.slot.slot} (${target.slot.serial || target.slot.pairId}) 无线电升级完成。`;
-    case 'wired':
-      return target.defaultRestore
-        ? `${target.device.modelName || '有线设备'} (${target.device.serial}) 已恢复 SteamVR 原厂固件。`
-        : `${target.device.modelName || '有线设备'} (${target.device.serial}) 有线刷写完成。`;
     case 'wiredBootloader':
       return '设备已退出 Bootloader 模式。';
     case 'slimevr':
@@ -346,6 +354,8 @@ export function FlashUpdateModal({
   onCloseRef.current = onClose;
   const wiredModeRef = useRef(wiredMode);
   wiredModeRef.current = wiredMode;
+  const steamvrOnlineRef = useRef(telemetryConnected || steamvrRunning);
+  steamvrOnlineRef.current = telemetryConnected || steamvrRunning;
 
   const effectiveStatus = liveInstallerStatus ?? installerStatus;
   const effectiveStatusRef = useRef(effectiveStatus);
@@ -504,6 +514,7 @@ export function FlashUpdateModal({
         try {
           const usb = await callBridge<FirmwareScanUsb>('firmware.scan_usb', {
             ...(steamvr ? { steamvr } : {}),
+            ...(steamvrOnlineRef.current ? { skipActiveWiredHid: true } : {}),
           });
           if (mountedRef.current && usb && !usb.busy) {
             onUsbScanUpdateRef.current?.(usb);
@@ -519,6 +530,26 @@ export function FlashUpdateModal({
           }
         }, 1200);
       }
+      if (
+        (currentTarget.kind === 'wired' || currentTarget.kind === 'wiredBootloader') &&
+        mountedRef.current
+      ) {
+        // Watchman v3 resets and re-enumerates USB after flashing; follow-up scan captures
+        // the updated radioVersion once Interface 2 finishes booting.
+        window.setTimeout(() => {
+          if (!mountedRef.current || startInFlightRef.current) return;
+          void callBridge<FirmwareScanUsb>('firmware.scan_usb', {
+            ...(steamvr ? { steamvr } : {}),
+            ...(steamvrOnlineRef.current ? { skipActiveWiredHid: true } : {}),
+          })
+            .then((usb) => {
+              if (mountedRef.current && usb && !usb.busy) {
+                onUsbScanUpdateRef.current?.(usb);
+              }
+            })
+            .catch(() => {});
+        }, 1800);
+      }
     })();
   }, []);
 
@@ -526,7 +557,14 @@ export function FlashUpdateModal({
     (currentTarget: FlashTarget, jobLogs: string[], jobStatusText: string) => {
       startInFlightRef.current = false;
       onBusyChangeRef.current?.(false);
-      const summary = buildSuccessSummary(currentTarget, jobLogs, jobStatusText);
+      const restoreUsed =
+        currentTarget.kind === 'wired' ? wiredModeRef.current === 'restore' : undefined;
+      const summary = buildSuccessSummary(
+        currentTarget,
+        jobLogs,
+        jobStatusText,
+        currentTarget.kind === 'wired' ? wiredModeRef.current : undefined,
+      );
       if (jobStatusText) {
         pushLocalLogRef.current('info', jobStatusText);
       }
@@ -534,10 +572,18 @@ export function FlashUpdateModal({
       setProgress(1);
       setPhase('success');
       toastRef.current(summary);
-      onJobCompleteRef.current?.(currentTarget, {
-        restore: currentTarget.kind === 'wired' ? wiredModeRef.current === 'restore' : undefined,
-      });
-      refreshBadgesInBackground(currentTarget);
+      // Await post-job cleanup (e.g. `dongles.forget` auto-unbind after wired restore) BEFORE
+      // running background refreshes so `firmware.scan_usb` try_write never races with it.
+      void (async () => {
+        try {
+          await onJobCompleteRef.current?.(currentTarget, { restore: restoreUsed });
+        } catch {
+          // handled inside caller
+        }
+        if (mountedRef.current && !startInFlightRef.current) {
+          refreshBadgesInBackground(currentTarget);
+        }
+      })();
     },
     [refreshBadgesInBackground],
   );
@@ -1176,20 +1222,19 @@ export function FlashUpdateModal({
         };
       }
       case 'wired': {
-        const isRestoreLocked = Boolean(target.lockMode && target.defaultRestore);
-        const isFlashLocked = Boolean(target.lockMode && !target.defaultRestore);
+        const isRestore = wiredMode === 'restore';
         return {
-          title: isRestoreLocked
+          title: isRestore
             ? '恢复 SteamVR 原厂无线电固件'
-            : isFlashLocked
-              ? '刷入 Doorman 无线电固件'
-              : 'USB 有线设备无线电刷写',
+            : target.device.radioNeedsUpdate
+              ? '升级 Doorman 无线电固件'
+              : '刷入 Doorman 无线电固件',
           subtitle: `${target.device.modelName || '追踪器 / 手柄'} · ${target.device.serial}`,
-          badgeText: isRestoreLocked ? '恢复原厂' : 'USB 有线',
-          badgeTone: (isRestoreLocked ? 'amber' : 'sky') as 'amber' | 'sky',
+          badgeText: isRestore ? '恢复原厂' : 'USB 有线',
+          badgeTone: (isRestore ? 'amber' : 'sky') as 'amber' | 'sky',
           stripClass:
             phase === 'preflight'
-              ? isRestoreLocked
+              ? isRestore
                 ? 'bg-amber-500 dark:bg-amber-400'
                 : 'bg-sky-500 dark:bg-sky-400'
               : stripClass,
@@ -1236,7 +1281,7 @@ export function FlashUpdateModal({
           stripClass,
         };
     }
-  }, [target, phase]);
+  }, [target, phase, wiredMode]);
 
   // Compute version comparison rows for preflight
   const versionSummary = useMemo(() => {
@@ -1272,8 +1317,29 @@ export function FlashUpdateModal({
         next: tgt ? fmtRadioHex(tgt) : '内置新版 Doorman 无线电',
       };
     }
+    if (target.kind === 'wired' && target.device.radioVersion) {
+      const rv = target.device.radioVersion >>> 0;
+      const isDm =
+        target.device.isDoormanRadio ??
+        (((rv >>> 24) & 0xff) === 0x6a || ((rv >>> 24) & 0xff) === 0x0a);
+      const isStockTimestamp = !isDm && rv >= 1400000000 && rv < 0x6a000000;
+      const pkg = (target.device.packagedRadioVersion ?? 0) >>> 0;
+      return {
+        current: isDm
+          ? `Doorman ${fmtRadioHex(rv)}`
+          : isStockTimestamp
+            ? `SteamVR 原厂 (${rv})`
+            : `未知版本 (${rv})`,
+        next:
+          wiredMode === 'restore'
+            ? 'SteamVR 原厂无线电'
+            : pkg
+              ? `Doorman ${fmtRadioHex(pkg)}`
+              : 'Doorman 无线电',
+      };
+    }
     return null;
-  }, [target]);
+  }, [target, wiredMode]);
 
   const pct = Math.max(0, Math.min(100, Math.round(progress * 100)));
   const steamvrRootMissing = !effectiveSteamvrRoot.trim();
@@ -1478,20 +1544,14 @@ export function FlashUpdateModal({
                 {steamvrActive && (
                   <div
                     role="alert"
-                    className="flex items-start gap-2.5 rounded-xl bg-amber-500/[0.12] px-3.5 py-3 text-xs leading-relaxed ring-1 ring-inset ring-amber-600/28 dark:bg-amber-400/[0.11] dark:ring-amber-300/28"
+                    className="flex items-start gap-2.5 rounded-xl bg-amber-500/[0.12] px-3.5 py-2.5 text-xs leading-relaxed ring-1 ring-inset ring-amber-600/28 dark:bg-amber-400/[0.11] dark:ring-amber-300/28"
                   >
                     <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-amber-700 dark:text-amber-300" />
-                    <div className="min-w-0 space-y-1">
+                    <div className="min-w-0 space-y-1.5">
                       <div className="font-bold text-amber-950 dark:text-amber-100">
-                        刷机提示：开始刷写前将强制结束 Steam / SteamVR
+                        开始刷写前将自动结束 Steam / SteamVR
                       </div>
-                      <p className="text-[11.5px] text-amber-900/90 dark:text-amber-200/90">
-                        刷写固件期间需独占 USB 与无线通道以避免通信冲突。点击下方按钮后将自动强制结束正在运行的进程，确认退出后再立即开始刷写。
-                      </p>
-                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                        <span className="text-[11px] font-medium text-amber-800 dark:text-amber-300">
-                          检测到活动进程：
-                        </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
                         {(runningRuntimes.length > 0 ? runningRuntimes : ['SteamVR']).map((proc) => (
                           <span
                             key={proc}
@@ -1620,48 +1680,48 @@ export function FlashUpdateModal({
                         />
                       </div>
                     ) : (
-                      <div className="flex items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                         <span className="text-zinc-500 dark:text-zinc-400">目标操作</span>
-                        <span className="font-semibold text-zinc-900 dark:text-white">
-                          {wiredMode === 'restore'
-                            ? '刷回本地 SteamVR 原厂无线电固件'
-                            : '刷入 Doorman 无线电固件'}
-                        </span>
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-zinc-900 dark:text-white">
+                            {wiredMode === 'restore'
+                              ? '刷回本地 SteamVR 原厂无线电固件'
+                              : target.device.radioNeedsUpdate
+                                ? '升级至最新 Doorman 无线电固件'
+                                : '刷入 Doorman 无线电固件'}
+                          </span>
+                          {Boolean(target.device.isDoormanRadio) &&
+                            !target.device.radioNeedsUpdate &&
+                            target.device.hasOurImage && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setWiredMode((m) => (m === 'restore' ? 'flash' : 'restore'))
+                                }
+                                className="cursor-pointer text-[11px] font-medium text-sky-600 underline-offset-2 hover:underline dark:text-sky-400"
+                              >
+                                {wiredMode === 'restore' ? '改为重刷 Doorman' : '改回恢复原厂'}
+                              </button>
+                            )}
+                        </div>
                       </div>
                     )}
 
                     {isModalViveWand10(target.device) ? (
-                      <div className="flex items-start gap-2 rounded-lg bg-amber-500/[0.10] px-3 py-2 text-[11px] leading-relaxed text-amber-950 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-400/[0.09] dark:text-amber-100 dark:ring-amber-300/20">
-                        <ExclamationTriangleIcon className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
-                        <div>
-                          {isModalWandBootloader(target.device) ? (
-                            <>
-                              <span className="font-semibold">手柄当前已在 Bootloader 模式 (0x2011)：</span>
-                              请确认电脑仅插着这一支 1.0 仙女棒，点击下方按钮即可直接完成写入。
-                            </>
-                          ) : (
-                            <>
-                              <span className="font-semibold">1.0 仙女棒刷写须知：</span>
-                              请确认电脑当前<strong>仅连接 1 支</strong> 1.0 手柄；点击开始后手柄会先自动重启进入 Bootloader 重连一次（听到系统 USB 拔插音属正常现象），请全程保持数据线连接切勿拔出。
-                            </>
-                          )}
-                        </div>
+                      <div className="flex items-center gap-2 rounded-lg bg-amber-500/[0.10] px-3 py-2 text-[11px] text-amber-950 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-400/[0.09] dark:text-amber-100 dark:ring-amber-300/20">
+                        <ExclamationTriangleIcon className="size-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
+                        <span>
+                          {isModalWandBootloader(target.device)
+                            ? '手柄处于 Bootloader (0x2011)，请仅保留此 1 支手柄连线后刷入。'
+                            : '1.0 手柄请一次仅连 1 支，期间会自动重启重连一次，切勿拔线。'}
+                        </span>
                       </div>
                     ) : target.device.family === 'tracker10' ? (
-                      <div className="flex items-start gap-2 rounded-lg bg-amber-500/[0.10] px-3 py-2 text-[11px] leading-relaxed text-amber-950 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-400/[0.09] dark:text-amber-100 dark:ring-amber-300/20">
-                        <ExclamationTriangleIcon className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
-                        <div>
-                          <span className="font-semibold">1.0 追踪器刷写须知：</span>
-                          请确认电脑当前<strong>仅连接 1 台</strong> VIVE Tracker 1.0，刷写期间切勿拔掉 USB 数据线。
-                        </div>
+                      <div className="flex items-center gap-2 rounded-lg bg-amber-500/[0.10] px-3 py-2 text-[11px] text-amber-950 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-400/[0.09] dark:text-amber-100 dark:ring-amber-300/20">
+                        <ExclamationTriangleIcon className="size-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
+                        <span>1.0 追踪器请一次仅连 1 台，刷写期间切勿拔线。</span>
                       </div>
                     ) : null}
-
-                    <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-                      {wiredMode === 'restore'
-                        ? '恢复原厂固件期间请勿拔掉 USB 数据线；完成后若该设备曾绑定在接收器槽位上将自动解绑。'
-                        : '刷写期间请勿拔掉 USB 数据线；刷入完成后拔线即可开启 30s 无线配对。'}
-                    </p>
                   </div>
                 )}
 

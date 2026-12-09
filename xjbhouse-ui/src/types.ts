@@ -777,6 +777,10 @@ export interface FirmwareWiredDevice {
   hasOurImage: boolean;
   hasStockImage: boolean;
   bootloader?: boolean;
+  radioVersion?: number;
+  isDoormanRadio?: boolean;
+  packagedRadioVersion?: number;
+  radioNeedsUpdate?: boolean;
 }
 
 export interface FirmwareScanUsb {

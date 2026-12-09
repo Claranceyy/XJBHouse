@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <fstream>
@@ -575,6 +576,53 @@ TEST(FirmwareFlashLockTest, IsLockedReflectsExclusiveLockStateWithoutLeaking) {
     EXPECT_TRUE(lh::platform::FirmwareFlashLock::IsLocked());
   }
   EXPECT_FALSE(lh::platform::FirmwareFlashLock::IsLocked());
+}
+
+TEST(VrcVersionReportTest, ParsesPrefixedUnprefixedAndRejectsMalformed) {
+  // Watchman v3 USB Interface 2 (Report ID 0x00, 65-byte hidapi buffer) with Doorman 0x6A00002E.
+  std::array<uint8_t, 65> usbBuf{};
+  usbBuf[0] = 0x00;
+  usbBuf[1] = 0x83;
+  usbBuf[2] = 15;  // 3 TLV entries
+  // TLV 0: serial = 0x4B7A3AB9
+  usbBuf[3] = 0;
+  usbBuf[4] = 0xB9; usbBuf[5] = 0x3A; usbBuf[6] = 0x7A; usbBuf[7] = 0x4B;
+  // TLV 4: vrc = 1693638519 (0x64F2DF77)
+  usbBuf[8] = 4;
+  usbBuf[9] = 0x77; usbBuf[10] = 0xDF; usbBuf[11] = 0xF2; usbBuf[12] = 0x64;
+  // TLV 5: radioVersion = 0x6A00002E
+  usbBuf[13] = 5;
+  usbBuf[14] = 0x2E; usbBuf[15] = 0x00; usbBuf[16] = 0x00; usbBuf[17] = 0x6A;
+
+  uint32_t radio = 0, serial = 0;
+  ASSERT_TRUE(ParseVrcVersionReport(usbBuf.data(), int(usbBuf.size()), &radio, &serial));
+  EXPECT_EQ(serial, 0x4B7A3AB9u);
+  EXPECT_EQ(radio, 0x6A00002Eu);
+  EXPECT_TRUE(IsDoormanRadio(radio));
+
+  // Report ID 0xFF (Watchman dongle / numbered feature report) with stock radio 1562882729 (0x5D27B2A9).
+  std::array<uint8_t, 64> ffBuf{};
+  ffBuf[0] = 0xFF;
+  ffBuf[1] = 0x83;
+  ffBuf[2] = 5;
+  ffBuf[3] = 5;
+  ffBuf[4] = 0xA9; ffBuf[5] = 0xB2; ffBuf[6] = 0x27; ffBuf[7] = 0x5D;
+  ASSERT_TRUE(ParseVrcVersionReport(ffBuf.data(), int(ffBuf.size()), &radio));
+  EXPECT_EQ(radio, 1562882729u);
+  EXPECT_FALSE(IsDoormanRadio(radio));
+
+  // Unprefixed buffer ([0x83, len, ...]) with zero radioVersion (cold-boot pending SPI 'X').
+  const std::array<uint8_t, 7> rawBuf{0x83, 5, 5, 0, 0, 0, 0};
+  radio = 0xDEADBEEFu;
+  ASSERT_TRUE(ParseVrcVersionReport(rawBuf.data(), int(rawBuf.size()), &radio));
+  EXPECT_EQ(radio, 0u);
+
+  // Malformed / truncated buffers must return false cleanly.
+  const std::array<uint8_t, 6> shortBuf{0x00, 0x83, 5, 5, 0x2E, 0x00};
+  EXPECT_FALSE(ParseVrcVersionReport(shortBuf.data(), int(shortBuf.size()), &radio));
+  const std::array<uint8_t, 8> wrongOp{0x00, 0x84, 5, 5, 0x2E, 0x00, 0x00, 0x6A};
+  EXPECT_FALSE(ParseVrcVersionReport(wrongOp.data(), int(wrongOp.size()), &radio));
+  EXPECT_FALSE(ParseVrcVersionReport(nullptr, 65, &radio));
 }
 
 }  // namespace

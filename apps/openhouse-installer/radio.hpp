@@ -184,11 +184,42 @@ inline WatchmanOutcome ClassifyWatchmanOutput(int rc, const std::vector<std::str
   return WatchmanOutcome::Failed;
 }
 
+// Parses a Valve VRC 0x83 feature report TLV payload ([type:u8][u32 LE] records) and extracts
+// TLV type 5 (radio firmware version) and optionally type 0 (device serial). Accepts both
+// hidapi-prefixed ([0x00|0xFF, 0x83, len, ...]) and unprefixed ([0x83, len, ...]) buffers.
+inline bool ParseVrcVersionReport(const uint8_t* buf, int len, uint32_t* radioVersion,
+                                  uint32_t* serialOut = nullptr) {
+  if (radioVersion) *radioVersion = 0;
+  if (serialOut) *serialOut = 0;
+  if (!buf || len < 3) return false;
+  int start = -1;
+  if ((buf[0] == 0x00u || buf[0] == 0xFFu) && buf[1] == 0x83u && buf[2] >= 5u) {
+    start = 3;
+  } else if (buf[0] == 0x83u && buf[1] >= 5u) {
+    start = 2;
+  } else {
+    return false;
+  }
+  const int payloadLen = buf[start - 1];
+  const int maxBytes = std::min(payloadLen, len - start);
+  const int count = maxBytes / 5;
+  if (count <= 0) return false;
+  auto rd32 = [](const uint8_t* p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+  };
+  for (int i = 0; i < count; ++i) {
+    const uint8_t* e = buf + start + 5 * i;
+    if (e[0] == 0u && serialOut) *serialOut = rd32(e + 1);
+    if (e[0] == 5u && radioVersion) *radioVersion = rd32(e + 1);
+  }
+  return true;
+}
+
 struct WiredDevice {
   std::string serial;  // LHR-...
   uint16_t pid = 0;
   RadioModel model;
-  uint32_t radioVersion = 0;  // not readable over USB: 0
+  uint32_t radioVersion = 0;  // read via USB Interface 2 VRC 0x83 TLV type 5; 0 if unavailable
   bool bootloader = false;    // true for Watchman v3 Bootloader (28de:2301)
 };
 
@@ -237,7 +268,7 @@ inline bool ValidateWiredFlashBatchUniqueness(const std::vector<WiredDevice>& li
   return true;
 }
 std::vector<WiredDevice> FindWiredDevices();
-std::vector<WiredDevice> FindWiredDevicesEx(bool bootloadersOnly);
+std::vector<WiredDevice> FindWiredDevicesEx(bool bootloadersOnly, bool probeRadioVersion = true);
 fs::path WatchmanUpdateTool(const fs::path& steamvr);
 bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::path& image, const Progress& progress,
                 std::string* error, const std::function<void(const std::string&)>& log = nullptr);

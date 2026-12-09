@@ -1,5 +1,6 @@
 #include "bridge_runtime.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -417,9 +418,23 @@ void SerializeDfuPortsJson(json* dfuPorts, json* dfuDevices) {
 json SerializeWiredDevicesJson(const fs::path& steamvr, bool bootloadersOnly = false) {
   json wired = json::array();
   std::error_code ec;
-  for (const auto& d : openhouse::installer::FindWiredDevicesEx(bootloadersOnly)) {
+  const auto devices = openhouse::installer::FindWiredDevicesEx(bootloadersOnly);
+  uint32_t pkgRadioNewer = 0;
+  uint32_t pkgRadio10 = 0;
+  if (std::any_of(devices.begin(), devices.end(), [](const auto& d) { return !d.bootloader; })) {
+    pkgRadioNewer = openhouse::installer::OurRadioVersion(openhouse::installer::RadioFamily::Newer);
+    pkgRadio10 = openhouse::installer::OurRadioVersion(openhouse::installer::RadioFamily::Tracker10);
+  }
+  for (const auto& d : devices) {
     const fs::path ourImg = openhouse::installer::OurRadioImage(d.model.family);
     const fs::path stkImg = steamvr.empty() ? fs::path{} : openhouse::installer::StockRadioImage(steamvr, d.model.hwid);
+    const bool hasRadioVer = !d.bootloader && d.radioVersion != 0;
+    const bool isDm = hasRadioVer && openhouse::installer::IsDoormanRadio(d.radioVersion);
+    const uint32_t pkgVer =
+        d.model.family == openhouse::installer::RadioFamily::Newer       ? pkgRadioNewer
+      : d.model.family == openhouse::installer::RadioFamily::Tracker10   ? pkgRadio10
+                                                                         : 0u;
+    const bool radioNeedsUpdate = isDm && pkgVer != 0 && d.radioVersion < pkgVer;
     wired.push_back({
       {"serial", d.serial},
       {"pid", d.pid},
@@ -428,6 +443,10 @@ json SerializeWiredDevicesJson(const fs::path& steamvr, bool bootloadersOnly = f
       {"known", d.model.known},
       {"family", RadioFamilyName(d.model.family)},
       {"bootloader", d.bootloader},
+      {"radioVersion", d.radioVersion},
+      {"isDoormanRadio", isDm},
+      {"packagedRadioVersion", pkgVer},
+      {"radioNeedsUpdate", radioNeedsUpdate},
       {"hasOurImage", !ourImg.empty() && fs::exists(ourImg, ec)},
       {"hasStockImage", !stkImg.empty() && fs::exists(stkImg, ec)}
     });
@@ -1049,7 +1068,8 @@ char* FlashWired(const json& params) {
       return Err("接收器后台线程未能及时释放 USB 句柄，已中止有线刷写以避免并发冲突");
     }
     ScopedReleaseAllHandles releaseAllGuard;
-    const auto liveDevices = openhouse::installer::FindWiredDevices();
+    // Skip probing USB Interface 2 (VrController HID) right before spawning lighthouse_watchman_update.
+    const auto liveDevices = openhouse::installer::FindWiredDevicesEx(/*bootloadersOnly=*/false, /*probeRadioVersion=*/false);
     for (const auto& ser : requestedSerials) {
       auto it = std::find_if(liveDevices.begin(), liveDevices.end(), [&](const auto& d) { return d.serial == ser; });
       if (it == liveDevices.end()) {

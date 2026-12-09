@@ -845,13 +845,33 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
           },
         ],
         ok: true,
-        finalStatusText: restore
-          ? `${targetSerial}: SteamVR 原厂无线电固件已恢复并通过复检`
-          : `${targetSerial}: Doorman 无线电固件已刷入并通过复检`,
+        finalStatusText: `${targetSerial}: Done`,
         finalLogs: [
           'Done',
           `[复检] ${targetSerial} 已回到应用态 PID 0x2300，无 28de:2301 残留`,
         ],
+        onFinish: () => {
+          st.usbScan.wiredDevices = (st.usbScan.wiredDevices ?? []).map((w) => {
+            if (w.serial !== targetSerial) return w;
+            const isT10 = w.family === 'tracker10';
+            const pkgVer = isT10 ? 0x0a00001f : 0x6a00002e;
+            return restore
+              ? {
+                  ...w,
+                  radioVersion: isT10 ? 1497924533 : 1562882729,
+                  isDoormanRadio: false,
+                  packagedRadioVersion: pkgVer,
+                  radioNeedsUpdate: false,
+                }
+              : {
+                  ...w,
+                  radioVersion: pkgVer,
+                  isDoormanRadio: true,
+                  packagedRadioVersion: pkgVer,
+                  radioNeedsUpdate: false,
+                };
+          });
+        },
       }) as unknown as T;
     }
 

@@ -356,16 +356,7 @@ json SerializeDongleState(const openhouse::dongle::DongleState& s) {
 
 template <typename Fn>
 char* RunDongleAction(const std::string& serial, Fn&& queueFn, int timeoutSec = 15) {
-  std::shared_ptr<openhouse::dongle::Dongle> dongle;
-  {
-    std::lock_guard lock(g_dongleMutex);
-    auto& mgr = EnsureDongleManager();
-    if (mgr.Paused()) {
-      openhouse::installer::ReleaseAllDeviceHandles();
-      mgr.SetPaused(false);
-    }
-    dongle = FindDongleBySerial(serial);
-  }
+  const auto dongle = FindDongleAfterResume(serial, 1500);
   if (!dongle) return Err("未检测到目标 Doorman 接收器");
 
   auto prom = std::make_shared<std::promise<std::pair<bool, std::string>>>();

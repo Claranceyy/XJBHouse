@@ -98,6 +98,61 @@ function isWiredTracker10(w: FirmwareWiredDevice): boolean {
   return w.family === 'tracker10' && !isWiredViveWand10(w);
 }
 
+type WiredRadioKind = 'stock' | 'doorman_latest' | 'doorman_outdated' | 'unknown';
+
+function classifyWiredRadio(w: FirmwareWiredDevice): WiredRadioKind {
+  const ver = (w.radioVersion ?? 0) >>> 0;
+  if (!ver) return 'unknown';
+  const isDm =
+    w.isDoormanRadio ?? (((ver >>> 24) & 0xff) === 0x6a || ((ver >>> 24) & 0xff) === 0x0a);
+  if (isDm) {
+    const needsUpdate =
+      w.radioNeedsUpdate ?? Boolean(w.packagedRadioVersion && ver < (w.packagedRadioVersion >>> 0));
+    return needsUpdate ? 'doorman_outdated' : 'doorman_latest';
+  }
+  // SteamVR stock radio versions are Unix build timestamps (2014+); treat abnormal small values
+  // (e.g. legacy 1-byte/truncated replies) as unknown so both actions stay available.
+  if (ver >= 1400000000 && ver < 0x6a000000) return 'stock';
+  return 'unknown';
+}
+
+function fmtWiredRadioHex(v: number | undefined): string {
+  if (!v) return '--';
+  return `0x${(v >>> 0).toString(16).toUpperCase().padStart(8, '0')}`;
+}
+
+function wiredRadioBadgeInfo(
+  w: FirmwareWiredDevice,
+): { label: string; tone: 'zinc' | 'amber' | 'emerald'; title: string } | null {
+  const kind = classifyWiredRadio(w);
+  const ver = w.radioVersion ?? 0;
+  if (kind === 'stock') {
+    return {
+      label: '原厂固件',
+      tone: 'zinc',
+      title: `当前无线电版本：SteamVR 原厂 (${ver})`,
+    };
+  }
+  if (kind === 'doorman_outdated') {
+    const pkg = w.packagedRadioVersion ?? 0;
+    return {
+      label: '旧版可升级',
+      tone: 'amber',
+      title: pkg
+        ? `当前 Doorman ${fmtWiredRadioHex(ver)} → 最新 ${fmtWiredRadioHex(pkg)}`
+        : `当前 Doorman ${fmtWiredRadioHex(ver)}（有可用更新）`,
+    };
+  }
+  if (kind === 'doorman_latest') {
+    return {
+      label: 'Doorman',
+      tone: 'emerald',
+      title: `当前 Doorman 无线电版本：${fmtWiredRadioHex(ver)}（最新）`,
+    };
+  }
+  return null;
+}
+
 const GUIDE_FALLBACK_BOARDS: readonly FirmwareBoardInfo[] = [
   {
     id: 1,
@@ -1370,7 +1425,7 @@ export function DevicesView({
   );
 
   const handleUnbindPairedSlot = useCallback(
-    async (dongleSerial: string, slotNum: number, silent = false) => {
+    async (dongleSerial: string, slotNum: number, silent = false, warnOnError = false) => {
       try {
         await callBridge('dongles.forget', {
           serial: dongleSerial,
@@ -1396,6 +1451,8 @@ export function DevicesView({
       } catch (e) {
         if (!silent) {
           toast(String(e), true);
+        } else if (warnOnError) {
+          toast(`自动解绑槽位 S${slotNum} 失败：${String(e)}，请手动点击「解绑」`, true);
         }
       }
     },
@@ -1403,21 +1460,25 @@ export function DevicesView({
   );
 
   const handleFlashJobComplete = useCallback(
-    (completedTarget: FlashTarget, detail?: { restore?: boolean }) => {
+    async (completedTarget: FlashTarget, detail?: { restore?: boolean }) => {
       if (completedTarget.kind !== 'wired' || !detail?.restore) return;
       const explicitSlot = completedTarget.pairedSlotRef;
       if (explicitSlot) {
-        void handleUnbindPairedSlot(explicitSlot.dongleSerial, explicitSlot.slot, true);
+        await handleUnbindPairedSlot(explicitSlot.dongleSerial, explicitSlot.slot, true, true);
         return;
       }
       const restoredSer = completedTarget.device.serial;
       if (!restoredSer) return;
+      const tasks: Array<Promise<void>> = [];
       for (const d of donglesRef.current) {
         for (const sl of d.slots ?? []) {
           if (sl?.used && sl.serial && serialMatches(sl.serial, restoredSer)) {
-            void handleUnbindPairedSlot(d.serial, sl.slot, true);
+            tasks.push(handleUnbindPairedSlot(d.serial, sl.slot, true, true));
           }
         }
+      }
+      if (tasks.length > 0) {
+        await Promise.all(tasks);
       }
     },
     [handleUnbindPairedSlot],
@@ -3101,9 +3162,6 @@ export function DevicesView({
                               {pairedSlots.length > 0 ? `${pairedSlots.length} 台` : '暂无记录'}
                             </HBadge>
                           </div>
-                          <span className="text-[11px] text-zinc-400 dark:text-zinc-500">
-                            恢复原厂固件需连接 USB 数据线
-                          </span>
                         </div>
 
                         {!dongle ? (
@@ -3162,75 +3220,127 @@ export function DevicesView({
                                           {partShort}
                                         </HBadge>
                                       )}
-                                      {matchedWired && (
-                                        <HBadge tone="sky" className="px-1.5 py-0.5 text-[10.5px]">
-                                          USB 已连线
-                                        </HBadge>
-                                      )}
+                                      {matchedWired &&
+                                        (() => {
+                                          const mKind = classifyWiredRadio(matchedWired);
+                                          if (mKind === 'stock') {
+                                            return (
+                                              <HBadge
+                                                tone="zinc"
+                                                className="px-1.5 py-0.5 text-[10.5px]"
+                                                title={`当前无线电版本：SteamVR 原厂 (${matchedWired.radioVersion})`}
+                                              >
+                                                USB · 原厂固件
+                                              </HBadge>
+                                            );
+                                          }
+                                          if (mKind === 'doorman_outdated') {
+                                            return (
+                                              <HBadge
+                                                tone="amber"
+                                                className="px-1.5 py-0.5 text-[10.5px]"
+                                                title={`当前 Doorman ${fmtWiredRadioHex(matchedWired.radioVersion)}（有可用更新）`}
+                                              >
+                                                USB · 旧版可升级
+                                              </HBadge>
+                                            );
+                                          }
+                                          return (
+                                            <HBadge tone="sky" className="px-1.5 py-0.5 text-[10.5px]">
+                                              USB 已连线
+                                            </HBadge>
+                                          );
+                                        })()}
                                     </div>
                                   </div>
 
                                   <div className="flex shrink-0 items-center gap-1.5">
-                                    <HButton
-                                      variant={matchedWired ? 'amber' : 'secondary'}
-                                      size="xs"
-                                      disabled={flashRunning || scanningUsb}
-                                      title={
-                                        matchedWired
-                                          ? '通过 USB 数据线恢复 SteamVR 原厂固件并自动解绑该槽位'
-                                          : '请使用 USB 数据线将该设备连接电脑后点击恢复原厂固件'
-                                      }
-                                      onClick={async () => {
-                                        if (matchedWired) {
+                                    {matchedWired && classifyWiredRadio(matchedWired) === 'stock' ? (
+                                      <HButton
+                                        variant="primary"
+                                        size="xs"
+                                        disabled={flashRunning || scanningUsb}
+                                        title="检测到该 USB 设备当前运行 SteamVR 原厂固件，点击直接刷入 Doorman 无线电"
+                                        onClick={() => {
                                           openFlashTarget({
                                             kind: 'wired',
                                             device: matchedWired,
-                                            defaultRestore: true,
+                                            defaultRestore: false,
                                             lockMode: true,
-                                            pairedSlotRef: {
-                                              dongleSerial: dongle.serial,
-                                              slot: sl.slot,
-                                            },
                                           });
-                                          return;
+                                        }}
+                                      >
+                                        <BoltIcon className="size-3.5" />
+                                        刷入 Doorman
+                                      </HButton>
+                                    ) : (
+                                      <HButton
+                                        variant={matchedWired ? 'amber' : 'secondary'}
+                                        size="xs"
+                                        disabled={flashRunning || scanningUsb}
+                                        title={
+                                          matchedWired
+                                            ? '通过 USB 数据线恢复 SteamVR 原厂固件并自动解绑该槽位'
+                                            : '请使用 USB 数据线将该设备连接电脑后点击恢复原厂固件'
                                         }
+                                        onClick={async () => {
+                                          if (matchedWired) {
+                                            openFlashTarget({
+                                              kind: 'wired',
+                                              device: matchedWired,
+                                              defaultRestore: true,
+                                              lockMode: true,
+                                              pairedSlotRef: {
+                                                dongleSerial: dongle.serial,
+                                                slot: sl.slot,
+                                              },
+                                            });
+                                            return;
+                                          }
 
-                                        if (!resolvedSer) {
-                                          toast(
-                                            `槽位 S${sl.slot + 1} 未记录设备序列号，请切至「USB 刷写与还原」手动核对目标 USB 设备后再恢复原厂固件`,
-                                            true,
+                                          if (!resolvedSer) {
+                                            toast(
+                                              `槽位 S${sl.slot + 1} 未记录设备序列号，请切至「USB 刷写与还原」手动核对目标 USB 设备后再恢复原厂固件`,
+                                              true,
+                                            );
+                                            return;
+                                          }
+                                          const freshScan = await scanUsb(true);
+                                          const freshList = (freshScan?.wiredDevices ?? []).filter(
+                                            (w) => !w.bootloader,
                                           );
-                                          return;
-                                        }
-                                        const freshScan = await scanUsb(true);
-                                        const freshList = (freshScan?.wiredDevices ?? []).filter(
-                                          (w) => !w.bootloader,
-                                        );
-                                        const freshHit = freshList.find((w) =>
-                                          serialMatches(w.serial, resolvedSer),
-                                        );
-                                        if (freshHit) {
-                                          openFlashTarget({
-                                            kind: 'wired',
-                                            device: freshHit,
-                                            defaultRestore: true,
-                                            lockMode: true,
-                                            pairedSlotRef: {
-                                              dongleSerial: dongle.serial,
-                                              slot: sl.slot,
-                                            },
-                                          });
-                                        } else {
-                                          toast(
-                                            `请先使用 USB 数据线将 ${displayId} 连接电脑，再点击「恢复固件」`,
-                                            true,
+                                          const freshHit = freshList.find((w) =>
+                                            serialMatches(w.serial, resolvedSer),
                                           );
-                                        }
-                                      }}
-                                    >
-                                      <ArrowUturnLeftIcon className="size-3.5" />
-                                      恢复固件
-                                    </HButton>
+                                          if (freshHit) {
+                                            if (classifyWiredRadio(freshHit) === 'stock') {
+                                              toast(
+                                                `${displayId} 当前已是 SteamVR 原厂固件，无需重复恢复`,
+                                              );
+                                              return;
+                                            }
+                                            openFlashTarget({
+                                              kind: 'wired',
+                                              device: freshHit,
+                                              defaultRestore: true,
+                                              lockMode: true,
+                                              pairedSlotRef: {
+                                                dongleSerial: dongle.serial,
+                                                slot: sl.slot,
+                                              },
+                                            });
+                                          } else {
+                                            toast(
+                                              `请先使用 USB 数据线将 ${displayId} 连接电脑，再点击「恢复固件」`,
+                                              true,
+                                            );
+                                          }
+                                        }}
+                                      >
+                                        <ArrowUturnLeftIcon className="size-3.5" />
+                                        恢复固件
+                                      </HButton>
+                                    )}
 
                                     <HButton
                                       variant="danger"
@@ -3250,54 +3360,126 @@ export function DevicesView({
                         )}
                       </div>
 
-                      {/* 3. 已插入 USB 但未在当前槽位中的设备（解绑后插线同样可直接恢复原厂） */}
-                      {unmatchedWiredForRestore.length > 0 && (
-                        <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
-                          <div className="flex items-center justify-between gap-2 px-4 py-2.5">
-                            <span className="text-xs font-bold text-zinc-900 dark:text-white">
-                              其他已连接 USB 设备
-                            </span>
-                            <HBadge tone="sky" className="font-mono text-[10.5px]">
-                              {unmatchedWiredForRestore.length} 台
-                            </HBadge>
-                          </div>
-                          <div className="divide-y divide-zinc-900/[0.06] dark:divide-white/[0.07]">
-                            {unmatchedWiredForRestore.map((w) => (
-                              <div
-                                key={`unmatched-restore:${w.serial}`}
-                                className="flex items-center justify-between gap-2 px-4 py-2.5"
-                              >
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-2 text-xs">
-                                    <span className="truncate font-semibold text-zinc-900 dark:text-white">
-                                      {w.modelName || '追踪器 / 手柄'}
-                                    </span>
-                                    <span className="shrink-0 font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
-                                      {w.serial}
-                                    </span>
-                                  </div>
-                                </div>
-                                <HButton
-                                  variant="amber"
-                                  size="xs"
-                                  disabled={flashRunning}
-                                  onClick={() =>
-                                    openFlashTarget({
-                                      kind: 'wired',
-                                      device: w,
-                                      defaultRestore: true,
-                                      lockMode: false,
-                                    })
-                                  }
-                                >
-                                  <ArrowUturnLeftIcon className="size-3.5" />
-                                  恢复固件
-                                </HButton>
+                      {/* 3. 已插入 USB 但未在当前槽位中的设备（按实时读取的无线电版本智能展示对应操作） */}
+                      {unmatchedWiredForRestore.length > 0 &&
+                        (() => {
+                          const unmatchedWand10Count = wiredNormalDevices.filter(isWiredViveWand10).length;
+                          const unmatchedTk10Count = wiredNormalDevices.filter(isWiredTracker10).length;
+                          const dupWand10 = unmatchedWand10Count > 1;
+                          const dupTk10 = unmatchedTk10Count > 1;
+                          return (
+                            <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
+                              <div className="flex items-center justify-between gap-2 px-4 py-2.5">
+                                <span className="text-xs font-bold text-zinc-900 dark:text-white">
+                                  其他已连接 USB 设备
+                                </span>
+                                <HBadge tone="sky" className="font-mono text-[10.5px]">
+                                  {unmatchedWiredForRestore.length} 台
+                                </HBadge>
                               </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
+                              <div className="divide-y divide-zinc-900/[0.06] dark:divide-white/[0.07]">
+                                {unmatchedWiredForRestore.map((w) => {
+                                  const isWandBoot = isWiredWandBootloader(w);
+                                  const blockedByDup =
+                                    (isWiredViveWand10(w) && dupWand10) ||
+                                    (isWiredTracker10(w) && dupTk10);
+                                  const radioKind = classifyWiredRadio(w);
+                                  const badge = wiredRadioBadgeInfo(w);
+                                  const showRestore = radioKind !== 'stock';
+                                  const showFlash = radioKind !== 'doorman_latest';
+                                  const flashLabel = isWandBoot
+                                    ? '继续刷入'
+                                    : radioKind === 'doorman_outdated'
+                                      ? '升级 Doorman'
+                                      : '刷入 Doorman';
+                                  const lockFlashModal =
+                                    radioKind === 'stock' || radioKind === 'doorman_outdated';
+                                  const lockRestoreModal =
+                                    radioKind === 'doorman_latest' || radioKind === 'doorman_outdated';
+                                  return (
+                                    <div
+                                      key={`unmatched-usb:${w.serial}:${w.pid}`}
+                                      className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
+                                    >
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                                          {isWandBoot && (
+                                            <HBadge tone="amber" className="font-mono text-[10px]">
+                                              手柄 Bootloader
+                                            </HBadge>
+                                          )}
+                                          <span className="truncate font-semibold text-zinc-900 dark:text-white">
+                                            {w.modelName || '追踪器 / 手柄'}
+                                          </span>
+                                          {badge && (
+                                            <HBadge
+                                              tone={badge.tone}
+                                              className="px-1.5 py-0.5 text-[10px]"
+                                              title={badge.title}
+                                            >
+                                              {badge.label}
+                                            </HBadge>
+                                          )}
+                                          <span className="shrink-0 font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+                                            {isWandBoot ? `PID ${fmtPidHex(w.pid)}` : w.serial}
+                                          </span>
+                                        </div>
+                                      </div>
+                                      <div className="flex shrink-0 items-center gap-1.5">
+                                        {showRestore && (
+                                          <HButton
+                                            variant="amber"
+                                            size="xs"
+                                            disabled={flashRunning || blockedByDup}
+                                            title={
+                                              blockedByDup
+                                                ? '请先拔掉其余同型号 1.0 设备，仅保留 1 台后再恢复原厂'
+                                                : undefined
+                                            }
+                                            onClick={() =>
+                                              openFlashTarget({
+                                                kind: 'wired',
+                                                device: w,
+                                                defaultRestore: true,
+                                                lockMode: lockRestoreModal,
+                                              })
+                                            }
+                                          >
+                                            <ArrowUturnLeftIcon className="size-3.5" />
+                                            恢复原厂
+                                          </HButton>
+                                        )}
+                                        {showFlash && (
+                                          <HButton
+                                            variant={isWandBoot ? 'amber' : 'primary'}
+                                            size="xs"
+                                            disabled={flashRunning || blockedByDup}
+                                            title={
+                                              blockedByDup
+                                                ? '请先拔掉其余同型号 1.0 设备，仅保留 1 台后再刷写'
+                                                : undefined
+                                            }
+                                            onClick={() =>
+                                              openFlashTarget({
+                                                kind: 'wired',
+                                                device: w,
+                                                defaultRestore: false,
+                                                lockMode: lockFlashModal,
+                                              })
+                                            }
+                                          >
+                                            <BoltIcon className="size-3.5" />
+                                            {flashLabel}
+                                          </HButton>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })()}
                     </>
                   ) : (
                     <>
@@ -3307,7 +3489,6 @@ export function DevicesView({
                         const tk10Count = wiredNormalDevices.filter(isWiredTracker10).length;
                         const hasDupWand10 = wand10Count > 1;
                         const hasDupTk10 = tk10Count > 1;
-                        const hasSingleGen1 = !hasDupWand10 && !hasDupTk10 && (wand10Count === 1 || tk10Count === 1);
 
                         return (
                           <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
@@ -3332,52 +3513,17 @@ export function DevicesView({
                             </div>
 
                             {wiredLhCount === 0 ? (
-                              <div className="space-y-1.5 px-4 py-4 text-center">
-                                <div className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                                  将原厂追踪器或手柄（含 1.0 / 2.0 仙女棒）通过 USB 数据线直连电脑，刷入固件后拔线即可无线配对
-                                </div>
-                                <div className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-                                  提示：老款 Micro-USB 设备若插线无反应，请确认使用<strong className="font-semibold text-zinc-700 dark:text-zinc-200">带数据传输功能</strong>的数据线（非纯充电线）；1.0 仙女棒与 1.0 追踪器请<strong className="font-semibold text-zinc-700 dark:text-zinc-200">每次仅连接 1 台</strong>逐个刷写。
-                                </div>
+                              <div className="px-4 py-4 text-center text-xs text-zinc-500 dark:text-zinc-400">
+                                将追踪器或手柄通过数据线连接电脑即可刷写或还原固件
                               </div>
                             ) : (
                               <div className="divide-y divide-zinc-900/[0.06] dark:divide-white/[0.07]">
                                 {(hasDupWand10 || hasDupTk10) && (
-                                  <div className="flex items-start gap-2 bg-amber-500/[0.10] px-4 py-2.5 text-[11.5px] leading-relaxed text-amber-950 dark:bg-amber-400/[0.10] dark:text-amber-100">
-                                    <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-300" />
-                                    <div>
-                                      <span className="font-bold">检测到多台 1.0 设备同时连接：</span>
-                                      SteamVR 工具无法按序列号区分
-                                      {hasDupWand10 && hasDupTk10
-                                        ? ` 1.0 仙女棒（${wand10Count} 支）与 1.0 追踪器（${tk10Count} 台）`
-                                        : hasDupWand10
-                                          ? ` VIVE 1.0 仙女棒（当前 ${wand10Count} 支）`
-                                          : ` VIVE Tracker 1.0（当前 ${tk10Count} 台）`}
-                                      ，请先拔掉其余同型号 1.0 设备、<strong className="font-semibold">仅保留 1 台</strong>后再点击刷入。
-                                    </div>
-                                  </div>
-                                )}
-
-                                {hasSingleGen1 && (
-                                  <div className="flex items-start gap-2 bg-sky-500/[0.07] px-4 py-2 text-[11px] leading-relaxed text-zinc-700 dark:bg-sky-400/[0.08] dark:text-zinc-200">
-                                    <ExclamationTriangleIcon className="mt-0.5 size-3.5 shrink-0 text-sky-600 dark:text-sky-300" />
-                                    <div>
-                                      {wand10Count === 1 ? (
-                                        <>
-                                          <span className="font-semibold text-zinc-900 dark:text-white">
-                                            1.0 仙女棒刷写指引：
-                                          </span>
-                                          一次请仅插 1 支；开始刷写后手柄会自动重启进 Bootloader 重连一次（听到系统 USB 拔插音属正常现象），请全程保持连线切勿拔出。
-                                        </>
-                                      ) : (
-                                        <>
-                                          <span className="font-semibold text-zinc-900 dark:text-white">
-                                            1.0 追踪器刷写指引：
-                                          </span>
-                                          一次请仅连接 1 台 VIVE Tracker 1.0，刷写期间请勿拔掉 USB 数据线。
-                                        </>
-                                      )}
-                                    </div>
+                                  <div className="flex items-center gap-2 bg-amber-500/[0.10] px-4 py-2 text-xs text-amber-950 dark:bg-amber-400/[0.10] dark:text-amber-100">
+                                    <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-300" />
+                                    <span>
+                                      检测到多台 1.0 设备同时连接，请仅保留 1 台后再刷写。
+                                    </span>
                                   </div>
                                 )}
 
@@ -3394,9 +3540,6 @@ export function DevicesView({
                                         <span className="truncate font-mono">
                                           {w.modelName || 'Watchman v3 设备'} · {w.serial}
                                         </span>
-                                      </div>
-                                      <div className="mt-0.5 truncate font-mono text-[10.5px] text-rose-700/90 dark:text-rose-300/90">
-                                        PID {fmtPidHex(w.pid)} · 停留在 Bootloader 模式，需先有线修复退出
                                       </div>
                                     </div>
                                     <HButton
@@ -3422,6 +3565,19 @@ export function DevicesView({
                                   const isTk10 = isWiredTracker10(w);
                                   const blockedByDup =
                                     (isWand10 && hasDupWand10) || (isTk10 && hasDupTk10);
+                                  const radioKind = classifyWiredRadio(w);
+                                  const badge = wiredRadioBadgeInfo(w);
+                                  const showRestore = radioKind !== 'stock';
+                                  const showFlash = radioKind !== 'doorman_latest';
+                                  const flashLabel = isWandBoot
+                                    ? '继续刷入'
+                                    : radioKind === 'doorman_outdated'
+                                      ? '升级 Doorman'
+                                      : '刷入 Doorman';
+                                  const lockFlashModal =
+                                    radioKind === 'stock' || radioKind === 'doorman_outdated';
+                                  const lockRestoreModal =
+                                    radioKind === 'doorman_latest' || radioKind === 'doorman_outdated';
                                   return (
                                     <div
                                       key={`wired:${w.serial}:${w.pid}`}
@@ -3440,17 +3596,22 @@ export function DevicesView({
                                           <HBadge tone="zinc" className="font-mono text-[10px]">
                                             {w.family === 'tracker10' ? 'nRF51 · 1.0' : 'nRF52 · 2.0'}
                                           </HBadge>
+                                          {badge && (
+                                            <HBadge
+                                              tone={badge.tone}
+                                              className="px-1.5 py-0.5 text-[10px]"
+                                              title={badge.title}
+                                            >
+                                              {badge.label}
+                                            </HBadge>
+                                          )}
                                           <span className="font-mono text-[11px] font-normal text-zinc-500 dark:text-zinc-400">
                                             {isWandBoot ? `PID ${fmtPidHex(w.pid)}` : w.serial}
                                           </span>
                                         </div>
-                                        {isWandBoot && (
-                                          <div className="mt-0.5 text-[11px] text-amber-800 dark:text-amber-200/90">
-                                            1.0 仙女棒当前处于 Bootloader 模式，直接点击右侧按钮即可继续刷入固件
-                                          </div>
-                                        )}
                                       </div>
-                                        <div className="flex shrink-0 items-center gap-1.5">
+                                      <div className="flex shrink-0 items-center gap-1.5">
+                                        {showRestore && (
                                           <HButton
                                             variant="amber"
                                             size="xs"
@@ -3469,7 +3630,7 @@ export function DevicesView({
                                                 kind: 'wired',
                                                 device: w,
                                                 defaultRestore: true,
-                                                lockMode: false,
+                                                lockMode: lockRestoreModal,
                                                 pairedSlotRef:
                                                   dongle && matchedPaired
                                                     ? {
@@ -3483,6 +3644,8 @@ export function DevicesView({
                                             <ArrowUturnLeftIcon className="size-3.5" />
                                             恢复原厂
                                           </HButton>
+                                        )}
+                                        {showFlash && (
                                           <HButton
                                             variant={isWandBoot ? 'amber' : 'primary'}
                                             size="xs"
@@ -3497,14 +3660,15 @@ export function DevicesView({
                                                 kind: 'wired',
                                                 device: w,
                                                 defaultRestore: false,
-                                                lockMode: false,
+                                                lockMode: lockFlashModal,
                                               });
                                             }}
                                           >
                                             <BoltIcon className="size-3.5" />
-                                            {isWandBoot ? '继续刷入' : '刷入 Doorman'}
+                                            {flashLabel}
                                           </HButton>
-                                        </div>
+                                        )}
+                                      </div>
                                     </div>
                                   );
                                 })}

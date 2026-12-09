@@ -232,16 +232,59 @@ uint32_t ConnectedSerial(hid_device* dev, uint32_t* radio) {
     for (int k = 0; k < 10; ++k) {
       unsigned char buf[64] = {0xff};
       const int n = hid_get_feature_report(dev, buf, sizeof buf);
-      if (n >= 3 && buf[1] == 0x83 && buf[2] != 0) {
-        uint32_t serial = 0;
-        for (int i = 0; i < buf[2] / 5 && 3 + 5 * i + 5 <= n; ++i) {
-          if (buf[3 + 5 * i] == 0) serial = Rd32(buf + 4 + 5 * i);
-          if (buf[3 + 5 * i] == 5) *radio = Rd32(buf + 4 + 5 * i);
-        }
+      uint32_t serial = 0;
+      uint32_t rv = 0;
+      if (ParseVrcVersionReport(buf, n, &rv, &serial)) {
+        *radio = rv;
         return serial;
       }
       Sleep(5);
     }
+  }
+  return 0;
+}
+
+// Reads a wired USB device's radio firmware version via Interface 2 (VrController HID) feature
+// report 0x83 (TLV type 5). Wired Interface 2 has no numbered Report ID (65-byte hidapi buffer
+// with reportId 0x00); falls back to 0xFF (64-byte) if 0x00 is rejected. Retries briefly when
+// 0x83 answers with radioVersion == 0, because a freshly plugged Watchman v3 triggers an async
+// SPI 'X' query to its nRF52 radio on the first GetRadioVersion() call.
+uint32_t WiredRadioVersion(hid_device* dev) {
+  auto queryWithReportId = [&](uint8_t reportId, size_t reportLen, bool* parsedOut) -> uint32_t {
+    *parsedOut = false;
+    unsigned char req[65]{};
+    req[0] = reportId;
+    req[1] = 0x83;
+    if (hid_send_feature_report(dev, req, reportLen) < 0) return 0;
+    for (int k = 0; k < 4; ++k) {
+      if (ScanStopping()) return 0;
+      unsigned char buf[65]{};
+      buf[0] = reportId;
+      const int n = hid_get_feature_report(dev, buf, reportLen);
+      uint32_t rv = 0;
+      if (ParseVrcVersionReport(buf, n, &rv)) {
+        *parsedOut = true;
+        return rv;
+      }
+      Sleep(5);
+    }
+    return 0;
+  };
+
+  uint8_t activeReportId = 0x00;
+  size_t activeLen = 65;
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    if (ScanStopping()) return 0;
+    bool parsed = false;
+    uint32_t rv = queryWithReportId(activeReportId, activeLen, &parsed);
+    if (!parsed && attempt == 0 && activeReportId == 0x00) {
+      activeReportId = 0xFF;
+      activeLen = 64;
+      rv = queryWithReportId(activeReportId, activeLen, &parsed);
+    }
+    if (rv != 0) return rv;
+    if (!parsed) return 0;
+    if (attempt + 1 < 3) Sleep(25);
   }
   return 0;
 }
@@ -813,13 +856,34 @@ bool LoadRadioImage(const fs::path& file, RadioImage* image, std::string* error)
 }
 
 std::vector<WiredDevice> FindWiredDevices() {
-  return FindWiredDevicesEx(false);
+  return FindWiredDevicesEx(false, true);
 }
 
-std::vector<WiredDevice> FindWiredDevicesEx(bool bootloadersOnly) {
+std::vector<WiredDevice> FindWiredDevicesEx(bool bootloadersOnly, bool probeRadioVersion) {
   std::vector<WiredDevice> out;
   std::set<std::string> seenV3BootKeys;
   hid_device_info* list = lh::HidEnumerateLocked(kValve, 0);
+  struct VrcCandidate {
+    std::string path;
+    uint16_t usagePage = 0;
+  };
+  std::map<std::pair<uint16_t, std::string>, std::vector<VrcCandidate>> vrcPathsByDev;
+  if (!bootloadersOnly && probeRadioVersion) {
+    for (hid_device_info* d = list; d; d = d->next) {
+      if (d->product_id != kWired2 && d->product_id != kTracker10 && d->product_id != kWand) continue;
+      if (d->interface_number != 2 || !d->path) continue;
+      const std::string serial = Narrow(d->serial_number);
+      if (serial.empty()) continue;
+      vrcPathsByDev[{d->product_id, serial}].push_back({d->path, d->usage_page});
+    }
+    for (auto& [key, vec] : vrcPathsByDev) {
+      std::stable_sort(vec.begin(), vec.end(), [](const VrcCandidate& a, const VrcCandidate& b) {
+        const bool aVendor = a.usagePage >= 0xFF00u;
+        const bool bVendor = b.usagePage >= 0xFF00u;
+        return aVendor && !bVendor;
+      });
+    }
+  }
   for (hid_device_info* d = list; d; d = d->next) {
     if (d->product_id == kWatchmanV3Bootloader) {
       if (d->interface_number > 0) continue;
@@ -862,6 +926,19 @@ std::vector<WiredDevice> FindWiredDevicesEx(bool bootloadersOnly) {
     if (!w.model.known) w.model.family = w.pid == kWired2 ? RadioFamily::Newer : RadioFamily::Tracker10;
     // A headset (Index, Beyond...) is on 28de:2300 too: never listed.
     if (w.model.family == RadioFamily::Unsupported && w.model.known) continue;
+    if (const auto it = vrcPathsByDev.find({w.pid, w.serial}); it != vrcPathsByDev.end()) {
+      for (const auto& cand : it->second) {
+        if (ScanStopping()) break;
+        if (hid_device* vrcDev = HidPool::Take(cand.path)) {
+          const uint32_t rv = WiredRadioVersion(vrcDev);
+          HidPool::Give(cand.path, vrcDev, rv != 0);
+          if (rv != 0) {
+            w.radioVersion = rv;
+            break;
+          }
+        }
+      }
+    }
     out.push_back(w);
   }
   hid_free_enumeration(list);
