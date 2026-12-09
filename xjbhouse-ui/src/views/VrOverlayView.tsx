@@ -32,11 +32,15 @@ import {
 import {
   TRACKING_DIMENSIONS,
   TRACKING_PRESETS,
-  applyDriverTrackingPreset,
+  clearDeviceTrackingTuning,
   driverSupportsThreeSliders as checkDriverSupportsThreeSliders,
+  loadSavedTrackingConfig,
   matchesTrackingPreset,
-  readTrackingSliderValue,
-  setDriverTrackingSetting,
+  normalizeTrackingDeviceSerial,
+  readDeviceTuningMap,
+  resolveEffectiveTrackingValues,
+  saveTrackingPreset,
+  saveTrackingSlider,
   snapTrackingPercent,
   type TrackingSliderKey,
 } from '../trackingParams';
@@ -74,9 +78,11 @@ import { PixelAuroraBackdrop } from '../components/PointerEffects';
 import { HBadge, PixelBrandMark } from '../components/ui';
 import { resolveHmdStatusMeta } from '../lib/hmdStatus';
 import type {
+  DeviceTuningEntry,
   FaceTrackingConfig,
   FaceTuningParams,
   SavedSpaceCalibConfig,
+  SavedTrackingConfig,
   SharedBodyMapEntry,
   SharedBodyMapPayload,
   SpaceCalibManual,
@@ -647,12 +653,36 @@ function VrShapeRangeRow({
   );
 }
 
+function isSameDeviceTuningRecord(
+  a: Record<string, DeviceTuningEntry> | undefined,
+  b: Record<string, DeviceTuningEntry> | undefined,
+): boolean {
+  if (a === b) return true;
+  const aKeys = a ? Object.keys(a) : [];
+  const bKeys = b ? Object.keys(b) : [];
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of aKeys) {
+    const av = a?.[k];
+    const bv = b?.[k];
+    if (
+      !av ||
+      !bv ||
+      av.predictionLevel !== bv.predictionLevel ||
+      av.antiJitterLevel !== bv.antiJitterLevel ||
+      av.antiFlyLevel !== bv.antiFlyLevel
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function VrOverlayView({
   telemetryConnected,
   initialVisible,
   isUrlPreview,
   accentRgb = null,
-  appVersion = '1.3.6.01',
+  appVersion = '1.3.6.02',
   liveStateRef,
   subscribeTelemetry,
 }: {
@@ -729,6 +759,8 @@ export function VrOverlayView({
   const faceDraftTimerRef = useRef<number | null>(null);
   const [trackingDraft, setTrackingDraft] = useState<Partial<Record<TrackingSliderKey, number>>>({});
   const [trackingBusy, setTrackingBusy] = useState<boolean>(false);
+  const [vrTuningTarget, setVrTuningTarget] = useState<string>('global');
+  const [savedTrackingConfig, setSavedTrackingConfig] = useState<SavedTrackingConfig | null>(null);
   const [manualCoarseStep, setManualCoarseStep] = useState<boolean>(false);
   const [manualDraft, setManualDraft] = useState<SpaceCalibManual>(DEFAULT_MANUAL);
   const manualSettleUntilRef = useRef<number>(0);
@@ -809,12 +841,24 @@ export function VrOverlayView({
     }
   }, []);
 
+  const refreshSavedTrackingConfig = useCallback(async () => {
+    try {
+      const cfg = await loadSavedTrackingConfig();
+      if (mountedRef.current) {
+        setSavedTrackingConfig(cfg);
+      }
+    } catch {
+      // Ignore if bridge not ready
+    }
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     void refreshSavedConfig();
     void refreshSavedFaceConfig();
     void refreshSharedBodyMap();
     void refreshCalibPrefs();
+    void refreshSavedTrackingConfig();
     return () => {
       mountedRef.current = false;
       if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
@@ -905,6 +949,7 @@ export function VrOverlayView({
           prev.settings?.predictionLevel !== next.settings?.predictionLevel ||
           prev.settings?.antiJitterLevel !== next.settings?.antiJitterLevel ||
           prev.settings?.antiFlyLevel !== next.settings?.antiFlyLevel ||
+          !isSameDeviceTuningRecord(prev.settings?.deviceTuning, next.settings?.deviceTuning) ||
           prev.settings?.useSteamVRRooms !== next.settings?.useSteamVRRooms ||
           prev.settings?.mixedLight !== next.settings?.mixedLight ||
           prev.settings?.mixedLightControllers !== next.settings?.mixedLightControllers ||
@@ -2056,26 +2101,106 @@ export function VrOverlayView({
   };
 
   const settingsObj = state?.settings ?? {};
+  const vrTuningSource = (
+    telemetryConnected ? settingsObj : (savedTrackingConfig ?? settingsObj)
+  ) as Record<string, unknown>;
   const driverSupportsThreeSliders = checkDriverSupportsThreeSliders(
     telemetryConnected,
     settingsObj,
   );
-  const getTrackingLevel = (key: TrackingSliderKey): number => {
-    if (typeof trackingDraft[key] === 'number') return trackingDraft[key]!;
-    return readTrackingSliderValue(settingsObj, key);
-  };
-  const vrIsPureStock = matchesTrackingPreset(settingsObj, TRACKING_PRESETS.pureStock, trackingDraft);
-  const vrIsBalanced = matchesTrackingPreset(settingsObj, TRACKING_PRESETS.balanced, trackingDraft);
+  const vrDeviceTuningMap = useMemo(
+    () => readDeviceTuningMap(vrTuningSource),
+    [vrTuningSource],
+  );
+  const vrCustomTuningCount = Object.keys(vrDeviceTuningMap).length;
+
+  const vrTuningTargets = useMemo<
+    Array<{ value: string; title: string; subtitle: string; isCustom: boolean }>
+  >(() => {
+    const list: Array<{ value: string; title: string; subtitle: string; isCustom: boolean }> = [
+      {
+        value: 'global',
+        title: '全局默认',
+        subtitle:
+          vrCustomTuningCount > 0
+            ? `默认参数（另有 ${vrCustomTuningCount} 台设备已设独立参数）`
+            : '作用于全部未单独覆盖的追踪设备',
+        isCustom: false,
+      },
+    ];
+    const seen = new Set<string>();
+    for (const opt of lhDeviceOptions) {
+      const ser = normalizeTrackingDeviceSerial(opt.value);
+      if (!ser || seen.has(ser)) continue;
+      seen.add(ser);
+      const isCustom = Boolean(vrDeviceTuningMap[ser]);
+      list.push({
+        value: ser,
+        title: opt.title,
+        subtitle: [opt.subtitle, isCustom ? '独立参数' : '跟随全局'].filter(Boolean).join(' · '),
+        isCustom,
+      });
+    }
+    for (const ser of Object.keys(vrDeviceTuningMap).sort()) {
+      if (seen.has(ser)) continue;
+      seen.add(ser);
+      const part = bodyPartBySerial[ser];
+      list.push({
+        value: ser,
+        title: part ? `${part} · ${ser}` : ser,
+        subtitle: '离线 · 独立参数',
+        isCustom: true,
+      });
+    }
+    return list;
+  }, [vrCustomTuningCount, lhDeviceOptions, vrDeviceTuningMap, bodyPartBySerial]);
+
+  const effectiveVrTuningTarget = useMemo(
+    () =>
+      vrTuningTargets.some((t) => t.value === vrTuningTarget) ? vrTuningTarget : 'global',
+    [vrTuningTargets, vrTuningTarget],
+  );
 
   useEffect(() => {
-    const s = state?.settings;
-    if (!s) return;
+    setTrackingDraft({});
+  }, [effectiveVrTuningTarget]);
+
+  const resolvedVrTuning = useMemo(
+    () => resolveEffectiveTrackingValues(vrTuningSource, effectiveVrTuningTarget),
+    [vrTuningSource, effectiveVrTuningTarget],
+  );
+
+  const isVrTargetExemptByCalib = Boolean(
+    effectiveVrTuningTarget !== 'global' &&
+      sc?.enabled &&
+      sc.continuous &&
+      normalizeTrackingDeviceSerial(sc.contTrackerSerial) === effectiveVrTuningTarget,
+  );
+
+  const canEditVrTracking = (!telemetryConnected || driverSupportsThreeSliders) && !trackingBusy;
+
+  const getTrackingLevel = (key: TrackingSliderKey): number => {
+    if (typeof trackingDraft[key] === 'number') return trackingDraft[key]!;
+    return resolvedVrTuning.values[key];
+  };
+  const vrIsPureStock = matchesTrackingPreset(
+    resolvedVrTuning.values as unknown as Record<string, unknown>,
+    TRACKING_PRESETS.pureStock,
+    trackingDraft,
+  );
+  const vrIsBalanced = matchesTrackingPreset(
+    resolvedVrTuning.values as unknown as Record<string, unknown>,
+    TRACKING_PRESETS.balanced,
+    trackingDraft,
+  );
+
+  useEffect(() => {
     if (vrSliderDragCountRef.current === 0) {
       setTrackingDraft((prev) => {
         let changed = false;
         const next = { ...prev };
         for (const k of Object.keys(next) as TrackingSliderKey[]) {
-          if (typeof s[k] === 'number' && Math.round(s[k] as number) === next[k]) {
+          if (Math.round(resolvedVrTuning.values[k]) === next[k]) {
             delete next[k];
             changed = true;
           }
@@ -2083,14 +2208,20 @@ export function VrOverlayView({
         return changed ? next : prev;
       });
     }
-  }, [state?.settings]);
+  }, [resolvedVrTuning]);
 
   const handleCommitTrackingSlider = async (key: TrackingSliderKey, value: number) => {
-    if (!telemetryConnected || !driverSupportsThreeSliders || trackingBusy) return;
+    if (!canEditVrTracking) return;
     const clamped = snapTrackingPercent(value, 5);
     setTrackingDraft((prev) => ({ ...prev, [key]: clamped }));
     try {
-      await setDriverTrackingSetting(key, clamped);
+      const updated = await saveTrackingSlider({
+        telemetryConnected,
+        targetSerial: effectiveVrTuningTarget,
+        key,
+        value: clamped,
+      });
+      if (updated && mountedRef.current) setSavedTrackingConfig(updated);
       window.setTimeout(() => {
         if (!mountedRef.current || vrSliderDragCountRef.current > 0) return;
         setTrackingDraft((prev) => {
@@ -2111,7 +2242,7 @@ export function VrOverlayView({
   };
 
   const handleApplyTrackingPreset = async (presetId: keyof typeof TRACKING_PRESETS) => {
-    if (!telemetryConnected || !driverSupportsThreeSliders || trackingBusy) return;
+    if (!canEditVrTracking) return;
     const preset = TRACKING_PRESETS[presetId];
     setTrackingBusy(true);
     setTrackingDraft({
@@ -2120,10 +2251,37 @@ export function VrOverlayView({
       antiFlyLevel: preset.antiFlyLevel,
     });
     try {
-      await applyDriverTrackingPreset(preset);
-      showNotice(`已应用${preset.label}`);
+      const updated = await saveTrackingPreset({
+        telemetryConnected,
+        targetSerial: effectiveVrTuningTarget,
+        preset,
+      });
+      if (updated && mountedRef.current) setSavedTrackingConfig(updated);
+      showNotice(
+        effectiveVrTuningTarget === 'global'
+          ? `已应用全局${preset.label}`
+          : `已为 ${effectiveVrTuningTarget} 应用${preset.label}`,
+      );
     } catch (e) {
       showNotice(`应用预设失败：${String(e)}`, true);
+    } finally {
+      setTrackingDraft({});
+      setTrackingBusy(false);
+    }
+  };
+
+  const handleResetVrDeviceTuning = async () => {
+    if (effectiveVrTuningTarget === 'global' || !canEditVrTracking) return;
+    setTrackingBusy(true);
+    try {
+      const updated = await clearDeviceTrackingTuning({
+        telemetryConnected,
+        serial: effectiveVrTuningTarget,
+      });
+      if (updated && mountedRef.current) setSavedTrackingConfig(updated);
+      showNotice(`已恢复 ${effectiveVrTuningTarget} 跟随全局默认`);
+    } catch (e) {
+      showNotice(`恢复全局失败：${String(e)}`, true);
     } finally {
       setTrackingDraft({});
       setTrackingBusy(false);
@@ -3501,7 +3659,7 @@ export function VrOverlayView({
                     <div className="glass-well inline-flex items-center gap-1 rounded-xl p-1">
                       <button
                         type="button"
-                        disabled={!telemetryConnected || !driverSupportsThreeSliders || trackingBusy}
+                        disabled={!canEditVrTracking}
                         onClick={() => void handleApplyTrackingPreset('pureStock')}
                         className={`min-h-[30px] cursor-pointer rounded-lg px-2.5 text-xs font-bold transition-colors disabled:pointer-events-none disabled:opacity-40 ${
                           vrIsPureStock
@@ -3513,7 +3671,7 @@ export function VrOverlayView({
                       </button>
                       <button
                         type="button"
-                        disabled={!telemetryConnected || !driverSupportsThreeSliders || trackingBusy}
+                        disabled={!canEditVrTracking}
                         onClick={() => void handleApplyTrackingPreset('balanced')}
                         className={`min-h-[30px] cursor-pointer rounded-lg px-2.5 text-xs font-bold transition-colors disabled:pointer-events-none disabled:opacity-40 ${
                           vrIsBalanced
@@ -3525,6 +3683,89 @@ export function VrOverlayView({
                       </button>
                     </div>
                   </div>
+
+                  {(() => {
+                    const idx = Math.max(
+                      0,
+                      vrTuningTargets.findIndex((o) => o.value === effectiveVrTuningTarget),
+                    );
+                    const currentTarget = vrTuningTargets[idx] ?? vrTuningTargets[0];
+                    const canCycle = canEditVrTracking && vrTuningTargets.length > 1;
+                    const stepTuningTarget = (dir: -1 | 1) => {
+                      if (!canCycle) return;
+                      const nextIdx =
+                        (idx + dir + vrTuningTargets.length) % vrTuningTargets.length;
+                      setVrTuningTarget(vrTuningTargets[nextIdx].value);
+                    };
+                    return (
+                      <div className="flex flex-col gap-1.5">
+                        <div className="flex min-h-[26px] items-center justify-between gap-2 px-0.5">
+                          <span className="text-xs font-semibold text-zinc-300">调参对象</span>
+                          <div className="flex items-center gap-1.5">
+                            {effectiveVrTuningTarget === 'global' ? (
+                              vrCustomTuningCount > 0 && (
+                                <HBadge
+                                  tone="sky"
+                                  className="px-2 py-0.5 text-[10.5px] font-bold"
+                                >
+                                  {vrCustomTuningCount} 台独立
+                                </HBadge>
+                              )
+                            ) : resolvedVrTuning.isCustom ? (
+                              <button
+                                type="button"
+                                disabled={!canEditVrTracking}
+                                onClick={() => void handleResetVrDeviceTuning()}
+                                className="inline-flex min-h-[26px] cursor-pointer items-center gap-1 rounded-lg bg-sky-400/15 px-2.5 text-[11px] font-bold text-sky-200 ring-1 ring-inset ring-sky-400/30 transition-colors hover:bg-sky-400/25 disabled:pointer-events-none disabled:opacity-40"
+                              >
+                                <ArrowUturnLeftIcon className="size-3" />
+                                恢复全局
+                              </button>
+                            ) : (
+                              <span className="text-[11px] text-zinc-400">跟随全局</span>
+                            )}
+                            <span className="font-mono text-[11px] tabular-nums text-zinc-400">
+                              {`${idx + 1} / ${vrTuningTargets.length}`}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="glass-well flex items-center gap-1.5 rounded-xl p-1">
+                          <button
+                            type="button"
+                            aria-label="上一个调参对象"
+                            disabled={!canCycle}
+                            onClick={() => stepTuningTarget(-1)}
+                            className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-white/[0.05] text-zinc-200 transition-colors hover:bg-white/[0.11] disabled:pointer-events-none disabled:opacity-30"
+                          >
+                            <ChevronLeftIcon className="size-4" />
+                          </button>
+                          <div className="min-w-0 flex-1 px-1 text-center">
+                            <div className="truncate text-[13px] font-bold text-white">
+                              {currentTarget?.title || '全局默认'}
+                            </div>
+                            <div className="truncate font-mono text-[10.5px] text-zinc-400">
+                              {currentTarget?.subtitle || ''}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            aria-label="下一个调参对象"
+                            disabled={!canCycle}
+                            onClick={() => stepTuningTarget(1)}
+                            className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-white/[0.05] text-zinc-200 transition-colors hover:bg-white/[0.11] disabled:pointer-events-none disabled:opacity-30"
+                          >
+                            <ChevronRightIcon className="size-4" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {isVrTargetExemptByCalib && (
+                    <div className="rounded-xl bg-amber-400/12 px-3 py-2 text-[11.5px] leading-relaxed text-amber-200 ring-1 ring-inset ring-amber-300/25">
+                      头顶连续校准启用期间，该追踪器自动保持原厂直出以保障基准精度。
+                    </div>
+                  )}
 
                   <div className="flex shrink-0 flex-col gap-2.5">
                     {TRACKING_DIMENSIONS.map((spec) => {
@@ -3538,7 +3779,7 @@ export function VrOverlayView({
                           max={100}
                           step={5}
                           unit="%"
-                          disabled={!telemetryConnected || !driverSupportsThreeSliders || trackingBusy}
+                          disabled={!canEditVrTracking}
                           onDragStateChange={handleSliderDragStateChange}
                           onChange={(nextVal) =>
                             setTrackingDraft((prev) => ({ ...prev, [spec.key]: nextVal }))

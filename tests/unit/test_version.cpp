@@ -42,6 +42,8 @@ TEST(Version, ParseOrdersReleasesAfterTheirCandidates) {
   EXPECT_LT(lh::ParseVersion("v1.0.4-zh1"), lh::ParseVersion("v1.0.4-zh2"));
   EXPECT_LT(lh::ParseVersion("v1.0.4-zh2"), lh::ParseVersion("1.0.5"));
   EXPECT_LT(lh::ParseVersion("1.0.5"), lh::ParseVersion("1.0.5.1"));
+  EXPECT_LT(lh::ParseVersion("1.3.6"), lh::ParseVersion("1.3.6.01"));
+  EXPECT_LT(lh::ParseVersion("1.3.6.01"), lh::ParseVersion("1.3.6.02"));
 }
 
 TEST(Version, CommitOfABuild) {

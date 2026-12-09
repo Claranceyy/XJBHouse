@@ -68,32 +68,130 @@ using CrtFreeFn = void (*)(void*);
 
 // MSVC x64 Release <xmemory> big-allocation header constants (verified against VC++ 14.x STL).
 constexpr size_t kMsvcBigAllocThreshold = 4096u;
-constexpr size_t kMsvcMinBackShift = sizeof(void*);
-constexpr size_t kMsvcNonUserSize = sizeof(void*) + 31u;
+constexpr size_t kMaxInlineEyePayload = 2048u;
 
-void DestroyMsvcReleaseStdString(MsvcReleaseStdStringRaw& raw, CrtFreeFn freeFn) {
+bool IsHardwareExceptionCode(DWORD code) noexcept {
+  switch (code) {
+    case EXCEPTION_ACCESS_VIOLATION:
+    case EXCEPTION_IN_PAGE_ERROR:
+    case EXCEPTION_DATATYPE_MISALIGNMENT:
+    case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:
+    case EXCEPTION_ILLEGAL_INSTRUCTION:
+    case EXCEPTION_PRIV_INSTRUCTION:
+    case EXCEPTION_INT_DIVIDE_BY_ZERO:
+    case EXCEPTION_INT_OVERFLOW:
+      return true;
+    default:
+      return false;
+  }
+}
+
+#if defined(_MSC_VER)
+int PicoSehCallProtected(int (*fn)(void*), void* ctx) noexcept {
+  __try {
+    return fn(ctx);
+  } __except (IsHardwareExceptionCode(GetExceptionCode())
+                  ? EXCEPTION_EXECUTE_HANDLER
+                  : EXCEPTION_CONTINUE_SEARCH) {
+    return 0;
+  }
+}
+#elif defined(__GNUC__) && defined(__x86_64__)
+extern "C" int __attribute__((used)) PicoSehExceptionFilter(
+    EXCEPTION_POINTERS* ep,
+    void* /*establisherFrame*/) noexcept {
+  if (ep == nullptr || ep->ExceptionRecord == nullptr) {
+    return EXCEPTION_CONTINUE_SEARCH;
+  }
+  return IsHardwareExceptionCode(ep->ExceptionRecord->ExceptionCode)
+             ? EXCEPTION_EXECUTE_HANDLER
+             : EXCEPTION_CONTINUE_SEARCH;
+}
+
+extern "C" int PicoSehCallProtected(int (*fn)(void*), void* ctx) noexcept;
+
+// Zero-overhead Windows x64 table-driven SEH trampoline (.pdata/.xdata __C_specific_handler).
+// Catches hardware access/instruction faults across foreign DLL calls without installing a
+// process-wide VEH hook in vrserver.exe, while letting C++ exceptions (0xE06D7363) unwind normally.
+__asm__(
+    ".text\n"
+    ".p2align 4\n"
+    ".globl PicoSehCallProtected\n"
+    ".def PicoSehCallProtected; .scl 2; .type 32; .endef\n"
+    ".seh_proc PicoSehCallProtected\n"
+    "PicoSehCallProtected:\n"
+    "  subq $40, %rsp\n"
+    "  .seh_stackalloc 40\n"
+    "  .seh_endprologue\n"
+    ".Lpico_seh_begin:\n"
+    "  movq %rcx, %rax\n"
+    "  movq %rdx, %rcx\n"
+    "  call *%rax\n"
+    ".Lpico_seh_end:\n"
+    "  addq $40, %rsp\n"
+    "  ret\n"
+    ".Lpico_seh_except:\n"
+    "  xorl %eax, %eax\n"
+    "  addq $40, %rsp\n"
+    "  ret\n"
+    "  .seh_handler __C_specific_handler, @except\n"
+    "  .seh_handlerdata\n"
+    "  .long 1\n"
+    "  .rva .Lpico_seh_begin\n"
+    "  .rva .Lpico_seh_end\n"
+    "  .rva PicoSehExceptionFilter\n"
+    "  .rva .Lpico_seh_except\n"
+    "  .text\n"
+    "  .seh_endproc\n");
+#else
+int PicoSehCallProtected(int (*fn)(void*), void* ctx) noexcept {
+  return fn(ctx);
+}
+#endif
+
+// Frees an MSVC Release std::string returned via sret without speculative out-of-bounds
+// pointer arithmetic: refuses to dereference `ptr[-1]` for >= 4 KiB vector-aligned blocks
+// unless the header word is verified readable, and runs inside PicoSehCallProtected.
+bool IsCommittedReadableRange(const void* address, size_t size);
+
+void DestroyMsvcReleaseStdStringPod(MsvcReleaseStdStringRaw& raw, CrtFreeFn freeFn) noexcept {
   if (raw.res >= 16u && raw.bx.ptr != nullptr && freeFn != nullptr) {
     void* toFree = raw.bx.ptr;
     const size_t allocBytes = raw.res + 1u;
-    if (allocBytes >= kMsvcBigAllocThreshold) {
-      const uintptr_t userAddr = reinterpret_cast<uintptr_t>(toFree);
-      const uintptr_t container = reinterpret_cast<const uintptr_t*>(toFree)[-1];
-      const uintptr_t backShift = userAddr - container;
-      if (backShift >= kMsvcMinBackShift && backShift <= kMsvcNonUserSize) {
-        toFree = reinterpret_cast<void*>(container);
+    if (allocBytes < kMsvcBigAllocThreshold) {
+      freeFn(toFree);
+    } else {
+      constexpr uintptr_t kMinBackShift = sizeof(void*);
+      constexpr uintptr_t kNonUserSize = sizeof(void*) + 31u;
+      const auto* hdrPtr = reinterpret_cast<const uintptr_t*>(toFree) - 1;
+      if (IsCommittedReadableRange(hdrPtr, sizeof(uintptr_t))) {
+        const uintptr_t userAddr = reinterpret_cast<uintptr_t>(toFree);
+        const uintptr_t container = *hdrPtr;
+        if (userAddr > container) {
+          const uintptr_t backShift = userAddr - container;
+          if (backShift >= kMinBackShift && backShift <= kNonUserSize) {
+            freeFn(reinterpret_cast<void*>(container));
+          }
+        }
       }
     }
-    freeFn(toFree);
   }
   raw.bx.ptr = nullptr;
   raw.size = 0;
   raw.res = 15u;
 }
 
-bool ReadMsvcEventString(void* eventMessage, void* vtblFn, CrtFreeFn freeFn, std::string& out) {
-  out.clear();
-  if (eventMessage == nullptr || vtblFn == nullptr) return false;
-
+bool ReadMsvcEventBufferPod(
+    void* eventMessage,
+    void* vtblFn,
+    CrtFreeFn freeFn,
+    uint8_t* outBuf,
+    size_t outCap,
+    size_t& outLen) noexcept {
+  outLen = 0;
+  if (eventMessage == nullptr || vtblFn == nullptr || outBuf == nullptr || outCap == 0) {
+    return false;
+  }
   MsvcReleaseStdStringRaw raw{};
   raw.res = 15u;
   auto fn = reinterpret_cast<MsvcStringSretFn>(vtblFn);
@@ -101,16 +199,17 @@ bool ReadMsvcEventString(void* eventMessage, void* vtblFn, CrtFreeFn freeFn, std
   MsvcReleaseStdStringRaw& s = (ret != nullptr) ? *ret : raw;
 
   bool ok = false;
-  if (s.size <= s.res && s.size <= (4u * 1024u * 1024u)) {
+  if (s.size <= s.res && s.size <= outCap && (s.res + 1u) < kMsvcBigAllocThreshold) {
     const char* data = (s.res >= 16u) ? s.bx.ptr : s.bx.buf;
     if (data != nullptr || s.size == 0) {
       if (s.size > 0) {
-        out.assign(data, s.size);
+        std::memcpy(outBuf, data, s.size);
       }
+      outLen = s.size;
       ok = true;
     }
   }
-  DestroyMsvcReleaseStdString(s, freeFn);
+  DestroyMsvcReleaseStdStringPod(s, freeFn);
   return ok;
 }
 
@@ -985,6 +1084,8 @@ std::string g_lastDiag;
 size_t g_installedCount = 0;
 InstalledSlot g_installedSlots[kMaxHookedSlots]{};
 
+std::atomic<bool> g_isInstalled{false};
+std::atomic<uint64_t> g_hookGeneration{0};
 std::atomic<NotifyReceiveEventFn> g_originals[kMaxHookedSlots]{};
 std::atomic<CrtFreeFn> g_crtFree{nullptr};
 std::atomic<int> g_inFlight{0};
@@ -996,25 +1097,72 @@ struct ScopedInFlight {
   ~ScopedInFlight() { g_inFlight.fetch_sub(1, std::memory_order_release); }
 };
 
+struct EyeExtractPodCtx {
+  void* eventMessage;
+  CrtFreeFn freeFn;
+  uint8_t payload[kMaxInlineEyePayload];
+  size_t payloadLen;
+};
+
+int ExtractEyeEventPayloadPod(void* rawCtx) noexcept {
+  auto* ctx = static_cast<EyeExtractPodCtx*>(rawCtx);
+  if (ctx == nullptr || ctx->eventMessage == nullptr) return 0;
+
+  void** vtbl = *reinterpret_cast<void***>(ctx->eventMessage);
+  if (vtbl == nullptr || vtbl[0] == nullptr || vtbl[1] == nullptr) return 0;
+
+  constexpr char kTargetType[] = "EyeTrackingDataEvent";
+  constexpr size_t kTargetTypeLen = sizeof(kTargetType) - 1u;
+  uint8_t typeBuf[64]{};
+  size_t typeLen = 0;
+  if (!ReadMsvcEventBufferPod(
+          ctx->eventMessage, vtbl[0], ctx->freeFn, typeBuf, sizeof(typeBuf), typeLen)) {
+    return 0;
+  }
+  if (typeLen != kTargetTypeLen || std::memcmp(typeBuf, kTargetType, kTargetTypeLen) != 0) {
+    return 0;
+  }
+  if (!ReadMsvcEventBufferPod(
+          ctx->eventMessage,
+          vtbl[1],
+          ctx->freeFn,
+          ctx->payload,
+          sizeof(ctx->payload),
+          ctx->payloadLen)) {
+    return 0;
+  }
+  return 1;
+}
+
+struct CallOrigPodCtx {
+  NotifyReceiveEventFn orig;
+  void* self;
+  void* eventMessage;
+};
+
+int CallOriginalSlotPod(void* rawCtx) noexcept {
+  auto* ctx = static_cast<CallOrigPodCtx*>(rawCtx);
+  if (ctx != nullptr && ctx->orig != nullptr) {
+    ctx->orig(ctx->self, ctx->eventMessage);
+  }
+  return 1;
+}
+
 void DispatchEventMessage(void* eventMessage) {
   if (eventMessage == nullptr) return;
   auto cb = g_callback.load(std::memory_order_acquire);
   if (cb == nullptr) return;
 
-  void** vtbl = *reinterpret_cast<void***>(eventMessage);
-  if (vtbl == nullptr || vtbl[0] == nullptr || vtbl[1] == nullptr) return;
-
-  CrtFreeFn freeFn = g_crtFree.load(std::memory_order_acquire);
-  std::string typeName;
-  if (!ReadMsvcEventString(eventMessage, vtbl[0], freeFn, typeName)) return;
-  if (typeName != "EyeTrackingDataEvent") return;
-
-  std::string contents;
-  if (!ReadMsvcEventString(eventMessage, vtbl[1], freeFn, contents)) return;
+  EyeExtractPodCtx extract{};
+  extract.eventMessage = eventMessage;
+  extract.freeFn = g_crtFree.load(std::memory_order_acquire);
+  extract.payloadLen = 0;
+  if (PicoSehCallProtected(&ExtractEyeEventPayloadPod, &extract) == 0) {
+    return;
+  }
 
   PicoEyeSample sample{};
-  if (!ParsePicoEyeTrackingEvent(
-          reinterpret_cast<const uint8_t*>(contents.data()), contents.size(), sample)) {
+  if (!ParsePicoEyeTrackingEvent(extract.payload, extract.payloadLen, sample)) {
     return;
   }
 
@@ -1044,7 +1192,8 @@ void HookedNotifySlot(void* self, void* eventMessage) {
   }
   NotifyReceiveEventFn orig = g_originals[SlotIdx].load(std::memory_order_acquire);
   if (orig != nullptr) {
-    orig(self, eventMessage);
+    CallOrigPodCtx origCtx{orig, self, eventMessage};
+    (void)PicoSehCallProtected(&CallOriginalSlotPod, &origCtx);
   }
 }
 
@@ -1058,19 +1207,30 @@ void* GetHookEntryForSlot(size_t idx) {
   }
 }
 
-bool FindLoadedCandidateModule(HMODULE& outMod, std::string& outName) {
+// Pins the target DLL reference count via GetModuleHandleExA (must be paired with FreeLibrary)
+// OUTSIDE g_hookMu so we never invert g_hookMu with Windows LdrpLoaderLock or scan an unloading image.
+bool PinLoadedCandidateModule(HMODULE& outPinnedMod, std::string& outName) {
   for (const char* name : kCandidateModules) {
-    HMODULE h = ::GetModuleHandleA(name);
-    if (h != nullptr) {
-      outMod = h;
+    HMODULE h = nullptr;
+    if (::GetModuleHandleExA(0, name, &h) != 0 && h != nullptr) {
+      outPinnedMod = h;
       outName = name;
       return true;
     }
   }
-  outMod = nullptr;
+  outPinnedMod = nullptr;
   outName.clear();
   return false;
 }
+
+struct ScopedPinnedModule {
+  HMODULE mod = nullptr;
+  ~ScopedPinnedModule() {
+    if (mod != nullptr) {
+      ::FreeLibrary(mod);
+    }
+  }
+};
 
 }  // namespace
 
@@ -1219,44 +1379,54 @@ void PicoSdkHook::SetCallback(PicoNativeEyeCallback cb, void* userData) {
 }
 
 PicoSdkHookStatus PicoSdkHook::TryInstall() {
-  std::lock_guard<std::mutex> lock(g_hookMu);
-
   HMODULE mod = nullptr;
   std::string modName;
-  FindLoadedCandidateModule(mod, modName);
+  PinLoadedCandidateModule(mod, modName);
+  ScopedPinnedModule pinnedGuard{mod};
 
-  if (g_installedCount > 0) {
-    if (mod != nullptr && mod == g_hookedModule) {
-      return PicoSdkHookStatus::Installed;
+  {
+    std::lock_guard<std::mutex> lock(g_hookMu);
+    if (g_installedCount > 0) {
+      if (mod != nullptr && mod == g_hookedModule) {
+        return PicoSdkHookStatus::Installed;
+      }
+      // Previously hooked DLL was unloaded or relocated; reset stale state.
+      g_hookGeneration.fetch_add(1, std::memory_order_acq_rel);
+      g_installedCount = 0;
+      g_isInstalled.store(false, std::memory_order_release);
+      g_hookedModule = nullptr;
+      g_hookedModuleName.clear();
+      for (size_t i = 0; i < kMaxHookedSlots; ++i) {
+        g_installedSlots[i] = InstalledSlot{};
+        g_originals[i].store(nullptr, std::memory_order_release);
+      }
     }
-    // Previously hooked DLL was unloaded or relocated; reset stale state.
-    g_installedCount = 0;
-    g_hookedModule = nullptr;
-    g_hookedModuleName.clear();
-    for (size_t i = 0; i < kMaxHookedSlots; ++i) {
-      g_installedSlots[i] = InstalledSlot{};
-      g_originals[i].store(nullptr, std::memory_order_release);
+    if (mod == nullptr) {
+      g_lastDiag =
+          "PICO SDK DLL not loaded in process (ps_steamvr_driver_sdk.dll / ps_openxr_sdk.dll)";
+      return PicoSdkHookStatus::ModuleNotLoaded;
+    }
+    if (mod == g_lastIncompatibleModule) {
+      return PicoSdkHookStatus::IncompatibleLayout;
     }
   }
 
-  if (mod == nullptr) {
-    g_lastDiag = "PICO SDK DLL not loaded in process (ps_steamvr_driver_sdk.dll / ps_openxr_sdk.dll)";
-    return PicoSdkHookStatus::ModuleNotLoaded;
-  }
-
-  if (mod == g_lastIncompatibleModule) {
-    return PicoSdkHookStatus::IncompatibleLayout;
-  }
-
+  // Heavy PE / RTTI / .pdata / VirtualQuery / GetProcAddress("free") work runs OUTSIDE g_hookMu
+  // while `pinnedGuard` keeps `mod` mapped in memory, avoiding lock-order inversion with LoaderLock.
   std::vector<PicoNotifyHookSlot> slots;
   CrtFreeFn freeFn = nullptr;
   std::string reason;
-  if (!LocateNotifySlots(mod, slots, &freeFn, reason) || slots.empty() || slots.size() > kMaxHookedSlots) {
+  const bool located =
+      LocateNotifySlots(mod, slots, &freeFn, reason) && !slots.empty() &&
+      slots.size() <= kMaxHookedSlots;
+  if (!located) {
+    std::lock_guard<std::mutex> lock(g_hookMu);
     g_lastIncompatibleModule = mod;
     g_lastDiag = modName + ": " + (reason.empty() ? "locator failed" : reason);
     return PicoSdkHookStatus::IncompatibleLayout;
   }
   if (freeFn == nullptr) {
+    std::lock_guard<std::mutex> lock(g_hookMu);
     g_lastIncompatibleModule = mod;
     g_lastDiag = modName + ": could not resolve target Release CRT free()";
     return PicoSdkHookStatus::IncompatibleLayout;
@@ -1264,9 +1434,27 @@ PicoSdkHookStatus PicoSdkHook::TryInstall() {
 
   for (const auto& s : slots) {
     if (!IsAddressRangeWithinPeImage(mod, s.slotAddress, sizeof(void*))) {
+      std::lock_guard<std::mutex> lock(g_hookMu);
       g_lastIncompatibleModule = mod;
       g_lastDiag = modName + ": resolved vtable slot outside PE image bounds";
       return PicoSdkHookStatus::IncompatibleLayout;
+    }
+  }
+
+  // Acquire g_hookMu ONLY for the final atomic vtable slot swap.
+  std::lock_guard<std::mutex> lock(g_hookMu);
+  if (g_installedCount > 0) {
+    if (g_hookedModule == mod) {
+      return PicoSdkHookStatus::Installed;
+    }
+    g_hookGeneration.fetch_add(1, std::memory_order_acq_rel);
+    g_installedCount = 0;
+    g_isInstalled.store(false, std::memory_order_release);
+    g_hookedModule = nullptr;
+    g_hookedModuleName.clear();
+    for (size_t i = 0; i < kMaxHookedSlots; ++i) {
+      g_installedSlots[i] = InstalledSlot{};
+      g_originals[i].store(nullptr, std::memory_order_release);
     }
   }
 
@@ -1305,7 +1493,6 @@ PicoSdkHookStatus PicoSdkHook::TryInstall() {
   }
 
   if (patched != slots.size()) {
-    // Roll back any partially patched slots.
     for (size_t i = 0; i < patched; ++i) {
       auto& ins = g_installedSlots[i];
       NotifyReceiveEventFn orig = g_originals[i].load(std::memory_order_acquire);
@@ -1324,10 +1511,12 @@ PicoSdkHookStatus PicoSdkHook::TryInstall() {
     return PicoSdkHookStatus::PatchFailed;
   }
 
+  g_hookGeneration.fetch_add(1, std::memory_order_acq_rel);
   g_installedCount = patched;
   g_hookedModule = mod;
   g_hookedModuleName = modName;
   g_lastIncompatibleModule = nullptr;
+  g_isInstalled.store(true, std::memory_order_release);
 
   std::ostringstream diag;
   diag << modName << " hooked (" << patched << " slot" << (patched > 1 ? "s" : "")
@@ -1338,13 +1527,32 @@ PicoSdkHookStatus PicoSdkHook::TryInstall() {
 
 void PicoSdkHook::Uninstall() {
   SetCallback(nullptr, nullptr);
+
+  std::string targetModName;
   {
     std::lock_guard<std::mutex> lock(g_hookMu);
     g_lastIncompatibleModule = nullptr;
     if (g_installedCount == 0) {
       return;
     }
-    HMODULE currentMod = g_hookedModuleName.empty() ? nullptr : ::GetModuleHandleA(g_hookedModuleName.c_str());
+    targetModName = g_hookedModuleName;
+  }
+
+  // Pin module outside g_hookMu so we never take LoaderLock while holding g_hookMu.
+  HMODULE currentMod = nullptr;
+  if (!targetModName.empty()) {
+    ::GetModuleHandleExA(0, targetModName.c_str(), &currentMod);
+  }
+  ScopedPinnedModule pinnedGuard{currentMod};
+
+  uint64_t uninstGen = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_hookMu);
+    g_lastIncompatibleModule = nullptr;
+    if (g_installedCount == 0) {
+      return;
+    }
+    uninstGen = g_hookGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     for (size_t i = 0; i < g_installedCount; ++i) {
       auto& ins = g_installedSlots[i];
       NotifyReceiveEventFn orig = g_originals[i].load(std::memory_order_acquire);
@@ -1364,6 +1572,7 @@ void PicoSdkHook::Uninstall() {
       ins = InstalledSlot{};
     }
     g_installedCount = 0;
+    g_isInstalled.store(false, std::memory_order_release);
     g_hookedModule = nullptr;
     g_hookedModuleName.clear();
   }
@@ -1374,7 +1583,12 @@ void PicoSdkHook::Uninstall() {
          std::chrono::steady_clock::now() < deadline) {
     std::this_thread::yield();
   }
-  if (g_inFlight.load(std::memory_order_acquire) == 0) {
+
+  // Guard against concurrent TryInstall() during the 200 ms drain window.
+  std::lock_guard<std::mutex> lock(g_hookMu);
+  if (g_hookGeneration.load(std::memory_order_acquire) == uninstGen &&
+      g_installedCount == 0 &&
+      g_inFlight.load(std::memory_order_acquire) == 0) {
     for (size_t i = 0; i < kMaxHookedSlots; ++i) {
       g_originals[i].store(nullptr, std::memory_order_release);
     }
@@ -1382,8 +1596,7 @@ void PicoSdkHook::Uninstall() {
 }
 
 bool PicoSdkHook::IsInstalled() {
-  std::lock_guard<std::mutex> lock(g_hookMu);
-  return g_installedCount > 0;
+  return g_isInstalled.load(std::memory_order_acquire);
 }
 
 std::string PicoSdkHook::HookedModuleName() {

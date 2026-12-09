@@ -11,6 +11,7 @@ import {
   type WebPreviewState,
 } from './state';
 import type {
+  DeviceTuningEntry,
   FaceCustomRule,
   FaceEyeSource,
   FaceMouthSource,
@@ -19,8 +20,104 @@ import type {
   FaceTuningParams,
   InstallerStatus,
   JobStatus,
+  SavedTrackingConfig,
   TelemetryState,
 } from '../types';
+
+function clampMockPct(v: unknown, fb = 50): number {
+  const n = typeof v === 'number' && Number.isFinite(v) ? v : fb;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function readMockTrackingConfig(st: WebPreviewState): SavedTrackingConfig {
+  const s = st.telemetry.settings ?? {};
+  const gp = clampMockPct(s.predictionLevel, 50);
+  const gj = clampMockPct(s.antiJitterLevel, 50);
+  const gf = clampMockPct(s.antiFlyLevel, 50);
+  const dtRaw = (s.deviceTuning as Record<string, DeviceTuningEntry> | undefined) ?? {};
+  const dt: Record<string, DeviceTuningEntry> = {};
+  for (const [k, v] of Object.entries(dtRaw)) {
+    const ser = k.trim().toUpperCase();
+    if (!ser || !v) continue;
+    dt[ser] = {
+      predictionLevel: clampMockPct(v.predictionLevel, gp),
+      antiJitterLevel: clampMockPct(v.antiJitterLevel, gj),
+      antiFlyLevel: clampMockPct(v.antiFlyLevel, gf),
+    };
+  }
+  return {
+    predictionLevel: gp,
+    antiJitterLevel: gj,
+    antiFlyLevel: gf,
+    deviceTuning: dt,
+  };
+}
+
+function applyMockTrackingPatch(
+  st: WebPreviewState,
+  params: Record<string, unknown>,
+): SavedTrackingConfig {
+  if (!st.telemetry.settings) st.telemetry.settings = {};
+  const s = st.telemetry.settings;
+  const cur = readMockTrackingConfig(st);
+  const action = String(params.action ?? 'set_global');
+  const patch =
+    params.tuning && typeof params.tuning === 'object'
+      ? (params.tuning as Record<string, unknown>)
+      : params;
+  const singleKey = typeof params.key === 'string' ? params.key : '';
+
+  if (action === 'set_global') {
+    for (const k of ['predictionLevel', 'antiJitterLevel', 'antiFlyLevel'] as const) {
+      if (typeof patch[k] === 'number') s[k] = clampMockPct(patch[k], cur[k]);
+    }
+    if (
+      (singleKey === 'predictionLevel' ||
+        singleKey === 'antiJitterLevel' ||
+        singleKey === 'antiFlyLevel') &&
+      typeof params.value === 'number'
+    ) {
+      s[singleKey] = clampMockPct(params.value, cur[singleKey]);
+    }
+    return readMockTrackingConfig(st);
+  }
+
+  const ser = String(params.serial ?? '').trim().toUpperCase();
+  if (!ser) throw new Error('缺少设备序列号');
+  const dtMap: Record<string, DeviceTuningEntry> = { ...cur.deviceTuning };
+
+  if (action === 'clear_device') {
+    if (ser === '*') {
+      s.deviceTuning = {};
+    } else {
+      delete dtMap[ser];
+      s.deviceTuning = dtMap;
+    }
+    return readMockTrackingConfig(st);
+  }
+
+  const entry: DeviceTuningEntry = dtMap[ser]
+    ? { ...dtMap[ser] }
+    : {
+        predictionLevel: cur.predictionLevel,
+        antiJitterLevel: cur.antiJitterLevel,
+        antiFlyLevel: cur.antiFlyLevel,
+      };
+  for (const k of ['predictionLevel', 'antiJitterLevel', 'antiFlyLevel'] as const) {
+    if (typeof patch[k] === 'number') entry[k] = clampMockPct(patch[k], entry[k]);
+  }
+  if (
+    (singleKey === 'predictionLevel' ||
+      singleKey === 'antiJitterLevel' ||
+      singleKey === 'antiFlyLevel') &&
+    typeof params.value === 'number'
+  ) {
+    entry[singleKey] = clampMockPct(params.value, entry[singleKey]);
+  }
+  dtMap[ser] = entry;
+  s.deviceTuning = dtMap;
+  return readMockTrackingConfig(st);
+}
 
 function shouldForceMockFlashFail(): boolean {
   return (
@@ -489,7 +586,7 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
 
     case 'installer.install': {
       st.installer.installed = true;
-      st.installer.installedVersion = '1.3.6.01';
+      st.installer.installedVersion = '1.3.6.02';
       st.installer.driverOutdated = false;
       st.installer.replaced = false;
       st.installer.hasStockBackup = true;
@@ -501,7 +598,7 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
         logs: [
           `目标目录: ${st.installer.steamvrRoot}`,
           '已校验原厂驱动备份 (driver_lighthouse.stock.dll)',
-          '已写入 XJBHouse 驱动 v1.3.6.01 并同步配置文件',
+          '已写入 XJBHouse 驱动 v1.3.6.02 并同步配置文件',
         ],
         status,
       } as unknown as T;
@@ -1001,6 +1098,15 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
       return { ok: true, serial, channel: to } as unknown as T;
     }
 
+    case 'tracking.get_saved_config':
+      return readMockTrackingConfig(st) as unknown as T;
+
+    case 'tracking.update_saved_config': {
+      const updated = applyMockTrackingPatch(st, params);
+      emitWebEvent('xjb://telemetry-state', cloneMockTelemetry(st.telemetry));
+      return updated as unknown as T;
+    }
+
     case 'facetracking.get_saved_config':
       return structuredClone(st.savedFaceTracking) as unknown as T;
 
@@ -1226,6 +1332,48 @@ export function mockHandleTelemetryCmd(command: Record<string, unknown>): number
   if (command.cmd === 'faceTracking') {
     applyMockFaceTrackingCommand(st, command);
     emitWebEvent('xjb://telemetry-state', cloneMockTelemetry(st.telemetry));
+    return 1;
+  }
+  if (command.cmd === 'pair') {
+    const secs = Number(command.seconds ?? 30);
+    const targetSerial = String(command.receiver ?? st.dongle.serial);
+    const target = [st.dongle, ...st.extraDongles].find((x) => x.serial === targetSerial) ?? st.dongle;
+    target.pairing = secs > 0;
+    target.pairUntil = secs > 0 ? Date.now() / 1000 + secs : 0;
+    return 1;
+  }
+  if (command.cmd === 'repeaterMode') {
+    const targetSerial = String(command.receiver ?? st.dongle.serial);
+    const target = [st.dongle, ...st.extraDongles].find((x) => x.serial === targetSerial) ?? st.dongle;
+    const en = Boolean(command.enabled);
+    target.repeaterEnabled = en;
+    if (!en && target.role === 'repeater') {
+      target.role = 'main';
+      target.storedRole = 0;
+      target.autoRepeater = false;
+      target.satSynced = false;
+    }
+    return 1;
+  }
+  if (command.cmd === 'repeaters') {
+    const targetSerial = String(command.receiver ?? st.dongle.serial);
+    const target = [st.dongle, ...st.extraDongles].find((x) => x.serial === targetSerial) ?? st.dongle;
+    const mask = Number(command.mask ?? target.satMask) & 0x03;
+    target.satMask = mask;
+    target.relaying = mask !== 0;
+    target.relaySats.forEach((rs) => {
+      rs.enabled = ((mask >> rs.id) & 1) !== 0;
+    });
+    return 1;
+  }
+  if (command.cmd === 'repeaterRole') {
+    const targetSerial = String(command.receiver ?? st.dongle.serial);
+    const target = [st.dongle, ...st.extraDongles].find((x) => x.serial === targetSerial) ?? st.dongle;
+    const roleNum = Number(command.role ?? 0);
+    target.storedRole = roleNum;
+    target.role = roleNum === 1 ? 'repeater' : 'main';
+    target.satId = Number(command.satId ?? 0);
+    target.satSynced = roleNum === 1;
     return 1;
   }
   if (command.cmd === 'baseStations') {
@@ -1461,6 +1609,10 @@ export function mockHandleTelemetryCmd(command: Record<string, unknown>): number
   }
   if (command.cmd === 'set' && typeof command.key === 'string' && st.telemetry.settings) {
     st.telemetry.settings[command.key] = command.value;
+  } else if (command.cmd === 'setDeviceTuning') {
+    applyMockTrackingPatch(st, { ...command, action: 'set_device' });
+  } else if (command.cmd === 'clearDeviceTuning') {
+    applyMockTrackingPatch(st, { ...command, action: 'clear_device' });
   } else if (command.cmd === 'record' && st.telemetry.settings) {
     st.telemetry.settings.recording = Boolean(command.on);
   } else if (command.cmd === 'calibrate') {

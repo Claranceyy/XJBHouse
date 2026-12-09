@@ -201,7 +201,7 @@ export function getWebPreviewState(): WebPreviewState {
       serial: 'DML-35A8C012',
       open: true,
       error: '',
-      firmware: 0x0034,
+      firmware: 0x0036,
       boardId: 1,
       boardName: 'Holyiot 21017',
       bootloader: 'nordic_dfu',
@@ -334,6 +334,8 @@ export function getWebPreviewState(): WebPreviewState {
           radioPackaged: 0x6a00002d,
           radioUpdate: false,
           radioIncompatible: false,
+          battery: 88,
+          charging: false,
         },
         {
           slot: 1,
@@ -354,13 +356,16 @@ export function getWebPreviewState(): WebPreviewState {
           resendsPerSec: 1,
           imuHz: 250,
           lightPerSec: 118,
-          relayPerSec: 0,
-          relayRssi: 0,
+          relayPerSec: 14,
+          relaySharePct: 6,
+          relayRssi: -64,
           radio: 0x6a00002c,
           storedRadio: 0x6a00002c,
           radioPackaged: 0x6a00002d,
           radioUpdate: true,
           radioIncompatible: false,
+          battery: 64,
+          charging: false,
         },
         {
           slot: 2,
@@ -381,13 +386,16 @@ export function getWebPreviewState(): WebPreviewState {
           resendsPerSec: 2,
           imuHz: 250,
           lightPerSec: 0,
-          relayPerSec: 0,
-          relayRssi: 0,
+          relayPerSec: 28,
+          relaySharePct: 12,
+          relayRssi: -62,
           radio: 0x6a000029,
           storedRadio: 0x6a000029,
           radioPackaged: 0x6a00002d,
           radioUpdate: true,
           radioIncompatible: true,
+          battery: 23,
+          charging: true,
         },
         {
           slot: 3,
@@ -415,6 +423,8 @@ export function getWebPreviewState(): WebPreviewState {
           radioPackaged: 0x6a00002d,
           radioUpdate: false,
           radioIncompatible: false,
+          battery: 88,
+          charging: false,
         },
         {
           slot: 4,
@@ -467,21 +477,22 @@ export function getWebPreviewState(): WebPreviewState {
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
   const isOutdatedMock = searchParams?.get('outdated') === '1';
   const isConflictsMock = searchParams?.get('conflicts') === '1';
+  const isOfflineMock = searchParams?.get('offline') === '1';
   const nowSec = Date.now() / 1000;
 
   webPreviewState = {
     dongle: primaryDongle,
     extraDongles: [],
-    runningRuntimes: ['vrserver.exe', 'vrmonitor.exe', 'steam.exe'],
+    runningRuntimes: isOfflineMock ? [] : ['vrserver.exe', 'vrmonitor.exe', 'steam.exe'],
     installer: {
       product: 'XJBHouse',
-      version: '1.3.6.01-web',
+      version: '1.3.6.02-web',
       steamvrRoot: 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR',
       steamvrSaved: true,
       steamvrValid: true,
       driverFound: true,
       installed: true,
-      installedVersion: isOutdatedMock ? '1.3.0' : '1.3.6.01',
+      installedVersion: isOutdatedMock ? '1.3.0' : '1.3.6.02',
       driverOutdated: isOutdatedMock,
       buildTime: 0,
       hasStockBackup: true,
@@ -1106,6 +1117,7 @@ export function getWebPreviewState(): WebPreviewState {
         predictionLevel: 50,
         antiJitterLevel: 50,
         antiFlyLevel: 50,
+        deviceTuning: {},
         useSteamVRRooms: true,
         steamvr: true,
         mixedLight: false,
@@ -1427,6 +1439,11 @@ export function cloneMockTelemetry(t: TelemetryState): TelemetryState {
     settings: t.settings
       ? {
           ...t.settings,
+          deviceTuning: t.settings.deviceTuning
+            ? Object.fromEntries(
+                Object.entries(t.settings.deviceTuning).map(([k, v]) => [k, { ...v }]),
+              )
+            : {},
           baseStations: t.settings.baseStations
             ? {
                 ...t.settings.baseStations,

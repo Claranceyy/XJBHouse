@@ -1835,10 +1835,21 @@ try {
         }
     } catch {}
 
-    # Best-effort silent SteamVR driver sync when SteamVR is closed and path is writable without UAC
+    # Best-effort silent SteamVR driver sync when Steam & SteamVR hosts are closed and path is writable without UAC
     try {
         $payloadDriver = Join-Path $PayloadDir "driver_lighthouse.dll"
-        if ((Test-Path -LiteralPath $payloadDriver) -and -not (Get-Process -Name "vrserver" -ErrorAction SilentlyContinue)) {
+        $steamRuntimeBusy = [bool](Get-Process -Name @(
+            "steam",
+            "steamwebhelper",
+            "vrserver",
+            "vrmonitor",
+            "vrcompositor",
+            "vrdashboard",
+            "vrwebhelper",
+            "vrstartup",
+            "vrservice"
+        ) -ErrorAction SilentlyContinue)
+        if ((Test-Path -LiteralPath $payloadDriver) -and -not $steamRuntimeBusy) {
             $steamvrCandidates = @()
             if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
                 $instJsonPath = Join-Path $env:APPDATA "lh\installer.json"
@@ -1880,11 +1891,11 @@ try {
                             }
                         }
                         Copy-Item -LiteralPath $payloadDriver -Destination $drvDll -Force -ErrorAction Stop
-                        $payloadBle = Join-Path $PayloadDir "lighthouse.dll"
-                        if (Test-Path -LiteralPath $payloadBle) {
-                            try {
-                                Copy-Item -LiteralPath $payloadBle -Destination (Join-Path $win64Dir "lighthouse.dll") -Force -ErrorAction SilentlyContinue
-                            } catch {}
+                        # Remove any stray lighthouse.dll left in SteamVR's driver bin/win64 by earlier OTA scripts
+                        # (lighthouse.dll is the desktop/helper BLE library and belongs only next to xjbhouse.exe / %LOCALAPPDATA%\xjbhouse).
+                        $strayBle = Join-Path $win64Dir "lighthouse.dll"
+                        if (Test-Path -LiteralPath $strayBle) {
+                            Remove-Item -LiteralPath $strayBle -Force -ErrorAction SilentlyContinue
                         }
                     }
                     break
@@ -2950,8 +2961,10 @@ mod tests {
         assert!(is_newer_version("1.3.5.02", "v1.3.6"));
         assert!(is_newer_version("1.3.5.03", "v1.3.6"));
         assert!(is_newer_version("1.3.6", "v1.3.6.01"));
+        assert!(is_newer_version("1.3.6.01", "v1.3.6.02"));
         assert!(!is_newer_version("1.3.6", "v1.3.6"));
         assert!(!is_newer_version("1.3.6.01", "v1.3.6.01"));
+        assert!(!is_newer_version("1.3.6.02", "v1.3.6.02"));
         assert!(!is_newer_version("1.3.5.01", "v1.3.5.01"));
         assert!(!is_newer_version("1.3.5.02", "v1.3.5.02"));
         assert!(!is_newer_version("1.3.5.03", "v1.3.5.03"));
@@ -3521,6 +3534,8 @@ mod tests {
         assert!(APPLY_UPDATE_PS1.contains("XJBHouse Studio.lnk"));
         assert!(APPLY_UPDATE_PS1.contains("Copy-FileWithFallback"));
         assert!(APPLY_UPDATE_PS1.contains("openhouse-basestations.exe"));
+        assert!(APPLY_UPDATE_PS1.contains("\"steam\""));
+        assert!(!APPLY_UPDATE_PS1.contains("$payloadBle"));
 
         let tmp = std::env::temp_dir().join(format!("xjb-ps1-ast-{}.ps1", std::process::id()));
         let mut bytes = vec![0xEF, 0xBB, 0xBF];

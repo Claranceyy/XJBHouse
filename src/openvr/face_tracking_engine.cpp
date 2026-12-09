@@ -37,6 +37,9 @@ constexpr float kPi = 3.14159265358979323846f;
 #ifdef _WIN32
 using NativeSocket = SOCKET;
 constexpr NativeSocket kInvalidSock = INVALID_SOCKET;
+#ifndef WSA_FLAG_NO_HANDLE_INHERIT
+#define WSA_FLAG_NO_HANDLE_INHERIT 0x80
+#endif
 
 void CloseNativeSock(intptr_t& s) {
   if (s != -1 && static_cast<NativeSocket>(s) != INVALID_SOCKET) {
@@ -48,6 +51,18 @@ void CloseNativeSock(intptr_t& s) {
 void SetSocketNonBlocking(NativeSocket s) {
   u_long nb = 1;
   ::ioctlsocket(s, FIONBIO, &nb);
+}
+
+NativeSocket CreateNoInheritSocket(int type, int proto) {
+  NativeSocket s = ::WSASocketW(
+      AF_INET, type, proto, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+  if (s == INVALID_SOCKET) {
+    s = ::WSASocketW(AF_INET, type, proto, nullptr, 0, WSA_FLAG_OVERLAPPED);
+  }
+  if (s != INVALID_SOCKET) {
+    ::SetHandleInformation(reinterpret_cast<HANDLE>(s), HANDLE_FLAG_INHERIT, 0);
+  }
+  return s;
 }
 
 // Dynamically requests 1 ms OS timer resolution while face tracking is active
@@ -108,6 +123,19 @@ void SetSocketNonBlocking(NativeSocket s) {
   const int flags = ::fcntl(s, F_GETFL, 0);
   if (flags >= 0) ::fcntl(s, F_SETFL, flags | O_NONBLOCK);
 }
+
+NativeSocket CreateNoInheritSocket(int type, int proto) {
+#ifdef SOCK_CLOEXEC
+  NativeSocket sCloexec = ::socket(AF_INET, type | SOCK_CLOEXEC, proto);
+  if (sCloexec >= 0) return sCloexec;
+#endif
+  NativeSocket s = ::socket(AF_INET, type, proto);
+  if (s >= 0) {
+    const int fdFlags = ::fcntl(s, F_GETFD, 0);
+    if (fdFlags >= 0) ::fcntl(s, F_SETFD, fdFlags | FD_CLOEXEC);
+  }
+  return s;
+}
 #endif
 
 std::string GetJsonString(const nlohmann::json& obj, const char* key, const std::string& fallback = {}) {
@@ -163,7 +191,7 @@ uint64_t HashBytes(const uint8_t* data, size_t len) {
 
 intptr_t BindUdpPort(int port, bool loopback = false) {
   if (port < 1024 || port > 65535) return -1;
-  NativeSocket s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  NativeSocket s = CreateNoInheritSocket(SOCK_DGRAM, IPPROTO_UDP);
   if (s == kInvalidSock) return -1;
 
   int reuse = 1;
@@ -1848,7 +1876,7 @@ void FaceTrackingEngine::CloseOutSocket() {
 void FaceTrackingEngine::OpenWakeSocket() {
   std::lock_guard<std::mutex> lk(wakeMu_);
   if (sockWake_ != -1) return;
-  NativeSocket s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  NativeSocket s = CreateNoInheritSocket(SOCK_DGRAM, IPPROTO_UDP);
   if (s == kInvalidSock) return;
   SetSocketNonBlocking(s);
   sockaddr_in addr{};
@@ -1922,7 +1950,7 @@ void FaceTrackingEngine::DrainWakeSocket() {
 
 void FaceTrackingEngine::EnsureSockets(const FaceTrackingConfig& cfg) {
   if (sockOut_ == -1) {
-    NativeSocket s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    NativeSocket s = CreateNoInheritSocket(SOCK_DGRAM, IPPROTO_UDP);
     if (s != kInvalidSock) {
       SetSocketNonBlocking(s);
       sockOut_ = static_cast<intptr_t>(s);

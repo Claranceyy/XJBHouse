@@ -396,7 +396,12 @@ export function resolveFaceTuning(
   draftTuning: FaceTuningParams | null = null,
 ): FaceTuningParams {
   if (draftTuning) return draftTuning;
-  if (tuningScope === 'avatar' && currentAvatarId && activeConfig.avatarOverrides[currentAvatarId]) {
+  if (
+    activeConfig.usePerAvatarConfig &&
+    tuningScope === 'avatar' &&
+    currentAvatarId &&
+    activeConfig.avatarOverrides[currentAvatarId]
+  ) {
     return activeConfig.avatarOverrides[currentAvatarId];
   }
   return activeConfig.globalTuning;

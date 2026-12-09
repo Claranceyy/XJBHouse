@@ -3,6 +3,9 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#ifndef WSA_FLAG_NO_HANDLE_INHERIT
+#define WSA_FLAG_NO_HANDLE_INHERIT 0x80
+#endif
 #else
 #include <arpa/inet.h>
 #include <cerrno>
@@ -25,10 +28,37 @@ bool Started() {
 }
 bool WouldBlock() { return WSAGetLastError() == WSAEWOULDBLOCK; }
 void NonBlocking(Socket s) { u_long on = 1; ioctlsocket(SOCKET(s), FIONBIO, &on); }
+void PreventInherit(Socket s) {
+  SetHandleInformation(reinterpret_cast<HANDLE>(SOCKET(s)), HANDLE_FLAG_INHERIT, 0);
+}
+Socket OpenStreamSocket() {
+  SOCKET raw = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0,
+                          WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+  if (raw == INVALID_SOCKET) {
+    raw = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED);
+  }
+  if (raw == INVALID_SOCKET) return kInvalid;
+  const Socket s = Socket(raw);
+  PreventInherit(s);
+  return s;
+}
 #else
 bool Started() { return true; }
 bool WouldBlock() { return errno == EAGAIN || errno == EWOULDBLOCK; }
 void NonBlocking(Socket s) { fcntl(int(s), F_SETFL, fcntl(int(s), F_GETFL, 0) | O_NONBLOCK); }
+void PreventInherit(Socket s) {
+  const int flags = fcntl(int(s), F_GETFD, 0);
+  if (flags >= 0) fcntl(int(s), F_SETFD, flags | FD_CLOEXEC);
+}
+Socket OpenStreamSocket() {
+#ifdef SOCK_CLOEXEC
+  const Socket sCloexec = Socket(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+  if (sCloexec != kInvalid) return sCloexec;
+#endif
+  const Socket s = Socket(socket(AF_INET, SOCK_STREAM, 0));
+  if (s != kInvalid) PreventInherit(s);
+  return s;
+}
 #endif
 
 sockaddr_in Loopback(int port) {
@@ -47,7 +77,7 @@ void NoDelay(Socket s) {
 
 Socket ListenLoopback(int port, std::string* error) {
   if (!Started()) { if (error) *error = "sockets unavailable"; return kInvalid; }
-  const Socket s = Socket(socket(AF_INET, SOCK_STREAM, 0));
+  const Socket s = OpenStreamSocket();
   if (s == kInvalid) { if (error) *error = "socket() failed"; return kInvalid; }
 #ifndef _WIN32
   int on = 1;
@@ -66,6 +96,7 @@ Socket ListenLoopback(int port, std::string* error) {
 Socket Accept(Socket listener) {
   const Socket s = Socket(accept(listener, nullptr, nullptr));
   if (s == kInvalid) return kInvalid;
+  PreventInherit(s);
   NonBlocking(s);
   NoDelay(s);
   return s;
@@ -73,7 +104,7 @@ Socket Accept(Socket listener) {
 
 Socket ConnectLoopback(int port) {
   if (!Started()) return kInvalid;
-  const Socket s = Socket(socket(AF_INET, SOCK_STREAM, 0));
+  const Socket s = OpenStreamSocket();
   if (s == kInvalid) return kInvalid;
   NonBlocking(s);
   NoDelay(s);

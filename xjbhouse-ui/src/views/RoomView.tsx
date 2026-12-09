@@ -1,12 +1,24 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownTrayIcon,
   ArrowPathIcon,
+  ArrowUturnLeftIcon,
   StopIcon,
   VideoCameraIcon,
 } from '@heroicons/react/20/solid';
-import { sendTelemetryCmd } from '../backend';
-import { HBetaBadge, HButton, HCard, HSlider, HSwitchRow } from '../components/ui';
+import { callBridge, sendTelemetryCmd } from '../backend';
+import { loadSharedBodyMap } from '../bodyMap';
+import { TARKOV_BODY_SLOTS } from '../components/TarkovBodyHud';
+import {
+  HBadge,
+  HBetaBadge,
+  HButton,
+  HCard,
+  HSelect,
+  HSlider,
+  HSwitchRow,
+  type SelectOption,
+} from '../components/ui';
 import { useBaseNames } from '../lib/baseNames';
 import { HolographicRoomRenderer } from '../render3d';
 import {
@@ -17,22 +29,30 @@ import {
   STEAMVR_ROOMS_LABEL,
   TRACKING_DIMENSIONS,
   TRACKING_PRESETS,
-  applyDriverTrackingPreset,
   clampTrackingPercent,
+  clearDeviceTrackingTuning,
   driverSupportsThreeSliders as checkSupportsThreeSliders,
+  loadSavedTrackingConfig,
   matchesTrackingPreset,
+  normalizeTrackingDeviceSerial,
+  readDeviceTuningMap,
+  resolveEffectiveTrackingValues,
+  saveTrackingPreset,
+  saveTrackingSlider,
   setDriverTrackingSetting,
   type TrackingDimensionSpec,
 } from '../trackingParams';
-import type { TelemetryState } from '../types';
+import type { BridgeDongle, SavedTrackingConfig, SharedBodyMapPayload, TelemetryState } from '../types';
 
 function DimensionSliderRow({
   spec,
+  targetKey,
   reported,
   disabled,
   save,
 }: {
   spec: TrackingDimensionSpec;
+  targetKey: string;
   reported: unknown;
   disabled: boolean;
   save: (key: TrackingDimensionSpec['key'], value: number) => Promise<void>;
@@ -44,6 +64,10 @@ function DimensionSliderRow({
       ? clampTrackingPercent(reported)
       : 50;
   const displayValue = disabled ? confirmed : draft ?? confirmed;
+
+  useEffect(() => {
+    setDraft(null);
+  }, [targetKey]);
 
   useEffect(() => {
     if (disabled) setDraft(null);
@@ -101,10 +125,38 @@ export function RoomView({
   const [showCones, setShowCones] = useState(true);
 
   const [presetBusy, setPresetBusy] = useState(false);
+  const [tuningTarget, setTuningTarget] = useState<string>('global');
+  const [savedTracking, setSavedTracking] = useState<SavedTrackingConfig | null>(null);
+  const [sharedBodyMap, setSharedBodyMap] = useState<SharedBodyMapPayload | null>(null);
+  const [offlineDongles, setOfflineDongles] = useState<BridgeDongle[]>([]);
 
   const lastTuningSettings = useRef<TelemetryState['settings']>(undefined);
   const [optimistic, setOptimistic] = useState<Record<string, boolean>>({});
   const optimisticTimersRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    let active = true;
+    void loadSharedBodyMap()
+      .then((m) => {
+        if (active && m) setSharedBodyMap(m);
+      })
+      .catch(() => {});
+    void loadSavedTrackingConfig()
+      .then((cfg) => {
+        if (active) setSavedTracking(cfg);
+      })
+      .catch(() => {});
+    if (!telemetryConnected) {
+      void callBridge<{ dongles?: BridgeDongle[] }>('dongles.snapshot')
+        .then((res) => {
+          if (active && Array.isArray(res?.dongles)) setOfflineDongles(res.dongles);
+        })
+        .catch(() => {});
+    }
+    return () => {
+      active = false;
+    };
+  }, [telemetryConnected]);
 
   useEffect(() => {
     if (telemetryConnected && liveState?.settings) lastTuningSettings.current = liveState.settings;
@@ -271,23 +323,196 @@ export function RoomView({
   const isRecording = Boolean(settings.recording);
   const isSteamvrHost = Boolean(settings.steamvr);
   const mixedLightOn = boolVal(MIXED_LIGHT_KEY, false);
-  const tuning = telemetryConnected ? liveState?.settings : lastTuningSettings.current;
+  const tuningSource = (
+    telemetryConnected
+      ? liveState?.settings
+      : (savedTracking ?? lastTuningSettings.current)
+  ) as Record<string, unknown> | undefined;
   const driverSupportsThreeSliders = checkSupportsThreeSliders(telemetryConnected, settings);
-  const isPureStockPreset = matchesTrackingPreset(tuning, TRACKING_PRESETS.pureStock);
-  const isBalancedPreset = matchesTrackingPreset(tuning, TRACKING_PRESETS.balanced);
+  const deviceTuningMap = useMemo(() => readDeviceTuningMap(tuningSource), [tuningSource]);
+  const customDeviceCount = Object.keys(deviceTuningMap).length;
+
+  const bodyPartBySerial = useMemo(() => {
+    const map: Record<string, string> = {};
+    if (sharedBodyMap?.slots) {
+      for (const meta of TARKOV_BODY_SLOTS) {
+        const entry = sharedBodyMap.slots[meta.id];
+        if (!entry) continue;
+        const label = meta.id === 'head_tk' ? '头追' : meta.shortName;
+        const ser = normalizeTrackingDeviceSerial(entry.serial);
+        if (ser) map[ser] = label;
+        if (entry.itemKey?.startsWith('slot:')) {
+          const [, dSer, slotStr] = entry.itemKey.split(':');
+          const slotNum = Number(slotStr);
+          const rx = (liveState?.receivers ?? []).find(
+            (r) => r.slot === slotNum && (!dSer || r.serial.includes(dSer.replace(/^DML-/, ''))),
+          );
+          const rxConn = typeof rx?.connected === 'string' ? normalizeTrackingDeviceSerial(rx.connected) : '';
+          if (rxConn) map[rxConn] = label;
+          for (const dg of offlineDongles) {
+            if (dSer && dg.serial !== dSer) continue;
+            const sl = dg.slots?.find((s) => s.slot === slotNum);
+            const slSer = normalizeTrackingDeviceSerial(sl?.serial);
+            if (slSer) map[slSer] = label;
+          }
+        }
+      }
+    }
+    const trackerNames = (liveState?.settings?.trackerNames ?? {}) as Record<string, string>;
+    for (const [rawSer, name] of Object.entries(trackerNames)) {
+      const ser = normalizeTrackingDeviceSerial(rawSer);
+      const trimmed = typeof name === 'string' ? name.trim() : '';
+      if (ser && trimmed && !map[ser]) map[ser] = trimmed;
+    }
+    for (const dg of offlineDongles) {
+      for (const sl of dg.slots ?? []) {
+        const ser = normalizeTrackingDeviceSerial(sl.serial);
+        const nick = (sl.nickname ?? '').trim();
+        if (ser && nick && !map[ser]) map[ser] = nick;
+      }
+    }
+    return map;
+  }, [sharedBodyMap, liveState?.receivers, liveState?.settings?.trackerNames, offlineDongles]);
+
+  const tuningTargetOptions = useMemo<SelectOption<string>[]>(() => {
+    const opts: SelectOption<string>[] = [
+      {
+        value: 'global',
+        label: '全局默认',
+        sublabel: customDeviceCount > 0 ? `${customDeviceCount} 台独立` : '全部设备',
+      },
+    ];
+    const seen = new Set<string>();
+    const liveDevices = [...(liveState?.devices ?? [])]
+      .filter((d) => d.role === 'tracker' || d.role === 'controller')
+      .sort((a, b) => {
+        if (a.connected !== b.connected) return a.connected ? -1 : 1;
+        if (a.role !== b.role) return a.role === 'tracker' ? -1 : 1;
+        return a.serial.localeCompare(b.serial);
+      });
+
+    for (const d of liveDevices) {
+      const ser = normalizeTrackingDeviceSerial(d.serial);
+      if (!ser || seen.has(ser)) continue;
+      seen.add(ser);
+      const tag =
+        bodyPartBySerial[ser] ||
+        (d.role === 'controller'
+          ? d.hand === 'left'
+            ? '左手柄'
+            : d.hand === 'right'
+              ? '右手柄'
+              : '手柄'
+          : '');
+      const hasCustom = Boolean(deviceTuningMap[ser]);
+      opts.push({
+        value: ser,
+        label: tag ? `${tag} · ${ser}` : ser,
+        sublabel: hasCustom ? '独立参数' : d.connected ? '跟随全局' : '离线',
+      });
+    }
+
+    for (const dg of offlineDongles) {
+      for (const sl of dg.slots ?? []) {
+        const ser = normalizeTrackingDeviceSerial(sl.serial);
+        if (!ser || !ser.startsWith('LHR-') || seen.has(ser)) continue;
+        seen.add(ser);
+        const tag = bodyPartBySerial[ser] || (sl.nickname ?? '').trim();
+        const hasCustom = Boolean(deviceTuningMap[ser]);
+        opts.push({
+          value: ser,
+          label: tag ? `${tag} · ${ser}` : ser,
+          sublabel: hasCustom ? '独立参数' : '已配对',
+        });
+      }
+    }
+
+    for (const ser of Object.keys(deviceTuningMap).sort()) {
+      if (seen.has(ser)) continue;
+      seen.add(ser);
+      const tag = bodyPartBySerial[ser];
+      opts.push({
+        value: ser,
+        label: tag ? `${tag} · ${ser}` : ser,
+        sublabel: '离线 · 独立',
+      });
+    }
+
+    return opts;
+  }, [customDeviceCount, liveState?.devices, offlineDongles, deviceTuningMap, bodyPartBySerial]);
+
+  const effectiveTarget = useMemo(
+    () =>
+      tuningTargetOptions.some((o) => o.value === tuningTarget) ? tuningTarget : 'global',
+    [tuningTargetOptions, tuningTarget],
+  );
+
+  const resolvedTuning = useMemo(
+    () => resolveEffectiveTrackingValues(tuningSource, effectiveTarget),
+    [tuningSource, effectiveTarget],
+  );
+
+  const isTargetExemptByCalib = Boolean(
+    effectiveTarget !== 'global' &&
+      liveState?.spaceCalib?.enabled &&
+      liveState.spaceCalib.continuous &&
+      normalizeTrackingDeviceSerial(liveState.spaceCalib.contTrackerSerial) === effectiveTarget,
+  );
+
+  const isPureStockPreset = matchesTrackingPreset(
+    resolvedTuning.values as unknown as Record<string, unknown>,
+    TRACKING_PRESETS.pureStock,
+  );
+  const isBalancedPreset = matchesTrackingPreset(
+    resolvedTuning.values as unknown as Record<string, unknown>,
+    TRACKING_PRESETS.balanced,
+  );
+  const canEditSliders = (!telemetryConnected || driverSupportsThreeSliders) && !presetBusy;
   const fmtGutter = (n: number) => String(n).padStart(2, '0');
 
-  const applyTriplePreset = async (preset: (typeof TRACKING_PRESETS)[keyof typeof TRACKING_PRESETS]) => {
-    if (!telemetryConnected) {
-      toast('SteamVR 定位驱动未连接', true);
-      return;
+  const applySliderDimension = async (key: TrackingDimensionSpec['key'], value: number) => {
+    try {
+      const updated = await saveTrackingSlider({
+        telemetryConnected,
+        targetSerial: effectiveTarget,
+        key,
+        value,
+      });
+      if (updated) setSavedTracking(updated);
+    } catch (e) {
+      toast(`写入定位参数失败: ${String(e)}`, true);
     }
-    if (!driverSupportsThreeSliders || presetBusy) return;
+  };
+
+  const applyTriplePreset = async (preset: (typeof TRACKING_PRESETS)[keyof typeof TRACKING_PRESETS]) => {
+    if (!canEditSliders) return;
     setPresetBusy(true);
     try {
-      await applyDriverTrackingPreset(preset);
+      const updated = await saveTrackingPreset({
+        telemetryConnected,
+        targetSerial: effectiveTarget,
+        preset,
+      });
+      if (updated) setSavedTracking(updated);
     } catch (e) {
       toast(`应用预设失败: ${String(e)}`, true);
+    } finally {
+      setPresetBusy(false);
+    }
+  };
+
+  const handleResetDeviceTuning = async () => {
+    if (effectiveTarget === 'global' || presetBusy) return;
+    setPresetBusy(true);
+    try {
+      const updated = await clearDeviceTrackingTuning({
+        telemetryConnected,
+        serial: effectiveTarget,
+      });
+      if (updated) setSavedTracking(updated);
+      toast(`已恢复 ${effectiveTarget} 跟随全局参数`);
+    } catch (e) {
+      toast(`恢复全局参数失败: ${String(e)}`, true);
     } finally {
       setPresetBusy(false);
     }
@@ -393,7 +618,7 @@ export function RoomView({
             <div className="glass-well flex items-center gap-1 rounded-lg p-0.5">
               <button
                 type="button"
-                disabled={!telemetryConnected || !driverSupportsThreeSliders || presetBusy}
+                disabled={!canEditSliders}
                 title={TRACKING_PRESETS.pureStock.title}
                 onClick={() => void applyTriplePreset(TRACKING_PRESETS.pureStock)}
                 className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-semibold transition-all duration-150 disabled:pointer-events-none disabled:opacity-40 ${
@@ -406,7 +631,7 @@ export function RoomView({
               </button>
               <button
                 type="button"
-                disabled={!telemetryConnected || !driverSupportsThreeSliders || presetBusy}
+                disabled={!canEditSliders}
                 title={TRACKING_PRESETS.balanced.title}
                 onClick={() => void applyTriplePreset(TRACKING_PRESETS.balanced)}
                 className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-semibold transition-all duration-150 disabled:pointer-events-none disabled:opacity-40 ${
@@ -421,6 +646,53 @@ export function RoomView({
           </div>
 
           <div className="flex flex-1 flex-col gap-3 overflow-y-auto py-3.5 pr-4 pl-1.5">
+            <div className="ml-9 flex items-center gap-1.5">
+              <HSelect
+                value={effectiveTarget}
+                options={tuningTargetOptions}
+                onChange={setTuningTarget}
+                disabled={!canEditSliders}
+                className="min-w-0 flex-1"
+              />
+              {effectiveTarget === 'global' ? (
+                customDeviceCount > 0 ? (
+                  <HBadge
+                    tone="sky"
+                    className="shrink-0 px-2 py-1 text-[11px] font-semibold"
+                    title="当前已有追踪设备启用了独立定位参数"
+                  >
+                    {customDeviceCount} 台独立
+                  </HBadge>
+                ) : null
+              ) : resolvedTuning.isCustom ? (
+                <HButton
+                  variant="secondary"
+                  size="xs"
+                  disabled={!canEditSliders}
+                  title="清除该设备独立参数，恢复跟随全局默认"
+                  onClick={() => void handleResetDeviceTuning()}
+                  className="shrink-0"
+                >
+                  <ArrowUturnLeftIcon className="size-3" />
+                  恢复全局
+                </HButton>
+              ) : (
+                <HBadge
+                  tone="zinc"
+                  className="shrink-0 px-2 py-1 text-[11px]"
+                  title="当前未单独覆盖，拖动下方任一滑块即可为该设备创建独立参数"
+                >
+                  跟随全局
+                </HBadge>
+              )}
+            </div>
+
+            {isTargetExemptByCalib && (
+              <div className="ml-9 rounded-lg bg-amber-500/[0.08] px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-800 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-400/10 dark:text-amber-200/90 dark:ring-amber-300/20">
+                头顶连续校准启用期间，该追踪器自动保持原厂直出以保障校准基准精度。
+              </div>
+            )}
+
             <div className="space-y-3">
               {TRACKING_DIMENSIONS.map((spec, index) => (
                 <div key={spec.key} className="grid grid-cols-[28px_minmax(0,1fr)] items-start gap-2">
@@ -432,9 +704,10 @@ export function RoomView({
                   </span>
                   <DimensionSliderRow
                     spec={spec}
-                    reported={tuning?.[spec.key]}
-                    disabled={!telemetryConnected || !liveState?.settings || !driverSupportsThreeSliders || presetBusy}
-                    save={(k, v) => applySetting(k, v)}
+                    targetKey={effectiveTarget}
+                    reported={resolvedTuning.values[spec.key]}
+                    disabled={!canEditSliders}
+                    save={(k, v) => applySliderDimension(k, v)}
                   />
                 </div>
               ))}

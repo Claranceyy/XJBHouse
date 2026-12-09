@@ -386,7 +386,8 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
     if (method == "spacecalib.external_status" || method == "spacecalib.set_external_enabled") return ExternalCalibCommand(method, params);
 
     if (method == "spacecalib.get_saved_config" || method == "spacecalib.update_saved_config" ||
-        method == "facetracking.get_saved_config" || method == "facetracking.update_saved_config")
+        method == "facetracking.get_saved_config" || method == "facetracking.update_saved_config" ||
+        method == "tracking.get_saved_config" || method == "tracking.update_saved_config")
       return SettingsCommand(method, params);
 
     return Err("Unknown bridge method: " + method);

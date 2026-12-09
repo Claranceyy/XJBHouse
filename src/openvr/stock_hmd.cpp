@@ -16,6 +16,7 @@
 #include <nlohmann/json.hpp>
 
 #include <hidapi/hidapi.h>
+#include "transport/usb/hid_list.hpp"
 
 #include <cstring>
 
@@ -57,6 +58,25 @@ void LogHidden(const std::string& device) {
   }
   if (log) log("stock driver: hiding " + device + " from it (not the headset)");
 }
+
+// Non-headset Valve (0x28de) USB PIDs owned exclusively by OpenHouse / firmware updaters:
+// dongles (0x2101/0x2102), 1.0 wired controllers/trackers (0x2010/0x2012/0x2022),
+// and controller/tracker bootloaders (0x2011/0x2021/0x2301). Keeps 0x2000 (headset board) visible.
+bool IsHiddenNonHeadsetPid(unsigned pid) {
+  switch (pid) {
+    case 0x2010:
+    case 0x2011:
+    case 0x2012:
+    case 0x2021:
+    case 0x2022:
+    case 0x2101:
+    case 0x2102:
+    case 0x2301:
+      return true;
+    default:
+      return false;
+  }
+}
 }  // namespace
 
 #ifndef _WIN32
@@ -73,7 +93,7 @@ bool StockMayOpen(const char* path) {
     else if (line.rfind("HID_UNIQ=", 0) == 0) uniq = Upper(line.substr(9));
   }
   if (vid != 0x28de) return true;
-  if (pid == 0x2101 || pid == 0x2102) return false;  // dongles: ours only
+  if (IsHiddenNonHeadsetPid(pid)) return false;  // dongles, 1.0 wired devices & bootloaders: ours only
   if (pid != 0x2300) return true;
   std::lock_guard lock(g_openMutex);
   return g_allowedHeadsets.count(uniq) > 0 || g_allowedHeadsets.count("*") > 0;
@@ -206,7 +226,7 @@ bool StockMayUse(const char* devicePath) {
   const std::string path = Upper(devicePath);
   if (HexAfter(path, "VID_") != 0x28de) return true;
   const unsigned pid = HexAfter(path, "PID_");
-  if (pid == 0x2101 || pid == 0x2102) return false;  // dongles: ours only
+  if (IsHiddenNonHeadsetPid(pid)) return false;  // dongles, 1.0 wired devices & bootloaders: ours only
   if (pid != 0x2300) return true;
   {
     std::lock_guard lock(g_openMutex);
@@ -740,24 +760,24 @@ StockHmd::Presence StockHmd::HeadsetPresent(std::string* which, std::vector<std:
     AllowHeadset("*");  // headset unknown: any wired 0x2300 may be it
     return Presence::Yes;
   }
-  hid_device_info* list = hid_enumerate(0x28de, 0);
+  // Use ListHid() instead of hid_enumerate(): on Windows hid_enumerate opens every HID device and
+  // issues synchronous USB string-descriptor control transfers with no timeout, stalling server_main.
+  const auto list = lh::usb::ListHid(0x28de);
   Presence result = Presence::No;
-  for (auto* d = list; d; d = d->next) {
-    const std::wstring product = d->product_string ? d->product_string : L"";
+  for (const auto& d : list) {
     Presence p = Presence::No;
-    if (d->product_id == 0x2000) p = Presence::Yes;
-    else if (d->product_id == 0x2300 && product.find(L"Controller") == std::wstring::npos) p = Presence::Maybe;
+    if (d.pid == 0x2000) p = Presence::Yes;
+    else if (d.pid == 0x2300 && d.product.find(L"Controller") == std::wstring::npos) p = Presence::Maybe;
     if (p == Presence::No) continue;
     char id[16];
-    std::snprintf(id, sizeof id, "28de:%04x ", d->product_id);
-    if (p > result && which) *which = id + Narrow(product.c_str());
+    std::snprintf(id, sizeof id, "28de:%04x ", d.pid);
+    if (p > result && which) *which = id + Narrow(d.product.c_str());
     result = std::max(result, p);
-    if (p == Presence::Maybe && maybe && d->serial_number) {
-      const std::string serial = Narrow(d->serial_number);
+    if (p == Presence::Maybe && maybe && !d.serial.empty()) {
+      const std::string serial = Narrow(d.serial.c_str());
       if (std::find(maybe->begin(), maybe->end(), serial) == maybe->end()) maybe->push_back(serial);
     }
   }
-  hid_free_enumeration(list);
   return result;
 }
 

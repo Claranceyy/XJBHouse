@@ -150,6 +150,21 @@ class Radio:
         self.released = False
         return txb + b'\x00' * (total - len(txb))
 
+    def xfer_csn(self, mosi):
+        """Exact single-CSN transfer clocking only len(mosi) bytes (models Valve Watchman v3 split-CSN reads)."""
+        self.run()
+        if self.reset: raise Fail('reset')
+        tx, mtx = self.r32(SPIS + 0x544), self.r32(SPIS + 0x548)
+        rx, mrx = self.r32(SPIS + 0x534), self.r32(SPIS + 0x538)
+        txb = bytes(self.mu.mem_read(tx, mtx)) if mtx else b''
+        n = len(mosi)
+        clocked = bytes(txb[i] if i < len(txb) else 0x00 for i in range(n))
+        self.mu.mem_write(rx, mosi[:mrx])
+        self.w32(SPIS + 0x53C, min(n, mrx)); self.w32(SPIS + 0x54C, min(n, mtx))
+        self.w32(SPIS + 0x104, 1); self.w32(SPIS + 0x128, 1)
+        self.released = False
+        return clocked
+
     def cmd(self, frame, expect):
         """Send a frame, then idle frames until the matching reply arrives (like the LPC's 10 ms poll)."""
         rep = self.xfer(frame)
@@ -232,6 +247,37 @@ def main():
         check(f"'l' mode: reply starts with 0x00 then [len] ({raw[:7].hex()})", raw[0] == 0 and raw[1] == 6 and raw[2] == 0x58)
         r.lead = True; check("'l' 0 -> 'l' 00 (still prefixed)", r.cmd(b'l\x00', 0x6C) == b'l\x00'); r.lead = False
         check('0x81 -> 82 01', r.cmd(b'\x81', 0x82) == b'\x82\x01')
+
+        # Valve Watchman v3 warm LWU handshake (0x421adc -> 0x421b46): 'l' 1 (lead0 still 0 on main MCU)
+        # followed immediately by a 1-byte 0x81 CSN #1 + 2-byte 0x00 CSN #2 continuation read (0x42103c).
+        r.xfer_csn(b'l\x01')
+        c1 = r.xfer_csn(b'\x81')
+        r.run()
+        check('split-CSN mid-reply keeps P0.20 low (no spurious edge)', not (r.r32(0x50000504) >> 20) & 1)
+        c2 = r.xfer_csn(b'\x00\x00')
+        check(f"split-CSN 'l' 1 + 1B 0x81 -> [03] then ['l', 01] ({(c1 + c2).hex()})", c1 == b'\x03' and c2 == b'l\x01')
+        r.run()
+        check('split-CSN raises P0.20 for queued 0x82 reply after completion', (r.r32(0x50000504) >> 20) & 1)
+        c_82 = r.xfer_csn(b'\x00' * 4)
+        check(f"queued 0x81 reply arrives in 'l' mode ({c_82.hex()})", c_82 == b'\x00\x03\x82\x01')
+        # Valve LWU CSN #8/#9/#10 collision: 'Y' (59 ff) sent while 0x81's 4-byte reply [00 03 82 01] is loaded!
+        r.xfer_csn(b'\x81\xff')
+        cy1 = r.xfer_csn(b'Y\xff')       # clocks [00, 03] of 0x81 reply while delivering 'Y'
+        cy2 = r.xfer_csn(b'\x00\x00')    # CSN #2 must still finish [82, 01] of 0x81 reply!
+        check(f"'Y' mid-reply finishes 0x81 tail before 'Y' ack ({(cy1 + cy2).hex()})", cy1 == b'\x00\x03' and cy2 == b'\x82\x01')
+        r.run()
+        check("'Y' ack raises P0.20 right after 0x81 tail completes", (r.r32(0x50000504) >> 20) & 1)
+        cy3 = r.xfer_csn(b'\x00' * 4)
+        check(f"'Y' ack arrives intact ({cy3.hex()})", cy3 == b'\x00\x03\x59\x00')
+        r.lead = True; r.cmd(b'[' + bytes(16), ACK('[')); r.lead = False
+        # Aborted partial read recovery: if master sends a new command mid-reply instead of 0x00 filler, drop stale partial.
+        r.xfer_csn(b'l\x01')
+        r.xfer_csn(b'\x00\x00\x00')
+        r.xfer_csn(b'X\xff')
+        ab1 = r.xfer_csn(b'\x00\x00')   # reads [0x00, 0x06] of 'X' reply, leaving 5 bytes unread
+        check('aborted split-CSN setup', ab1 == b'\x00\x06')
+        r.xfer_csn(b'l\x00')             # master abandons partial 'X' and sends 'l' 0!
+        r.lead = True; check("aborted partial reply dropped cleanly on new cmd", r.cmd(b'\x00', 0x6C) == b'l\x00'); r.lead = False
     for label, image in (('our own image', fw), ('Valve Index radio image' if IDX else 'HTC 2016 image', htc)):
         print(f'stage {label} ({len(image)} B), 56-byte blocks like the LPC')
         img = image + b'\xff' * (-len(image) % 56)

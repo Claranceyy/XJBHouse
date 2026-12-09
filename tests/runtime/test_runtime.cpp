@@ -2360,3 +2360,60 @@ TEST(RoomMap, RoomLearnedWithoutModelScalesIsRefinedOnce) {
   std::filesystem::remove(path);
   for (const auto& line : again.TakeLogs()) EXPECT_EQ(line.find("model scales"), std::string::npos);
 }
+
+TEST(SessionDeviceOutputTuning, PerSerialOverrideAppliesIndependentlyAndFallsBackToGlobalWhenCleared) {
+  auto session = Session::Create();
+  auto* input = dynamic_cast<IInputSink*>(session.get());
+  ASSERT_NE(input, nullptr);
+
+  const OutputTuning globalBalanced = OutputTuning::FromSliders(50.0, 50.0, 50.0);
+  const OutputTuning waistCustom = OutputTuning::FromSliders(20.0, 85.0, 90.0);
+  const OutputTuning preconfiguredFoot = OutputTuning::FromSliders(75.0, 30.0, 65.0);
+  const OutputTuning globalPureStock = OutputTuning::FromSliders(100.0, 0.0, 0.0);
+
+  session->SetOutputTuning(globalBalanced);
+  input->OnDeviceAttached("LHR-WAIST001", kTestTrackerConfig);
+  input->OnDeviceAttached("LHR-CHEST002", kTestTrackerConfig);
+
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").predictionLevel, 50.0);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-CHEST002").predictionLevel, 50.0);
+
+  // Set overrides for attached waist tracker and not-yet-attached foot tracker
+  session->SetDeviceOutputTunings({
+      {"LHR-WAIST001", waistCustom},
+      {"LHR-FOOT0003", preconfiguredFoot},
+  });
+
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").predictionLevel, 20.0);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").antiJitterLevel, 85.0);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").antiFlyLevel, 90.0);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-CHEST002").predictionLevel, 50.0);
+
+  // Changing global tuning updates non-overridden chest tracker, keeping waist override intact
+  session->SetOutputTuning(globalPureStock);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-CHEST002").predictionLevel, 100.0);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-CHEST002").antiJitterLevel, 0.0);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").predictionLevel, 20.0);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").antiJitterLevel, 85.0);
+
+  // Newly attached foot tracker immediately inherits its preconfigured override
+  input->OnDeviceAttached("LHR-FOOT0003", kTestTrackerConfig);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-FOOT0003").predictionLevel, 75.0);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-FOOT0003").antiJitterLevel, 30.0);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-FOOT0003").antiFlyLevel, 65.0);
+
+  // Re-enabling a device and resetting room geometry both preserve per-device overrides
+  session->SetDeviceEnabled("LHR-WAIST001", false);
+  session->SetDeviceEnabled("LHR-WAIST001", true);
+  session->ResetRoom();
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").predictionLevel, 20.0);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").antiFlyLevel, 90.0);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-CHEST002").predictionLevel, 100.0);
+
+  // Clearing overrides immediately restores all trackers back to global tuning
+  session->SetDeviceOutputTunings({});
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").predictionLevel, 100.0);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").antiJitterLevel, 0.0);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-FOOT0003").predictionLevel, 100.0);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-FOOT0003").antiFlyLevel, 0.0);
+}

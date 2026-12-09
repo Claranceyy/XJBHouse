@@ -98,10 +98,10 @@ export function useDriverMaintenance(
           }
         } else {
           setOutdatedBannerDismissed(false);
-          toast('软件已更新！SteamVR 正在运行，请点击上方横幅一键重启并同步升级驱动');
+          toast('软件已更新！Steam / SteamVR 正在运行，请点击上方横幅一键重启并同步升级驱动');
           pushLocalLog(
             'warn',
-            '软件已完成 OTA 更新，SteamVR 正在运行，请点击上方横幅一键重启并同步升级驱动',
+            '软件已完成 OTA 更新，Steam / SteamVR 正在运行，请点击上方横幅一键重启并同步升级驱动',
           );
         }
       } else if (st?.installed && !st.replaced) {
@@ -119,7 +119,7 @@ export function useDriverMaintenance(
   const isDriverOutdated =
     !isDriverReplaced && isInstalledDriverOutdated(installerStatus, appVersion);
   const runningRuntimesCount = installerStatus?.runningRuntimes?.length ?? 0;
-  const cleanAppVersion = (appVersion || '1.3.6.01').split('-')[0].replace(/^v/i, '');
+  const cleanAppVersion = (appVersion || '1.3.6.02').split('-')[0].replace(/^v/i, '');
 
   // Immediate alert toast, log & native desktop/VR notification on false -> true driver-overwrite transition
   useEffect(() => {

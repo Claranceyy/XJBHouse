@@ -145,6 +145,12 @@ struct DoormanRepeaterStatus {
   std::array<uint8_t, 16> hopLoss{};
   std::array<uint16_t, 16> hopAutoDropCount{};
   std::array<uint16_t, 16> hopAutoDropSec{};
+  // Extended repeater & pairing telemetry (XJBHouse UI sync without USB iface 0 contention).
+  int storedRole = 0;            // 0x3F byte 0: flash-stored role (0 main, 1 manual repeater)
+  int autoMask = 0;              // 0x3E page 0 byte 38: bits of auto-joined wireless repeaters
+  bool haveRepeaterEnabled = false;
+  bool repeaterEnabled = true;   // 0x3F byte 12 / cmd 0x31: whether this dongle may act as a repeater
+  bool pairing = false;          // whether this dongle is currently in pairing mode
 };
 
 }  // namespace lh

@@ -38,6 +38,10 @@ bool ReadReceiver(const std::string& serial, DoormanDongleInfo* target) {
 bool EnterReceiverBootloader(bool nordic, const std::string& soc, const std::string& serial,
                              const std::string& location, const std::function<bool(std::string*)>& enter,
                              ReceiverBootloader* target, std::string* error, bool callerHoldsFlashLock) {
+  if (lh::platform::VrserverRunning()) {
+    if (error) *error = "检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再将接收器切入刷写模式";
+    return false;
+  }
   lh::platform::FirmwareFlashLock flashLock;
   if (!callerHoldsFlashLock && !flashLock.TryAcquire()) {
     if (error) {
@@ -80,6 +84,10 @@ bool EnterReceiverBootloader(bool nordic, const std::string& soc, const std::str
 bool UpdateLegacyReceiver(const std::string& serial, int boardId, bool softDevice, const fs::path& file,
                           const std::function<void(float)>& progress, uint16_t* runningVersion, std::string* error,
                           bool callerHoldsFlashLock) {
+  if (lh::platform::VrserverRunning()) {
+    if (error) *error = "检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再升级接收器固件";
+    return false;
+  }
   const auto* board = lh::doorman_boards::FindExact(boardId, softDevice);
   if (!board) board = lh::doorman_boards::Find(boardId, false);
   if (!board || serial.empty() || board->indexRadio) { *error = "unknown receiver or unsupported board"; return false; }

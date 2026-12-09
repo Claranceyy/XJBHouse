@@ -32,6 +32,10 @@ import {
 } from '../components/BoardBootloaderGuide';
 import { FlashUpdateModal, type FlashTarget } from '../components/FlashUpdateModal';
 import {
+  TrackerTuningModal,
+  type TrackerTuningModalTarget,
+} from '../components/TrackerTuningModal';
+import {
   TARKOV_BODY_SLOTS,
   TARKOV_SLOT_BY_ID,
   TarkovBodyHud,
@@ -50,6 +54,11 @@ import {
 } from '../components/ui';
 import type { DevicesActionRequest } from '../firmwareRoute';
 import { RfAndTopologyRenderer } from '../render_rf';
+import {
+  loadSavedTrackingConfig,
+  normalizeTrackingDeviceSerial,
+  readDeviceTuningMap,
+} from '../trackingParams';
 import type {
   BridgeDongle,
   BridgeDongleSlot,
@@ -58,6 +67,7 @@ import type {
   FirmwareScanUsb,
   FirmwareWiredDevice,
   InstallerStatus,
+  SavedTrackingConfig,
   SharedBodyMapEntry,
   SharedBodyMapPayload,
   TelemetryDevice,
@@ -285,8 +295,18 @@ function resolveSlotTelemetry(
   dongleSerial: string,
   sl: BridgeDongleSlot,
   liveState: TelemetryState | null,
+  fallbackSerial?: string,
 ): ResolvedSlotTelemetry {
-  if (!liveState) return { device: null, receiver: null, battery: null, charging: false };
+  const slotBat = sl.active ? normalizeBattery(sl.battery) : null;
+  const slotCharging = slotBat !== null && Boolean(sl.charging);
+  if (!liveState) {
+    return {
+      device: null,
+      receiver: null,
+      battery: slotBat,
+      charging: slotCharging,
+    };
+  }
   const rx =
     (liveState.receivers ?? []).find((r) => receiverMatchesDongleSlot(r, dongleSerial, sl.slot)) ??
     null;
@@ -294,15 +314,19 @@ function resolveSlotTelemetry(
   if (!matchedSerial && rx && typeof rx.connected === 'string' && rx.connected.trim()) {
     matchedSerial = rx.connected.trim();
   }
+  if (!matchedSerial && fallbackSerial && fallbackSerial.trim()) {
+    matchedSerial = fallbackSerial.trim();
+  }
   const dv = matchedSerial
     ? ((liveState.devices ?? []).find((d) => d?.serial === matchedSerial) ?? null)
     : null;
   const finalRx = rx ?? (matchedSerial ? findReceiverForDevice(matchedSerial, liveState) : null);
+  const devBat = normalizeBattery(dv?.battery);
   return {
     device: dv,
     receiver: finalRx,
-    battery: normalizeBattery(dv?.battery),
-    charging: Boolean(dv?.charging),
+    battery: devBat ?? slotBat,
+    charging: devBat !== null ? Boolean(dv?.charging) : slotCharging,
   };
 }
 
@@ -359,9 +383,89 @@ export function DevicesView({
   onFlashModalStateChange?: (state: { open: boolean; running: boolean }) => void;
 }) {
   const topoCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const dongle = dongles.find((d) => d.serial === selectedSerial) ?? dongles[0] ?? null;
+  const [optOverrides, setOptOverrides] = useState<
+    Record<
+      string,
+      {
+        repeaterEnabled?: boolean;
+        satMask?: number;
+        autoMask?: number;
+        role?: 'main' | 'repeater';
+        pairing?: boolean;
+        until: number;
+      }
+    >
+  >({});
 
-  const mainCandidates = dongles.filter(
+  useEffect(() => {
+    const entries = Object.entries(optOverrides);
+    if (entries.length === 0) return;
+    const now = Date.now();
+    const soonest = Math.min(...entries.map(([, v]) => v.until));
+    const delay = Math.max(50, soonest - now + 20);
+    const timer = window.setTimeout(() => {
+      const t = Date.now();
+      setOptOverrides((prev) => {
+        let changed = false;
+        const next: typeof prev = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (v.until > t) {
+            next[k] = v;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [optOverrides]);
+
+  const setDongleOptimistic = useCallback(
+    (
+      serial: string,
+      patch: {
+        repeaterEnabled?: boolean;
+        satMask?: number;
+        autoMask?: number;
+        role?: 'main' | 'repeater';
+        pairing?: boolean;
+      },
+      ttlMs = 2500,
+    ) => {
+      const until = Date.now() + ttlMs;
+      setOptOverrides((prev) => ({
+        ...prev,
+        [serial]: { ...(prev[serial] ?? { until }), ...patch, until },
+      }));
+    },
+    [],
+  );
+
+  const viewDongles = useMemo(() => {
+    const now = Date.now();
+    if (Object.keys(optOverrides).length === 0) return dongles;
+    return dongles.map((d) => {
+      const ov = optOverrides[d.serial];
+      if (!ov || ov.until <= now) return d;
+      const nextSatMask = ov.satMask !== undefined ? ov.satMask : d.satMask;
+      const nextAutoMask = ov.autoMask !== undefined ? ov.autoMask : d.autoMask;
+      return {
+        ...d,
+        repeaterEnabled:
+          ov.repeaterEnabled !== undefined ? ov.repeaterEnabled : d.repeaterEnabled,
+        satMask: nextSatMask,
+        autoMask: nextAutoMask,
+        role: ov.role !== undefined ? ov.role : d.role,
+        pairing: ov.pairing !== undefined ? ov.pairing : d.pairing,
+        relaying: nextSatMask === 0 ? false : d.relaying,
+      };
+    });
+  }, [dongles, optOverrides]);
+
+  const dongle = viewDongles.find((d) => d.serial === selectedSerial) ?? viewDongles[0] ?? null;
+
+  const mainCandidates = viewDongles.filter(
     (x) =>
       x.serial !== dongle?.serial &&
       x.role === 'main' &&
@@ -390,8 +494,33 @@ export function DevicesView({
   const [usbGuideOpen, setUsbGuideOpen] = useState(false);
   const [usbGuideKind, setUsbGuideKind] = useState<'basestation' | 'board'>('basestation');
   const [usbGuideBoardId, setUsbGuideBoardId] = useState<number>(1);
+  const [tuningModalTarget, setTuningModalTarget] = useState<TrackerTuningModalTarget | null>(null);
+  const [savedTracking, setSavedTracking] = useState<SavedTrackingConfig | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void loadSavedTrackingConfig()
+      .then((cfg) => {
+        if (active) setSavedTracking(cfg);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [telemetryConnected]);
+
+  const deviceTuningMap = useMemo(
+    () =>
+      readDeviceTuningMap(
+        (telemetryConnected ? liveState?.settings : savedTracking) as
+          | Record<string, unknown>
+          | undefined,
+      ),
+    [telemetryConnected, liveState?.settings, savedTracking],
+  );
   const preferredBoardIdRef = useRef<number | undefined>(undefined);
   const usbScanInFlightRef = useRef<Promise<FirmwareScanUsb | null> | null>(null);
+  const usbScanInFlightSkippedRef = useRef<boolean>(false);
   const handledActionIdRef = useRef<number>(0);
   const mountedRef = useRef(true);
 
@@ -442,23 +571,51 @@ export function DevicesView({
 
   const scanUsb = useCallback(
     async (force = false, passive = false): Promise<FirmwareScanUsb | null> => {
+      const isSteamvrOnline = telemetryConnected || steamvrRunning;
+      const skipActiveWiredHid = Boolean(passive && !force && isSteamvrOnline);
+
       if (usbScanInFlightRef.current) {
-        return usbScanInFlightRef.current;
+        if (!skipActiveWiredHid && usbScanInFlightSkippedRef.current) {
+          // Wait for the passive skipped scan to finish, then run a full USB scan.
+          try {
+            await usbScanInFlightRef.current;
+          } catch {
+            // ignore
+          }
+          if (!mountedRef.current) return null;
+          if (usbScanInFlightRef.current) {
+            return usbScanInFlightRef.current;
+          }
+        } else {
+          return usbScanInFlightRef.current;
+        }
       }
       if (!force && (flashTarget !== null || flashRunning || guideOpen)) {
         return null;
       }
       let task: Promise<FirmwareScanUsb | null> | null = null;
+      usbScanInFlightSkippedRef.current = skipActiveWiredHid;
       task = (async () => {
         if (mountedRef.current) setScanningUsb(true);
         try {
           const steamvr = installerStatus?.steamvrRoot?.trim() || '';
-          const skipActiveWiredHid = Boolean(passive && !force && telemetryConnected);
           const params: Record<string, unknown> = {};
           if (steamvr) params.steamvr = steamvr;
           if (skipActiveWiredHid) params.skipActiveWiredHid = true;
-          const res = await callBridge<FirmwareScanUsb>('firmware.scan_usb', params);
-          if (!mountedRef.current) return null;
+
+          const maxAttempts = force || usbScanRef.current === null ? 4 : 1;
+          let res: FirmwareScanUsb | null = null;
+          for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+            res = await callBridge<FirmwareScanUsb>('firmware.scan_usb', params);
+            if (!mountedRef.current) return null;
+            if (!res?.busy) break;
+            if (attempt + 1 < maxAttempts) {
+              // Yield without holding any Rust/C++ lock so short dongles.snapshot reads finish cleanly.
+              await new Promise((r) => window.setTimeout(r, 180));
+              if (!mountedRef.current) return null;
+            }
+          }
+
           if (res && !res.busy) {
             if (res.activeWiredSkipped) {
               // Preserve previously detected normal wired devices while updating live bootloaders / UF2 / DFU / SlimeVR / bases.
@@ -481,21 +638,31 @@ export function DevicesView({
           if (mountedRef.current) setScanningUsb(false);
           if (usbScanInFlightRef.current === task) {
             usbScanInFlightRef.current = null;
+            usbScanInFlightSkippedRef.current = false;
           }
         }
       })();
       usbScanInFlightRef.current = task;
       return task;
     },
-    [flashTarget, flashRunning, guideOpen, installerStatus?.steamvrRoot, telemetryConnected],
+    [
+      flashTarget,
+      flashRunning,
+      guideOpen,
+      installerStatus?.steamvrRoot,
+      telemetryConnected,
+      steamvrRunning,
+    ],
   );
 
-  // Poll `firmware.scan_usb` every 4s ONLY while DevicesView is active, modal is closed, no flash job is running, and SetupGuideModal is closed.
-  // While SteamVR is online, pass `passive = true` on entry & ticks so active wired trackers/HMDs aren't probed; manual refresh still runs full scan when requested.
+  // Poll `firmware.scan_usb` every 4s ONLY while DevicesView is active, flash modal is closed, no flash job is running, and SetupGuideModal is closed.
+  // When SteamVR is CLOSED, full USB scan runs automatically so wired Trackers/Controllers are detected without any Doorman dongle.
+  // When SteamVR IS RUNNING, background ticks pass `passive = true` (`skipActiveWiredHid = true`) so active tracking HID handles are untouched.
   useEffect(() => {
     if (flashTarget !== null || flashRunning || guideOpen) return;
+    const isSteamvrOnline = telemetryConnected || steamvrRunning;
     if (!document.hidden) {
-      void scanUsb(false, telemetryConnected);
+      void scanUsb(false, isSteamvrOnline);
     }
     const timer = window.setInterval(() => {
       if (!document.hidden) {
@@ -505,7 +672,7 @@ export function DevicesView({
     return () => {
       window.clearInterval(timer);
     };
-  }, [flashTarget, flashRunning, guideOpen, scanUsb, telemetryConnected]);
+  }, [flashTarget, flashRunning, guideOpen, scanUsb, telemetryConnected, steamvrRunning]);
 
   const normalizedDfuDevices = useMemo<FirmwareDfuDevice[]>(() => {
     if (usbScan?.dfuDevices && usbScan.dfuDevices.length > 0) {
@@ -1057,7 +1224,8 @@ export function DevicesView({
         const slFound = (dFound?.slots ?? []).find((s) => s.slot === slotNum);
         if (!slFound || !slFound.used) continue;
 
-        const tel = resolveSlotTelemetry(dSerial, slFound, liveState);
+        const rememberedSer = writerRef.current?.confirmed[meta.id]?.serial?.trim() ?? '';
+        const tel = resolveSlotTelemetry(dSerial, slFound, liveState, rememberedSer);
         const isOnline = slFound.active || Boolean(tel.device?.connected);
         const opt = resolveDeviceOptical(tel.device);
         const lossPct = Number.isFinite(slFound.lossPercent)
@@ -1084,7 +1252,7 @@ export function DevicesView({
           battery: tel.battery,
           charging: tel.charging,
           badgeText: `S${slFound.slot}`,
-          subText: slFound.serial || slFound.pairId,
+          subText: slFound.serial || tel.device?.serial || rememberedSer || slFound.pairId,
           lossPercent: isOnline ? lossPct : null,
           rssiDbm: isOnline ? rssiVal : null,
           fps: isOnline ? fpsVal : null,
@@ -1346,6 +1514,7 @@ export function DevicesView({
               name: mappedName || s.model || s.serial || s.pairId || 'Empty',
               rssi: s.rssiDongle,
               relayPerSec: s.relayPerSec,
+              relaySharePct: s.relaySharePct,
               active: s.active,
               used: s.used,
             };
@@ -1358,6 +1527,7 @@ export function DevicesView({
         hasRep,
         slots,
         dark,
+        Boolean(d?.relaying),
       );
     };
 
@@ -1445,18 +1615,151 @@ export function DevicesView({
     sublabel: `NetBase ${m.netBase}`,
   }));
 
+  const sendDongleRepeaterMode = useCallback(
+    async (serial: string, enabled: boolean) => {
+      if (telemetryConnected) {
+        try {
+          await sendTelemetryCmd({ cmd: 'repeaterMode', receiver: serial, enabled }, true);
+          return;
+        } catch (err) {
+          if (!String(err).toLowerCase().includes('unknown command')) throw err;
+        }
+      }
+      await callBridge('dongles.set_repeater_mode', { serial, enabled });
+    },
+    [telemetryConnected],
+  );
+
+  const sendDongleRepeaters = useCallback(
+    async (serial: string, mask: number, save = true) => {
+      if (telemetryConnected) {
+        try {
+          await sendTelemetryCmd({ cmd: 'repeaters', receiver: serial, mask, save }, true);
+          return;
+        } catch (err) {
+          if (!String(err).toLowerCase().includes('unknown command')) throw err;
+        }
+      }
+      await callBridge('dongles.set_repeaters', { serial, mask, save });
+    },
+    [telemetryConnected],
+  );
+
+  const sendDongleRole = useCallback(
+    async (serial: string, role: number, satId: number, mainBase: string) => {
+      if (telemetryConnected) {
+        try {
+          await sendTelemetryCmd(
+            { cmd: 'repeaterRole', receiver: serial, role, satId, mainBase },
+            true,
+          );
+          return;
+        } catch (err) {
+          if (!String(err).toLowerCase().includes('unknown command')) throw err;
+        }
+      }
+      await callBridge('dongles.set_role', { serial, role, satId, mainBase });
+    },
+    [telemetryConnected],
+  );
+
+  const findLocalRepeaterForSlot = useCallback(
+    (
+      mainDongle: BridgeDongle,
+      slotId: number,
+      rs: BridgeDongle['relaySats'][number] | undefined,
+    ): BridgeDongle | null => {
+      const autoSer = (rs?.autoSerial ?? '').trim().toUpperCase();
+      for (const cand of viewDongles) {
+        if (cand.serial === mainDongle.serial) continue;
+        if (autoSer) {
+          const normCand = cand.serial.trim().toUpperCase().replace(/^OHDG-/, '');
+          if (
+            dongleSerialMatches(cand.serial, autoSer) ||
+            normCand.startsWith(autoSer) ||
+            normCand.endsWith(autoSer)
+          ) {
+            return cand;
+          }
+        }
+        if (
+          cand.role === 'repeater' &&
+          cand.satId === slotId &&
+          Boolean(mainDongle.netBase) &&
+          Boolean(cand.mainBase) &&
+          cand.mainBase.toLowerCase() === mainDongle.netBase.toLowerCase()
+        ) {
+          return cand;
+        }
+      }
+      return null;
+    },
+    [viewDongles],
+  );
+
+  const waitSbyeSettled = () => new Promise((resolve) => window.setTimeout(resolve, 450));
+
   const toggleSatMask = async (bit: number) => {
-    if (!dongle) return;
+    if (!dongle || linkingRepeater) return;
+    const relaySats = dongle.relaySats ?? [];
+    const rs = relaySats.find((r) => r?.id === bit) ?? relaySats[bit];
+    const enabled = ((dongle.satMask >> bit) & 1) !== 0;
+    const isWireless = Boolean(rs?.wireless) || (((dongle.autoMask ?? 0) >> bit) & 1) !== 0;
+    const localRep = findLocalRepeaterForSlot(dongle, bit, rs);
+
+    setLinkingRepeater(true);
     try {
+      if (enabled && isWireless) {
+        if (!localRep) {
+          toast(
+            '该中继器通过外接电源自动接入，当前固件不支持从主收单侧断开；请拔电或插至电脑 USB 关闭其「允许作为中继」',
+            true,
+          );
+          return;
+        }
+        const nextSatMask = (dongle.satMask & ~(1 << bit)) & 0x03;
+        const nextAutoMask = ((dongle.autoMask ?? 0) & ~(1 << bit)) & 0x03;
+        setDongleOptimistic(localRep.serial, { repeaterEnabled: false, role: 'main' }, 2800);
+        setDongleOptimistic(dongle.serial, { satMask: nextSatMask, autoMask: nextAutoMask }, 2800);
+        if (localRep.firmware >= 0x0035) {
+          await sendDongleRepeaterMode(localRep.serial, false);
+        } else {
+          await sendDongleRole(localRep.serial, 0, 0, '0');
+        }
+        toast(`已关闭无线中继槽 #${bit} 并将 ${localRep.serial} 切回主接收器`);
+        await waitSbyeSettled();
+        await refreshDongles();
+        return;
+      }
+
       const nextMask = (dongle.satMask ^ (1 << bit)) & 0x03;
-      await callBridge('dongles.set_repeaters', {
-        serial: dongle.serial,
-        mask: nextMask,
-        save: true,
-      });
+      setDongleOptimistic(dongle.serial, { satMask: nextMask }, 2500);
+      await sendDongleRepeaters(dongle.serial, nextMask, true);
+
+      // If turning OFF a manual repeater slot whose repeater is plugged into local USB,
+      // also exit repeater mode on that repeater so it does not stay searching/running in background.
+      if (enabled && localRep && localRep.role === 'repeater') {
+        setDongleOptimistic(
+          localRep.serial,
+          {
+            role: 'main',
+            ...(localRep.firmware >= 0x0035 ? { repeaterEnabled: false } : {}),
+          },
+          2800,
+        );
+        if (localRep.firmware >= 0x0035) {
+          await sendDongleRepeaterMode(localRep.serial, false);
+        } else {
+          await sendDongleRole(localRep.serial, 0, 0, '0');
+        }
+        toast(`已关闭中继槽 #${bit} 并停止中继器 ${localRep.serial}`);
+        await waitSbyeSettled();
+      }
       await refreshDongles();
     } catch (e) {
       toast(String(e), true);
+    } finally {
+      setLinkingRepeater(false);
     }
   };
 
@@ -1579,24 +1882,60 @@ export function DevicesView({
                 中继与无线链路
               </span>
               <div className="flex items-center gap-2">
-                {dongle && dongle.role === 'main' && dongle.firmware >= 0x0036 && (
+                {dongle && dongle.firmware >= 0x0035 && (
                   <label
                     className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-600 dark:text-zinc-300"
-                    title="启用后可自动接受附近 Doorman 无线中继器接入 (cmd 0x31)"
+                    title="控制当前接收器在空闲无设备时是否允许自动变为无线中继器 (cmd 0x31)；关闭后会立即退出中继模式并锁定为主接收器"
                   >
-                    <span>自动中继</span>
+                    <span>允许作为中继</span>
                     <HSwitch
-                      ariaLabel="自动中继"
+                      ariaLabel="允许作为中继"
                       checked={dongle.repeaterEnabled !== false}
                       disabled={linkingRepeater}
                       onChange={async (next) => {
                         setLinkingRepeater(true);
                         try {
-                          await callBridge('dongles.set_repeater_mode', {
-                            serial: dongle.serial,
-                            enabled: next,
-                          });
-                          toast(next ? '已开启自动中继接收模式' : '已关闭自动中继接收模式');
+                          const wasRepeater = dongle.role === 'repeater';
+                          setDongleOptimistic(
+                            dongle.serial,
+                            {
+                              repeaterEnabled: next,
+                              ...(!next && wasRepeater ? { role: 'main' as const } : {}),
+                            },
+                            2800,
+                          );
+                          await sendDongleRepeaterMode(dongle.serial, next);
+                          if (!next && wasRepeater) {
+                            const matchedMain = viewDongles.find(
+                              (m) =>
+                                m.serial !== dongle.serial &&
+                                m.role === 'main' &&
+                                Boolean(m.netBase) &&
+                                Boolean(dongle.mainBase) &&
+                                m.netBase.toLowerCase() === dongle.mainBase.toLowerCase(),
+                            );
+                            if (matchedMain && dongle.satId >= 0 && dongle.satId <= 1) {
+                              const nextMask = (matchedMain.satMask & ~(1 << dongle.satId)) & 0x03;
+                              const nextAuto =
+                                ((matchedMain.autoMask ?? 0) & ~(1 << dongle.satId)) & 0x03;
+                              setDongleOptimistic(
+                                matchedMain.serial,
+                                { satMask: nextMask, autoMask: nextAuto },
+                                2800,
+                              );
+                              if (!dongle.autoRepeater && nextMask !== matchedMain.satMask) {
+                                await sendDongleRepeaters(matchedMain.serial, nextMask, true);
+                              }
+                            }
+                            toast('已关闭中继模式并切回主接收器');
+                            await waitSbyeSettled();
+                          } else {
+                            toast(
+                              next
+                                ? '已允许该接收器空闲时自动作为无线中继'
+                                : '已禁止该接收器自动变为无线中继',
+                            );
+                          }
                           await refreshDongles();
                         } catch (e) {
                           toast(String(e), true);
@@ -1666,13 +2005,22 @@ export function DevicesView({
                       onClick={async () => {
                         setLinkingRepeater(true);
                         try {
-                          await callBridge('dongles.set_role', {
-                            serial: dongle.serial,
-                            role: 0,
-                            satId: 0,
-                            mainBase: '0',
-                          });
-                          const matchedMain = dongles.find(
+                          setDongleOptimistic(
+                            dongle.serial,
+                            {
+                              role: 'main',
+                              ...(dongle.firmware >= 0x0035 ? { repeaterEnabled: false } : {}),
+                            },
+                            2800,
+                          );
+                          // On fw >= 0x0035, cmd 0x31(0) clears BOTH manual role and auto_rep,
+                          // persists ROLE_F_NO_AUTO so it does not auto-rejoin 1s later, and sends SBYE.
+                          if (dongle.firmware >= 0x0035) {
+                            await sendDongleRepeaterMode(dongle.serial, false);
+                          } else {
+                            await sendDongleRole(dongle.serial, 0, 0, '0');
+                          }
+                          const matchedMain = viewDongles.find(
                             (m) =>
                               m.serial !== dongle.serial &&
                               m.role === 'main' &&
@@ -1682,15 +2030,19 @@ export function DevicesView({
                           );
                           if (matchedMain && dongle.satId >= 0 && dongle.satId <= 1) {
                             const nextMask = (matchedMain.satMask & ~(1 << dongle.satId)) & 0x03;
-                            if (nextMask !== matchedMain.satMask) {
-                              await callBridge('dongles.set_repeaters', {
-                                serial: matchedMain.serial,
-                                mask: nextMask,
-                                save: true,
-                              });
+                            const nextAuto =
+                              ((matchedMain.autoMask ?? 0) & ~(1 << dongle.satId)) & 0x03;
+                            setDongleOptimistic(
+                              matchedMain.serial,
+                              { satMask: nextMask, autoMask: nextAuto },
+                              2800,
+                            );
+                            if (!dongle.autoRepeater && nextMask !== matchedMain.satMask) {
+                              await sendDongleRepeaters(matchedMain.serial, nextMask, true);
                             }
                           }
-                          toast('已切回主接收器角色');
+                          toast('已关闭中继并切回主接收器角色');
+                          await waitSbyeSettled();
                           await refreshDongles();
                         } catch (e) {
                           toast(String(e), true);
@@ -1708,6 +2060,10 @@ export function DevicesView({
                       const enabled = ((dongle.satMask >> id) & 1) !== 0;
                       const relaySats = dongle.relaySats ?? [];
                       const rs = relaySats.find((r) => r?.id === id) ?? relaySats[id];
+                      const isWireless =
+                        Boolean(rs?.wireless) || (((dongle.autoMask ?? 0) >> id) & 1) !== 0;
+                      const localRep = findLocalRepeaterForSlot(dongle, id, rs);
+                      const externalWirelessOnly = enabled && isWireless && !localRep;
                       const rssiVal =
                         rs && rs.hearsMainRssi < 0
                           ? rs.hearsMainRssi
@@ -1720,16 +2076,20 @@ export function DevicesView({
                           className="glass-well flex flex-1 items-center justify-between gap-2 rounded-2xl px-3 py-2"
                         >
                           <div className="min-w-0 flex-1">
-                            <div className="text-xs font-semibold text-zinc-800 dark:text-zinc-100">
-                              中继槽 #{id}
+                            <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-100">
+                              <span>中继槽 #{id}</span>
+                              {enabled && isWireless && (
+                                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                                  {localRep ? '自动·USB' : '无线自动'}
+                                </span>
+                              )}
                             </div>
                             <div className="mt-0.5 font-mono text-[11px] tabular-nums text-zinc-500 dark:text-zinc-400">
-                              {rs && Number.isFinite(rs.acceptedPerSec)
-                                ? `${rs.acceptedPerSec.toFixed(0)} pkt/s`
-                                : '0 pkt/s'}
-                              {rssiVal < 0 ? ` · ${rssiVal} dBm` : ''}
+                              {!enabled
+                                ? '未启用'
+                                : `${rs && Number.isFinite(rs.acceptedPerSec) ? rs.acceptedPerSec.toFixed(0) : '0'} pkt/s${rssiVal < 0 ? ` · ${rssiVal} dBm` : ''}`}
                             </div>
-                            {rs?.autoSerial && (
+                            {enabled && rs?.autoSerial && (
                               <div className="mt-1 flex flex-wrap items-center gap-1.5">
                                 <span
                                   className="truncate font-mono text-[10px] text-zinc-500 dark:text-zinc-400"
@@ -1763,7 +2123,21 @@ export function DevicesView({
                               </div>
                             )}
                           </div>
-                          <HSwitch ariaLabel={`启用中继槽 #${id}`} checked={enabled} onChange={() => void toggleSatMask(id)} />
+                          {externalWirelessOnly ? (
+                            <HBadge
+                              tone="zinc"
+                              title="外接供电自动接入的无线中继器：当前固件不支持从主接收器单侧断开，请拔电或接入本机 USB 后关闭其「允许作为中继」"
+                            >
+                              外接自动
+                            </HBadge>
+                          ) : (
+                            <HSwitch
+                              ariaLabel={`启用中继槽 #${id}`}
+                              checked={enabled}
+                              disabled={linkingRepeater}
+                              onChange={() => void toggleSatMask(id)}
+                            />
+                          )}
                         </div>
                       );
                     })}
@@ -1812,17 +2186,20 @@ export function DevicesView({
                           onClick={async () => {
                             setLinkingRepeater(true);
                             try {
-                              await callBridge('dongles.set_role', {
-                                serial: dongle.serial,
-                                role: 1,
-                                satId: repSatId,
-                                mainBase: targetMain.netBase,
-                              });
-                              await callBridge('dongles.set_repeaters', {
-                                serial: targetMain.serial,
-                                mask: (targetMain.satMask | (1 << repSatId)) & 0x03,
-                                save: true,
-                              });
+                              setDongleOptimistic(dongle.serial, { role: 'repeater' }, 2500);
+                              const nextMainMask = (targetMain.satMask | (1 << repSatId)) & 0x03;
+                              setDongleOptimistic(
+                                targetMain.serial,
+                                { satMask: nextMainMask },
+                                2500,
+                              );
+                              await sendDongleRole(
+                                dongle.serial,
+                                1,
+                                repSatId,
+                                targetMain.netBase,
+                              );
+                              await sendDongleRepeaters(targetMain.serial, nextMainMask, true);
                               toast(`已自动绑定至主接收器 ${targetMain.serial} (Sat #${repSatId})`);
                               await refreshDongles();
                             } catch (e) {
@@ -1894,12 +2271,8 @@ export function DevicesView({
                           }
                           setLinkingRepeater(true);
                           try {
-                            await callBridge('dongles.set_role', {
-                              serial: dongle.serial,
-                              role: 1,
-                              satId: repSatId,
-                              mainBase: hex,
-                            });
+                            setDongleOptimistic(dongle.serial, { role: 'repeater' }, 2500);
+                            await sendDongleRole(dongle.serial, 1, repSatId, hex);
                             toast('已切换为无线中继器');
                             await refreshDongles();
                           } catch (e) {
@@ -1946,7 +2319,13 @@ export function DevicesView({
               <>
                 {(dongle.slots ?? []).map((sl) => {
                   const itemKey = `slot:${dongle.serial}:${sl.slot}`;
-                  const tel = resolveSlotTelemetry(dongle.serial, sl, liveState);
+                  const prelimBoundSlotId =
+                    itemToBodySlot[itemKey] ??
+                    (sl.serial ? itemToBodySlot[`lh:${sl.serial}`] : undefined);
+                  const prelimRemembered = prelimBoundSlotId
+                    ? (writerRef.current?.confirmed[prelimBoundSlotId]?.serial?.trim() ?? '')
+                    : '';
+                  const tel = resolveSlotTelemetry(dongle.serial, sl, liveState, prelimRemembered);
                   const liveSlotSerial = sl.serial || tel.device?.serial || '';
                   const boundSlotId =
                     itemToBodySlot[itemKey] ??
@@ -1975,6 +2354,11 @@ export function DevicesView({
                   const idLabel = sl.used
                     ? liveSlotSerial || rememberedSerial || sl.pairId || sl.model || '已配对设备'
                     : '空槽位';
+                  const rawTuningSer = (liveSlotSerial || rememberedSerial).trim();
+                  const tuningSerial = rawTuningSer.toUpperCase().startsWith('LHR-')
+                    ? normalizeTrackingDeviceSerial(rawTuningSer)
+                    : '';
+                  const hasCustomTuning = Boolean(tuningSerial && deviceTuningMap[tuningSerial]);
                   const lossVal = Math.max(
                     0,
                     Number.isFinite(sl.lossPercent) ? sl.lossPercent : 0,
@@ -2046,6 +2430,16 @@ export function DevicesView({
                               className="px-2 py-0.5 font-bold"
                             >
                               ({partShort})
+                            </HBadge>
+                          )}
+
+                          {sl.used && hasCustomTuning && (
+                            <HBadge
+                              tone="sky"
+                              title="该设备已启用独立定位参数（预测 / 防抖 / 防飞）"
+                              className="px-1.5 py-0.5 text-[10.5px] font-semibold"
+                            >
+                              独立参数
                             </HBadge>
                           )}
 
@@ -2125,6 +2519,23 @@ export function DevicesView({
                       </div>
 
                       <div className="flex shrink-0 items-center gap-1.5" data-no-drag>
+                        {sl.used && tuningSerial && (
+                          <HButton
+                            variant="secondary"
+                            size="xs"
+                            title="单独调整该设备的预测 / 防抖 / 防飞参数"
+                            onClick={() =>
+                              setTuningModalTarget({
+                                serial: tuningSerial,
+                                partLabel: partShort || (sl.nickname ?? '').trim() || undefined,
+                                badge: `S${sl.slot}`,
+                                model: sl.model || tel.device?.model || undefined,
+                              })
+                            }
+                          >
+                            调参
+                          </HButton>
+                        )}
                         {sl.active && (
                           <>
                             <HButton
@@ -2186,6 +2597,10 @@ export function DevicesView({
                           ? TARKOV_SLOT_BY_ID[boundSlotId].shortName
                           : (stockLabels[dv.serial] ?? '');
                         const batPct = normalizeBattery(dv.battery);
+                        const tuningSerial = normalizeTrackingDeviceSerial(dv.serial);
+                        const hasCustomTuning = Boolean(
+                          tuningSerial && deviceTuningMap[tuningSerial],
+                        );
                         return (
                           <div
                             key={dv.serial}
@@ -2228,6 +2643,15 @@ export function DevicesView({
                                     ({partShort})
                                   </HBadge>
                                 )}
+                                {hasCustomTuning && (
+                                  <HBadge
+                                    tone="sky"
+                                    title="该设备已启用独立定位参数（预测 / 防抖 / 防飞）"
+                                    className="px-1.5 py-0.5 text-[10.5px] font-semibold"
+                                  >
+                                    独立参数
+                                  </HBadge>
+                                )}
                               </div>
                               {dv.connected && (
                                 <div className="mt-1 flex flex-wrap items-center gap-1.5 pl-4 font-mono text-[10.5px] tabular-nums text-zinc-500 dark:text-zinc-400">
@@ -2247,6 +2671,23 @@ export function DevicesView({
                             </div>
 
                             <div className="flex items-center gap-1.5" data-no-drag>
+                              {tuningSerial && (
+                                <HButton
+                                  variant="secondary"
+                                  size="xs"
+                                  title="单独调整该设备的预测 / 防抖 / 防飞参数"
+                                  onClick={() =>
+                                    setTuningModalTarget({
+                                      serial: tuningSerial,
+                                      partLabel: partShort || undefined,
+                                      badge: '原装',
+                                      model: dv.model || undefined,
+                                    })
+                                  }
+                                >
+                                  调参
+                                </HButton>
+                              )}
                               <HButton
                                 variant="secondary"
                                 size="xs"
@@ -2289,6 +2730,8 @@ export function DevicesView({
                   : (stockLabels[dv.serial] ?? '');
                 const batPct = normalizeBattery(dv.battery);
                 const isBeingDragged = activeDrag?.itemKey === itemKey;
+                const tuningSerial = normalizeTrackingDeviceSerial(dv.serial);
+                const hasCustomTuning = Boolean(tuningSerial && deviceTuningMap[tuningSerial]);
 
                 return (
                   <div
@@ -2334,6 +2777,15 @@ export function DevicesView({
                             ({partShort})
                           </HBadge>
                         )}
+                        {hasCustomTuning && (
+                          <HBadge
+                            tone="sky"
+                            title="该设备已启用独立定位参数（预测 / 防抖 / 防飞）"
+                            className="px-1.5 py-0.5 text-[10.5px] font-semibold"
+                          >
+                            独立参数
+                          </HBadge>
+                        )}
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-1.5 pl-4 font-mono text-[11px] tabular-nums text-zinc-500 dark:text-zinc-400">
                         {dv.connected && batPct !== null && (
@@ -2351,6 +2803,23 @@ export function DevicesView({
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1.5" data-no-drag>
+                      {tuningSerial && (
+                        <HButton
+                          variant="secondary"
+                          size="xs"
+                          title="单独调整该设备的预测 / 防抖 / 防飞参数"
+                          onClick={() =>
+                            setTuningModalTarget({
+                              serial: tuningSerial,
+                              partLabel: partShort || undefined,
+                              badge: '原装无线',
+                              model: dv.model || undefined,
+                            })
+                          }
+                        >
+                          调参
+                        </HButton>
+                      )}
                       <HButton
                         variant="secondary"
                         size="xs"
@@ -2480,8 +2949,10 @@ export function DevicesView({
                         size="xs"
                         disabled={scanningUsb || flashRunning}
                         onClick={() => {
-                          void scanUsb(true);
-                          void refreshDongles();
+                          void (async () => {
+                            await scanUsb(true);
+                            await refreshDongles();
+                          })();
                         }}
                       >
                         <ArrowPathIcon
@@ -2517,8 +2988,8 @@ export function DevicesView({
                           id: 'add',
                           label:
                             usbFlashableCount > 0
-                              ? `USB 添加新设备 (${usbFlashableCount})`
-                              : 'USB 添加新设备',
+                              ? `USB 刷写与还原 (${usbFlashableCount})`
+                              : 'USB 刷写与还原',
                         },
                       ]}
                       onChange={setManageTab}
@@ -2564,16 +3035,43 @@ export function DevicesView({
                           }
                           onClick={async () => {
                             if (dongle) {
+                              const nextPairing = !dongle.pairing;
                               try {
-                                await callBridge(
-                                  dongle.pairing ? 'dongles.stop_pair' : 'dongles.pair',
-                                  {
-                                    serial: dongle.serial,
-                                    seconds: 30,
-                                    slot: -1,
-                                  },
-                                );
-                                await refreshDongles();
+                                if (telemetryConnected) {
+                                  await sendTelemetryCmd(
+                                    {
+                                      cmd: 'pair',
+                                      receiver: dongle.serial,
+                                      seconds: nextPairing ? 30 : 0,
+                                    },
+                                    true,
+                                  );
+                                  setDongleOptimistic(
+                                    dongle.serial,
+                                    { pairing: nextPairing },
+                                    nextPairing ? 30000 : 2000,
+                                  );
+                                  toast(
+                                    nextPairing
+                                      ? '已通过 SteamVR 驱动开启 30s 无线配对'
+                                      : '已停止无线配对',
+                                  );
+                                } else {
+                                  await callBridge(
+                                    nextPairing ? 'dongles.pair' : 'dongles.stop_pair',
+                                    {
+                                      serial: dongle.serial,
+                                      seconds: 30,
+                                      slot: -1,
+                                    },
+                                  );
+                                  setDongleOptimistic(
+                                    dongle.serial,
+                                    { pairing: nextPairing },
+                                    nextPairing ? 30000 : 2000,
+                                  );
+                                  await refreshDongles();
+                                }
                               } catch (e) {
                                 toast(String(e), true);
                               }
@@ -2610,11 +3108,11 @@ export function DevicesView({
 
                         {!dongle ? (
                           <div className="px-4 py-5 text-center text-xs text-zinc-500 dark:text-zinc-400">
-                            当前未接入 Doorman 接收器（若需恢复设备原厂固件，可直接插入 USB 数据线）
+                            当前未接入 Doorman 接收器（已插 USB 的设备可直接在下方或「USB 刷写与还原」页恢复原厂 / 刷写固件）
                           </div>
                         ) : pairedSlots.length === 0 ? (
                           <div className="px-4 py-5 text-center text-xs text-zinc-500 dark:text-zinc-400">
-                            当前接收器尚无已配对设备，可在「USB 添加新设备」刷入固件后开启上方配对
+                            当前接收器尚无已配对设备，可在「USB 刷写与还原」刷入固件后开启上方配对
                           </div>
                         ) : (
                           <div className="divide-y divide-zinc-900/[0.06] dark:divide-white/[0.07]">
@@ -2699,7 +3197,7 @@ export function DevicesView({
 
                                         if (!resolvedSer) {
                                           toast(
-                                            `槽位 S${sl.slot + 1} 未记录设备序列号，请切至「新增 / 待刷写设备」手动核对目标 USB 设备后再恢复固件`,
+                                            `槽位 S${sl.slot + 1} 未记录设备序列号，请切至「USB 刷写与还原」手动核对目标 USB 设备后再恢复原厂固件`,
                                             true,
                                           );
                                           return;
@@ -2788,7 +3286,7 @@ export function DevicesView({
                                       kind: 'wired',
                                       device: w,
                                       defaultRestore: true,
-                                      lockMode: true,
+                                      lockMode: false,
                                     })
                                   }
                                 >
@@ -2816,7 +3314,7 @@ export function DevicesView({
                             <div className="flex items-center justify-between gap-2 px-4 py-2.5">
                               <div className="flex items-center gap-2">
                                 <span className="text-xs font-bold text-zinc-900 dark:text-white">
-                                  追踪器 / 手柄 · 首次有线刷写
+                                  追踪器 / 手柄 · USB 有线刷写与原厂还原
                                 </span>
                                 <HBadge
                                   tone={
@@ -2952,27 +3450,61 @@ export function DevicesView({
                                           </div>
                                         )}
                                       </div>
-                                      <HButton
-                                        variant={isWandBoot ? 'amber' : 'primary'}
-                                        size="xs"
-                                        disabled={flashRunning || blockedByDup}
-                                        title={
-                                          blockedByDup
-                                            ? '请先拔掉其余同型号 1.0 设备，仅保留 1 台后再刷写'
-                                            : undefined
-                                        }
-                                        onClick={() => {
-                                          openFlashTarget({
-                                            kind: 'wired',
-                                            device: w,
-                                            defaultRestore: false,
-                                            lockMode: true,
-                                          });
-                                        }}
-                                      >
-                                        <BoltIcon className="size-3.5" />
-                                        {isWandBoot ? '继续刷入' : '首次刷入'}
-                                      </HButton>
+                                        <div className="flex shrink-0 items-center gap-1.5">
+                                          <HButton
+                                            variant="amber"
+                                            size="xs"
+                                            disabled={flashRunning || blockedByDup}
+                                            title={
+                                              blockedByDup
+                                                ? '请先拔掉其余同型号 1.0 设备，仅保留 1 台后再恢复原厂'
+                                                : undefined
+                                            }
+                                            onClick={() => {
+                                              const matchedPaired = pairedSlots.find((sl) => {
+                                                const sSer = resolveSlotSerial(sl);
+                                                return Boolean(sSer && serialMatches(sSer, w.serial));
+                                              });
+                                              openFlashTarget({
+                                                kind: 'wired',
+                                                device: w,
+                                                defaultRestore: true,
+                                                lockMode: false,
+                                                pairedSlotRef:
+                                                  dongle && matchedPaired
+                                                    ? {
+                                                        dongleSerial: dongle.serial,
+                                                        slot: matchedPaired.slot,
+                                                      }
+                                                    : undefined,
+                                              });
+                                            }}
+                                          >
+                                            <ArrowUturnLeftIcon className="size-3.5" />
+                                            恢复原厂
+                                          </HButton>
+                                          <HButton
+                                            variant={isWandBoot ? 'amber' : 'primary'}
+                                            size="xs"
+                                            disabled={flashRunning || blockedByDup}
+                                            title={
+                                              blockedByDup
+                                                ? '请先拔掉其余同型号 1.0 设备，仅保留 1 台后再刷写'
+                                                : undefined
+                                            }
+                                            onClick={() => {
+                                              openFlashTarget({
+                                                kind: 'wired',
+                                                device: w,
+                                                defaultRestore: false,
+                                                lockMode: false,
+                                              });
+                                            }}
+                                          >
+                                            <BoltIcon className="size-3.5" />
+                                            {isWandBoot ? '继续刷入' : '刷入 Doorman'}
+                                          </HButton>
+                                        </div>
                                     </div>
                                   );
                                 })}
@@ -2993,7 +3525,7 @@ export function DevicesView({
                           GUIDE_FALLBACK_BOARDS[0];
 
                         return (
-                          <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
+                          <div className="overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:border-white/[0.08] dark:bg-white/[0.025]">
                             <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
                               <div className="flex items-center gap-2">
                                 <span className="text-xs font-bold text-zinc-900 dark:text-white">
@@ -3023,7 +3555,7 @@ export function DevicesView({
                             </div>
 
                             <HCollapse open={usbGuideOpen}>
-                              <div className="space-y-3 bg-zinc-900/[0.025] px-4 py-3.5 dark:bg-black/25">
+                              <div className="space-y-3 border-t border-zinc-900/[0.06] bg-zinc-900/[0.025] px-4 py-3.5 dark:border-white/[0.07] dark:bg-black/25">
                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                   <HSegmented<'basestation' | 'board'>
                                     value={usbGuideKind}
@@ -3061,19 +3593,8 @@ export function DevicesView({
                               </div>
                             </HCollapse>
 
-                            {otherUsbCount === 0 ? (
-                              <div className="space-y-1 px-4 py-4 text-center">
-                                <div className="text-xs text-zinc-500 dark:text-zinc-400">
-                                  支持接入 UF2 / Nordic DFU 刷机模式接收器、SlimeVR 接收器或 1.0 基站 CRP DISABLD 刷机盘
-                                </div>
-                                {!usbGuideOpen && (
-                                  <div className="text-[11px] text-zinc-400 dark:text-zinc-500">
-                                    1.0 基站直接插 USB 不会弹出刷机盘，可点击右上方「如何进入刷机模式」查看背面按键上电图解
-                                  </div>
-                                )}
-                              </div>
-                            ) : (
-                          <div className="divide-y divide-zinc-900/[0.06] dark:divide-white/[0.07]">
+                            {otherUsbCount > 0 && (
+                          <div className="divide-y divide-zinc-900/[0.06] border-t border-zinc-900/[0.06] dark:divide-white/[0.07] dark:border-white/[0.07]">
                             {usbUf2Drives.map((u) => (
                               <div
                                 key={`uf2:${u.mount}`}
@@ -3261,6 +3782,16 @@ export function DevicesView({
         onBusyChange={handleFlashBusyChange}
         onJobComplete={handleFlashJobComplete}
         onClose={handleCloseFlashModal}
+      />
+
+      <TrackerTuningModal
+        target={tuningModalTarget}
+        telemetryConnected={telemetryConnected}
+        liveState={liveState}
+        savedTracking={savedTracking}
+        onSavedTrackingChange={setSavedTracking}
+        toast={toast}
+        onClose={() => setTuningModalTarget(null)}
       />
     </div>
   );

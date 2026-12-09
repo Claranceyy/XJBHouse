@@ -210,7 +210,10 @@ json BuildStateBaseJson(double time, const SessionSnapshot& snapshot, const std:
   for (const auto& p : doormanDongles) {
     char base[12];
     std::snprintf(base, sizeof base, "%08X", unsigned(p.netBase));
-    json e = {{"serial", p.serial}, {"role", p.role == 1 ? "repeater" : "main"}, {"netBase", base}, {"board", p.board}, {"auto", p.autoRole}};
+    json e = {{"serial", p.serial}, {"role", p.role == 1 ? "repeater" : "main"}, {"storedRole", p.storedRole},
+              {"netBase", base}, {"board", p.board}, {"auto", p.autoRole}, {"autoMask", p.autoMask},
+              {"pairing", p.pairing}};
+    if (p.haveRepeaterEnabled) e["repeaterEnabled"] = p.repeaterEnabled;
     if (p.role == 0) {
       json reps = json::array();
       for (const auto& x : p.repeaters)

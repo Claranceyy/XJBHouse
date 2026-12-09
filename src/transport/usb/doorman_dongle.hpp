@@ -233,6 +233,10 @@ class DoormanDongle {
   std::vector<SlotStat> SlotStats() const;
   // The dongle's repeater role and status (role -1: firmware without repeaters). Safe from any thread.
   DoormanRepeaterStatus Repeater() const;
+  // Repeater controls queued onto the reader thread (avoids external iface 0 contention while SteamVR runs).
+  bool SetRepeaterMode(bool on);
+  bool SetRepeaters(uint8_t mask, bool save);
+  bool SetRole(int role, int satId, uint32_t mainBase);
   // Updates a slot's device radio over the air to the image for its family (SetRadioImageDirectory).
   // A device that's off is updated once it's turned on. Any thread; false: no such slot.
   bool StartRadioUpdate(int slot);
@@ -286,6 +290,7 @@ class DoormanDongle {
     std::string name; bool haveName = false; int nameSeq = -1;   // its name on the dongle (0x35)
     uint32_t radio = 0; double radioAskT = -1e9; int radioTries = 0;   // its radio's firmware ('X' status)
     uint32_t storedRadio = 0;   // what the dongle remembers for the slot (cmd 0x38, fw 0x002C+), the device off too
+    std::optional<uint8_t> lastBattery;  // raw Watchman battery byte cached across pre-attach / disambiguation re-attach
     bool incompatibleLogged = false;
     // Its radio's update over the air (RunRadioUpdate)
     struct RadioJob {
@@ -486,6 +491,17 @@ class DoormanDongle {
   std::array<uint8_t, kDoormanChannels> chLastLoss_{};
   std::array<uint16_t, kDoormanChannels> chAutoDropCount_{};
   std::array<uint16_t, kDoormanChannels> chAutoDropSec_{};
+  // Queued repeater controls (under mutex_, consumed on reader thread in Pump).
+  struct PendingRepeaterMode { bool enabled = true; };
+  struct PendingRepeaters { uint8_t mask = 0; bool save = true; };
+  struct PendingRole { int role = 0; int satId = 0; uint32_t mainBase = 0; };
+  std::optional<PendingRepeaterMode> pendingRepeaterMode_;
+  std::optional<PendingRepeaters> pendingRepeaters_;
+  std::optional<PendingRole> pendingRole_;
+  // Reader-thread tracked pairing state (synced from cmd 0x24 / 0x25 byte 60).
+  bool pairing_ = false;
+  double pairUntil_ = 0.0;
+  double nextPairCheck_ = 0.0;
 };
 
 }  // namespace lh::usb

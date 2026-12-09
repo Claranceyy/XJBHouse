@@ -233,15 +233,19 @@ export interface TelemetryDoormanRepeater {
   firmware?: number;
   state?: number;
   hearsMainRssi?: number;
-  heardRssi?: number[];
+  heardRssi?: number | number[];
 }
 
 export interface TelemetryDoormanDongle {
   serial: string;
   role: 'main' | 'repeater';
+  storedRole?: number;
   netBase: string;
   board?: number;
   auto?: boolean;
+  autoMask?: number;
+  repeaterEnabled?: boolean;
+  pairing?: boolean;
   repeaterMask?: number;
   repeaters?: TelemetryDoormanRepeater[];
   relaying?: boolean;
@@ -260,6 +264,16 @@ export interface TelemetryDoormanDongle {
   hopLoss?: number[];
   hopAutoDropCount?: number[];
   hopAutoDropSec?: number[];
+}
+
+export interface DeviceTuningEntry {
+  predictionLevel: number;
+  antiJitterLevel: number;
+  antiFlyLevel: number;
+}
+
+export interface SavedTrackingConfig extends DeviceTuningEntry {
+  deviceTuning: Record<string, DeviceTuningEntry>;
 }
 
 export interface TelemetryState {
@@ -284,6 +298,7 @@ export interface TelemetryState {
   faceTracking?: FaceTrackingState | null;
   settings?: {
     baseStations?: BaseStationBleStatus;
+    deviceTuning?: Record<string, DeviceTuningEntry>;
     [key: string]: unknown;
   };
 }
@@ -470,7 +485,7 @@ export interface InstallerStatus {
 }
 
 export function formatVersionTag(ver: string | undefined): string {
-  const clean = (ver || '1.3.6.01').split('-')[0].replace(/^v/i, '');
+  const clean = (ver || '1.3.6.02').split('-')[0].replace(/^v/i, '');
   return `v${clean}`;
 }
 
@@ -539,12 +554,15 @@ export interface BridgeDongleSlot {
   imuHz: number;
   lightPerSec: number;
   relayPerSec: number;
+  relaySharePct?: number;
   relayRssi: number;
   radio?: number;
   storedRadio?: number;
   radioPackaged?: number;
   radioUpdate?: boolean;
   radioIncompatible?: boolean;
+  battery?: number | null;
+  charging?: boolean;
 }
 
 export interface BridgeDongleUpdateInfo {
@@ -640,6 +658,7 @@ export interface BridgeDongle {
   scanBusyPct: number[];
   haveTiming: boolean;
   timingMode: number;
+  timingModeNow?: number;
   cycleUs: number;
   slotUs: number;
   extras: boolean;
@@ -651,11 +670,14 @@ export interface BridgeDongle {
   mainBase: string;
   relaying: boolean;
   satMask: number;
+  autoMask?: number;
   satSynced: boolean;
+  satState?: number;
   satMainRssi: number;
   relaySats: Array<{
     id: number;
     enabled: boolean;
+    wireless?: boolean;
     asksPerSec: number;
     srepsPerSec: number;
     acceptedPerSec: number;

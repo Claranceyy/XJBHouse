@@ -88,7 +88,16 @@ export function LogsView({
           ) : (
             visibleLogs.map((l, idx) => {
               const dt = Number.isFinite(l?.t)
-                ? new Date(l.t * 1000).toLocaleTimeString('zh-CN', { hour12: false })
+                ? l.t >= 1_000_000_000
+                  ? new Date(l.t * 1000).toLocaleTimeString('zh-CN', { hour12: false })
+                  : (() => {
+                      const totalSec = Math.max(0, Math.floor(l.t));
+                      const hh = Math.floor(totalSec / 3600);
+                      const mm = Math.floor((totalSec % 3600) / 60);
+                      const ss = totalSec % 60;
+                      const pad = (n: number) => String(n).padStart(2, '0');
+                      return `+${pad(hh)}:${pad(mm)}:${pad(ss)}`;
+                    })()
                 : '--:--:--';
               const lvl = (l?.level ?? 'INFO').toUpperCase();
               const lvlCls =

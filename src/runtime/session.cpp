@@ -261,6 +261,15 @@ class SessionImpl final : public Session, public InputSinkBase {
   void HoldDoormanDongle(const std::string& serial, double seconds) override {
     if (usb_) usb_->HoldDoormanDongle(serial, seconds);
   }
+  bool SetDoormanRepeaterMode(const std::string& serial, bool enabled) override {
+    return usb_ && usb_->SetDoormanRepeaterMode(serial, enabled);
+  }
+  bool SetDoormanRepeaters(const std::string& serial, uint8_t mask, bool save) override {
+    return usb_ && usb_->SetDoormanRepeaters(serial, mask, save);
+  }
+  bool SetDoormanRole(const std::string& serial, int role, int satId, uint32_t mainBase) override {
+    return usb_ && usb_->SetDoormanRole(serial, role, satId, mainBase);
+  }
   bool SetPairing(const std::string& receiver, double seconds) override {
     return usb_ && usb_->SetPairing(receiver, int(std::lround(seconds * 1000)));
   }
@@ -419,6 +428,17 @@ class SessionImpl final : public Session, public InputSinkBase {
   void SaveSettings();
   void SetOutputTuning(double positionSmoothing, double rotationSmoothing, bool reportAcceleration) override;
   void SetOutputTuning(const OutputTuning& tuning) override;
+  void SetDeviceOutputTunings(const std::map<std::string, OutputTuning>& overrides) override;
+  OutputTuning EffectiveOutputTuning(const std::string& serial) const override {
+    std::lock_guard lock(mutex_);
+    const auto d = devices_.find(serial);
+    if (d != devices_.end() && d->second.tracker) return d->second.tracker->CurrentOutputTuning();
+    return EffectiveTuningFor(serial);
+  }
+  const OutputTuning& EffectiveTuningFor(const DeviceId& id) const {
+    const auto it = deviceOutputTunings_.find(id);
+    return it != deviceOutputTunings_.end() ? it->second : outputTuning_;
+  }
   void SetCalibrationExemptDevices(const std::vector<std::string>& serials) override;
   void SetMixedLight(const MixedLightOptions& options) override;
   MixedLightOptions MixedLight() const override {
@@ -479,6 +499,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   std::set<std::string> disableImuDevices_;
   std::set<std::string> calibExemptDevices_;
   OutputTuning outputTuning_{};
+  std::map<std::string, OutputTuning> deviceOutputTunings_;
   std::map<std::string, std::string> roles_;  // settings.json "roles": serial -> tracked_controller_role
   bool persist_ = false;
   MixedLightOptions mixed_;  // SetMixedLight
@@ -597,6 +618,7 @@ bool SessionImpl::Start(std::string* error) {
     o.recentCaptureDir = options_.replayPath.empty() ? options_.recentCaptureDir : std::string();
     o.radioImageDir = options_.radioImageDir;
     o.autoRadioUpdate = options_.autoRadioUpdate;
+    o.fastStartup = options_.fastStartup;
     o.onCommandResult = [this](const usb::DeviceCommandResult& result) {
       // A power-off is rare and worth seeing in the host log whatever happened to it.
       const bool routine = std::string(result.status) == "written" && !result.powerOff;
@@ -867,7 +889,7 @@ bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
     d.tracker = std::make_unique<DeviceTracker>(id, model, &room_);
     d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
     d.tracker->SetCalibrationExempt(calibExemptDevices_.count(id) > 0);
-    d.tracker->SetOutputTuning(outputTuning_);
+    d.tracker->SetOutputTuning(EffectiveTuningFor(id));
     if (disableImuDevices_.count(id)) {
       d.tracker->SetImuDisabled(true);
       Emit(SessionEventType::Log, id, id + ": IMU disabled (optical-only mode via disableImuDevices)", LogLevel::Info);
@@ -2101,9 +2123,7 @@ void SessionImpl::SetCalibrationExemptDevices(const std::vector<std::string>& se
   }
 }
 
-void SessionImpl::SetOutputTuning(const OutputTuning& rawTuning) {
-  std::lock_guard lock(mutex_);
-  OutputTuning tuning = rawTuning;
+static OutputTuning SanitizeOutputTuning(OutputTuning tuning) {
   const int modeInt = static_cast<int>(tuning.mode);
   if (modeInt < 0 || modeInt > 3) tuning.mode = OutputSmoothingMode::Classic;
   tuning.positionSmoothing = std::clamp(tuning.positionSmoothing, 0.0, 1.0);
@@ -2119,11 +2139,17 @@ void SessionImpl::SetOutputTuning(const OutputTuning& rawTuning) {
   tuning.antiJitterLevel = std::clamp(tuning.antiJitterLevel, 0.0, 100.0);
   tuning.antiFlyLevel = std::clamp(tuning.antiFlyLevel, 0.0, 100.0);
   tuning.accelerationWeight = std::clamp(tuning.accelerationWeight, 0.0, 1.0);
+  return tuning;
+}
+
+void SessionImpl::SetOutputTuning(const OutputTuning& rawTuning) {
+  std::lock_guard lock(mutex_);
+  const OutputTuning tuning = SanitizeOutputTuning(rawTuning);
   if (tuning == outputTuning_) return;
   outputTuning_ = tuning;
   for (auto& [id, d] : devices_) {
     if (!d.tracker) continue;
-    d.tracker->SetOutputTuning(outputTuning_);
+    d.tracker->SetOutputTuning(EffectiveTuningFor(id));
   }
   char text[320];
   if (outputTuning_.useThreeSliders) {
@@ -2152,6 +2178,21 @@ void SessionImpl::SetOutputTuning(const OutputTuning& rawTuning) {
                   outputTuning_.stockFilter ? "on" : "off");
   }
   Emit(SessionEventType::Log, "", text, LogLevel::Info);
+}
+
+void SessionImpl::SetDeviceOutputTunings(const std::map<std::string, OutputTuning>& rawOverrides) {
+  std::lock_guard lock(mutex_);
+  std::map<std::string, OutputTuning> cleaned;
+  for (const auto& [serial, raw] : rawOverrides) {
+    if (serial.empty()) continue;
+    cleaned.emplace(serial, SanitizeOutputTuning(raw));
+  }
+  if (cleaned == deviceOutputTunings_) return;
+  deviceOutputTunings_ = std::move(cleaned);
+  for (auto& [id, d] : devices_) {
+    if (!d.tracker) continue;
+    d.tracker->SetOutputTuning(EffectiveTuningFor(id));
+  }
 }
 
 // A new tracker, or one whose room changed: sorting as the room needs, and in a room of both
@@ -2301,7 +2342,7 @@ void SessionImpl::SetDeviceEnabled(const std::string& serial, bool enabled) {
       d.tracker = std::make_unique<DeviceTracker>(serial, model, &room_);
       d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
       d.tracker->SetCalibrationExempt(calibExemptDevices_.count(serial) > 0);
-      d.tracker->SetOutputTuning(outputTuning_);
+      d.tracker->SetOutputTuning(EffectiveTuningFor(serial));
       if (disableImuDevices_.count(serial)) {
         d.tracker->SetImuDisabled(true);
         Emit(SessionEventType::Log, serial, serial + ": IMU disabled (optical-only mode via disableImuDevices)", LogLevel::Info);
@@ -2343,7 +2384,7 @@ void SessionImpl::ResetRoomLocked(const std::string& why) {
     d.tracker = std::make_unique<DeviceTracker>(id, model, &room_);
     d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
     d.tracker->SetCalibrationExempt(calibExemptDevices_.count(id) > 0);
-    d.tracker->SetOutputTuning(outputTuning_);
+    d.tracker->SetOutputTuning(EffectiveTuningFor(id));
     if (disableImuDevices_.count(id)) {
       d.tracker->SetImuDisabled(true);
       Emit(SessionEventType::Log, id, id + ": IMU disabled (optical-only mode via disableImuDevices)", LogLevel::Info);

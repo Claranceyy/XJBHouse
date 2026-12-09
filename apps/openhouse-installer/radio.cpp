@@ -577,6 +577,10 @@ bool FlashDoorman(const WirelessDevice& device, const RadioImage& image, const P
 // Through a Valve/HTC Watchman dongle (index_radio_ota.py): feature 0xff with 0x97 open,
 // 0x98 [n][block] write, 0x99 [signature] commit, then 0x94 status.
 bool FlashWatchman(const WirelessDevice& device, const RadioImage& image, const Progress& progress, std::string* error) {
+  if (lh::platform::VrserverRunning()) {
+    if (error) *error = "检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行无线固件刷写";
+    return false;
+  }
   lh::platform::DongleQueryLock queryLock;
   if (!queryLock.Acquire(std::chrono::seconds(5))) {
     if (error) *error = "another process is currently accessing Watchman dongles (close SteamVR first)";
@@ -877,6 +881,10 @@ bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::pa
   auto setError = [&](const std::string& msg) {
     if (error) *error = msg;
   };
+  if (lh::platform::VrserverRunning()) {
+    setError("检测到 SteamVR 或刷写工具仍在运行，请先关闭 SteamVR 后再进行有线固件刷写");
+    return false;
+  }
   const fs::path tool = WatchmanUpdateTool(steamvr);
   std::error_code ec;
   if (!fs::exists(tool, ec)) {
@@ -886,14 +894,14 @@ bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::pa
   ScopedAsciiImage stagedImage;
   if (!PrepareWatchmanImagePath(image, &stagedImage, log, error)) return false;
 
-  ReleaseDeviceHandles();
+  ReleaseAllDeviceHandles();
 
   std::vector<std::string> args{Utf8(tool)};
   if (device.model.family == RadioFamily::Newer) {
     if (!device.serial.empty() && device.serial[0] != '(') {
-      args.insert(args.end(), {"-s", device.serial, "--target=nrf52", stagedImage.argPath});
+      args.insert(args.end(), {"-s", device.serial, "--target=nrf52", "--force-update", stagedImage.argPath});
     } else {
-      args.insert(args.end(), {"--target=nrf52", stagedImage.argPath});
+      args.insert(args.end(), {"--target=nrf52", "--force-update", stagedImage.argPath});
     }
   } else if (device.model.hwid == kWandHwid) {
     // The wand: "-r" radio, "n" its NEO VRC (28de:2012; "v" is 28de:2010, not a wand). The tool
@@ -984,6 +992,10 @@ bool ExitWatchmanBootloader(const fs::path& steamvr, const Progress& progress, s
   auto setError = [&](const std::string& msg) {
     if (error) *error = msg;
   };
+  if (lh::platform::VrserverRunning()) {
+    setError("检测到 SteamVR 或刷写工具仍在运行，请先关闭 SteamVR 后再修复退出 Bootloader");
+    return false;
+  }
   const fs::path tool = WatchmanUpdateTool(steamvr);
   std::error_code ec;
   if (!fs::exists(tool, ec)) {
@@ -1002,7 +1014,7 @@ bool ExitWatchmanBootloader(const fs::path& steamvr, const Progress& progress, s
   const std::string bootSerial = bootsBefore.front().serial;
   const auto appsBefore = EnumerateWatchmanV3AppSerials();
 
-  ReleaseDeviceHandles();
+  ReleaseAllDeviceHandles();
   if (progress) progress(0.15f, "正在发送退出 Bootloader 指令 (-Rw3)...");
   if (log) log("Running lighthouse_watchman_update -Rw3...");
   std::vector<std::string> lines;
@@ -1167,7 +1179,7 @@ void PowerOffDevice(const WirelessDevice& device) {
 
 bool FlashWireless(const WirelessDevice& device, const RadioImage& image, const Progress& progress, std::string* error) {
   if (device.model.family != image.family) { if (error) *error = "this firmware is for another kind of device"; return false; }
-  if (device.route == Route::Doorman && lh::platform::VrserverRunning()) {
+  if (lh::platform::VrserverRunning()) {
     if (error) *error = "检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行无线固件刷写";
     return false;
   }

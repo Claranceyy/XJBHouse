@@ -179,6 +179,10 @@ double SteadyNow() {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+double UnixNow() {
+  return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
 // SteamVR's thread that calls drivers (server_main) has a watchdog: a call stuck ~11 s while it quits
 // aborts SteamVR ("critical error"). Calls into us on that thread that take long are logged by part.
 class SlowCall {
@@ -267,76 +271,83 @@ void Log(const std::string& text);
 class SteamVrPicoEyeInjector {
  public:
   void EnsureAttached(PropertyContainerHandle_t hmdContainer, const std::string& trackingSystem, bool wantInject) {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (!wantInject || hmdContainer == k_ulInvalidPropertyContainer) {
-      if (attached_ && eyeHandle_ != k_ulInvalidInputComponentHandle && lastPublishedActive_) {
-        PushInactiveLocked();
+    std::string logMsg;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (!wantInject || hmdContainer == k_ulInvalidPropertyContainer) {
+        if (attached_ && eyeHandle_ != k_ulInvalidInputComponentHandle &&
+            lastPublishedActiveAtom_.load(std::memory_order_relaxed)) {
+          PushInactiveWithHandle(eyeHandle_, input004Atom_.load(std::memory_order_acquire));
+        }
+        if (!wantInject) {
+          attemptedContainer_ = k_ulInvalidPropertyContainer;
+        }
+        return;
       }
-      if (!wantInject) {
+      if (attached_ && attachedContainer_ == hmdContainer) return;
+      if (attached_ && attachedContainer_ != hmdContainer) {
+        attached_ = false;
+        attachedAtom_.store(false, std::memory_order_release);
+        eyeHandleAtom_.store(k_ulInvalidInputComponentHandle, std::memory_order_release);
+        attachedContainer_ = k_ulInvalidPropertyContainer;
+        eyeHandle_ = k_ulInvalidInputComponentHandle;
+        lastPublishedActiveAtom_.store(false, std::memory_order_relaxed);
         attemptedContainer_ = k_ulInvalidPropertyContainer;
       }
-      return;
-    }
-    if (attached_ && attachedContainer_ == hmdContainer) return;
-    if (attached_ && attachedContainer_ != hmdContainer) {
-      attached_ = false;
-      attachedAtom_.store(false, std::memory_order_release);
-      attachedContainer_ = k_ulInvalidPropertyContainer;
-      eyeHandle_ = k_ulInvalidInputComponentHandle;
-      lastPublishedActive_ = false;
-      attemptedContainer_ = k_ulInvalidPropertyContainer;
-    }
-    if (attemptedContainer_ == hmdContainer) return;
+      if (attemptedContainer_ == hmdContainer) return;
 
-    std::string tsLower = trackingSystem;
-    for (char& ch : tsLower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    if (tsLower.find("pico") == std::string::npos) return;
+      std::string tsLower = trackingSystem;
+      for (char& ch : tsLower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (tsLower.find("pico") == std::string::npos) return;
 
-    attemptedContainer_ = hmdContainer;
-    if (!VRProperties()) return;
-    ETrackedPropertyError propErr = TrackedProp_Success;
-    const bool alreadySupported = VRProperties()->GetBoolProperty(
-        hmdContainer, kPropSupportsXrEyeGazeInteractionBool, &propErr);
-    if (propErr == TrackedProp_Success && alreadySupported) {
-      Log("pico_space_pro: HMD already advertises native XR eye gaze; leaving SteamVR /eyetracking untouched");
-      return;
+      attemptedContainer_ = hmdContainer;
+      if (!VRProperties()) return;
+      ETrackedPropertyError propErr = TrackedProp_Success;
+      const bool alreadySupported = VRProperties()->GetBoolProperty(
+          hmdContainer, kPropSupportsXrEyeGazeInteractionBool, &propErr);
+      if (propErr == TrackedProp_Success && alreadySupported) {
+        logMsg = "pico_space_pro: HMD already advertises native XR eye gaze; leaving SteamVR /eyetracking untouched";
+      } else {
+        auto* input004 = EyeTrackingInput004();
+        if (!input004) {
+          logMsg = "pico_space_pro: IVRDriverInput_004 unavailable; skipping SteamVR /eyetracking injection";
+        } else {
+          const ETrackedPropertyError setErr = VRProperties()->SetBoolProperty(
+              hmdContainer, kPropSupportsXrEyeGazeInteractionBool, true);
+          if (setErr != TrackedProp_Success) {
+            logMsg = "pico_space_pro: SetBoolProperty(SupportsXrEyeGazeInteraction) failed (" +
+                     std::to_string(int(setErr)) + ")";
+          } else {
+            VRInputComponentHandle_t handle = k_ulInvalidInputComponentHandle;
+            const EVRInputError inErr = input004->CreateEyeTrackingComponent(hmdContainer, "/eyetracking", &handle);
+            if (inErr != VRInputError_None || handle == k_ulInvalidInputComponentHandle) {
+              VRProperties()->SetBoolProperty(hmdContainer, kPropSupportsXrEyeGazeInteractionBool, false);
+              logMsg = "pico_space_pro: CreateEyeTrackingComponent('/eyetracking') failed (" +
+                       std::to_string(int(inErr)) + "); rolled back";
+            } else {
+              attachedContainer_ = hmdContainer;
+              eyeHandle_ = handle;
+              input004Atom_.store(input004, std::memory_order_release);
+              eyeHandleAtom_.store(handle, std::memory_order_release);
+              attached_ = true;
+              attachedAtom_.store(true, std::memory_order_release);
+              PushInactiveWithHandle(handle, input004);
+              logMsg = "pico_space_pro: attached pure native SteamVR /eyetracking component (handle=" +
+                       std::to_string(static_cast<unsigned long long>(handle)) + ")";
+            }
+          }
+        }
+      }
     }
-
-    auto* input004 = EyeTrackingInput004();
-    if (!input004) {
-      Log("pico_space_pro: IVRDriverInput_004 unavailable; skipping SteamVR /eyetracking injection");
-      return;
-    }
-
-    const ETrackedPropertyError setErr = VRProperties()->SetBoolProperty(
-        hmdContainer, kPropSupportsXrEyeGazeInteractionBool, true);
-    if (setErr != TrackedProp_Success) {
-      Log("pico_space_pro: SetBoolProperty(SupportsXrEyeGazeInteraction) failed (" + std::to_string(int(setErr)) + ")");
-      return;
-    }
-
-    VRInputComponentHandle_t handle = k_ulInvalidInputComponentHandle;
-    const EVRInputError inErr = input004->CreateEyeTrackingComponent(hmdContainer, "/eyetracking", &handle);
-    if (inErr != VRInputError_None || handle == k_ulInvalidInputComponentHandle) {
-      VRProperties()->SetBoolProperty(hmdContainer, kPropSupportsXrEyeGazeInteractionBool, false);
-      Log("pico_space_pro: CreateEyeTrackingComponent('/eyetracking') failed (" + std::to_string(int(inErr)) + "); rolled back");
-      return;
-    }
-
-    attachedContainer_ = hmdContainer;
-    eyeHandle_ = handle;
-    attached_ = true;
-    attachedAtom_.store(true, std::memory_order_release);
-    PushInactiveLocked();
-    Log("pico_space_pro: attached pure native SteamVR /eyetracking component (handle=" +
-        std::to_string(static_cast<unsigned long long>(handle)) + ")");
+    if (!logMsg.empty()) Log(logMsg);
   }
 
+  // Lock-free hot path: called directly on PICO SDK's real-time RPC thread at 90Hz.
   void PushSample(const lh::face::PicoOpenVrGazeSample& sample) {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (!attached_ || eyeHandle_ == k_ulInvalidInputComponentHandle) return;
-    auto* input004 = EyeTrackingInput004();
-    if (!input004) return;
+    if (!attachedAtom_.load(std::memory_order_acquire)) return;
+    const VRInputComponentHandle_t handle = eyeHandleAtom_.load(std::memory_order_acquire);
+    auto* input004 = input004Atom_.load(std::memory_order_acquire);
+    if (handle == k_ulInvalidInputComponentHandle || !input004) return;
     XjbVrEyeTrackingData data{};
     data.bActive = sample.active;
     data.bValid = sample.valid;
@@ -347,29 +358,30 @@ class SteamVrPicoEyeInjector {
     data.vGazeTarget.v[0] = sample.target[0];
     data.vGazeTarget.v[1] = sample.target[1];
     data.vGazeTarget.v[2] = sample.target[2];
-    input004->UpdateEyeTrackingComponent(eyeHandle_, &data, 0.0);
-    lastPublishedActive_ = sample.active || sample.valid || sample.tracked;
+    input004->UpdateEyeTrackingComponent(handle, &data, 0.0);
+    lastPublishedActiveAtom_.store(sample.active || sample.valid || sample.tracked, std::memory_order_relaxed);
   }
 
   bool IsAttached() const { return attachedAtom_.load(std::memory_order_acquire); }
 
   void Shutdown() {
     std::lock_guard<std::mutex> lock(mu_);
+    attachedAtom_.store(false, std::memory_order_release);
+    eyeHandleAtom_.store(k_ulInvalidInputComponentHandle, std::memory_order_release);
     if (attached_ && eyeHandle_ != k_ulInvalidInputComponentHandle) {
-      PushInactiveLocked();
+      PushInactiveWithHandle(eyeHandle_, input004Atom_.load(std::memory_order_acquire));
     }
     attached_ = false;
-    attachedAtom_.store(false, std::memory_order_release);
     attachedContainer_ = k_ulInvalidPropertyContainer;
     attemptedContainer_ = k_ulInvalidPropertyContainer;
     eyeHandle_ = k_ulInvalidInputComponentHandle;
-    lastPublishedActive_ = false;
+    input004Atom_.store(nullptr, std::memory_order_release);
+    lastPublishedActiveAtom_.store(false, std::memory_order_relaxed);
   }
 
  private:
-  void PushInactiveLocked() {
-    auto* input004 = EyeTrackingInput004();
-    if (!input004 || eyeHandle_ == k_ulInvalidInputComponentHandle) return;
+  void PushInactiveWithHandle(VRInputComponentHandle_t handle, XjbIVRDriverInput004* input004) {
+    if (!input004 || handle == k_ulInvalidInputComponentHandle) return;
     XjbVrEyeTrackingData data{};
     data.bActive = false;
     data.bValid = false;
@@ -380,14 +392,16 @@ class SteamVrPicoEyeInjector {
     data.vGazeTarget.v[0] = 0.0f;
     data.vGazeTarget.v[1] = 0.0f;
     data.vGazeTarget.v[2] = -1.0f;
-    input004->UpdateEyeTrackingComponent(eyeHandle_, &data, 0.0);
-    lastPublishedActive_ = false;
+    input004->UpdateEyeTrackingComponent(handle, &data, 0.0);
+    lastPublishedActiveAtom_.store(false, std::memory_order_relaxed);
   }
 
   std::mutex mu_;
   bool attached_ = false;
   std::atomic<bool> attachedAtom_{false};
-  bool lastPublishedActive_ = false;
+  std::atomic<bool> lastPublishedActiveAtom_{false};
+  std::atomic<VRInputComponentHandle_t> eyeHandleAtom_{k_ulInvalidInputComponentHandle};
+  std::atomic<XjbIVRDriverInput004*> input004Atom_{nullptr};
   PropertyContainerHandle_t attachedContainer_ = k_ulInvalidPropertyContainer;
   PropertyContainerHandle_t attemptedContainer_ = k_ulInvalidPropertyContainer;
   VRInputComponentHandle_t eyeHandle_ = k_ulInvalidInputComponentHandle;
@@ -503,7 +517,7 @@ class LogFile {
 };
 LogFile g_logFile;
 
-void Log(lh::LogLevel level, const std::string& text, const std::string& serial = {}, double time = SteadyNow()) {
+void Log(lh::LogLevel level, const std::string& text, const std::string& serial = {}, double time = UnixNow()) {
   g_telemetry.Log(time, level, serial, text);
   if (level >= std::min(g_logLevel, lh::LogLevel::Info)) g_logFile.Line(level, text, serial);
   if (level >= g_logLevel && VRDriverLog())
@@ -1658,39 +1672,36 @@ class Provider : public IServerTrackedDeviceProvider {
     lastSpaceCalibSettingsJson_ = nlohmann::json{};
     nextCalibSaveRetry_ = 0;
     lastFaceTrackingSettingsJson_ = nlohmann::json{};
-    {
-      const nlohmann::json initSettings = ReadSettings();
-      if (initSettings.contains("spaceCalibration") && initSettings["spaceCalibration"].is_object()) {
-        lastSpaceCalibSettingsJson_ = initSettings["spaceCalibration"];
-        try {
-          spaceCalib_.LoadFromJson(lastSpaceCalibSettingsJson_);
-        } catch (const std::exception& e) {
-          spaceCalib_ = {};
-          Log(lh::LogLevel::Error, std::string("spaceCalibration: failed to load settings, using defaults: ") + e.what());
-        } catch (...) {
-          spaceCalib_ = {};
-          Log(lh::LogLevel::Error, "spaceCalibration: failed to load settings, using defaults");
-        }
+    nlohmann::json initSettings = ReadSettings();
+    if (steamvrHost) MigrateSteamVRSettings(initSettings);  // older versions' SteamVR settings page
+    if (initSettings.contains("spaceCalibration") && initSettings["spaceCalibration"].is_object()) {
+      lastSpaceCalibSettingsJson_ = initSettings["spaceCalibration"];
+      try {
+        spaceCalib_.LoadFromJson(lastSpaceCalibSettingsJson_);
+      } catch (const std::exception& e) {
+        spaceCalib_ = {};
+        Log(lh::LogLevel::Error, std::string("spaceCalibration: failed to load settings, using defaults: ") + e.what());
+      } catch (...) {
+        spaceCalib_ = {};
+        Log(lh::LogLevel::Error, "spaceCalibration: failed to load settings, using defaults");
       }
     }
     const char* hostFrame = std::getenv("LH_HOST_FRAME");
     const std::string hostFrameMode = hostFrame ? hostFrame : "";
     steamFrame_ = hostFrameMode == "steamvr";
     steamRooms_ = false;
-    if (steamvrHost) MigrateSteamVRSettings();  // older versions' SteamVR settings page
     if (steamvrHost && hostFrameMode.empty()) {
-      const nlohmann::json settings = ReadSettings();
-      const auto on = settings.find("useSteamVRRooms");
-      steamRooms_ = on == settings.end() || !on->is_boolean() || on->get<bool>();  // no value: on
+      const auto on = initSettings.find("useSteamVRRooms");
+      steamRooms_ = on == initSettings.end() || !on->is_boolean() || on->get<bool>();  // no value: on
     }
     if (const char* force = std::getenv("LH_STEAMVR_ROOMS"); force && *force && hostFrameMode.empty())
       steamRooms_ = std::string(force) == "1";  // any host (tests)
     replay_ = !options.replayPath.empty();
+    options.fastStartup = !replay_;
     lh::face::FaceTrackingConfig ftCfg{};
     {
-      const nlohmann::json ftSettings = ReadSettings();
-      if (ftSettings.contains("faceTracking") && ftSettings["faceTracking"].is_object()) {
-        lh::face::ConfigFromJson(ftSettings["faceTracking"], ftCfg);
+      if (initSettings.contains("faceTracking") && initSettings["faceTracking"].is_object()) {
+        lh::face::ConfigFromJson(initSettings["faceTracking"], ftCfg);
       }
       lastFaceTrackingSettingsJson_ = lh::face::ConfigToJson(ftCfg);
     }
@@ -1784,7 +1795,7 @@ class Provider : public IServerTrackedDeviceProvider {
       session_.reset();
       return VRInitError_Init_HmdNotFound;
     }
-    ApplyTuning(true);
+    ApplyTuning(true, &initSettings);
     Log("openhouse " + std::string(lh::kVersion) + ": liblh session started (" + std::string(options.replayPath.empty() ? "live USB" : "replay " + options.replayPath) +
         "); head-mounted displays: tracked by us, displayed through the stock driver when one is present");
     // A testing switch: it holds the filter only 20 ms behind the IMU, so light that comes later is dropped.
@@ -1816,25 +1827,84 @@ class Provider : public IServerTrackedDeviceProvider {
     // beside an Index, the Index was hidden from the stock driver, which then found only the
     // Vive and no display for it.
     if (!maybe.empty() && (presence == Presence::Maybe || presence == Presence::Yes)) {
-      // Ask the device configs (role from device_class), up to 2 s: inside Monado's 3 s.
       const bool already = presence == Presence::Yes;
-      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
       std::set<std::string> pending(maybe.begin(), maybe.end());
-      while (!pending.empty() && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        for (const auto& d : session_->Snapshot().devices) {
-          if (!pending.count(d.info.serial)) continue;
-          pending.erase(d.info.serial);
-          if (d.info.role == lh::DeviceRole::Hmd) {
-            presence = Presence::Yes;
-            which = already ? which + " and " + d.info.serial : d.info.serial + " (headset by its config)";
-            lh::openvr::StockHmd::AllowHeadset(d.info.serial);
+      auto markResolved = [&](const std::string& ser, bool isHmd) {
+        pending.erase(ser);
+        if (isHmd) {
+          presence = Presence::Yes;
+          which = already ? which + " and " + ser : ser + " (headset by its config)";
+          lh::openvr::StockHmd::AllowHeadset(ser);
+        }
+      };
+
+      // 1) Immediate check against preinit / already-opened session devices (0 ms).
+      for (const auto& d : session_->Snapshot().devices) {
+        if (pending.count(d.info.serial)) {
+          markResolved(d.info.serial, d.info.role == lh::DeviceRole::Hmd);
+        }
+      }
+
+      // 2) Immediate check against SteamVR's on-disk lighthouse/<serial>/config.json cache (0 ms sleep):
+      //    resolves wired charging VIVE / Tundra trackers and previously used Index / Beyond HMDs at once.
+      if (!pending.empty()) {
+        const std::filesystem::path steamCfgRoot =
+            std::filesystem::u8path(lh::platform::SteamConfigDirectory());
+        const std::filesystem::path preinitRoot =
+            std::filesystem::u8path(SettingsPath()).parent_path() / "preinit";
+        for (auto it = pending.begin(); it != pending.end();) {
+          const std::string ser = *it;
+          std::string lowerSer = ser;
+          for (char& c : lowerSer) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+          const std::filesystem::path candidates[] = {
+              steamCfgRoot / lowerSer / "config.json",
+              steamCfgRoot / ser / "config.json",
+              preinitRoot / (ser + ".json"),
+              preinitRoot / (lowerSer + ".json"),
+          };
+          bool classified = false;
+          bool isHmd = false;
+          for (const auto& p : candidates) {
+            std::ifstream cf(p, std::ios::binary);
+            if (!cf) continue;
+            const nlohmann::json cj = nlohmann::json::parse(cf, nullptr, false);
+            if (!cj.is_object() || !cj.contains("device_class") || !cj["device_class"].is_string()) continue;
+            std::string cls = cj["device_class"].get<std::string>();
+            for (char& c : cls) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            isHmd = (cls == "hmd");
+            classified = true;
+            break;
+          }
+          if (classified) {
+            it = pending.erase(it);
+            if (isHmd) {
+              presence = Presence::Yes;
+              which = already ? which + " and " + ser : ser + " (headset by cached config)";
+              lh::openvr::StockHmd::AllowHeadset(ser);
+            }
+          } else {
+            ++it;
           }
         }
       }
+
+      // 3) Only for brand-new uncached 0x2300 devices: cap wait to 200 ms under SteamVR
+      //    (Main() + wantStock_ -> RunFrame() handles late-answering HMDs asynchronously),
+      //    keeping 2000 ms only for non-SteamVR hosts (Monado's 3 s startup window).
+      const int waitBudgetMs = steamvrHost ? 200 : 2000;
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(waitBudgetMs);
+      while (!pending.empty() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        for (const auto& d : session_->Snapshot().devices) {
+          if (!pending.count(d.info.serial)) continue;
+          markResolved(d.info.serial, d.info.role == lh::DeviceRole::Hmd);
+        }
+      }
       if (presence != Presence::Yes) {
-        Log(pending.empty() ? "wired lighthouse devices are not headsets (by their configs)"
-                            : "no config from a wired lighthouse device within 2 s; not loading the stock driver now");
+        Log(pending.empty()
+                ? "wired lighthouse devices are not headsets (by their configs)"
+                : "no config from a wired lighthouse device within " + std::to_string(waitBudgetMs) +
+                      " ms; deferring stock driver check to background");
         presence = Presence::No;
       }
     }
@@ -2179,7 +2249,7 @@ class Provider : public IServerTrackedDeviceProvider {
       try {
         const double now = session_->HostNow();
         for (auto& e : session_->PollEvents()) {
-          Log(e.level, e.text, e.serial, now);
+          Log(e.level, e.text, e.serial);
           if (g_recorder.On()) {
             char t[32];
             std::snprintf(t, sizeof t, "%.6f", now);
@@ -2816,6 +2886,12 @@ class Provider : public IServerTrackedDeviceProvider {
     const auto it = j.find(key);
     return it != j.end() && it->is_string() ? it->get<std::string>() : fallback;
   }
+  static std::string NormalizeDeviceSerialKey(std::string s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return s;
+  }
 
   // ---- base station management (settings.json "baseStations", base_station_service.hpp) ----
   struct BaseSettings {
@@ -2885,6 +2961,7 @@ class Provider : public IServerTrackedDeviceProvider {
     nlohmann::json config = {{"manage", baseSettings_.manage}, {"bases", bases}};
     const bool autoOn = baseSettings_.manage && baseSettings_.autoPower && !baseAutoOnSent_;
     if (autoOn) config["autoOn"] = true;
+    else if (!baseSettings_.manage || !baseSettings_.autoPower) config["autoOn"] = false;
     const std::string text = config.dump();
     if (text == baseConfigSent_) return;
     baseConfigSent_ = text;
@@ -2975,7 +3052,98 @@ class Provider : public IServerTrackedDeviceProvider {
         return false;
       }
       ApplyTuning(false);
+      PublishSettings();
       Log("overlay set " + key + " to " + value->dump());
+      return true;
+    }
+    if (cmd == "setDeviceTuning") {
+      const std::string targetSerial = NormalizeDeviceSerialKey(text("serial"));
+      if (targetSerial.empty()) { *error = "missing serial"; return false; }
+      const nlohmann::json& src = (j.contains("tuning") && j["tuning"].is_object()) ? j["tuning"] : j;
+      const std::string singleKey = text("key");
+      const bool validSingleKey = (singleKey == "predictionLevel" || singleKey == "antiJitterLevel" || singleKey == "antiFlyLevel");
+      if (!singleKey.empty() && !validSingleKey) { *error = "unknown device tuning key " + singleKey; return false; }
+      bool hasAny = false;
+      double patchPred = -1.0, patchJitter = -1.0, patchFly = -1.0;
+      if (validSingleKey) {
+        const auto v = j.find("value");
+        if (v == j.end() || !v->is_number()) { *error = singleKey + " takes a number"; return false; }
+        const double clamped = std::clamp(v->get<double>(), 0.0, 100.0);
+        if (singleKey == "predictionLevel") patchPred = clamped;
+        else if (singleKey == "antiJitterLevel") patchJitter = clamped;
+        else patchFly = clamped;
+        hasAny = true;
+      }
+      auto readOptNum = [&](const char* k, double& dst) {
+        const auto it = src.find(k);
+        if (it != src.end() && it->is_number()) {
+          dst = std::clamp(it->get<double>(), 0.0, 100.0);
+          hasAny = true;
+        }
+      };
+      readOptNum("predictionLevel", patchPred);
+      readOptNum("antiJitterLevel", patchJitter);
+      readOptNum("antiFlyLevel", patchFly);
+      if (!hasAny) { *error = "no tuning values provided"; return false; }
+      if (!UpdateSettings([&](nlohmann::json& s) {
+            const bool legacyStock = JsonBool(s, "stockFilter", false);
+            const auto numRoot = [&](const char* k, double fb) {
+              const auto it = s.find(k);
+              return it != s.end() && it->is_number() ? std::clamp(it->get<double>(), 0.0, 100.0) : fb;
+            };
+            const double gp = numRoot("predictionLevel", legacyStock ? 100.0 : 50.0);
+            const double gj = numRoot("antiJitterLevel", legacyStock ? 0.0 : 50.0);
+            const double gf = numRoot("antiFlyLevel", legacyStock ? 0.0 : 50.0);
+            if (!s.contains("deviceTuning") || !s["deviceTuning"].is_object()) s["deviceTuning"] = nlohmann::json::object();
+            auto& dtMap = s["deviceTuning"];
+            nlohmann::json cur = nlohmann::json::object();
+            for (auto it = dtMap.begin(); it != dtMap.end();) {
+              if (NormalizeDeviceSerialKey(it.key()) == targetSerial) {
+                if (it.value().is_object()) cur = it.value();
+                if (it.key() != targetSerial) { it = dtMap.erase(it); continue; }
+              }
+              ++it;
+            }
+            const auto numEntry = [&](const char* k, double fb) {
+              const auto it = cur.find(k);
+              return it != cur.end() && it->is_number() ? std::clamp(it->get<double>(), 0.0, 100.0) : fb;
+            };
+            const int fp = int(std::lround(patchPred >= 0.0 ? patchPred : numEntry("predictionLevel", gp)));
+            const int fj = int(std::lround(patchJitter >= 0.0 ? patchJitter : numEntry("antiJitterLevel", gj)));
+            const int ff = int(std::lround(patchFly >= 0.0 ? patchFly : numEntry("antiFlyLevel", gf)));
+            dtMap[targetSerial] = {{"predictionLevel", fp}, {"antiJitterLevel", fj}, {"antiFlyLevel", ff}};
+            return true;
+          })) {
+        *error = "couldn't save " + SettingsPath();
+        return false;
+      }
+      ApplyTuning(false);
+      PublishSettings();
+      Log("overlay setDeviceTuning " + targetSerial);
+      return true;
+    }
+    if (cmd == "clearDeviceTuning") {
+      const std::string targetSerial = NormalizeDeviceSerialKey(text("serial"));
+      if (targetSerial.empty()) { *error = "missing serial"; return false; }
+      if (!UpdateSettings([&](nlohmann::json& s) {
+            if (!s.contains("deviceTuning") || !s["deviceTuning"].is_object()) return true;
+            if (targetSerial == "*") {
+              s["deviceTuning"] = nlohmann::json::object();
+              return true;
+            }
+            auto& dtMap = s["deviceTuning"];
+            for (auto it = dtMap.begin(); it != dtMap.end();) {
+              if (NormalizeDeviceSerialKey(it.key()) == targetSerial) it = dtMap.erase(it);
+              else ++it;
+            }
+            return true;
+          })) {
+        *error = "couldn't save " + SettingsPath();
+        return false;
+      }
+      ApplyTuning(false);
+      PublishSettings();
+      Log("overlay clearDeviceTuning " + targetSerial);
       return true;
     }
     if (cmd == "record") {
@@ -3046,6 +3214,27 @@ class Provider : public IServerTrackedDeviceProvider {
       const double seconds = std::clamp(j.value("seconds", 30.0), 0.0, 300.0);
       return session_->SetPairing(text("receiver"), seconds) || (*error = "no receiver " + text("receiver"), false);
     }
+    if (cmd == "repeaterMode") {
+      const std::string receiver = text("receiver");
+      const bool enabled = j.value("enabled", true);
+      return session_->SetDoormanRepeaterMode(receiver, enabled) ||
+             (*error = "no Doorman dongle " + receiver + " (or firmware < 0x0035)", false);
+    }
+    if (cmd == "repeaters") {
+      const std::string receiver = text("receiver");
+      const uint8_t mask = static_cast<uint8_t>(j.value("mask", 0) & 0x03);
+      const bool save = j.value("save", true);
+      return session_->SetDoormanRepeaters(receiver, mask, save) ||
+             (*error = "no Doorman dongle " + receiver, false);
+    }
+    if (cmd == "repeaterRole") {
+      const std::string receiver = text("receiver");
+      const int role = j.value("role", 0);
+      const int satId = j.value("satId", 0);
+      const uint32_t mainBase = static_cast<uint32_t>(std::strtoul(text("mainBase").c_str(), nullptr, 16));
+      return session_->SetDoormanRole(receiver, role, satId, mainBase) ||
+             (*error = "no Doorman dongle " + receiver, false);
+    }
     if (cmd == "holdDongle") {
       session_->HoldDoormanDongle(text("receiver"), std::clamp(j.value("seconds", 120.0), 0.0, 600.0));
       return true;
@@ -3062,6 +3251,7 @@ class Provider : public IServerTrackedDeviceProvider {
       if (!ok) { *error = "couldn't save " + SettingsPath(); return false; }
       baseSettings_ = ReadBaseSettings();
       lastBaseSettingsRead_ = 0;
+      PublishSettings();
       return true;
     }
     if (cmd == "basePower" || cmd == "baseChannel" || cmd == "baseScan") {
@@ -3209,7 +3399,7 @@ class Provider : public IServerTrackedDeviceProvider {
   // driver_openhouse). Each value set there that settings.json doesn't have yet moves over,
   // once. Read from the file itself: SteamVR's GetBool answers false with no error for a key
   // it has no default for, which would turn options off.
-  void MigrateSteamVRSettings() {
+  void MigrateSteamVRSettings(nlohmann::json& current) {
     // <Steam>/config/, not SteamConfigDirectory() (<Steam>/config/lighthouse): there it was never found.
     const std::string path = lh::platform::SteamRoot() + "/config/steamvr.vrsettings";
     std::ifstream in(std::filesystem::u8path(path));
@@ -3217,7 +3407,7 @@ class Provider : public IServerTrackedDeviceProvider {
     const nlohmann::json vr = nlohmann::json::parse(in, nullptr, false);
     if (!vr.is_object() || !vr.contains("driver_openhouse") || !vr["driver_openhouse"].is_object()) return;
     const nlohmann::json& old = vr["driver_openhouse"];
-    const nlohmann::json current = ReadSettings();
+    if (!current.is_object()) current = nlohmann::json::object();
     auto has = [&](const std::string& key) {
       if (const char* field = MixedField(key))
         return current.contains("mixedLight") && (current["mixedLight"].is_object() ? current["mixedLight"].contains(field) : std::string(field) == "enabled");
@@ -3232,6 +3422,7 @@ class Provider : public IServerTrackedDeviceProvider {
       const auto& v = old[key];
       if (!v.is_boolean() && !v.is_number()) continue;
       values[key] = v;
+      SetSetting(current, key, v);
       moved.push_back(key);
     }
     if (moved.empty()) return;
@@ -3244,19 +3435,20 @@ class Provider : public IServerTrackedDeviceProvider {
 
   // On the driver thread: a throw from here (a filesystem call when recording starts or
   // stops) must not end it, or vrserver with it.
-  void ApplyTuning(bool first) {
+  void ApplyTuning(bool first, const nlohmann::json* preloaded = nullptr) {
     try {
-      ApplyTuningOnce(first);
+      ApplyTuningOnce(first, preloaded);
     } catch (const std::exception& e) {
       Log(std::string("applying the settings failed: ") + e.what());
     } catch (...) {
       Log("applying the settings failed");
     }
   }
-  void ApplyTuningOnce(bool first) {
+  void ApplyTuningOnce(bool first, const nlohmann::json* preloaded = nullptr) {
     (void)first;
     if (!session_) return;
-    const nlohmann::json f = ReadSettings();
+    const nlohmann::json diskSettings = preloaded ? nlohmann::json{} : ReadSettings();
+    const nlohmann::json& f = preloaded ? *preloaded : diskSettings;
     auto number = [&](const char* key, double fallback) {
       const auto it = f.find(key);
       return it != f.end() && it->is_number() ? it->get<double>() : fallback;
@@ -3275,10 +3467,35 @@ class Provider : public IServerTrackedDeviceProvider {
     const double flyPct = std::clamp(number("antiFlyLevel", defaultFly), 0.0, 100.0);
     const lh::OutputTuning tuning = lh::OutputTuning::FromSliders(predPct, jitterPct, flyPct);
     session_->SetOutputTuning(tuning);
+    std::map<std::string, lh::OutputTuning> devTunings;
+    nlohmann::json devTuningApplied = nlohmann::json::object();
+    if (const auto dt = f.find("deviceTuning"); dt != f.end() && dt->is_object()) {
+      for (const auto& [rawSer, val] : dt->items()) {
+        if (!val.is_object()) continue;
+        const std::string ser = NormalizeDeviceSerialKey(rawSer);
+        if (ser.empty()) continue;
+        auto numEntry = [&](const char* k, double fb) {
+          const auto it = val.find(k);
+          return it != val.end() && it->is_number() ? std::clamp(it->get<double>(), 0.0, 100.0) : fb;
+        };
+        const lh::OutputTuning dtOut = lh::OutputTuning::FromSliders(
+            numEntry("predictionLevel", predPct),
+            numEntry("antiJitterLevel", jitterPct),
+            numEntry("antiFlyLevel", flyPct));
+        devTunings[ser] = dtOut;
+        devTuningApplied[ser] = {
+            {"predictionLevel", int(std::lround(dtOut.predictionLevel))},
+            {"antiJitterLevel", int(std::lround(dtOut.antiJitterLevel))},
+            {"antiFlyLevel", int(std::lround(dtOut.antiFlyLevel))},
+        };
+      }
+    }
+    session_->SetDeviceOutputTunings(devTunings);
     applied_ = {
         {"predictionLevel", int(std::lround(tuning.predictionLevel))},
         {"antiJitterLevel", int(std::lround(tuning.antiJitterLevel))},
         {"antiFlyLevel", int(std::lround(tuning.antiFlyLevel))},
+        {"deviceTuning", std::move(devTuningApplied)},
         {"positionSmoothingMs", tuning.positionSmoothing * 1000},
         {"rotationSmoothingMs", tuning.rotationSmoothing * 1000},
         {"predictWithAcceleration", tuning.reportAcceleration},

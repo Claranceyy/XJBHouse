@@ -1114,6 +1114,14 @@ char* FlashWired(const json& params) {
       if (!ok) {
         failureErrors.push_back(d.serial + ": " + err);
         allOk = false;
+        if (i + 1 < chosen.size() &&
+            (!openhouse::installer::FindWiredDevicesEx(/*bootloadersOnly=*/true).empty() ||
+             err.find("Bootloader") != std::string::npos)) {
+          const std::string abortMsg = "检测到有线设备停留在 Bootloader 模式，已中止本批次后续设备刷写以避免冲突";
+          job.Log(abortMsg);
+          failureErrors.push_back(abortMsg);
+          break;
+        }
       }
     }
     if (!failureErrors.empty()) {
@@ -1245,6 +1253,12 @@ char* FlashWireless(const json& params) {
     }
     bool allOk = true;
     for (size_t i = 0; i < chosen.size(); ++i) {
+      if (i > 0 && lh::platform::VrserverRunning()) {
+        const std::string msg = "检测到 SteamVR 或本地追踪服务在批量刷写中途启动，已中止后续无线刷写";
+        job.Log(msg);
+        job.Fail(msg);
+        return false;
+      }
       const auto& [dev, file] = chosen[i];
       openhouse::installer::RadioImage rImg;
       std::string err;

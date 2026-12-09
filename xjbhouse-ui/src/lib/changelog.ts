@@ -25,6 +25,18 @@ export type InlineRun =
  */
 export const BUILTIN_CHANGELOG_ENTRIES: ReadonlyArray<ChangelogEntry> = [
   {
+    tag: 'v1.3.6.02',
+    releaseName: 'v1.3.6.02',
+    publishedAt: '2026-12-09',
+    releasePageUrl: `${RELEASE_TAG_BASE_URL}v1.3.6.02`,
+    notes: [
+      '### 本次更新亮点',
+      '- **单台追踪器独立定位调参 & 离线电量直读**：支持在「房间定位」页、「设备」页单行弹窗及 VR 悬浮窗中为每台追踪器/手柄单独覆盖「预测 / 防抖 / 防飞」参数（未覆盖设备默认跟随全局并支持一键恢复）；补齐桌面端未开 SteamVR 时 Doorman 接收器槽位与塔科夫 HUD 的无线电实时电量直读与接入前电量缓存。',
+      '- **有线无线电刷写与防抢刷根因修复**：修复 nRF 无线电跨 `CSN` 分片 DMA 回绕与命令碰撞截断（升级至 `0x6A00002E` / `0x0A00001F`），加固线刷 / OTA 前后的 SteamVR 进程互斥与原厂头显驱动非头显 PID 隐藏。',
+      '- **驱动启动削峰、句柄隔离与 PICO 眼追 / mDNS 加固**：新增 PICO Space Pro 原生 3D 眼追与 SteamVR `/eyetracking` 直通，加固 Hook 原子快路径与硬件 SEH 防护；收缩 `InitImpl()` 启动阻塞耗时，以 `STARTUPINFOEXW` 白名单严格隔离基站子进程继承句柄，加固回环 `:5353` mDNS 与 Steam Link 共存，修复日志时间戳与 OTA 静默驱动同步细节。',
+    ].join('\n'),
+  },
+  {
     tag: 'v1.3.6.01',
     releaseName: 'v1.3.6.01',
     publishedAt: '2026-12-08',

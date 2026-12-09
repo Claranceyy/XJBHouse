@@ -285,6 +285,9 @@ struct SessionOptions {
   // over-the-air updates (empty: none), and whether a radio too old to track with is updated on its own.
   std::string radioImageDir;
   bool autoRadioUpdate = false;
+  // Driver startup fast-path (vrserver): caps synchronous USB lock/open waits during Start()
+  // and hands slow endpoints to the background probe thread so Init() never trips SteamVR's watchdog.
+  bool fastStartup = false;
   // 1.0 and 2.0 base stations together, from the start (SetMixedLight changes it). In a replay
   // it sorts the recorded LH1 pulses; the light modes are the recording's.
   MixedLightOptions mixedLight;
@@ -424,6 +427,13 @@ class Session {
   virtual void SetOutputTuning(const OutputTuning& tuning) {
     SetOutputTuning(tuning.positionSmoothing, tuning.rotationSmoothing, tuning.reportAcceleration);
   }
+  // Per-device output tuning overrides keyed by serial (e.g. "LHR-4B7A3AB9").
+  // Devices not present in `overrides` inherit the global `SetOutputTuning` values.
+  virtual void SetDeviceOutputTunings(const std::map<std::string, OutputTuning>& overrides) { (void)overrides; }
+  virtual OutputTuning EffectiveOutputTuning(const std::string& serial) const {
+    (void)serial;
+    return {};
+  }
   // 标记当前作为空间校准基准的追踪器序列号（如绑头持续校准 TK、静态采样目标 TK）：
   // 这些设备与 HMD 一样自动豁免手感滑条的平滑、静止锁与抑过冲限幅，避免相位滞后或静止锁污染对齐解算。
   virtual void SetCalibrationExemptDevices(const std::vector<std::string>& serials) { (void)serials; }
@@ -479,6 +489,26 @@ class Session {
   virtual void HoldDoormanDongle(const std::string& serial, double seconds) { (void)serial; (void)seconds; }
   // openhouse: the role and repeater status of each Doorman Dongle whose firmware has repeaters.
   virtual std::vector<DoormanRepeaterStatus> DoormanDongles() const { return {}; }
+  // openhouse: control Doorman repeater mode (cmd 0x31), main repeater slot mask (cmd 0x3C),
+  // and explicit role (cmd 0x3F) through the driver's own iface 0 handle while SteamVR is running.
+  virtual bool SetDoormanRepeaterMode(const std::string& serial, bool enabled) {
+    (void)serial;
+    (void)enabled;
+    return false;
+  }
+  virtual bool SetDoormanRepeaters(const std::string& serial, uint8_t mask, bool save) {
+    (void)serial;
+    (void)mask;
+    (void)save;
+    return false;
+  }
+  virtual bool SetDoormanRole(const std::string& serial, int role, int satId, uint32_t mainBase) {
+    (void)serial;
+    (void)role;
+    (void)satId;
+    (void)mainBase;
+    return false;
+  }
   // Stores a name on an openhouse slot ("OHDG-.../3"); false if there's no such slot.
   virtual bool SetReceiverName(const std::string& receiver, const std::string& name) = 0;
   // Pairing mode on a receiver for `seconds` (0 leaves it); false if not plugged in.

@@ -3851,6 +3851,10 @@ void Ui::StartBankUpdate(std::shared_ptr<Dongle> dongle, const fs::path& dir, co
     updateStatus_ = s;
     updateError_ = error;
   };
+  if (lh::platform::VrserverRunning()) {
+    set("Close SteamVR before updating receiver firmware", true);
+    return;
+  }
   std::vector<uint8_t> image;
   if (!lh::dongle_firmware::Read(dir, board, entry, &image) || image.size() < 1024) {
     set("Can't read " + entry + " from " + lh::doorman_boards::ZipName(board), true);
@@ -3866,13 +3870,17 @@ void Ui::StartBankUpdate(std::shared_ptr<Dongle> dongle, const fs::path& dir, co
 void Ui::StartUpdate(std::shared_ptr<Dongle> dongle, const std::string& file) {
   if (updating_) return;
   if (updater_.joinable()) updater_.join();
-  updating_ = true;
-  const auto d = dongle->Snapshot();
   const auto set = [this](const std::string& message, bool error = false) {
     std::lock_guard lock(updateMutex_);
     updateError_ = error;
     updateStatus_ = message;
   };
+  if (lh::platform::VrserverRunning()) {
+    set("Close SteamVR before updating receiver firmware", true);
+    return;
+  }
+  updating_ = true;
+  const auto d = dongle->Snapshot();
   set("Identifying the selected receiver...");
   updater_ = std::thread([this, serial = dongle->Serial(), board = d.board, sd = d.softdeviceVariant, file, set] {
     try {

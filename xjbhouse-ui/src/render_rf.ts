@@ -815,8 +815,17 @@ export class RfAndTopologyRenderer {
     timeSec: number,
     mainLabel: string,
     hasRepeater: boolean,
-    slots: Array<{ slot: number; name: string; rssi: number; relayPerSec: number; active: boolean; used: boolean }>,
+    slots: Array<{
+      slot: number;
+      name: string;
+      rssi: number;
+      relayPerSec: number;
+      relaySharePct?: number;
+      active: boolean;
+      used: boolean;
+    }>,
     isDark: boolean,
+    relaying = false,
   ): void {
     const dpr = window.devicePixelRatio || 1;
     syncCanvasBackingSize(canvas, dpr);
@@ -836,94 +845,248 @@ export class RfAndTopologyRenderer {
       return;
     }
 
-    const mainPos = { x: w * 0.16, y: hasRepeater ? h * 0.42 : h * 0.5 };
-    const repPos = { x: w * 0.36, y: h * 0.78 };
+    const directStroke = isDark ? 'rgba(104, 174, 162, 0.50)' : 'rgba(54, 124, 114, 0.48)';
+    const directPulse = isDark ? '#68aea2' : '#367c72';
+    const relayStroke = isDark ? 'rgba(245, 158, 11, 0.56)' : 'rgba(217, 119, 6, 0.52)';
+    const relayStandbyStroke = isDark ? 'rgba(212, 212, 216, 0.28)' : 'rgba(82, 82, 91, 0.24)';
+    const relayPulse = isDark ? '#f59e0b' : '#d97706';
 
+    const anySlotRelaying =
+      hasRepeater &&
+      slots.some((sl) => sl.active && (sl.relayPerSec > 0.5 || (sl.relaySharePct ?? 0) > 0.5));
+    const backhaulActive = hasRepeater && (relaying || anySlotRelaying);
+
+    const mainPos = { x: w * 0.145, y: hasRepeater ? h * 0.28 : h * 0.50 };
+    const repPos = { x: w * 0.285, y: h * 0.65 };
+    const sx = w * 0.49;
+
+    // 1. Repeater -> Main backhaul link (relayed recovery packets only)
     if (hasRepeater) {
-      ctx.strokeStyle = isDark ? 'rgba(104, 174, 162, 0.44)' : 'rgba(54, 124, 114, 0.42)';
-      ctx.lineWidth = 1.5 * dpr;
+      ctx.save();
+      ctx.strokeStyle = backhaulActive ? relayStroke : relayStandbyStroke;
+      ctx.lineWidth = (backhaulActive ? 1.8 : 1.3) * dpr;
+      if (!backhaulActive) {
+        ctx.setLineDash([4 * dpr, 3.5 * dpr]);
+      }
       ctx.beginPath();
-      ctx.moveTo(mainPos.x, mainPos.y);
-      ctx.lineTo(repPos.x, repPos.y);
+      ctx.moveTo(repPos.x, repPos.y);
+      ctx.lineTo(mainPos.x, mainPos.y);
       ctx.stroke();
+      ctx.restore();
+
+      if (backhaulActive) {
+        const u = (timeSec * 0.95) % 1;
+        const bx = repPos.x + (mainPos.x - repPos.x) * u;
+        const by = repPos.y + (mainPos.y - repPos.y) * u;
+        const ps = 4.6 * dpr;
+        ctx.fillStyle = relayPulse;
+        ctx.fillRect(bx - ps * 0.5, by - ps * 0.5, ps, ps);
+      }
     }
 
+    // 2. Per-slot parallel links:
+    //    - Active trackers ALWAYS stream directly to the Main dongle (primary teal link).
+    //    - When a repeater recovers missed packets for a slot, draw a parallel dashed amber
+    //      recovery arc Tracker -> Repeater (which then forwards to Main along the backhaul).
+    const topPad = hasRepeater ? 0.09 : 0.10;
+    const spanY = hasRepeater ? 0.78 : 0.80;
     slots.forEach((sl, idx) => {
-      const sx = w * 0.54;
-      const sy = h * (0.1 + (idx / Math.max(1, slots.length - 1)) * 0.8);
-      const viaRep = hasRepeater && sl.relayPerSec > 0.5;
-      const hub = viaRep ? repPos : mainPos;
+      const sy = h * (topPad + (idx / Math.max(1, slots.length - 1)) * spanY);
+      const viaRep =
+        hasRepeater &&
+        sl.active &&
+        (sl.relayPerSec > 0.5 || (sl.relaySharePct ?? 0) > 0.5);
 
+      // 2a. Primary direct link: Tracker -> Main
       ctx.strokeStyle = !sl.active
-        ? isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(24, 24, 27, 0.10)'
-        : viaRep
-          ? isDark ? 'rgba(212, 212, 216, 0.44)' : 'rgba(82, 82, 91, 0.42)'
-          : isDark ? 'rgba(104, 174, 162, 0.48)' : 'rgba(54, 124, 114, 0.46)';
+        ? isDark
+          ? 'rgba(255, 255, 255, 0.08)'
+          : 'rgba(24, 24, 27, 0.10)'
+        : directStroke;
       ctx.lineWidth = 1.3 * dpr;
       ctx.beginPath();
-      ctx.moveTo(hub.x, hub.y);
-      ctx.lineTo(sx, sy);
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(mainPos.x, mainPos.y);
       ctx.stroke();
 
       if (sl.active) {
         const u = (timeSec * 0.85 + idx * 0.13) % 1;
-        const px = sx + (hub.x - sx) * u;
-        const py = sy + (hub.y - sy) * u;
-        const ps = 4.5 * dpr;
-        ctx.fillStyle = viaRep
-          ? isDark ? '#d4d4d8' : '#3f3f46'
-          : isDark ? '#68aea2' : '#367c72';
+        const px = sx + (mainPos.x - sx) * u;
+        const py = sy + (mainPos.y - sy) * u;
+        const ps = 4.2 * dpr;
+        ctx.fillStyle = directPulse;
         ctx.fillRect(px - ps * 0.5, py - ps * 0.5, ps, ps);
       }
 
-      const ns = 7 * dpr;
+      // 2b. Parallel relay recovery arc: Tracker -> Repeater (only for packets missed by Main)
+      if (viaRep) {
+        const cx = (sx + repPos.x) * 0.5;
+        const cy = Math.max(sy, repPos.y) + 12 * dpr;
+        ctx.save();
+        ctx.strokeStyle = relayStroke;
+        ctx.lineWidth = 1.25 * dpr;
+        ctx.setLineDash([3.5 * dpr, 3 * dpr]);
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.quadraticCurveTo(cx, cy, repPos.x, repPos.y);
+        ctx.stroke();
+        ctx.restore();
+
+        const u = (timeSec * 0.75 + idx * 0.19 + 0.35) % 1;
+        const inv = 1 - u;
+        const rx = inv * inv * sx + 2 * inv * u * cx + u * u * repPos.x;
+        const ry = inv * inv * sy + 2 * inv * u * cy + u * u * repPos.y;
+        const ps = 3.8 * dpr;
+        ctx.fillStyle = relayPulse;
+        ctx.fillRect(rx - ps * 0.5, ry - ps * 0.5, ps, ps);
+      }
+
+      // 2c. Slot node + crisp non-overlapping label
+      const ns = 6.5 * dpr;
       ctx.fillStyle = sl.active
-        ? isDark ? '#68aea2' : '#367c72'
+        ? directPulse
         : sl.used
-          ? isDark ? '#a1a1aa' : '#52525b'
-          : isDark ? '#27272a' : '#d4d4d8';
+          ? isDark
+            ? '#a1a1aa'
+            : '#52525b'
+          : isDark
+            ? '#27272a'
+            : '#d4d4d8';
       ctx.fillRect(sx - ns * 0.5, sy - ns * 0.5, ns, ns);
       if (sl.active || sl.used) {
         ctx.strokeStyle = sl.active
-          ? isDark ? 'rgba(244, 244, 245, 0.28)' : 'rgba(24, 24, 27, 0.22)'
-          : isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(24, 24, 27, 0.14)';
+          ? isDark
+            ? 'rgba(244, 244, 245, 0.28)'
+            : 'rgba(24, 24, 27, 0.22)'
+          : isDark
+            ? 'rgba(255, 255, 255, 0.14)'
+            : 'rgba(24, 24, 27, 0.14)';
         ctx.lineWidth = 1 * dpr;
-        ctx.strokeRect(sx - ns * 0.5 - 0.5 * dpr, sy - ns * 0.5 - 0.5 * dpr, ns + 1 * dpr, ns + 1 * dpr);
+        ctx.strokeRect(
+          sx - ns * 0.5 - 0.5 * dpr,
+          sy - ns * 0.5 - 0.5 * dpr,
+          ns + 1 * dpr,
+          ns + 1 * dpr,
+        );
       }
 
+      const fontSize = Math.round(10 * dpr);
+      ctx.font = `600 ${fontSize}px ui-monospace, SFMono-Regular, Consolas, monospace`;
+      const maxLabelW = Math.max(40 * dpr, w - (sx + 10 * dpr) - 6 * dpr);
+      const relayTag = viaRep
+        ? sl.relaySharePct && sl.relaySharePct >= 0.5
+          ? ` 补${Math.round(sl.relaySharePct)}%`
+          : ` +${Math.round(sl.relayPerSec)}/s`
+        : '';
+      const rssiTxt = sl.active && sl.rssi ? ` ${sl.rssi}dBm` : sl.used ? ' 离线' : '';
+      const suffix = `${rssiTxt}${relayTag}`;
+      const suffixW = ctx.measureText(suffix).width;
+      const prefixBase = `S${sl.slot} `;
+      let nameTxt = sl.name;
+      while (
+        nameTxt.length > 2 &&
+        ctx.measureText(`${prefixBase}${nameTxt}`).width + suffixW > maxLabelW
+      ) {
+        nameTxt = `${nameTxt.slice(0, Math.max(1, nameTxt.length - 2))}…`;
+      }
+
+      const labelX = sx + 9 * dpr;
+      const labelY = sy + 3.5 * dpr;
+      const mainPart = `${prefixBase}${nameTxt}${rssiTxt}`;
       ctx.fillStyle = sl.active
-        ? isDark ? '#f4f4f5' : '#09090b'
-        : isDark ? '#a1a1aa' : '#52525b';
-      ctx.font = `600 ${Math.round(10.5 * dpr)}px ui-monospace, SFMono-Regular, Consolas, monospace`;
-      const shortName = sl.name.length > 12 ? `${sl.name.slice(0, 10)}…` : sl.name;
-      const rssiTxt = sl.active && sl.rssi ? ` · ${sl.rssi}dBm` : sl.used ? ' · 离线' : '';
-      ctx.fillText(`S${sl.slot} ${shortName}${rssiTxt}`, sx + 10 * dpr, sy + 3.5 * dpr);
+        ? isDark
+          ? '#f4f4f5'
+          : '#09090b'
+        : isDark
+          ? '#a1a1aa'
+          : '#52525b';
+      ctx.fillText(mainPart, labelX, labelY);
+
+      if (relayTag) {
+        const mainW = ctx.measureText(mainPart).width;
+        ctx.fillStyle = relayPulse;
+        ctx.fillText(relayTag, labelX + mainW, labelY);
+      }
     });
 
-    const ms = 13 * dpr;
+    // 3. Main Dongle Hub Node
+    const ms = 12 * dpr;
     ctx.fillStyle = isDark ? 'rgba(104, 174, 162, 0.14)' : 'rgba(54, 124, 114, 0.12)';
     ctx.fillRect(mainPos.x - ms, mainPos.y - ms, ms * 2, ms * 2);
     ctx.strokeStyle = isDark ? 'rgba(244, 244, 245, 0.28)' : 'rgba(24, 24, 27, 0.24)';
     ctx.lineWidth = 1.1 * dpr;
-    ctx.strokeRect(mainPos.x - ms + 0.5 * dpr, mainPos.y - ms + 0.5 * dpr, ms * 2 - 1 * dpr, ms * 2 - 1 * dpr);
-    ctx.fillStyle = isDark ? '#68aea2' : '#367c72';
+    ctx.strokeRect(
+      mainPos.x - ms + 0.5 * dpr,
+      mainPos.y - ms + 0.5 * dpr,
+      ms * 2 - 1 * dpr,
+      ms * 2 - 1 * dpr,
+    );
+    ctx.fillStyle = directPulse;
     ctx.fillRect(mainPos.x - ms * 0.46, mainPos.y - ms * 0.46, ms * 0.92, ms * 0.92);
     ctx.fillStyle = isDark ? '#f4f4f5' : '#18181b';
-    ctx.font = `700 ${Math.round(11.5 * dpr)}px Inter, sans-serif`;
+    ctx.font = `700 ${Math.round(11 * dpr)}px Inter, sans-serif`;
     ctx.textAlign = 'center';
-    ctx.fillText(mainLabel, mainPos.x, mainPos.y - 19 * dpr);
+    const shortMain = mainLabel.length > 14 ? `${mainLabel.slice(0, 12)}…` : mainLabel;
+    ctx.fillText(shortMain, mainPos.x, mainPos.y - 17 * dpr);
 
+    // 4. Repeater Node + bottom-left legend
     if (hasRepeater) {
-      const rs = 11 * dpr;
-      ctx.fillStyle = isDark ? 'rgba(228, 228, 231, 0.10)' : 'rgba(39, 39, 42, 0.08)';
+      const rs = 10.5 * dpr;
+      ctx.fillStyle = backhaulActive
+        ? isDark
+          ? 'rgba(245, 158, 11, 0.14)'
+          : 'rgba(217, 119, 6, 0.10)'
+        : isDark
+          ? 'rgba(228, 228, 231, 0.10)'
+          : 'rgba(39, 39, 42, 0.08)';
       ctx.fillRect(repPos.x - rs, repPos.y - rs, rs * 2, rs * 2);
-      ctx.strokeStyle = isDark ? 'rgba(228, 228, 231, 0.34)' : 'rgba(39, 39, 42, 0.28)';
+      ctx.strokeStyle = backhaulActive
+        ? relayStroke
+        : isDark
+          ? 'rgba(228, 228, 231, 0.34)'
+          : 'rgba(39, 39, 42, 0.28)';
       ctx.lineWidth = 1.1 * dpr;
-      ctx.strokeRect(repPos.x - rs + 0.5 * dpr, repPos.y - rs + 0.5 * dpr, rs * 2 - 1 * dpr, rs * 2 - 1 * dpr);
-      ctx.fillStyle = isDark ? '#d4d4d8' : '#3f3f46';
+      ctx.strokeRect(
+        repPos.x - rs + 0.5 * dpr,
+        repPos.y - rs + 0.5 * dpr,
+        rs * 2 - 1 * dpr,
+        rs * 2 - 1 * dpr,
+      );
+      ctx.fillStyle = backhaulActive
+        ? relayPulse
+        : isDark
+          ? '#d4d4d8'
+          : '#3f3f46';
       ctx.fillRect(repPos.x - rs * 0.46, repPos.y - rs * 0.46, rs * 0.92, rs * 0.92);
       ctx.fillStyle = isDark ? '#e4e4e7' : '#18181b';
-      ctx.fillText('无线中继器', repPos.x, repPos.y - 16 * dpr);
+      ctx.font = `700 ${Math.round(10.5 * dpr)}px Inter, sans-serif`;
+      ctx.fillText(backhaulActive ? '无线中继 · 补包' : '无线中继 · 待命', repPos.x, repPos.y + 21 * dpr);
+
+      // Compact bottom-left legend explaining parallel direct + relay recovery data paths
+      const ly = h - 9 * dpr;
+      const lx = 10 * dpr;
+      ctx.textAlign = 'start';
+      ctx.font = `600 ${Math.round(9.5 * dpr)}px Inter, sans-serif`;
+      ctx.strokeStyle = directPulse;
+      ctx.lineWidth = 2 * dpr;
+      ctx.beginPath();
+      ctx.moveTo(lx, ly - 3 * dpr);
+      ctx.lineTo(lx + 11 * dpr, ly - 3 * dpr);
+      ctx.stroke();
+      ctx.fillStyle = isDark ? '#a1a1aa' : '#52525b';
+      ctx.fillText('直连主收', lx + 14 * dpr, ly);
+
+      const lx2 = lx + 64 * dpr;
+      ctx.save();
+      ctx.strokeStyle = relayPulse;
+      ctx.lineWidth = 2 * dpr;
+      ctx.setLineDash([3 * dpr, 2 * dpr]);
+      ctx.beginPath();
+      ctx.moveTo(lx2, ly - 3 * dpr);
+      ctx.lineTo(lx2 + 11 * dpr, ly - 3 * dpr);
+      ctx.stroke();
+      ctx.restore();
+      ctx.fillText('中继补包', lx2 + 14 * dpr, ly);
     }
     ctx.textAlign = 'start';
   }

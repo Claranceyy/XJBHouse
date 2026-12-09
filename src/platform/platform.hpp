@@ -1,5 +1,6 @@
 // Platform services shared by transport, runtime and the OpenVR wrapper.
 #pragma once
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -245,6 +246,9 @@ inline bool VrserverRunning() {
   if (Process32FirstW(snapshot, &entry)) do {
     if (entry.th32ProcessID == selfPid) continue;
     if (_wcsicmp(entry.szExeFile, L"vrserver.exe") == 0 ||
+        _wcsicmp(entry.szExeFile, L"vrstartup.exe") == 0 ||
+        _wcsicmp(entry.szExeFile, L"vrmonitor.exe") == 0 ||
+        _wcsicmp(entry.szExeFile, L"lighthouse_watchman_update.exe") == 0 ||
         _wcsicmp(entry.szExeFile, L"monado-service.exe") == 0 ||
         _wcsicmp(entry.szExeFile, L"lhsession.exe") == 0) {
       found = true;
@@ -264,7 +268,9 @@ inline bool VrserverRunning() {
     const auto exe = std::filesystem::read_symlink(entry.path() / "exe", error);
     if (!error) {
       const auto name = exe.filename();
-      if (name == "vrserver" || name == "monado-service" || name == "wivrn-server" || name == "lhsession") return true;
+      if (name == "vrserver" || name == "vrstartup" || name == "vrmonitor" ||
+          name == "lighthouse_watchman_update" || name == "monado-service" ||
+          name == "wivrn-server" || name == "lhsession") return true;
     }
     error.clear();
   }
@@ -284,10 +290,10 @@ class FirmwareFlashLock {
   // Non-blocking probe: returns true if ANY process/holder currently holds the exclusive flash lock.
   static bool IsLocked() {
     FirmwareFlashLock probe;
-    return !probe.TryAcquire();
+    return !probe.TryAcquire(0);
   }
 
-  bool TryAcquire() {
+  bool TryAcquire(int retries = 3) {
 #ifdef _WIN32
     if (file_ != INVALID_HANDLE_VALUE) return true;
     const wchar_t* local = _wgetenv(L"LOCALAPPDATA");
@@ -298,8 +304,13 @@ class FirmwareFlashLock {
     std::filesystem::create_directories(dir, ec);
     if (ec) return false;
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, FALSE};
-    HANDLE h = CreateFileW((dir / L"firmware_flash.lock").c_str(), GENERIC_READ | GENERIC_WRITE, 0, &sa,
-                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int attempt = 0;; ++attempt) {
+      h = CreateFileW((dir / L"firmware_flash.lock").c_str(), GENERIC_READ | GENERIC_WRITE, 0, &sa,
+                      OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (h != INVALID_HANDLE_VALUE || attempt >= retries || GetLastError() != ERROR_SHARING_VIOLATION) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
     if (h == INVALID_HANDLE_VALUE) return false;
     file_ = h;
     return true;
@@ -318,12 +329,16 @@ class FirmwareFlashLock {
     const std::filesystem::path lockPath = dir / "firmware_flash.lock";
     const int fd = ::open(lockPath.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) return false;
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
-      ::close(fd);
-      return false;
+    for (int attempt = 0;; ++attempt) {
+      if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+        fd_ = fd;
+        return true;
+      }
+      if (attempt >= retries || (errno != EWOULDBLOCK && errno != EAGAIN)) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    fd_ = fd;
-    return true;
+    ::close(fd);
+    return false;
 #endif
   }
 

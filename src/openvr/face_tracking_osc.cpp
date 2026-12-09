@@ -36,12 +36,29 @@ namespace {
 #ifdef _WIN32
 using NativeSocket = SOCKET;
 constexpr NativeSocket kInvalidSock = INVALID_SOCKET;
+#ifndef WSA_FLAG_NO_HANDLE_INHERIT
+#define WSA_FLAG_NO_HANDLE_INHERIT 0x80
+#endif
 void CloseNativeSock(NativeSocket s) {
   if (s != INVALID_SOCKET) ::closesocket(s);
 }
 void SetNonBlocking(NativeSocket s) {
   u_long nb = 1;
   ::ioctlsocket(s, FIONBIO, &nb);
+}
+void PreventSocketInherit(NativeSocket s) {
+  if (s != INVALID_SOCKET) {
+    ::SetHandleInformation(reinterpret_cast<HANDLE>(s), HANDLE_FLAG_INHERIT, 0);
+  }
+}
+NativeSocket CreateNoInheritSocket(int type, int proto) {
+  NativeSocket s = ::WSASocketW(
+      AF_INET, type, proto, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+  if (s == INVALID_SOCKET) {
+    s = ::WSASocketW(AF_INET, type, proto, nullptr, 0, WSA_FLAG_OVERLAPPED);
+  }
+  PreventSocketInherit(s);
+  return s;
 }
 #else
 using NativeSocket = int;
@@ -52,6 +69,21 @@ void CloseNativeSock(NativeSocket s) {
 void SetNonBlocking(NativeSocket s) {
   int flags = ::fcntl(s, F_GETFL, 0);
   if (flags >= 0) ::fcntl(s, F_SETFL, flags | O_NONBLOCK);
+}
+void PreventSocketInherit(NativeSocket s) {
+  if (s >= 0) {
+    const int fdFlags = ::fcntl(s, F_GETFD, 0);
+    if (fdFlags >= 0) ::fcntl(s, F_SETFD, fdFlags | FD_CLOEXEC);
+  }
+}
+NativeSocket CreateNoInheritSocket(int type, int proto) {
+#ifdef SOCK_CLOEXEC
+  NativeSocket sCloexec = ::socket(AF_INET, type | SOCK_CLOEXEC, proto);
+  if (sCloexec >= 0) return sCloexec;
+#endif
+  NativeSocket s = ::socket(AF_INET, type, proto);
+  PreventSocketInherit(s);
+  return s;
 }
 #endif
 
@@ -271,7 +303,7 @@ std::vector<uint8_t> BuildMdnsServicePacket(
   return pkt;
 }
 
-std::vector<uint8_t> BuildMdnsPtrQuery(std::string_view serviceType) {
+std::vector<uint8_t> BuildMdnsPtrQuery(std::string_view serviceType, bool unicastResponse = false) {
   std::vector<uint8_t> pkt;
   pkt.reserve(64);
   AppendBE16(pkt, 0);
@@ -281,8 +313,8 @@ std::vector<uint8_t> BuildMdnsPtrQuery(std::string_view serviceType) {
   AppendBE16(pkt, 0);
   AppendBE16(pkt, 0);
   AppendDnsName(pkt, serviceType);
-  AppendBE16(pkt, 12);  // PTR
-  AppendBE16(pkt, 1);   // IN
+  AppendBE16(pkt, 12);                                  // PTR
+  AppendBE16(pkt, unicastResponse ? 0x8001u : 0x0001u); // IN (+ QU unicast response when on ephemeral port)
   return pkt;
 }
 
@@ -354,9 +386,8 @@ bool MdnsQueryMatchesOurService(const uint8_t* pkt, size_t pktLen, bool& outUnic
     if ((qclass & 0x7FFFu) != 1) continue;
     const bool hit =
         (EqualsNoCaseAscii(qname, "_oscjson._tcp.local") && (qtype == 12 || qtype == 255)) ||
-        (EqualsNoCaseAscii(qname, "_osc._udp.local") && (qtype == 12 || qtype == 255)) ||
-        (EqualsNoCaseAscii(qname, "XJBHouse-FaceTracking._oscjson._tcp.local") && (qtype == 33 || qtype == 16 || qtype == 255)) ||
-        (EqualsNoCaseAscii(qname, "XJBHouse-FaceTracking._osc._udp.local") && (qtype == 33 || qtype == 16 || qtype == 255)) ||
+        (EqualsNoCaseAscii(qname, "XJBHouse-FaceTracking._oscjson._tcp.local") &&
+         (qtype == 33 || qtype == 16 || qtype == 255)) ||
         (EqualsNoCaseAscii(qname, "xjbhouse-ft.local") && (qtype == 1 || qtype == 255));
     if (hit) {
       matched = true;
@@ -1187,7 +1218,7 @@ bool OscQueryServer::Start(AvatarChangeCallback onAvatarChange) {
 #endif
 
   // 1) Ephemeral TCP HTTP socket on 127.0.0.1:0
-  NativeSocket tcp = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  NativeSocket tcp = CreateNoInheritSocket(SOCK_STREAM, IPPROTO_TCP);
   if (tcp == kInvalidSock) {
     Stop();
     return false;
@@ -1209,7 +1240,7 @@ bool OscQueryServer::Start(AvatarChangeCallback onAvatarChange) {
   tcpSock_ = static_cast<intptr_t>(tcp);
 
   // 2) Ephemeral UDP OSC receive socket on 127.0.0.1:0
-  NativeSocket udp = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  NativeSocket udp = CreateNoInheritSocket(SOCK_DGRAM, IPPROTO_UDP);
   if (udp == kInvalidSock) {
     Stop();
     return false;
@@ -1229,56 +1260,69 @@ bool OscQueryServer::Start(AvatarChangeCallback onAvatarChange) {
   udpPort_.store(ntohs(uaddr.sin_port), std::memory_order_relaxed);
   udpSock_ = static_cast<intptr_t>(udp);
 
-  // 3) Bidirectional mDNS socket (UDP multicast 224.0.0.251:5353):
-  //    advertises XJBHouse-FaceTracking AND discovers VRChat / XJBMocap OSCQuery peers.
+  // 3) Loopback-scoped bidirectional mDNS socket (224.0.0.251:5353 on 127.0.0.1 only):
+  //    coexists cleanly with Steam Link on LAN :5353 (never steals physical NIC unicast packets
+  //    or broadcasts 127.0.0.1 records onto Wi-Fi/Ethernet), and falls back to 127.0.0.1:0 + QU
+  //    unicast queries if another local app holds 127.0.0.1:5353 exclusively.
   mdnsBound_ = false;
-  NativeSocket mdns = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  mdnsMulticast5353_ = false;
+  NativeSocket mdns = CreateNoInheritSocket(SOCK_DGRAM, IPPROTO_UDP);
   if (mdns != kInvalidSock) {
     int reuse = 1;
     ::setsockopt(mdns, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
 #if !defined(_WIN32) && defined(SO_REUSEPORT)
     ::setsockopt(mdns, SOL_SOCKET, SO_REUSEPORT, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
 #endif
+#ifdef _WIN32
+    // Winsock2 requires 4-byte DWORD for IP_MULTICAST_TTL / IP_MULTICAST_LOOP (1-byte fails with WSAEFAULT).
+    DWORD ttl = 255;
+    DWORD loop = 1;
+#else
     unsigned char ttl = 255;
-    ::setsockopt(mdns, IPPROTO_IP, IP_MULTICAST_TTL, reinterpret_cast<const char*>(&ttl), sizeof(ttl));
     unsigned char loop = 1;
+#endif
+    ::setsockopt(mdns, IPPROTO_IP, IP_MULTICAST_TTL, reinterpret_cast<const char*>(&ttl), sizeof(ttl));
     ::setsockopt(mdns, IPPROTO_IP, IP_MULTICAST_LOOP, reinterpret_cast<const char*>(&loop), sizeof(loop));
+
+    in_addr loopIf{};
+    loopIf.s_addr = htonl(INADDR_LOOPBACK);
+    ::setsockopt(mdns, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&loopIf), sizeof(loopIf));
     SetNonBlocking(mdns);
 
     sockaddr_in mbind{};
     mbind.sin_family = AF_INET;
+#ifdef _WIN32
+    mbind.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+#else
+    // Linux filters multicast 224.0.0.251 destination if sin_addr is 127.0.0.1; membership below stays loopback-only.
     mbind.sin_addr.s_addr = htonl(INADDR_ANY);
+#endif
     mbind.sin_port = htons(5353);
     if (::bind(mdns, reinterpret_cast<sockaddr*>(&mbind), sizeof(mbind)) == 0) {
       mdnsBound_ = true;
-      auto joinGroup = [&](in_addr ifAddr) {
-        ip_mreq mreq{};
-        ::inet_pton(AF_INET, "224.0.0.251", &mreq.imr_multiaddr);
-        mreq.imr_interface = ifAddr;
-        ::setsockopt(mdns, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq));
-      };
-      in_addr anyIf{};
-      anyIf.s_addr = htonl(INADDR_ANY);
-      joinGroup(anyIf);
-      in_addr loopIf{};
-      loopIf.s_addr = htonl(INADDR_LOOPBACK);
-      joinGroup(loopIf);
-#ifdef _WIN32
-      INTERFACE_INFO ifaces[32]{};
-      DWORD bytesRet = 0;
-      if (::WSAIoctl(mdns, SIO_GET_INTERFACE_LIST, nullptr, 0, ifaces, sizeof(ifaces), &bytesRet, nullptr, nullptr) == 0) {
-        const size_t cnt = bytesRet / sizeof(INTERFACE_INFO);
-        for (size_t i = 0; i < cnt; ++i) {
-          const u_long fl = ifaces[i].iiFlags;
-          if ((fl & IFF_UP) && (fl & IFF_MULTICAST) && !(fl & IFF_LOOPBACK) &&
-              ifaces[i].iiAddress.Address.sa_family == AF_INET) {
-            joinGroup(ifaces[i].iiAddress.AddressIn.sin_addr);
-          }
-        }
+      mdnsMulticast5353_ = true;
+      ip_mreq mreq{};
+      ::inet_pton(AF_INET, "224.0.0.251", &mreq.imr_multiaddr);
+      mreq.imr_interface = loopIf;
+      ::setsockopt(mdns, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq));
+    } else {
+      // Non-fatal fallback: bind ephemeral loopback port so QU unicast responses reach select().
+      sockaddr_in eph{};
+      eph.sin_family = AF_INET;
+      eph.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      eph.sin_port = 0;
+      if (::bind(mdns, reinterpret_cast<sockaddr*>(&eph), sizeof(eph)) == 0) {
+        mdnsBound_ = true;
+        mdnsMulticast5353_ = false;
       }
-#endif
     }
-    mdnsSock_ = static_cast<intptr_t>(mdns);
+
+    if (mdnsBound_) {
+      mdnsSock_ = static_cast<intptr_t>(mdns);
+    } else {
+      CloseNativeSock(mdns);
+      mdnsSock_ = -1;
+    }
   }
 
   thread_ = std::thread([this] {
@@ -1309,6 +1353,7 @@ void OscQueryServer::Stop() {
     mdnsSock_ = -1;
   }
   mdnsBound_ = false;
+  mdnsMulticast5353_ = false;
   httpPort_.store(0, std::memory_order_relaxed);
   udpPort_.store(0, std::memory_order_relaxed);
   {
@@ -1325,60 +1370,46 @@ void OscQueryServer::Stop() {
 }
 
 void OscQueryServer::SendMdnsPacket(const std::vector<uint8_t>& pkt) {
-  if (mdnsSock_ == -1 || pkt.empty()) return;
+  if (mdnsSock_ == -1 || !mdnsBound_ || pkt.empty()) return;
 
   sockaddr_in dst{};
   dst.sin_family = AF_INET;
   dst.sin_port = htons(5353);
   ::inet_pton(AF_INET, "224.0.0.251", &dst.sin_addr);
 
-  auto sendOnce = [&]() {
-    ::sendto(
-        static_cast<NativeSocket>(mdnsSock_),
-        reinterpret_cast<const char*>(pkt.data()),
-        static_cast<int>(pkt.size()),
-        0,
-        reinterpret_cast<const sockaddr*>(&dst),
-        sizeof(dst));
-  };
-
-  in_addr ifAny{};
-  ifAny.s_addr = htonl(INADDR_ANY);
+  in_addr ifLoop{};
+  ifLoop.s_addr = htonl(INADDR_LOOPBACK);
   ::setsockopt(
       static_cast<NativeSocket>(mdnsSock_),
       IPPROTO_IP,
       IP_MULTICAST_IF,
-      reinterpret_cast<const char*>(&ifAny),
-      sizeof(ifAny));
-  sendOnce();
-
-  in_addr ifLoop{};
-  ifLoop.s_addr = htonl(INADDR_LOOPBACK);
-  if (::setsockopt(
-          static_cast<NativeSocket>(mdnsSock_),
-          IPPROTO_IP,
-          IP_MULTICAST_IF,
-          reinterpret_cast<const char*>(&ifLoop),
-          sizeof(ifLoop)) == 0) {
-    sendOnce();
-  }
+      reinterpret_cast<const char*>(&ifLoop),
+      sizeof(ifLoop));
+  ::sendto(
+      static_cast<NativeSocket>(mdnsSock_),
+      reinterpret_cast<const char*>(pkt.data()),
+      static_cast<int>(pkt.size()),
+      0,
+      reinterpret_cast<const sockaddr*>(&dst),
+      sizeof(dst));
 }
 
 void OscQueryServer::SendMdnsAnnouncement(uint32_t ttlSec) {
-  if (mdnsSock_ == -1) return;
+  if (mdnsSock_ == -1 || !mdnsBound_) return;
   const int hp = httpPort_.load(std::memory_order_relaxed);
   const int up = udpPort_.load(std::memory_order_relaxed);
   if (hp <= 0 || up <= 0) return;
 
+  // Advertise ONLY `_oscjson._tcp.local` (VRChat reads OSC_PORT from `/?HOST_INFO`).
+  // Never advertise `_osc._udp.local` pointing to `udpPort_` (which accepts only `/avatar/change`
+  // and would blackhole Steam Link's auto-discovered eye/face OSC stream).
   SendMdnsPacket(BuildMdnsServicePacket(
       "_oscjson._tcp.local", "XJBHouse-FaceTracking", "xjbhouse-ft.local", static_cast<uint16_t>(hp), ttlSec));
-  SendMdnsPacket(BuildMdnsServicePacket(
-      "_osc._udp.local", "XJBHouse-FaceTracking", "xjbhouse-ft.local", static_cast<uint16_t>(up), ttlSec));
 }
 
 void OscQueryServer::SendMdnsDiscoveryQuery() {
-  if (mdnsSock_ == -1) return;
-  SendMdnsPacket(BuildMdnsPtrQuery("_oscjson._tcp.local"));
+  if (mdnsSock_ == -1 || !mdnsBound_) return;
+  SendMdnsPacket(BuildMdnsPtrQuery("_oscjson._tcp.local", !mdnsMulticast5353_));
 }
 
 bool OscQueryServer::LoopbackHttpGet(
@@ -1390,7 +1421,7 @@ bool OscQueryServer::LoopbackHttpGet(
   outBody.clear();
   if (port == 0 || !path || stop_.load(std::memory_order_acquire)) return false;
 
-  NativeSocket s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  NativeSocket s = CreateNoInheritSocket(SOCK_STREAM, IPPROTO_TCP);
   if (s == kInvalidSock) return false;
 #ifndef _WIN32
   if (s < 0 || s >= FD_SETSIZE) {
@@ -1616,17 +1647,23 @@ void OscQueryServer::Run() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
   };
 
-  auto lastAnnounce = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+  auto nextMdnsBroadcast = std::chrono::steady_clock::now();
+  size_t mdnsBroadcastCount = 0;
   std::array<uint8_t, 4096> udpBuf{};
   std::vector<uint8_t> mdnsBuf(8192);
 
   while (!stop_.load(std::memory_order_acquire)) {
     const auto now = std::chrono::steady_clock::now();
     const int64_t nowMs = nowMsFn();
-    if (now - lastAnnounce >= std::chrono::seconds(5)) {
+    if (now >= nextMdnsBroadcast) {
       SendMdnsAnnouncement(120);
       SendMdnsDiscoveryQuery();
-      lastAnnounce = now;
+      static constexpr int kBackoffSec[] = {2, 8, 20, 60};
+      const int waitSec = peers.empty()
+                              ? kBackoffSec[std::min<size_t>(mdnsBroadcastCount, 2u)]
+                              : kBackoffSec[std::min<size_t>(mdnsBroadcastCount, 3u)];
+      ++mdnsBroadcastCount;
+      nextMdnsBroadcast = now + std::chrono::seconds(waitSec);
     }
 
     fd_set rfds;
@@ -1670,6 +1707,7 @@ void OscQueryServer::Run() {
       if (tcpAdded && FD_ISSET(tcp, &rfds)) {
         NativeSocket client = ::accept(tcp, nullptr, nullptr);
         if (client != kInvalidSock) {
+          PreventSocketInherit(client);
           HandleHttpClient(static_cast<intptr_t>(client));
         }
       }
@@ -1706,6 +1744,8 @@ void OscQueryServer::Run() {
               reinterpret_cast<sockaddr*>(&peerAddr),
               &peerLen);
           if (n < 12) break;
+          // Loopback service only: ignore datagrams from external LAN peers.
+          if ((ntohl(peerAddr.sin_addr.s_addr) >> 24) != 127u) continue;
           const size_t pktLen = static_cast<size_t>(n);
           if ((mdnsBuf[2] & 0x80u) == 0) {
             bool wantUnicast = false;
@@ -1790,6 +1830,9 @@ void OscQueryServer::Run() {
       for (auto& [k, p] : peers) {
         p.needsAvatarQuery = true;
         p.nextQueryAttemptMs = 0;
+      }
+      if (peers.empty()) {
+        nextMdnsBroadcast = std::chrono::steady_clock::now();
       }
     }
 

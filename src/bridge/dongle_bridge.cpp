@@ -181,7 +181,9 @@ json SerializeDongleState(const openhouse::dongle::DongleState& s) {
       {"storedRadio", sl.storedRadio},
       {"radioPackaged", radioPackaged},
       {"radioUpdate", radioUpdate},
-      {"radioIncompatible", radioIncompatible}
+      {"radioIncompatible", radioIncompatible},
+      {"battery", (sl.active && sl.battery >= 0 && sl.battery <= 100) ? json(sl.battery) : json(nullptr)},
+      {"charging", sl.active && sl.charging}
     });
   }
 
@@ -228,6 +230,7 @@ json SerializeDongleState(const openhouse::dongle::DongleState& s) {
     relaySats.push_back({
       {"id", i},
       {"enabled", ((s.satMask >> i) & 1) != 0},
+      {"wireless", ((s.autoMask >> i) & 1) != 0},
       {"asksPerSec", rs.asksPerSec},
       {"srepsPerSec", rs.srepsPerSec},
       {"acceptedPerSec", rs.acceptedPerSec},
@@ -319,19 +322,22 @@ json SerializeDongleState(const openhouse::dongle::DongleState& s) {
     {"scanAvg", s.scanAvg},
     {"scanBusyPct", s.scanBusyPct},
     {"haveTiming", s.haveTiming},
-    {"timingMode", s.modeNow},
+    {"timingMode", s.modeTarget >= 0 ? s.modeTarget : (s.modeRequested >= 0 ? s.modeRequested : s.modeNow)},
+    {"timingModeNow", s.modeNow},
     {"cycleUs", s.cycleUs},
     {"slotUs", s.slotUs},
     {"extras", s.extras},
     {"haveRole", s.haveRole},
-    {"role", s.roleRunning == 1 ? "repeater" : "main"},
+    {"role", (s.roleRunning == 1 || s.role == 1) ? "repeater" : "main"},
     {"storedRole", s.role},
     {"satId", s.satId},
     {"netBase", netBaseHex},
     {"mainBase", mainBaseHex},
     {"relaying", s.relaying},
     {"satMask", s.satMask},
+    {"autoMask", s.autoMask},
     {"satSynced", s.satSynced},
+    {"satState", s.satState},
     {"satMainRssi", s.satMainRssi},
     {"relaySats", relaySats},
     {"slots", slots},

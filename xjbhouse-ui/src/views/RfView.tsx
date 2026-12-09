@@ -1254,13 +1254,13 @@ export function RfView({
               <HSwitchRow
                 label="下四分位拥塞估算"
                 checked={lowerQuartile}
-                disabled={!dongle}
+                disabled={!dongle || driverOnline || (dongle.firmware > 0 && dongle.firmware < 0x0034)}
                 onChange={setLowerQuartile}
               />
               <HSwitchRow
                 label="锁定手动信道掩码"
                 checked={lockManual}
-                disabled={!dongle}
+                disabled={!dongle || driverOnline || (dongle.firmware > 0 && dongle.firmware < 0x0034)}
                 onChange={setLockManual}
               />
             </div>

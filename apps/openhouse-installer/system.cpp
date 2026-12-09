@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <fstream>
 #include <iterator>
 #include <mutex>
@@ -538,10 +539,89 @@ int RunProcess(const std::vector<std::string>& argv, const std::function<void(co
     }
   };
 #ifdef _WIN32
+  auto hasNonAsciiW = [](const std::wstring& w) {
+    return std::any_of(w.begin(), w.end(), [](wchar_t c) { return static_cast<unsigned>(c) >= 0x80u; });
+  };
+  auto tryShortAsciiW = [&](const std::wstring& w) -> std::wstring {
+    if (w.empty() || !hasNonAsciiW(w)) return w;
+    const DWORD needed = GetShortPathNameW(w.c_str(), nullptr, 0);
+    if (needed > 0) {
+      std::wstring buf(needed, L'\0');
+      const DWORD got = GetShortPathNameW(w.c_str(), buf.data(), needed);
+      if (got > 0 && got < needed) {
+        buf.resize(got);
+        if (!buf.empty() && GetFileAttributesW(buf.c_str()) != INVALID_FILE_ATTRIBUTES) return buf;
+      }
+    }
+    return w;
+  };
+  const std::wstring rawExe = Wide(argv[0]);
+  const std::wstring cmdExe = tryShortAsciiW(rawExe);
   std::wstring command;
-  for (const auto& a : argv) {
+  for (size_t i = 0; i < argv.size(); ++i) {
     command += (command.empty() ? L"" : L" ");
-    command += QuoteWindowsArg(Wide(a));
+    command += QuoteWindowsArg(i == 0 ? cmdExe : Wide(argv[i]));
+  }
+  // 32-bit ANSI tools (e.g. SteamVR's lighthouse_watchman_update.exe) can fail if %TEMP%/%TMP%
+  // points into a non-ASCII user folder; give only the child process an ASCII temp dir when needed.
+  std::vector<wchar_t> unicodeEnv;
+  {
+    wchar_t curTmp[MAX_PATH * 2]{};
+    const DWORD tn = GetTempPathW(DWORD(std::size(curTmp)), curTmp);
+    const std::wstring curTmpW = (tn > 0 && tn < std::size(curTmp)) ? std::wstring(curTmp, tn) : std::wstring();
+    if (hasNonAsciiW(curTmpW)) {
+      auto envDirW = [](const wchar_t* name) -> fs::path {
+        wchar_t b[MAX_PATH * 2]{};
+        const DWORD n = GetEnvironmentVariableW(name, b, DWORD(std::size(b)));
+        return (n > 0 && n < std::size(b)) ? fs::path(b) : fs::path();
+      };
+      std::vector<fs::path> candidates;
+      if (const fs::path pd = envDirW(L"ProgramData"); !pd.empty()) candidates.push_back(pd / "xjbhouse" / "tmp");
+      if (const fs::path sd = envDirW(L"SystemDrive"); !sd.empty()) {
+        std::wstring root = sd.wstring();
+        if (!root.empty() && root.back() != L'\\' && root.back() != L'/') root += L'\\';
+        candidates.push_back(fs::path(root) / "Users" / "Public" / "xjbhouse-tmp");
+      }
+      candidates.push_back(fs::path(L"C:\\Users\\Public\\xjbhouse-tmp"));
+      std::wstring asciiTmp;
+      for (const auto& cand : candidates) {
+        const std::wstring cw = cand.wstring();
+        if (cw.empty() || hasNonAsciiW(cw)) continue;
+        std::error_code ec;
+        fs::create_directories(cand, ec);
+        if (!ec) { asciiTmp = cw; break; }
+      }
+      if (!asciiTmp.empty()) {
+        if (LPWCH raw = GetEnvironmentStringsW()) {
+          bool sawTemp = false, sawTmp = false;
+          for (const wchar_t* p = raw; *p;) {
+            const size_t len = std::wcslen(p);
+            std::wstring entry(p, len);
+            const size_t eq = entry.find(L'=', 1);  // skip leading '=' hidden drive entries
+            if (eq != std::wstring::npos) {
+              const std::wstring key = entry.substr(0, eq);
+              if (_wcsicmp(key.c_str(), L"TEMP") == 0) { entry = L"TEMP=" + asciiTmp; sawTemp = true; }
+              else if (_wcsicmp(key.c_str(), L"TMP") == 0) { entry = L"TMP=" + asciiTmp; sawTmp = true; }
+            }
+            unicodeEnv.insert(unicodeEnv.end(), entry.begin(), entry.end());
+            unicodeEnv.push_back(L'\0');
+            p += len + 1;
+          }
+          FreeEnvironmentStringsW(raw);
+          if (!sawTemp) {
+            const std::wstring e = L"TEMP=" + asciiTmp;
+            unicodeEnv.insert(unicodeEnv.end(), e.begin(), e.end());
+            unicodeEnv.push_back(L'\0');
+          }
+          if (!sawTmp) {
+            const std::wstring e = L"TMP=" + asciiTmp;
+            unicodeEnv.insert(unicodeEnv.end(), e.begin(), e.end());
+            unicodeEnv.push_back(L'\0');
+          }
+          unicodeEnv.push_back(L'\0');
+        }
+      }
+    }
   }
   SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
   HANDLE nulIn = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -587,15 +667,20 @@ int RunProcess(const std::vector<std::string>& argv, const std::function<void(co
   }
 
   PROCESS_INFORMATION pi{};
-  const std::wstring dir = Wide(Utf8(Path(argv[0]).parent_path()));
-  DWORD creationFlags = CREATE_NO_WINDOW;
+  const std::wstring dir = tryShortAsciiW(Wide(Utf8(Path(argv[0]).parent_path())));
+  const wchar_t* appName = (!rawExe.empty() && GetFileAttributesW(rawExe.c_str()) != INVALID_FILE_ATTRIBUTES)
+      ? rawExe.c_str()
+      : nullptr;
+  void* envPtr = unicodeEnv.empty() ? nullptr : unicodeEnv.data();
+  const DWORD envFlags = unicodeEnv.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT;
+  DWORD creationFlags = CREATE_NO_WINDOW | envFlags;
   if (haveAttrList) {
     creationFlags |= EXTENDED_STARTUPINFO_PRESENT;
   } else {
     siex.StartupInfo.cb = sizeof(STARTUPINFOW);
   }
   std::wstring cmdCopy = command;
-  BOOL created = CreateProcessW(nullptr, cmdCopy.data(), nullptr, nullptr, TRUE, creationFlags, nullptr,
+  BOOL created = CreateProcessW(appName, cmdCopy.data(), nullptr, nullptr, TRUE, creationFlags, envPtr,
                                 dir.empty() ? nullptr : dir.c_str(), &siex.StartupInfo, &pi);
   if (!created && haveAttrList) {
     // Fallback without EXTENDED_STARTUPINFO_PRESENT if a security hook rejects handle-list init.
@@ -604,7 +689,7 @@ int RunProcess(const std::vector<std::string>& argv, const std::function<void(co
     haveAttrList = false;
     siex.StartupInfo.cb = sizeof(STARTUPINFOW);
     cmdCopy = command;
-    created = CreateProcessW(nullptr, cmdCopy.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+    created = CreateProcessW(appName, cmdCopy.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | envFlags, envPtr,
                              dir.empty() ? nullptr : dir.c_str(), &siex.StartupInfo, &pi);
   }
   if (haveAttrList) {

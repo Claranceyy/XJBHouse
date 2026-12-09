@@ -127,10 +127,47 @@ export function BasesView({
 
   const bases = liveState?.bases ?? [];
   const bleStatus: BaseStationBleStatus | undefined = liveState?.settings?.baseStations;
+  const [optBle, setOptBle] = useState<{
+    manage?: boolean;
+    autoPower?: boolean;
+    sleep?: 'standby' | 'off';
+    until: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!optBle) return;
+    const matched =
+      (optBle.manage === undefined || bleStatus?.manage === optBle.manage) &&
+      (optBle.autoPower === undefined || bleStatus?.autoPower === optBle.autoPower) &&
+      (optBle.sleep === undefined || bleStatus?.sleep === optBle.sleep);
+    if (matched) {
+      setOptBle(null);
+      return;
+    }
+    const delay = Math.max(50, optBle.until - Date.now());
+    const timer = window.setTimeout(() => setOptBle(null), delay);
+    return () => window.clearTimeout(timer);
+  }, [optBle, bleStatus?.manage, bleStatus?.autoPower, bleStatus?.sleep]);
+
+  const effectiveBleManage =
+    optBle && optBle.until > Date.now() && optBle.manage !== undefined
+      ? optBle.manage
+      : Boolean(bleStatus?.manage);
+  const effectiveBleAutoPower =
+    optBle && optBle.until > Date.now() && optBle.autoPower !== undefined
+      ? optBle.autoPower
+      : Boolean(bleStatus?.autoPower);
+  const effectiveBleSleep: 'standby' | 'off' =
+    optBle && optBle.until > Date.now() && optBle.sleep !== undefined
+      ? optBle.sleep
+      : bleStatus?.sleep === 'off'
+        ? 'off'
+        : 'standby';
+
   const bleStations = bleStatus?.stations ?? [];
   const bleServiceRunning = Boolean(bleStatus?.running);
   const bleAdapterReady = Boolean(bleServiceRunning && bleStatus?.library !== false && bleStatus?.adapter);
-  const bleManageOn = Boolean(bleAdapterReady && bleStatus?.manage);
+  const bleManageOn = Boolean(bleAdapterReady && effectiveBleManage);
 
   interface UnifiedBaseItem {
     key: string;
@@ -193,9 +230,11 @@ export function BasesView({
   }) => {
     if (!liveState) return;
     setBleCmdBusy(true);
+    setOptBle((prev) => ({ ...(prev ?? { until: 0 }), ...patch, until: Date.now() + 1800 }));
     try {
       await sendTelemetryCmd({ cmd: 'baseStations', ...patch }, true);
     } catch (e) {
+      setOptBle(null);
       toast(String(e), true);
     } finally {
       setBleCmdBusy(false);
@@ -612,7 +651,7 @@ export function BasesView({
               <label className="inline-flex items-center gap-2 text-zinc-700 dark:text-zinc-200">
                 <HSwitch
                   ariaLabel="蓝牙电源与信道管理"
-                  checked={Boolean(bleStatus?.manage)}
+                  checked={effectiveBleManage}
                   disabled={bleCmdBusy || !bleServiceRunning}
                   onChange={(v) => void updateBaseBleSettings({ manage: v })}
                 />
@@ -622,8 +661,8 @@ export function BasesView({
               <label className="inline-flex items-center gap-2 text-zinc-700 dark:text-zinc-200">
                 <HSwitch
                   ariaLabel="随 SteamVR 自动开关机"
-                  checked={Boolean(bleStatus?.autoPower)}
-                  disabled={bleCmdBusy || !bleStatus?.manage || !bleServiceRunning}
+                  checked={effectiveBleAutoPower}
+                  disabled={bleCmdBusy || !effectiveBleManage || !bleServiceRunning}
                   onChange={(v) => void updateBaseBleSettings({ autoPower: v })}
                 />
                 <span className="font-medium">随 SteamVR 自动开关机</span>
@@ -635,8 +674,8 @@ export function BasesView({
                 退出 SteamVR 时 2.0 基站
               </span>
               <HSegmented<'standby' | 'off'>
-                value={bleStatus?.sleep === 'off' ? 'off' : 'standby'}
-                disabled={bleCmdBusy || !bleStatus?.manage || !bleServiceRunning}
+                value={effectiveBleSleep}
+                disabled={bleCmdBusy || !effectiveBleManage || !bleServiceRunning}
                 items={[
                   { id: 'standby', label: '待机 (推荐)' },
                   { id: 'off', label: '关机' },

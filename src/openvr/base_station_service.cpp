@@ -8,6 +8,9 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#ifndef PIPE_REJECT_REMOTE_CLIENTS
+#define PIPE_REJECT_REMOTE_CLIENTS 0x00000008
+#endif
 #else
 #include <csignal>
 #include <fcntl.h>
@@ -37,7 +40,13 @@ BaseStationService::~BaseStationService() { Stop(""); }
 
 void BaseStationService::Tick(double now) {
   if (stopped_.load(std::memory_order_acquire) || running_) return;
-  if (reader_.joinable()) reader_.join();   // the last one's reader, done
+  if (reader_.joinable()) {
+    reader_.join();   // the last one's reader, done
+#ifdef _WIN32
+    std::lock_guard l(mutex_);
+    if (quitEvent_) { CloseHandle(quitEvent_); quitEvent_ = nullptr; }
+#endif
+  }
   if (now < nextStart_) return;
   if (!Spawn()) {
     nextStart_ = now + 60;
@@ -102,26 +111,16 @@ void BaseStationService::Stop(const std::string& state) {
     if (in_ >= 0) { close(in_); in_ = -1; }
 #endif
   }
-  // The helper closes its stdout when it takes the exit (and when it ends): the reader is done within moments.
+  // The helper closes its stdout when it takes the exit (and when it ends): give it a short grace period,
+  // then wake overlapped ReadLoop deterministically via quitEvent_ (no CancelSynchronousIo window race).
   // Not detached: a thread left running in an unloaded driver crashes the host.
   if (reader_.joinable()) {
-    for (int i = 0; i < 40 && running_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    for (int i = 0; i < 15 && running_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
     if (running_) {
-      {
-        std::lock_guard l(mutex_);
-        quit_.store(true, std::memory_order_release);
-      }
+      quit_.store(true, std::memory_order_release);
 #ifdef _WIN32
-      // Synchronize CancelSynchronousIo with Closed() under mutex_ so we never touch a closed/recycled HANDLE,
-      // and retry briefly in case ReadLoop was between the quit_ check and ReadFile().
-      for (int i = 0; i < 20 && running_; ++i) {
-        {
-          std::lock_guard l(mutex_);
-          if (readerThread_) CancelSynchronousIo(readerThread_);
-          else break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-      }
+      std::lock_guard l(mutex_);
+      if (quitEvent_) SetEvent(quitEvent_);
 #endif
     }
     reader_.join();
@@ -129,6 +128,7 @@ void BaseStationService::Stop(const std::string& state) {
 #ifdef _WIN32
   {
     std::lock_guard l(mutex_);
+    if (quitEvent_) { CloseHandle(quitEvent_); quitEvent_ = nullptr; }
     if (process_) { CloseHandle(process_); process_ = nullptr; }
   }
 #endif
@@ -145,34 +145,166 @@ bool BaseStationService::Spawn() {
     return false;
   }
 #ifdef _WIN32
-  SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
-  HANDLE inRead = nullptr, inWrite = nullptr, outRead = nullptr, outWrite = nullptr;
-  if (!CreatePipe(&inRead, &inWrite, &sa, 0)) return false;
-  if (!CreatePipe(&outRead, &outWrite, &sa, 0)) { CloseHandle(inRead); CloseHandle(inWrite); return false; }
+  static std::atomic<uint64_t> pipeSeq{0};
+  SECURITY_ATTRIBUTES saInherit{sizeof(saInherit), nullptr, TRUE};
+  SECURITY_ATTRIBUTES saPrivate{sizeof(saPrivate), nullptr, FALSE};
+
+  HANDLE inRead = nullptr, inWrite = nullptr;
+  if (!CreatePipe(&inRead, &inWrite, &saInherit, 0)) return false;
   SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0);
+
+  const uint64_t seq = pipeSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+  const std::wstring pipeName =
+      L"\\\\.\\pipe\\xjbhouse-basestations-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+      std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(seq);
+
+  HANDLE outRead = CreateNamedPipeW(
+      pipeName.c_str(),
+      PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+      1,
+      4096,
+      4096,
+      0,
+      &saPrivate);
+  if (outRead == INVALID_HANDLE_VALUE) {
+    CloseHandle(inRead);
+    CloseHandle(inWrite);
+    return false;
+  }
   SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
-  STARTUPINFOW si{sizeof si};
-  si.dwFlags = STARTF_USESTDHANDLES;
-  si.hStdInput = inRead;
-  si.hStdOutput = outWrite;
-  si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+
+  HANDLE outWrite = CreateFileW(
+      pipeName.c_str(),
+      GENERIC_WRITE,
+      0,
+      &saInherit,
+      OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL,
+      nullptr);
+  if (outWrite == INVALID_HANDLE_VALUE) {
+    CloseHandle(outRead);
+    CloseHandle(inRead);
+    CloseHandle(inWrite);
+    return false;
+  }
+
+  // Dedicated inheritable NUL handle for child stderr — NEVER inherit vrserver.exe's STD_ERROR_HANDLE.
+  HANDLE nulErr = CreateFileW(
+      L"NUL",
+      GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE,
+      &saInherit,
+      OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL,
+      nullptr);
+  if (nulErr == INVALID_HANDLE_VALUE) {
+    CloseHandle(outWrite);
+    CloseHandle(outRead);
+    CloseHandle(inRead);
+    CloseHandle(inWrite);
+    return false;
+  }
+
+  HANDLE quitEv = CreateEventW(&saPrivate, TRUE, FALSE, nullptr);
+  if (!quitEv) {
+    CloseHandle(nulErr);
+    CloseHandle(outWrite);
+    CloseHandle(outRead);
+    CloseHandle(inRead);
+    CloseHandle(inWrite);
+    return false;
+  }
+  SetHandleInformation(quitEv, HANDLE_FLAG_INHERIT, 0);
+
+  auto closeSpawnTempHandles = [&]() {
+    CloseHandle(nulErr);
+    CloseHandle(outWrite);
+    CloseHandle(inRead);
+  };
+  auto closeParentHandles = [&]() {
+    CloseHandle(quitEv);
+    CloseHandle(outRead);
+    CloseHandle(inWrite);
+  };
+
+  STARTUPINFOEXW siex{};
+  siex.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+  siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+  siex.StartupInfo.wShowWindow = SW_HIDE;
+  siex.StartupInfo.hStdInput = inRead;
+  siex.StartupInfo.hStdOutput = outWrite;
+  siex.StartupInfo.hStdError = nulErr;
+
+  HANDLE inheritHandles[3] = {inRead, outWrite, nulErr};
+  SIZE_T attrSize = 0;
+  InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+  if (attrSize == 0) {
+    // Strictly refuse fallback to bare bInheritHandles=TRUE inside vrserver.exe.
+    closeSpawnTempHandles();
+    closeParentHandles();
+    return false;
+  }
+  std::vector<BYTE> attrBuf(attrSize);
+  siex.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
+  if (!InitializeProcThreadAttributeList(siex.lpAttributeList, 1, 0, &attrSize)) {
+    closeSpawnTempHandles();
+    closeParentHandles();
+    return false;
+  }
+  if (!UpdateProcThreadAttribute(
+          siex.lpAttributeList,
+          0,
+          PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+          inheritHandles,
+          sizeof(inheritHandles),
+          nullptr,
+          nullptr)) {
+    DeleteProcThreadAttributeList(siex.lpAttributeList);
+    closeSpawnTempHandles();
+    closeParentHandles();
+    return false;
+  }
+
   PROCESS_INFORMATION pi{};
   const std::filesystem::path path = lh::platform::FsPath(exe);
-  std::wstring cmd = L"\"" + path.wstring() + L"\"";
+  const std::wstring baseCmd = L"\"" + path.wstring() + L"\"";
   bool ok = false;
   // Out of SteamVR's job when it allows it: it turns the stations off after vrserver has gone.
-  for (DWORD flags : {DWORD(CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW), DWORD(CREATE_NO_WINDOW)})
-    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, flags, nullptr, path.parent_path().c_str(), &si, &pi)) { ok = true; break; }
-  CloseHandle(inRead);
-  CloseHandle(outWrite);
-  if (!ok) { CloseHandle(inWrite); CloseHandle(outRead); return false; }
+  for (DWORD flags : {
+           DWORD(CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT),
+           DWORD(CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT)}) {
+    std::wstring cmdCopy = baseCmd;
+    if (CreateProcessW(
+            path.c_str(),
+            cmdCopy.data(),
+            nullptr,
+            nullptr,
+            TRUE,
+            flags,
+            nullptr,
+            path.parent_path().c_str(),
+            &siex.StartupInfo,
+            &pi)) {
+      ok = true;
+      break;
+    }
+  }
+  DeleteProcThreadAttributeList(siex.lpAttributeList);
+  closeSpawnTempHandles();
+  if (!ok) {
+    closeParentHandles();
+    return false;
+  }
   CloseHandle(pi.hThread);
   {
     std::lock_guard l(mutex_);
     if (process_) CloseHandle(process_);
+    if (quitEvent_) CloseHandle(quitEvent_);
     process_ = pi.hProcess;
     in_ = inWrite;
     out_ = outRead;
+    quitEvent_ = quitEv;
   }
 #else
   int inPipe[2], outPipe[2];
@@ -219,14 +351,22 @@ bool BaseStationService::Spawn() {
 void BaseStationService::ReadLoop() {
   bool shouldRun = !quit_.load(std::memory_order_acquire);
 #ifdef _WIN32
-  // its own Win32 handle, for a cancel of a read that hangs (std::thread's isn't one under MinGW)
-  HANDLE self = nullptr;
-  DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self, 0, FALSE, DUPLICATE_SAME_ACCESS);
+  HANDLE outHandle = nullptr;
+  HANDLE quitEv = nullptr;
   {
     std::lock_guard l(mutex_);
-    readerThread_ = self;
-    shouldRun = !quit_.load(std::memory_order_acquire);
+    outHandle = out_;
+    quitEv = quitEvent_;
+    shouldRun = (outHandle != nullptr) && !quit_.load(std::memory_order_acquire);
   }
+  SECURITY_ATTRIBUTES saPrivate{sizeof(saPrivate), nullptr, FALSE};
+  HANDLE ioEvent = shouldRun ? CreateEventW(&saPrivate, TRUE, FALSE, nullptr) : nullptr;
+  if (ioEvent) SetHandleInformation(ioEvent, HANDLE_FLAG_INHERIT, 0);
+  else shouldRun = false;
+  struct IoEventGuard {
+    HANDLE h;
+    ~IoEventGuard() { if (h) CloseHandle(h); }
+  } ioGuard{ioEvent};
 #endif
   if (shouldRun) {
     auto getStr = [](const nlohmann::json& obj, const char* key, const std::string& def = {}) -> std::string {
@@ -241,8 +381,24 @@ void BaseStationService::ReadLoop() {
     char chunk[4096];
     while (!quit_.load(std::memory_order_acquire)) {
 #ifdef _WIN32
+      ResetEvent(ioEvent);
+      OVERLAPPED ov{};
+      ov.hEvent = ioEvent;
       DWORD n = 0;
-      if (!ReadFile(out_, chunk, sizeof chunk, &n, nullptr) || n == 0) break;
+      if (!ReadFile(outHandle, chunk, sizeof(chunk), &n, &ov)) {
+        if (GetLastError() != ERROR_IO_PENDING) break;
+        HANDLE waits[2] = {ioEvent, quitEv};
+        const DWORD waitCount = quitEv ? 2 : 1;
+        const DWORD w = WaitForMultipleObjects(waitCount, waits, FALSE, INFINITE);
+        if (w != WAIT_OBJECT_0) {
+          CancelIoEx(outHandle, &ov);
+          GetOverlappedResult(outHandle, &ov, &n, TRUE);
+          break;
+        }
+        if (!GetOverlappedResult(outHandle, &ov, &n, FALSE) || n == 0) break;
+      } else if (n == 0) {
+        break;
+      }
 #else
       pollfd p{out_, POLLIN, 0};
       const int ready = poll(&p, 1, 200);
@@ -289,7 +445,6 @@ void BaseStationService::Closed() {
   {
     std::lock_guard l(mutex_);
 #ifdef _WIN32
-    if (readerThread_) { CloseHandle(readerThread_); readerThread_ = nullptr; }
     if (out_) { CloseHandle(out_); out_ = nullptr; }
     if (in_) { CloseHandle(in_); in_ = nullptr; }
     DWORD code = 0;

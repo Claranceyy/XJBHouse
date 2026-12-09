@@ -194,6 +194,7 @@ class OscQueryServer {
   intptr_t udpSock_ = -1;
   intptr_t mdnsSock_ = -1;
   bool mdnsBound_ = false;
+  bool mdnsMulticast5353_ = false;
 #ifdef _WIN32
   bool wsaStarted_ = false;
 #endif

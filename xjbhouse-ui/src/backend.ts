@@ -18,13 +18,14 @@ export async function getAppInfo(): Promise<AppInfo> {
     const searchParams =
       typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
     const isUrlOverlay = searchParams?.get('overlay') === '1';
+    const isOfflineMock = searchParams?.get('offline') === '1';
     return {
       product: 'XJBHouse',
-      version: '1.3.6.01-web',
+      version: '1.3.6.02-web',
       bridge_loaded: true,
       bridge_path: 'web-preview-mock',
       telemetry_port: 36840,
-      telemetry_connected: true,
+      telemetry_connected: !isOfflineMock,
       vr_overlay_running: isUrlOverlay,
       vr_overlay_visible: isUrlOverlay,
       launch: {
@@ -46,13 +47,16 @@ export async function getTelemetrySnapshot(): Promise<{
   logs: TelemetryLog[];
 }> {
   if (!hasTauri()) {
+    const isOfflineMock =
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('offline') === '1';
     const { getWebPreviewState, cloneMockTelemetry } = await import('./preview/state');
     const st = getWebPreviewState();
     return {
-      connected: true,
+      connected: !isOfflineMock,
       port: 36840,
-      state: cloneMockTelemetry(st.telemetry),
-      logs: st.logs.map((item) => ({ ...item })),
+      state: isOfflineMock ? null : cloneMockTelemetry(st.telemetry),
+      logs: isOfflineMock ? [] : st.logs.map((item) => ({ ...item })),
     };
   }
   return invoke('xjb_telemetry_snapshot');
@@ -131,8 +135,8 @@ export async function checkAppUpdate(
       typeof window !== 'undefined' &&
       new URLSearchParams(window.location.search).get('outdated') === '1';
     return {
-      currentVersion: '1.3.6.01-web',
-      latestVersion: isOutdatedMock ? '1.4.0' : '1.3.6.01',
+      currentVersion: '1.3.6.02-web',
+      latestVersion: isOutdatedMock ? '1.4.0' : '1.3.6.02',
       hasUpdate: isOutdatedMock,
       releaseName: isOutdatedMock ? 'XJBHouse v1.4.0 稳定版' : '',
       notes: isOutdatedMock

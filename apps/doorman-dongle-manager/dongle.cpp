@@ -185,6 +185,10 @@ void ApplyXjbRfFlashReply(DongleState& st, const uint8_t* d) {
     st.savedHopTuning.everywherePct = d[6];
     st.savedHopTuning.lowerQuartile = (d[7] & 1u) != 0;
     st.savedHopTuning.lockManual = (d[7] & 2u) != 0;
+    if (!st.haveHopTuning) {
+      st.hopTuning = st.savedHopTuning;
+      st.haveHopTuning = true;
+    }
   }
   st.hopTuningSaved = (d[1] & XJB_RF_F_TUNING_MATCH) != 0;
   st.homeMask = uint16_t(d[8] | (d[9] << 8));
@@ -197,7 +201,10 @@ double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::n
 
 // ---------------------------------------------------------------------------------------------
 Dongle::Dongle(std::array<std::string, kInterfaces> paths, std::string serial, bool streamCapture)
-    : paths_(std::move(paths)), serial_(std::move(serial)), streamCapture_(streamCapture) {
+    : paths_(std::move(paths)),
+      serial_(std::move(serial)),
+      streamCapture_(streamCapture),
+      autoIdentify_(streamCapture) {
   state_.serial = serial_;
   state_.path = paths_[0];
   packSeq_.fill(-1);
@@ -212,7 +219,12 @@ Dongle::~Dongle() {
 
 DongleState Dongle::Snapshot() const {
   std::lock_guard lock(mutex_);
-  return state_;
+  DongleState copy = state_;
+  if (copy.pairing && copy.pairUntil > 0 && Now() >= copy.pairUntil) {
+    copy.pairing = false;
+    copy.pairUntil = 0;
+  }
+  return copy;
 }
 
 void Dongle::Queue(std::function<void()> action, Done done) {
@@ -385,16 +397,44 @@ void Dongle::OnReport(const uint8_t* r, int n) {
     return;
   }
   frag.clear();
-  for (int i = 0; i < len && i + 1 + body[i] <= len; i += 1 + body[i])
-    if (body[i]) OnFrame(slot, body + i + 1, body[i]);
+  for (int i = 0; i < len && i + 1 + body[i] <= len; i += 1 + body[i]) {
+    if (!body[i]) break;
+    OnFrame(slot, body + i + 1, body[i]);
+  }
 }
 
 void Dongle::OnFrame(int slot, const uint8_t* f, int n) {
+  if (!f || n <= 0) return;
+  const auto takeBattery = [&](uint8_t raw) {
+    const int pct = int(raw & 0x7Fu);
+    const bool chg = (raw & 0x80u) != 0;
+    if ((pct == 0 && !chg) || pct > 100) return;
+    std::lock_guard lock(mutex_);
+    state_.slots[size_t(slot)].battery = pct;
+    state_.slots[size_t(slot)].charging = chg;
+  };
   auto& c = counters_[slot];
   switch (f[0]) {
     case 'p': c.imu++; break;
     case 'q': case 's': c.light++; break;
-    case 'Q': case 'n': case 'V': c.input++; break;
+    case 'Q': case 'n': case 't': c.input++; break;
+    case 'V':
+      c.input++;
+      // Watchman v3 status report (wired type 0x0400, byte 2.. carried from f[1..]; battery at wired [14] = f[13]).
+      if (n >= 14 && f[1] == 0x04) takeBattery(f[13]);
+      break;
+    case 'B':
+      if (n >= 2) takeBattery(f[1]);
+      break;
+    case 'H':
+      if (n >= 6 && f[1] == 1) {
+        char serial[16];
+        std::snprintf(serial, sizeof serial, "LHR-%08X", unsigned(Rd32(f + 2)));
+        std::lock_guard lock(mutex_);
+        auto& s = state_.slots[size_t(slot)];
+        if (s.id.serial != serial) { s.id.serial = serial; s.id.source = "firmware"; }
+      }
+      break;
     case 'P':
       if (slot == waitSlot_ && !waitDone_) { waitReply_.assign(f + 1, f + n); waitDone_ = true; }
       break;
@@ -450,6 +490,10 @@ void Dongle::Poll(double now) {
     bool haveBasic = false;
     {
       std::lock_guard lock(mutex_);
+      if (state_.pairing && state_.pairUntil > 0 && now >= state_.pairUntil) {
+        state_.pairing = false;
+        state_.pairUntil = 0;
+      }
       haveBasic = state_.firmware > 0 && state_.xjbFlashProbed;
     }
     if (haveBasic || now < nextSlow_) return;
@@ -510,7 +554,7 @@ void Dongle::Poll(double now) {
         // Turned on again: it's asked who it is again. Its tries may have run out while it was on before
         // (the driver running, a weak link), and the slot stayed unnamed until the dongle was replugged.
         if (s.active && !wasActive && s.id.serial.empty()) { identTried_[i] = 0; configTried_[i] = 0; configNext_[i] = 0; }
-        if (!s.active) { s.radio = 0; radioTries_[size_t(i)] = 0; }   // asked again when it's back
+        if (!s.active) { s.radio = 0; s.battery = -1; s.charging = false; radioTries_[size_t(i)] = 0; }   // asked again when it's back
         s.rssiMin = -int(e[4]);  // min/max are magnitudes: the strongest is the smallest
         s.rssiMax = -int(e[3]);
         // Signal strength differs by several dB from channel to channel (the link hops every
@@ -581,7 +625,7 @@ void Dongle::Poll(double now) {
         auto& s = state_.slots[i];
         const uint8_t* e = r.data.data() + (i - first) * 10;
         const std::string id = e[0] ? Hex(e + 2, 8) : std::string();
-        if (id != s.pairId) { s.pairId = id; s.id = {}; s.nickname.clear(); s.nameRead = false; identTried_[i] = 0; configTried_[i] = 0; configNext_[i] = 0; }
+        if (id != s.pairId) { s.pairId = id; s.id = {}; s.battery = -1; s.charging = false; s.nickname.clear(); s.nameRead = false; identTried_[i] = 0; configTried_[i] = 0; configNext_[i] = 0; }
         if (!id.empty() && s.id.serial.empty())
           for (const auto& [k, v] : known_)
             if (k == id) s.id = v;
@@ -1069,12 +1113,22 @@ void Dongle::SetRole(int role, int satId, uint32_t mainBase, Done done) {
     if (!Command(kRole, a, sizeof a, &r)) { if (done) done(false, "the dongle refused the role"); return; }
     {
       std::lock_guard lock(mutex_);
-      state_.role = r.data[0];
+      const int stored = r.data[0];
+      const int running = r.data[11];
+      state_.haveRole = true;
+      state_.autoRepeater = stored == 0 && running == 1;
+      state_.role = state_.autoRepeater ? 1 : stored;
+      state_.roleRunning = running;
       state_.satId = r.data[1] < kMaxRepeaters ? r.data[1] : 0;
       state_.mainBase = Rd32(r.data.data() + 2);
+      state_.netBase = Rd32(r.data.data() + 6);
+      state_.satMask = r.data[10];
+      if (state_.firmware >= 0x0035) {
+        state_.repeaterEnabled = r.data[12] != 0;
+      }
     }
     rep_.have = false;
-    nextRepeater_ = 0;
+    nextRepeater_ = (role == 0 && r.data[11] == 1) ? (Now() + 0.40) : 0;
     if (done) done(true, role ? "Now a repeater (id " + std::to_string(satId) + ")" : "Back to a normal dongle");
   }, done);
 }
@@ -1178,7 +1232,15 @@ void Dongle::SetRepeaterMode(bool on, Done done) {
     {
       std::lock_guard lock(mutex_);
       state_.repeaterEnabled = r.data[0] != 0;
-      nextRepeater_ = 0;   // its role again at once
+      if (!state_.repeaterEnabled) {
+        state_.autoRepeater = false;
+        state_.role = 0;
+        state_.roleRunning = 0;
+        state_.satSynced = false;
+      }
+      // Wait past the firmware's 300 ms SBYE exit window when disabling repeater mode so
+      // PollRepeater doesn't read a transient role_run=1 and bounce state_.role back to repeater.
+      nextRepeater_ = !state_.repeaterEnabled ? (Now() + 0.45) : 0;
     }
     if (done) done(true, on ? "Repeater mode on" : "Repeater mode off");
   }, done);
@@ -1319,7 +1381,7 @@ void Dongle::Identify(int slot, Done done) {
     const auto read = [&](uint8_t* data, size_t size) -> int {
       return FeatureRead(slot, data, size) ? int(size) : -1;
     };
-    const bool ok = lh::usb::ReadDeviceConfig(read, &json, &error);
+    const bool ok = lh::usb::ReadDeviceConfig(read, &json, &error, true);
     if (!ok) { if (done) done(false, "no config from the device (" + error + ")"); return; }
     const auto j = nlohmann::json::parse(json, nullptr, false);
     Identity id;
@@ -1329,7 +1391,16 @@ void Dongle::Identify(int slot, Done done) {
     {
       std::lock_guard lock(mutex_);
       auto& s = state_.slots[size_t(slot)];
-      if (!id.serial.empty()) s.id = id;
+      if (!id.serial.empty()) {
+        s.id = id;
+        if (!s.pairId.empty()) {
+          bool updated = false;
+          for (auto& [k, v] : known_) {
+            if (k == s.pairId) { v = id; updated = true; break; }
+          }
+          if (!updated) known_.emplace_back(s.pairId, id);
+        }
+      }
     }
     if (done) done(!id.serial.empty(), id.serial.empty() ? "the config has no serial" : "Slot " + std::to_string(slot) + ": " + id.serial + " (" + id.model + ")");
   }, done);
@@ -2042,7 +2113,10 @@ void DongleManager::SetPaused(bool paused) {
 void DongleManager::SetStreamCapture(bool on) {
   streamCapture_.store(on, std::memory_order_relaxed);
   for (auto& d : dongles_) {
-    if (d) d->SetStreamCapture(on);
+    if (d) {
+      d->SetStreamCapture(on);
+      d->SetAutoIdentify(on);
+    }
   }
 }
 

@@ -479,7 +479,8 @@ void UsbTransport::Enumerate(bool startup) {
   std::vector<OpenResult> results(fresh.size(), OpenResult::Failed);
   {
     std::unique_lock lock(batch->m);
-    batch->cv.wait_for(lock, std::chrono::milliseconds(kOpenDeadlineMs), [&] { return batch->remaining == 0; });
+    const int deadlineMs = (startup && opts_.fastStartup) ? 500 : kOpenDeadlineMs;
+    batch->cv.wait_for(lock, std::chrono::milliseconds(deadlineMs), [&] { return batch->remaining == 0; });
     for (size_t i = 0; i < fresh.size(); ++i) {
       if (batch->done[i]) {
         opened[i] = batch->opened[i];
@@ -599,18 +600,22 @@ bool UsbTransport::Start() {
       Log(LogLevel::Warn, "firmware flash lock is held by another process; deferring initial USB open\n");
     } else {
       lh::platform::DongleQueryLock lock;
-      if (!lock.Acquire(std::chrono::seconds(3))) Log(LogLevel::Warn, "Steam's watchdog still busy with the dongles; going ahead\n");
+      const auto lockWait = opts_.fastStartup ? std::chrono::milliseconds(400)
+                                              : std::chrono::milliseconds(3000);
+      if (!lock.Acquire(lockWait)) Log(LogLevel::Warn, "Steam's watchdog still busy with the dongles; going ahead\n");
       if (!lh::platform::FirmwareFlashLock::IsLocked()) Enumerate(true);
     }
   }
   bool unopenable = false;
+  bool anyBusy = false;
   {
     std::lock_guard lock(openState_->pathsMutex);
     unopenable = !openState_->failedPaths.empty();
+    anyBusy = !openState_->busyPaths.empty();
   }
   // Interfaces that exist but can't be opened are held by someone else (SteamVR):
-  // fail. With none plugged in at all, run and wait for one (hotplug).
-  if (open_.empty() && idle_.empty() && unopenable) {
+  // fail. With none plugged in at all (or slow devices still opening in background), run and wait.
+  if (open_.empty() && idle_.empty() && unopenable && !anyBusy) {
     Stop();
     return false;
   }
@@ -990,11 +995,63 @@ bool UsbTransport::StartRadioUpdate(const std::string& receiver) {
   return false;
 }
 
+namespace {
+std::string NormalizeDoormanKey(const std::string& raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (unsigned char c : raw) {
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+    out.push_back(static_cast<char>(std::toupper(c)));
+  }
+  if (out.rfind("OHDG-", 0) == 0) out.erase(0, 5);
+  return out;
+}
+
+bool DoormanKeyMatches(const std::string& a, const std::string& b) {
+  if (!a.empty() && a == b) return true;
+  const std::string ka = NormalizeDoormanKey(a);
+  const std::string kb = NormalizeDoormanKey(b);
+  if (ka.empty() || kb.empty()) return false;
+  if (ka == kb) return true;
+  if (ka.size() == 16 && kb.size() == 16 && ka == kb.substr(8, 8) + kb.substr(0, 8)) return true;
+  return false;
+}
+}  // namespace
+
+bool UsbTransport::SetDoormanRepeaterMode(const std::string& serial, bool enabled) {
+  for (const auto& dongle : DoormanDongles()) {
+    if (DoormanKeyMatches(dongle->Serial(), serial)) {
+      return dongle->SetRepeaterMode(enabled);
+    }
+  }
+  return false;
+}
+
+bool UsbTransport::SetDoormanRepeaters(const std::string& serial, uint8_t mask, bool save) {
+  for (const auto& dongle : DoormanDongles()) {
+    if (DoormanKeyMatches(dongle->Serial(), serial)) {
+      return dongle->SetRepeaters(mask, save);
+    }
+  }
+  return false;
+}
+
+bool UsbTransport::SetDoormanRole(const std::string& serial, int role, int satId, uint32_t mainBase) {
+  for (const auto& dongle : DoormanDongles()) {
+    if (DoormanKeyMatches(dongle->Serial(), serial)) {
+      return dongle->SetRole(role, satId, mainBase);
+    }
+  }
+  return false;
+}
+
 bool UsbTransport::SetPairing(const std::string& receiver, int milliseconds) {
-  for (const auto& dongle : DoormanDongles()) {   // the dongle ("OHDG-...") or one of its slots ("OHDG-.../3")
+  for (const auto& dongle : DoormanDongles()) {   // the dongle ("OHDG-..." or raw serial) or one of its slots (".../3")
     const std::string& serial = dongle->Serial();
-    if (receiver.compare(0, serial.size(), serial) != 0) continue;
-    const std::string rest = receiver.substr(serial.size());
+    const size_t slash = receiver.find('/');
+    const std::string base = slash == std::string::npos ? receiver : receiver.substr(0, slash);
+    const std::string rest = slash == std::string::npos ? std::string() : receiver.substr(slash);
+    if (!DoormanKeyMatches(serial, base)) continue;
     const bool slotted = rest.size() == 2 && rest[0] == '/' && rest[1] >= '0' && rest[1] < '0' + DoormanDongle::kSlots;
     if (!rest.empty() && !slotted) continue;   // another dongle whose serial starts with this one's
     if (dongle->Repeater().role == 1) return false;   // a repeater has no devices of its own

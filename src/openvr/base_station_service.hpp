@@ -49,10 +49,10 @@ class BaseStationService {
   int deaths_ = 0;
   std::thread reader_;
 #ifdef _WIN32
-  void* in_ = nullptr;    // HANDLE: its stdin (we write)
-  void* out_ = nullptr;   // HANDLE: its stdout (we read)
+  void* in_ = nullptr;         // HANDLE: its stdin (we write)
+  void* out_ = nullptr;        // HANDLE: its stdout overlapped pipe (we read)
   void* process_ = nullptr;
-  void* readerThread_ = nullptr;   // HANDLE: the reader's, to cancel a read
+  void* quitEvent_ = nullptr;  // HANDLE: manual-reset stop event waking overlapped ReadLoop immediately
 #else
   int in_ = -1, out_ = -1;
   int pid_ = 0;

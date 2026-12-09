@@ -36,7 +36,7 @@ constexpr double kFeatureTimeout = 0.15;
 
 constexpr uint8_t kCmdChannels = 0x27, kCmdHopTuning = 0x30, kCmdHome = 0x36, kCmdRadios = 0x38, kCmdRejoin = 0x33, kCmdSetName = 0x34, kCmdGetName = 0x35, kCmdPacked = 0x37, kCmdInfo = 0x01;
 constexpr size_t kNameMax = 59;   // what the dongle keeps (link.c DML_NAME_MAX)
-constexpr uint8_t kCmdRole = 0x3F, kCmdRepStatus = 0x3D, kCmdRelay = 0x3E, kCmdSync = 0x44;   // repeaters (ai/doorman/protocol.md)
+constexpr uint8_t kCmdRepeaterMode = 0x31, kCmdRepeaters = 0x3C, kCmdRole = 0x3F, kCmdRepStatus = 0x3D, kCmdRelay = 0x3E, kCmdSync = 0x44;   // repeaters (ai/doorman/protocol.md)
 constexpr uint8_t kCmdDown = 0x21, kCmdStats = 0x23, kCmdPair = 0x24, kCmdSlots = 0x25, kCmdLive = 0x29, kCmdIdent = 0x2A;
 
 uint32_t Rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
@@ -787,6 +787,7 @@ bool DoormanDongle::TakeOpened() {
     s.fetchedSerial.clear();
     s.used = s.active = s.noIdent = false; s.identSeq = -1; s.identTries = 0;
     s.havePairId = false; s.pairId = {};
+    s.lastBattery.reset();
     s.disambiguatedLogged = false;
     s.relayedPs = s.takenPs = -1; s.haveTaken = false;
     s.haveStats = s.logHave = false; s.lossN = s.lossAt = 0;   // a reopened dongle may have restarted: its link stats start over
@@ -882,9 +883,15 @@ void DoormanDongle::Drop() {
   }
   for (auto& d : devs_) if (d) { hid_close(d); d = nullptr; }
   dev_ = nullptr;
+  pairing_ = false;
+  pairUntil_ = 0.0;
+  nextPairCheck_ = 0.0;
   {
     std::lock_guard lock(mutex_);
     opened_ = false;
+    pendingRepeaterMode_.reset();
+    pendingRepeaters_.reset();
+    pendingRole_.reset();
     for (auto& w : featureWaits_) w->done = true;
     featureWaits_.clear();
     wantRadioUpdate_.fill({});
@@ -1155,6 +1162,9 @@ void DoormanDongle::Pump(double now) {
   }
   std::optional<int> pair;
   int pairSlot = -1;
+  std::optional<PendingRepeaterMode> repModeCmd;
+  std::optional<PendingRepeaters> repMaskCmd;
+  std::optional<PendingRole> repRoleCmd;
   std::deque<std::pair<int, std::vector<uint8_t>>> downs;
   struct Request { int slot; uint8_t id, tag; };
   std::vector<Request> requests;
@@ -1162,6 +1172,9 @@ void DoormanDongle::Pump(double now) {
     std::lock_guard lock(mutex_);
     pair.swap(pairMs_);
     pairSlot = pairSlot_;
+    repModeCmd.swap(pendingRepeaterMode_);
+    repMaskCmd.swap(pendingRepeaters_);
+    repRoleCmd.swap(pendingRole_);
     // The main MCU's answers carry no id and the radio tags them in order, so an answer to a write
     // must not land while a read waits: writes to a device wait for its read's answer, and a read
     // waits 50 ms after a write (time for the write's answer, if there is one).
@@ -1183,9 +1196,65 @@ void DoormanDongle::Pump(double now) {
   }
   if (pair) {
     // [secs][slot + 1] (0: the first free slot; older dongle firmware ignores it)
-    const uint8_t args[2] = {uint8_t(std::clamp((*pair + 999) / 1000, 0, 255)), uint8_t(pairSlot + 1)};
+    const int secs = std::clamp((*pair + 999) / 1000, 0, 255);
+    const uint8_t args[2] = {uint8_t(secs), uint8_t(pairSlot + 1)};
     Send(kCmdPair, args, 2);
+    pairing_ = secs > 0;
+    pairUntil_ = secs > 0 ? now + secs : 0.0;
+    nextPairCheck_ = secs > 0 ? now + 0.5 : 0.0;
     nextMissingIds_ = 0;
+  }
+  if (pairing_) {
+    if (pairUntil_ > 0.0 && now >= pairUntil_) {
+      pairing_ = false;
+      pairUntil_ = 0.0;
+    } else if (idsSeq_[0] < 0 && now >= nextPairCheck_) {
+      nextPairCheck_ = now + 0.5;
+      const uint8_t first = 0;
+      Send(kCmdSlots, &first, 1);
+      idsSeq_[0] = seq_;
+    }
+  }
+  if (repModeCmd) {
+    const uint8_t a = repModeCmd->enabled ? 1 : 0;
+    Send(kCmdRepeaterMode, &a, 1);
+    rep_.haveRepeaterEnabled = true;
+    rep_.repeaterEnabled = repModeCmd->enabled;
+    if (!repModeCmd->enabled) {
+      rep_.role = 0;
+      rep_.storedRole = 0;
+      rep_.autoRole = false;
+      rep_.following = false;
+    }
+    repSeq_ = {-1, -1, -1, -1};
+    roleSeq_ = -1;
+    readRole_ = true;
+    // Wait past the firmware's 300 ms SBYE exit window when disabling repeater mode.
+    nextRep_ = now + (repModeCmd->enabled ? 0.08 : 0.45);
+  }
+  if (repRoleCmd) {
+    uint8_t a[6] = {uint8_t(repRoleCmd->role), uint8_t(repRoleCmd->satId)};
+    std::memcpy(a + 2, &repRoleCmd->mainBase, 4);
+    Send(kCmdRole, a, sizeof a);
+    rep_.role = repRoleCmd->role;
+    rep_.storedRole = repRoleCmd->role;
+    rep_.id = repRoleCmd->satId;
+    rep_.mainBase = repRoleCmd->mainBase;
+    if (repRoleCmd->role == 0) {
+      rep_.autoRole = false;
+      rep_.following = false;
+    }
+    repSeq_ = {-1, -1, -1, -1};
+    roleSeq_ = -1;
+    readRole_ = true;
+    nextRep_ = now + (repRoleCmd->role == 0 ? 0.35 : 0.15);
+  }
+  if (repMaskCmd) {
+    const uint8_t a[2] = {repMaskCmd->mask, uint8_t(repMaskCmd->save ? 1 : 0)};
+    Send(kCmdRepeaters, a, 2);
+    rep_.mask = repMaskCmd->mask | (autoMask_ & 3);
+    repSeq_ = {-1, -1, -1, -1};
+    nextRep_ = now + 0.08;
   }
   for (auto& [slot, frame] : downs) {
     Downlink(slot, frame.data(), frame.size());
@@ -1376,6 +1445,10 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
         }
       }
     }
+    if (n >= 64) {
+      pairing_ = (d[60] & 1) != 0;
+      if (!pairing_) pairUntil_ = 0.0;
+    }
   } else if (r[0] == kCmdSync && syncSeq_ >= 0 && r[1] == (syncSeq_ & 0xff)) {
     syncSeq_ = -1;
     if (r[2] == 0 && n >= 3 + 34) OnSyncStatus(t, d);
@@ -1430,7 +1503,11 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
       repLogged_ = {}; repLogged_.mask = running == 0 ? d[10] : 0;   // what that line said: changes from it are logged
       repPage0_ = false; repLogNext_ = 0; repNoSerialT_ = -1;
     }
-    rep_.role = running; rep_.autoRole = autoRole; if (!autoRole) rep_.id = d[1]; rep_.mainBase = mainBase; rep_.netBase = Rd32(d + 6); rep_.mask = d[10];
+    rep_.role = running; rep_.storedRole = d[0]; rep_.autoRole = autoRole; if (!autoRole) rep_.id = d[1]; rep_.mainBase = mainBase; rep_.netBase = Rd32(d + 6); rep_.mask = d[10];
+    if (firmware_ >= 0x0035 && n >= 16) {
+      rep_.haveRepeaterEnabled = true;
+      rep_.repeaterEnabled = d[12] != 0;
+    }
     nextRep_ = 0;
   } else if ((r[0] == kCmdRepStatus || r[0] == kCmdRelay) && r[2] == 0 && n >= 63 &&
              std::find(repSeq_.begin(), repSeq_.end(), r[1]) != repSeq_.end()) {
@@ -1915,6 +1992,7 @@ void DoormanDongle::OnFrame(int slot, double t, const uint8_t* f, int n, bool la
     case 'Q':     // input: the wired buttons report's bytes 8..23 (u32 buttons at 8, trackpad at 0x14)
     case 'n':     // Index input: wired type 0x0700 bytes 8.. (buttons, trigger, axes, 0xa1 record at 20)
     case 'V': {   // other controller reports: the wired report from byte 2
+      if (f[0] == 'V' && n >= 14 && f[1] == 0x04) s.lastBattery = f[13];
       if (!s.attached) return;
       uint8_t rep[64] = {0x01};
       if (f[0] == 'Q') {
@@ -1933,7 +2011,10 @@ void DoormanDongle::OnFrame(int slot, double t, const uint8_t* f, int n, bool la
       return;
     }
     case 'B':
-      if (s.attached && n >= 2) sink_->OnBattery(s.serial, {0.0, f[1]});
+      if (n >= 2) {
+        s.lastBattery = f[1];
+        if (s.attached) sink_->OnBattery(s.serial, {0.0, f[1]});
+      }
       return;
     default: {
       // A frame no parser takes: logged once per kind, so a new device's input can be found
@@ -2120,6 +2201,7 @@ void DoormanDongle::Attach(int slot, const std::string& configIn) {
   decoder_->AddEndpoint(opt);
   decoder_->AddEndpoint(btn);
   s.attached = true;
+  if (s.lastBattery) sink_->OnBattery(s.serial, {0.0, *s.lastBattery});
   {
     std::lock_guard lock(mutex_);
     eps_.push_back(imu);
@@ -2240,6 +2322,7 @@ void DoormanDongle::OnRadioStatus(int slot, const uint8_t* f, int n) {
 void DoormanDongle::ResetSlot(int slot) {
   Slot& s = slots_[slot];
   s.radio = 0; s.radioTries = 0; s.radioAskT = -1e9;
+  s.lastBattery.reset();
   s.haveImuTicks = false;
   s.garbledImu = 0;
   s.streamed = false;
@@ -2335,6 +2418,45 @@ bool DoormanDongle::Pair(int milliseconds, int slot) {
   if (!opened_ || slot >= slotCount_) return false;   // a slot this dongle doesn't have (an 8-slot one: 8, 9)
   pairMs_ = milliseconds;
   pairSlot_ = slot >= 0 ? slot : -1;
+  repCache_.pairing = milliseconds > 0;
+  return true;
+}
+
+bool DoormanDongle::SetRepeaterMode(bool on) {
+  std::lock_guard lock(mutex_);
+  if (!opened_ || (firmware_ > 0 && firmware_ < 0x0035)) return false;
+  pendingRepeaterMode_ = PendingRepeaterMode{on};
+  repCache_.haveRepeaterEnabled = true;
+  repCache_.repeaterEnabled = on;
+  if (!on) {
+    repCache_.role = 0;
+    repCache_.storedRole = 0;
+    repCache_.autoRole = false;
+    repCache_.following = false;
+  }
+  return true;
+}
+
+bool DoormanDongle::SetRepeaters(uint8_t mask, bool save) {
+  std::lock_guard lock(mutex_);
+  if (!opened_) return false;
+  pendingRepeaters_ = PendingRepeaters{mask, save};
+  repCache_.mask = mask | (repCache_.autoMask & 3);
+  return true;
+}
+
+bool DoormanDongle::SetRole(int role, int satId, uint32_t mainBase) {
+  std::lock_guard lock(mutex_);
+  if (!opened_ || role < 0 || role > 1) return false;
+  pendingRole_ = PendingRole{role, satId, mainBase};
+  repCache_.role = role;
+  repCache_.storedRole = role;
+  repCache_.id = satId;
+  repCache_.mainBase = mainBase;
+  if (role == 0) {
+    repCache_.autoRole = false;
+    repCache_.following = false;
+  }
   return true;
 }
 
@@ -2382,6 +2504,8 @@ void DoormanDongle::RefreshStatsCache() {     // reader thread: slots_ is its ow
   std::lock_guard lock(mutex_);
   statsCache_.swap(out);
   repCache_ = rep_;
+  repCache_.autoMask = autoMask_;
+  repCache_.pairing = pairing_;
   repCache_.haveChannelStats = chStatsValid_;
   if (chStatsValid_) {
     repCache_.channelMask = chLastMask_;

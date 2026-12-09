@@ -52,6 +52,7 @@ struct UsbTransportOptions {
   // whether a radio too old to track with is updated on its own (the driver under a VR runtime).
   std::string radioImageDir;
   bool autoRadioUpdate = false;
+  bool fastStartup = false;
 };
 
 // Decodes a stream of raw reports (live or from a capture) into an IInputSink.
@@ -134,6 +135,9 @@ class UsbTransport {
   std::vector<Receiver> Receivers() const;
   // Every Doorman Dongle whose firmware has repeaters (mainSerial set when its main is plugged in here too).
   std::vector<DoormanRepeaterStatus> DoormanRepeaters() const;
+  bool SetDoormanRepeaterMode(const std::string& serial, bool enabled);
+  bool SetDoormanRepeaters(const std::string& serial, uint8_t mask, bool save);
+  bool SetDoormanRole(const std::string& serial, int role, int satId, uint32_t mainBase);
   // The name a Doorman Dongle keeps for one of its slots ("OHDG-.../3"); false if there's no such slot.
   bool SetReceiverName(const std::string& receiver, const std::string& name);
   // Updates the radio of the device in a Doorman slot ("OHDG-.../3") over the air; a device that's off

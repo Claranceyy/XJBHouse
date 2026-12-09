@@ -432,7 +432,12 @@ class Manager {
       for (const auto& x : *b)
         if (x.is_object() && x.value("serial", std::string()).rfind("LHB-", 0) == 0)
           bases_.push_back({x.value("serial", std::string()), x.value("lh2", false), x.value("bluetooth", std::string())});
-    if (j.value("autoOn", false)) autoOn_ = true;
+    if (j.value("autoOn", false)) {
+      autoOn_ = true;
+    } else if (!manage_ || (j.contains("autoOn") && !j.value("autoOn", false))) {
+      autoOn_ = false;
+      autoOnSince_ = {};
+    }
     for (auto& s : stations_) s.serial = LinkOf(s, bases_);
     if (manage_ && !scanned_) scanDue_ = Clock::now();
 #ifndef _WIN32

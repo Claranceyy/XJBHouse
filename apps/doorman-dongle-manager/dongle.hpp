@@ -91,6 +91,8 @@ struct SlotState {
   uint64_t frames = 0, drops = 0;                      // totals since the dongle started
   uint32_t radio = 0;        // its radio firmware while it's on ('X'), 0 unknown
   uint32_t storedRadio = 0;  // what the dongle remembers for it, off too (cmd 0x38, firmware 0x002C+), 0 unknown
+  int battery = -1;          // 0..100 while active (-1 unknown)
+  bool charging = false;
   std::deque<float> lossHistory, rssiHistory, kbpsHistory;
 };
 

@@ -823,12 +823,14 @@ export function FaceView({
     };
   }, [isPicoSourceVisible, refreshPicoStatus]);
 
-  // If user switches away from an avatar or avatar clears, fall back to global scope cleanly
+  // If user switches away from an avatar, avatar clears, or per-avatar config is disabled,
+  // fall back to global scope cleanly so channel toggles never write to an inactive override.
   useEffect(() => {
-    if (tuningScope === 'avatar' && !currentAvatarId) {
+    if (tuningScope === 'avatar' && (!currentAvatarId || !activeConfig.usePerAvatarConfig)) {
+      setDraftTuning(null);
       setTuningScope('global');
     }
-  }, [tuningScope, currentAvatarId]);
+  }, [tuningScope, currentAvatarId, activeConfig.usePerAvatarConfig]);
 
   const resolvedTuning: FaceTuningParams = useMemo(
     () => resolveFaceTuning(activeConfig, tuningScope, currentAvatarId, draftTuning),
@@ -870,10 +872,43 @@ export function FaceView({
 
   useEffect(() => {
     let mounted = true;
-    void listFacePlugins().then((ps) => { if (mounted) setPluginsState(ps); })
-      .catch((err) => { if (mounted) toast(String(err), true); });
-    return () => { mounted = false; };
+    void listFacePlugins()
+      .then((ps) => {
+        if (mounted) setPluginsState(ps);
+      })
+      .catch((err) => {
+        if (mounted) toast(String(err), true);
+      });
+    return () => {
+      mounted = false;
+    };
   }, [toast]);
+
+  // Keep external process_plugin toggle state fresh while any process plugin is enabled/running
+  // so crashed or externally exited processes do not leave the switch stuck ON.
+  const hasActiveProcessPlugin = useMemo(
+    () =>
+      (pluginsState?.plugins ?? []).some(
+        (p) => p.kind === 'process_plugin' && (p.enabled || p.running),
+      ),
+    [pluginsState],
+  );
+
+  useEffect(() => {
+    if (!hasActiveProcessPlugin) return;
+    let mounted = true;
+    const timer = window.setInterval(() => {
+      void listFacePlugins()
+        .then((ps) => {
+          if (mounted) setPluginsState(ps);
+        })
+        .catch(() => {});
+    }, 2500);
+    return () => {
+      mounted = false;
+      window.clearInterval(timer);
+    };
+  }, [hasActiveProcessPlugin]);
 
   // Unified dispatcher: live SteamVR driver command when connected, offline bridge persistence when closed
   const dispatchFaceUpdate = useCallback(
@@ -904,7 +939,10 @@ export function FaceView({
 
   const commitTuningPatch = useCallback(
     (patch: Partial<FaceTuningParams>, msg?: string) => {
-      const scope = tuningScope === 'avatar' && currentAvatarId ? 'avatar' : 'global';
+      const scope =
+        activeConfig.usePerAvatarConfig && tuningScope === 'avatar' && currentAvatarId
+          ? 'avatar'
+          : 'global';
       setDraftTuning(null);
       void dispatchFaceUpdate(
         {
@@ -916,7 +954,7 @@ export function FaceView({
         msg,
       );
     },
-    [tuningScope, currentAvatarId, dispatchFaceUpdate],
+    [activeConfig.usePerAvatarConfig, tuningScope, currentAvatarId, dispatchFaceUpdate],
   );
 
   const pushActiveRulesToDriver = useCallback(

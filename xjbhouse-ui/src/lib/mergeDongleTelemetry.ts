@@ -12,7 +12,7 @@ export function normalizeDongleSerial(raw: string | null | undefined): string {
   return u.startsWith('OHDG-') ? u.slice(5) : u;
 }
 
-/** Matches C++ `lh::slimevr_flash::SerialMatches` (strip OHDG-, case-insensitive, 16-hex word-swap). */
+/** Matches C++ `lh::slimevr_flash::SerialMatches` (strip OHDG-, case-insensitive, 16-hex word-swap, plus 8-vs-16 hex short serial). */
 export function dongleSerialMatches(
   a: string | null | undefined,
   b: string | null | undefined,
@@ -22,6 +22,12 @@ export function dongleSerialMatches(
   if (!sa || !sb) return false;
   if (sa === sb) return true;
   if (sa.length === 16 && sb.length === 16 && sa === sb.slice(8, 16) + sb.slice(0, 8)) {
+    return true;
+  }
+  if (sa.length === 8 && sb.length === 16 && (sb.startsWith(sa) || sb.endsWith(sa))) {
+    return true;
+  }
+  if (sb.length === 8 && sa.length === 16 && (sa.startsWith(sb) || sa.endsWith(sb))) {
     return true;
   }
   return false;
@@ -64,6 +70,8 @@ function createEmptySlot(slot: number): BridgeDongleSlot {
     lightPerSec: 0,
     relayPerSec: 0,
     relayRssi: 0,
+    battery: null,
+    charging: false,
   };
 }
 
@@ -137,12 +145,34 @@ export function mergeDonglesWithTelemetry(
         typeof rx.connected === 'string' ? rx.connected.trim() : '';
       const matchedDev = rxConnectedSerial
         ? (devicesBySerial.get(rxConnectedSerial) ?? null)
-        : null;
+        : baseSlot.serial
+          ? (devicesBySerial.get(baseSlot.serial) ?? null)
+          : null;
       const serial = rxConnectedSerial || baseSlot.serial;
       const active =
         Boolean(rx.linked) ||
         Boolean(rxConnectedSerial) ||
         Boolean(matchedDev?.connected);
+      const devBat =
+        typeof matchedDev?.battery === 'number' &&
+        Number.isFinite(matchedDev.battery) &&
+        matchedDev.battery >= 0 &&
+        matchedDev.battery <= 100
+          ? Math.round(matchedDev.battery)
+          : null;
+      const slotBat =
+        active &&
+        typeof baseSlot.battery === 'number' &&
+        Number.isFinite(baseSlot.battery) &&
+        baseSlot.battery >= 0 &&
+        baseSlot.battery <= 100
+          ? Math.round(baseSlot.battery)
+          : null;
+      const battery = devBat ?? slotBat;
+      const charging =
+        devBat !== null
+          ? Boolean(matchedDev?.charging)
+          : slotBat !== null && Boolean(baseSlot.charging);
       const used =
         Boolean(rx.paired) || active || baseSlot.used;
       const rssiDongle =
@@ -196,10 +226,20 @@ export function mergeDonglesWithTelemetry(
         relayPerSec:
           typeof rx.viaRepeater === 'number' && Number.isFinite(rx.viaRepeater)
             ? rx.viaRepeater
-            : baseSlot.relayPerSec,
+            : td
+              ? 0
+              : baseSlot.relayPerSec,
+        relaySharePct:
+          typeof rx.viaRepeaterShare === 'number' && Number.isFinite(rx.viaRepeaterShare)
+            ? rx.viaRepeaterShare
+            : td
+              ? 0
+              : (baseSlot.relaySharePct ?? 0),
         radio,
         radioUpdate,
         radioIncompatible,
+        battery,
+        charging,
       });
     }
 
@@ -213,11 +253,17 @@ export function mergeDonglesWithTelemetry(
     let nextNetBase = dongle.netBase;
     let nextMainBase = dongle.mainBase;
     let nextRole = dongle.role;
+    let nextStoredRole = dongle.storedRole;
     let nextHaveRole = dongle.haveRole;
     let nextSatMask = dongle.satMask;
+    let nextAutoMask = dongle.autoMask ?? 0;
     let nextRelaying = dongle.relaying;
+    let nextRepeaterEnabled = dongle.repeaterEnabled;
+    let nextAutoRepeater = dongle.autoRepeater;
+    let nextPairing = dongle.pairing;
     let nextSatId = dongle.satId;
     let nextSatSynced = dongle.satSynced;
+    let nextSatState = dongle.satState;
     let nextSatMainRssi = dongle.satMainRssi;
     let nextRelaySats = dongle.relaySats;
     let nextChannelMask = dongle.channelMask;
@@ -229,6 +275,18 @@ export function mergeDonglesWithTelemetry(
     if (td) {
       nextHaveRole = true;
       nextRole = td.role === 'repeater' ? 'repeater' : 'main';
+      if (typeof td.storedRole === 'number') {
+        nextStoredRole = td.storedRole;
+      }
+      if (typeof td.auto === 'boolean') {
+        nextAutoRepeater = td.auto;
+      }
+      if (typeof td.repeaterEnabled === 'boolean') {
+        nextRepeaterEnabled = td.repeaterEnabled;
+      }
+      if (typeof td.pairing === 'boolean') {
+        nextPairing = td.pairing;
+      }
       if (td.netBase && !/^0+$/.test(td.netBase)) {
         nextNetBase = td.netBase;
       }
@@ -279,6 +337,17 @@ export function mergeDonglesWithTelemetry(
         if (typeof td.repeaterMask === 'number') {
           nextSatMask = td.repeaterMask;
         }
+        if (typeof td.autoMask === 'number') {
+          nextAutoMask = td.autoMask & 0x03;
+        } else if (Array.isArray(td.repeaters)) {
+          let derivedAutoMask = 0;
+          for (const rep of td.repeaters) {
+            if (rep && rep.wireless && (rep.id === 0 || rep.id === 1)) {
+              derivedAutoMask |= 1 << rep.id;
+            }
+          }
+          nextAutoMask = derivedAutoMask;
+        }
         if (typeof td.relaying === 'boolean') {
           nextRelaying = td.relaying;
         }
@@ -286,72 +355,105 @@ export function mergeDonglesWithTelemetry(
           const existingSatById = new Map(
             (dongle.relaySats ?? []).map((rs) => [rs.id, rs] as const),
           );
-          const mergedSats = td.repeaters.map((rep) => {
-            const prev = existingSatById.get(rep.id);
+          const repById = new Map(td.repeaters.map((rep) => [rep.id, rep] as const));
+          const mergedSats = [0, 1].map((id) => {
+            const rep = repById.get(id);
+            const prev = existingSatById.get(id);
+            const enabled = ((nextSatMask >> id) & 1) !== 0;
+            const wireless = Boolean(rep?.wireless) || (((nextAutoMask >> id) & 1) !== 0);
+            if (!rep && !enabled) {
+              return {
+                id,
+                enabled: false,
+                wireless: false,
+                asksPerSec: 0,
+                srepsPerSec: 0,
+                acceptedPerSec: 0,
+                msSinceSrep: 0xffffffff,
+                autoSerial: '',
+                autoFirmware: 0,
+                autoBoard: undefined,
+                autoBoardName: undefined,
+                autoState: undefined,
+                hearsMainRssi: 0,
+                heardRssi: 0,
+                packagedFirmware: prev?.packagedFirmware,
+                updateAvailable: false,
+              };
+            }
             const autoFirmware =
-              typeof rep.firmware === 'number' && rep.firmware > 0
+              typeof rep?.firmware === 'number' && rep.firmware > 0
                 ? rep.firmware
-                : (prev?.autoFirmware ?? 0);
-            const autoSerial = (rep.serial ?? '').trim() || prev?.autoSerial || '';
+                : wireless
+                  ? (prev?.autoFirmware ?? 0)
+                  : 0;
+            const autoSerial = wireless
+              ? ((rep?.serial ?? '').trim() || prev?.autoSerial || '')
+              : '';
             const packagedFw = prev?.packagedFirmware;
             const updateAvailable =
-              prev?.updateAvailable !== undefined
-                ? prev.updateAvailable
-                : Boolean(
-                    autoSerial &&
+              wireless && autoSerial
+                ? prev?.updateAvailable !== undefined && prev.autoSerial === autoSerial
+                  ? prev.updateAvailable
+                  : Boolean(
                       dongle.firmware >= 0x0035 &&
-                      autoFirmware >= 0x0035 &&
-                      ((packagedFw && packagedFw > autoFirmware) ||
-                        dongle.firmware > autoFirmware),
-                  );
+                        autoFirmware >= 0x0035 &&
+                        ((packagedFw && packagedFw > autoFirmware) ||
+                          dongle.firmware > autoFirmware),
+                    )
+                : false;
+            const heardRssi =
+              typeof rep?.heardRssi === 'number' && rep.heardRssi < 0
+                ? rep.heardRssi
+                : Array.isArray(rep?.heardRssi) && rep.heardRssi.length > 0
+                  ? (rep.heardRssi.find((v) => v < 0) ?? prev?.heardRssi ?? 0)
+                  : (prev?.heardRssi ?? 0);
             return {
-              id: rep.id,
-              enabled:
-                Boolean(rep.answering) ||
-                Boolean((nextSatMask >> rep.id) & 1) ||
-                Boolean(prev?.enabled),
+              id,
+              enabled,
+              wireless,
               asksPerSec:
-                typeof rep.asksPerSec === 'number'
+                typeof rep?.asksPerSec === 'number'
                   ? rep.asksPerSec
                   : (prev?.asksPerSec ?? 0),
               srepsPerSec:
-                typeof rep.answersPerSec === 'number'
+                typeof rep?.answersPerSec === 'number'
                   ? rep.answersPerSec
                   : (prev?.srepsPerSec ?? 0),
-              acceptedPerSec: prev?.acceptedPerSec ?? 0,
+              acceptedPerSec:
+                typeof rep?.answersPerSec === 'number' && prev?.acceptedPerSec === 0
+                  ? rep.answersPerSec
+                  : (prev?.acceptedPerSec ?? 0),
               msSinceSrep:
-                typeof rep.lastAnswer === 'number'
+                typeof rep?.lastAnswer === 'number' && rep.lastAnswer >= 0
                   ? Math.round(rep.lastAnswer * 1000)
-                  : (prev?.msSinceSrep ?? 0),
+                  : (prev?.msSinceSrep ?? 0xffffffff),
               autoSerial,
               autoFirmware,
               autoBoard:
-                typeof rep.board === 'number' && rep.board > 0
+                typeof rep?.board === 'number' && rep.board >= 0
                   ? rep.board
                   : prev?.autoBoard,
               autoBoardName: prev?.autoBoardName,
               autoState:
-                typeof rep.state === 'number' ? rep.state : prev?.autoState,
+                typeof rep?.state === 'number' ? rep.state : prev?.autoState,
               hearsMainRssi:
-                typeof rep.hearsMainRssi === 'number'
+                typeof rep?.hearsMainRssi === 'number'
                   ? rep.hearsMainRssi
                   : (prev?.hearsMainRssi ?? 0),
-              heardRssi:
-                Array.isArray(rep.heardRssi) && rep.heardRssi.length > 0
-                  ? (rep.heardRssi.find((v) => v < 0) ?? prev?.heardRssi ?? 0)
-                  : (prev?.heardRssi ?? 0),
+              heardRssi,
               packagedFirmware: packagedFw,
               updateAvailable,
             };
           });
-          if (mergedSats.length > 0) {
-            nextRelaySats = mergedSats;
-          }
+          nextRelaySats = mergedSats;
         }
       } else {
+        nextAutoMask = 0;
         if (typeof td.repeaterId === 'number') nextSatId = td.repeaterId;
         if (td.mainBase && !/^0+$/.test(td.mainBase)) nextMainBase = td.mainBase;
         if (typeof td.following === 'boolean') nextSatSynced = td.following;
+        if (typeof td.state === 'number') nextSatState = td.state;
         if (typeof td.mainRssi === 'number' && td.mainRssi < 0) {
           nextSatMainRssi = td.mainRssi;
         }
@@ -363,16 +465,22 @@ export function mergeDonglesWithTelemetry(
       slotCount,
       paired: matchingRxBySlot.size > 0 ? pairedCount : dongle.paired,
       joined: matchingRxBySlot.size > 0 ? joinedCount : dongle.joined,
+      pairing: nextPairing,
       kBytesPerSec:
         matchingRxBySlot.size > 0 && totalKbps > 0 ? totalKbps : dongle.kBytesPerSec,
       haveRole: nextHaveRole,
       role: nextRole,
+      storedRole: nextStoredRole,
       netBase: nextNetBase,
       mainBase: nextMainBase,
       satMask: nextSatMask,
+      autoMask: nextAutoMask,
       relaying: nextRelaying,
+      repeaterEnabled: nextRepeaterEnabled,
+      autoRepeater: nextAutoRepeater,
       satId: nextSatId,
       satSynced: nextSatSynced,
+      satState: nextSatState,
       satMainRssi: nextSatMainRssi,
       relaySats: nextRelaySats,
       channelMask: nextChannelMask,
