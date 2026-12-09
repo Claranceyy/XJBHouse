@@ -1,11 +1,13 @@
-# Builds the Linux driver, the Windows driver (MinGW cross-build) and the lhbs base
-# station firmware on every push and pull request, with the same scripts as a release
-# (scripts/build-*.sh), and uploads each package as a workflow artifact.
+# Builds the Linux driver, the Windows driver (MinGW cross-build), the Tauri desktop shell,
+# and the lhbs/doorman firmwares ONLY on version tags (v*) or manual workflow_dispatch runs.
+# Regular branch pushes do not trigger CI; v* tags upload signed assets to a Draft GitHub
+# Release for manual review before publishing.
 name: build
 
 on:
   push:
-  pull_request:
+    tags:
+      - 'v*'
   workflow_dispatch:
 
 # A newer push to the same branch or pull request cancels the run still going. Manual runs
@@ -268,7 +270,7 @@ jobs:
           fi
           sha256sum "${archives[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Publish GitHub Release
+      - name: Create or update Draft GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
@@ -298,10 +300,10 @@ jobs:
           shopt -s nullglob
           assets=(release-assets/*.zip release-assets/*.tar.gz release-assets/SHA256SUMS.txt release-assets/*.sigstore.json)
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release edit "$TAG" --repo "$REPO" --title "$TAG" --notes-file release-notes.md --latest
+            gh release edit "$TAG" --repo "$REPO" --title "$TAG" --notes-file release-notes.md --draft
             gh release upload "$TAG" "${assets[@]}" --repo "$REPO" --clobber
           else
-            gh release create "$TAG" "${assets[@]}" --repo "$REPO" --title "$TAG" --notes-file release-notes.md --latest
+            gh release create "$TAG" "${assets[@]}" --repo "$REPO" --title "$TAG" --notes-file release-notes.md --draft
           fi
 
   # Code signing through SignPath (signpath.io), for release builds only: a manual run ("Run
