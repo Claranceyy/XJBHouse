@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -954,6 +955,75 @@ TEST(FaceTrackingEngineTest, FrameSendPacerHolds90HzUnderJitterAndDualStreams) {
     EXPECT_EQ(emitted, 120);
     EXPECT_FALSE(pacer.pending);
   }
+}
+
+TEST(PicoSpaceProTest, HardwareFaultGuardAndDiagnosticTelemetry) {
+  auto okFn = [](void* ctx) -> int {
+    return ctx != nullptr ? *static_cast<int*>(ctx) : 0;
+  };
+  int value = 42;
+  EXPECT_EQ(PicoSdkHook::RunHardwareFaultProtected(okFn, &value), 42);
+  EXPECT_EQ(PicoSdkHook::RunHardwareFaultProtected(nullptr, nullptr), 0);
+
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+  auto faultFn = [](void*) -> int {
+    volatile int* p = nullptr;
+    return *p;
+  };
+  // Regression check: MinGW x64 table-driven SEH trampoline must catch access violations
+  // inside callees rather than missing the exclusive scope-table end boundary.
+  EXPECT_EQ(PicoSdkHook::RunHardwareFaultProtected(faultFn, nullptr), 0);
+#endif
+
+  FaceTrackingTelemetry t{};
+  t.picoNativeEyeHooked = false;
+  t.picoHookDiag = "ps_steamvr_driver_sdk.dll: VirtualProtect failed (err=5)";
+  const nlohmann::json j = TelemetryToJson(t, false);
+  ASSERT_TRUE(j.contains("picoHookDiag"));
+  EXPECT_EQ(j["picoHookDiag"].get<std::string>(), t.picoHookDiag);
+
+  FaceTrackingEngine engine;
+  std::mutex logMu;
+  std::vector<std::pair<int, std::string>> logs;
+  engine.SetLogCallback([&](int level, const std::string& text) {
+    std::lock_guard<std::mutex> lk(logMu);
+    logs.emplace_back(level, text);
+  });
+
+  FaceTrackingConfig cfg{};
+  cfg.enabled = true;
+  cfg.sourceMode = "pico_space_pro";
+  cfg.oscOutPort = 19191;
+  cfg.picoPort = 29769;
+  cfg.steamLinkPort = 29771;
+  cfg.customOscInPort = 29773;
+  cfg.liveLinkPort = 29775;
+  cfg.meowFacePort = 29777;
+  cfg.babblePort = 29779;
+  engine.Start(cfg);
+
+  bool sawDiag = false;
+  for (int i = 0; i < 60; ++i) {
+    const auto snap = engine.SnapshotTelemetry();
+    if (!snap.picoHookDiag.empty()) {
+      sawDiag = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  engine.Stop();
+
+  EXPECT_TRUE(sawDiag);
+  std::lock_guard<std::mutex> lk(logMu);
+  bool loggedPico = false;
+  for (const auto& [lvl, txt] : logs) {
+    if (txt.rfind("pico_space_pro: ", 0) == 0) {
+      loggedPico = true;
+      EXPECT_GE(lvl, 0);
+      break;
+    }
+  }
+  EXPECT_TRUE(loggedPico);
 }
 
 }  // namespace

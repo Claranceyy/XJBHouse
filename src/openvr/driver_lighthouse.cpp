@@ -31,6 +31,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -223,8 +224,7 @@ IVRDriverInput* ComponentInput() {
   return input;
 }
 
-// Version-independent ABI-exact wrapper for SteamVR IVRDriverInput_004 eye-tracking slots (9 & 10)
-// so driver_lighthouse builds cleanly against both OpenVR 1.x and 2.x headers.
+// Match the IVRDriverInput_004 payload even when building with older OpenVR headers.
 #pragma pack(push, 8)
 struct XjbVrEyeTrackingData {
   bool bActive;
@@ -238,31 +238,32 @@ static_assert(sizeof(XjbVrEyeTrackingData) == 28, "VREyeTrackingData_t ABI size 
 static_assert(offsetof(XjbVrEyeTrackingData, vGazeOrigin) == 4);
 static_assert(offsetof(XjbVrEyeTrackingData, vGazeTarget) == 16);
 
-class XjbIVRDriverInput004 {
- public:
-  virtual EVRInputError CreateBooleanComponent(PropertyContainerHandle_t, const char*, VRInputComponentHandle_t*) = 0;
-  virtual EVRInputError UpdateBooleanComponent(VRInputComponentHandle_t, bool, double) = 0;
-  virtual EVRInputError CreateScalarComponent(PropertyContainerHandle_t, const char*, VRInputComponentHandle_t*, EVRScalarType, EVRScalarUnits) = 0;
-  virtual EVRInputError UpdateScalarComponent(VRInputComponentHandle_t, float, double) = 0;
-  virtual EVRInputError CreateHapticComponent(PropertyContainerHandle_t, const char*, VRInputComponentHandle_t*) = 0;
-  virtual EVRInputError CreateSkeletonComponent(PropertyContainerHandle_t, const char*, const char*, const char*, EVRSkeletalTrackingLevel, const VRBoneTransform_t*, uint32_t, VRInputComponentHandle_t*) = 0;
-  virtual EVRInputError UpdateSkeletonComponent(VRInputComponentHandle_t, EVRSkeletalMotionRange, const VRBoneTransform_t*, uint32_t) = 0;
-  virtual EVRInputError CreatePoseComponent(PropertyContainerHandle_t, const char*, VRInputComponentHandle_t*) = 0;
-  virtual EVRInputError UpdatePoseComponent(VRInputComponentHandle_t, const HmdMatrix34_t*, double) = 0;
-  virtual EVRInputError CreateEyeTrackingComponent(PropertyContainerHandle_t ulContainer, const char* pchName, VRInputComponentHandle_t* pHandle) = 0;
-  virtual EVRInputError UpdateEyeTrackingComponent(VRInputComponentHandle_t ulComponent, const XjbVrEyeTrackingData* pEyeTrackingData, double fTimeOffset) = 0;
+// SteamVR owns the object and its vtable. A private abstract C++ class let MinGW
+// devirtualize these calls to __cxa_pure_virtual. Bind the two methods of _004 by
+// their OpenVR ABI instead. On x64 the first argument is the interface's this pointer.
+struct EyeTrackingMethods004 {
+  EVRInputError (*create)(void*, PropertyContainerHandle_t, const char*, VRInputComponentHandle_t*);
+  EVRInputError (*update)(void*, VRInputComponentHandle_t, const XjbVrEyeTrackingData*, double);
 };
+static_assert(offsetof(EyeTrackingMethods004, update) == sizeof(void*));
+static_assert(sizeof(EyeTrackingMethods004) == 2 * sizeof(void*));
+
+EyeTrackingMethods004 EyeTrackingMethods(const void* input004) {
+  const std::byte* vtable = nullptr;
+  if (input004) std::memcpy(&vtable, input004, sizeof(vtable));
+  EyeTrackingMethods004 methods{};
+  constexpr size_t kCreateEyeTrackingSlot = 9;  // UpdateEyeTrackingComponent follows in slot 10.
+  if (vtable) std::memcpy(&methods, vtable + kCreateEyeTrackingSlot * sizeof(void*), sizeof(methods));
+  return methods;
+}
 
 constexpr ETrackedDeviceProperty kPropSupportsXrEyeGazeInteractionBool = static_cast<ETrackedDeviceProperty>(6009);
 
-XjbIVRDriverInput004* EyeTrackingInput004() {
-  static XjbIVRDriverInput004* input = []() -> XjbIVRDriverInput004* {
-    if (!VRDriverContext()) return nullptr;
-    EVRInitError e = VRInitError_None;
-    auto* v4 = static_cast<XjbIVRDriverInput004*>(VRDriverContext()->GetGenericInterface("IVRDriverInput_004", &e));
-    return (v4 && e == VRInitError_None) ? v4 : nullptr;
-  }();
-  return input;
+void* EyeTrackingInput004() {
+  if (!VRDriverContext()) return nullptr;
+  EVRInitError error = VRInitError_None;
+  void* input = VRDriverContext()->GetGenericInterface("IVRDriverInput_004", &error);
+  return error == VRInitError_None ? input : nullptr;
 }
 
 void Log(const std::string& text);
@@ -310,7 +311,8 @@ class SteamVrPicoEyeInjector {
         logMsg = "pico_space_pro: HMD already advertises native XR eye gaze; leaving SteamVR /eyetracking untouched";
       } else {
         auto* input004 = EyeTrackingInput004();
-        if (!input004) {
+        const auto methods = EyeTrackingMethods(input004);
+        if (!methods.create || !methods.update) {
           logMsg = "pico_space_pro: IVRDriverInput_004 unavailable; skipping SteamVR /eyetracking injection";
         } else {
           const ETrackedPropertyError setErr = VRProperties()->SetBoolProperty(
@@ -320,7 +322,7 @@ class SteamVrPicoEyeInjector {
                      std::to_string(int(setErr)) + ")";
           } else {
             VRInputComponentHandle_t handle = k_ulInvalidInputComponentHandle;
-            const EVRInputError inErr = input004->CreateEyeTrackingComponent(hmdContainer, "/eyetracking", &handle);
+            const EVRInputError inErr = methods.create(input004, hmdContainer, "/eyetracking", &handle);
             if (inErr != VRInputError_None || handle == k_ulInvalidInputComponentHandle) {
               VRProperties()->SetBoolProperty(hmdContainer, kPropSupportsXrEyeGazeInteractionBool, false);
               logMsg = "pico_space_pro: CreateEyeTrackingComponent('/eyetracking') failed (" +
@@ -359,7 +361,7 @@ class SteamVrPicoEyeInjector {
     data.vGazeTarget.v[0] = sample.target[0];
     data.vGazeTarget.v[1] = sample.target[1];
     data.vGazeTarget.v[2] = sample.target[2];
-    input004->UpdateEyeTrackingComponent(handle, &data, 0.0);
+    EyeTrackingMethods(input004).update(input004, handle, &data, 0.0);
     lastPublishedActiveAtom_.store(sample.active || sample.valid || sample.tracked, std::memory_order_relaxed);
   }
 
@@ -381,7 +383,7 @@ class SteamVrPicoEyeInjector {
   }
 
  private:
-  void PushInactiveWithHandle(VRInputComponentHandle_t handle, XjbIVRDriverInput004* input004) {
+  void PushInactiveWithHandle(VRInputComponentHandle_t handle, void* input004) {
     if (!input004 || handle == k_ulInvalidInputComponentHandle) return;
     XjbVrEyeTrackingData data{};
     data.bActive = false;
@@ -393,7 +395,7 @@ class SteamVrPicoEyeInjector {
     data.vGazeTarget.v[0] = 0.0f;
     data.vGazeTarget.v[1] = 0.0f;
     data.vGazeTarget.v[2] = -1.0f;
-    input004->UpdateEyeTrackingComponent(handle, &data, 0.0);
+    EyeTrackingMethods(input004).update(input004, handle, &data, 0.0);
     lastPublishedActiveAtom_.store(false, std::memory_order_relaxed);
   }
 
@@ -402,7 +404,7 @@ class SteamVrPicoEyeInjector {
   std::atomic<bool> attachedAtom_{false};
   std::atomic<bool> lastPublishedActiveAtom_{false};
   std::atomic<VRInputComponentHandle_t> eyeHandleAtom_{k_ulInvalidInputComponentHandle};
-  std::atomic<XjbIVRDriverInput004*> input004Atom_{nullptr};
+  std::atomic<void*> input004Atom_{nullptr};
   PropertyContainerHandle_t attachedContainer_ = k_ulInvalidPropertyContainer;
   PropertyContainerHandle_t attemptedContainer_ = k_ulInvalidPropertyContainer;
   VRInputComponentHandle_t eyeHandle_ = k_ulInvalidInputComponentHandle;
@@ -1919,6 +1921,9 @@ class Provider : public IServerTrackedDeviceProvider {
       }
     }
     if (!replay_) {
+      faceTracking_.SetLogCallback([](int level, const std::string& text) {
+        Log(level == 2 ? lh::LogLevel::Error : level == 1 ? lh::LogLevel::Warn : lh::LogLevel::Info, text);
+      });
       if (steamvrHost_) {
         faceTracking_.SetSteamVrEyeGazeSink(
             [this](const lh::face::PicoOpenVrGazeSample& s) { picoEyeInjector_.PushSample(s); },

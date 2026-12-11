@@ -977,6 +977,8 @@ export function VrOverlayView({
           prev.faceTracking?.picoNativeEyeHooked !== next.faceTracking?.picoNativeEyeHooked ||
           prev.faceTracking?.picoNativeEyeStreaming !== next.faceTracking?.picoNativeEyeStreaming ||
           prev.faceTracking?.picoSteamVrEyeInjected !== next.faceTracking?.picoSteamVrEyeInjected ||
+          prev.faceTracking?.picoHookModule !== next.faceTracking?.picoHookModule ||
+          prev.faceTracking?.picoHookDiag !== next.faceTracking?.picoHookDiag ||
           prev.faceTracking?.config?.autoCloseOnOffHead !== next.faceTracking?.config?.autoCloseOnOffHead ||
           prev.faceTracking?.config?.sendVrcNativeEye !== next.faceTracking?.config?.sendVrcNativeEye ||
           prev.faceTracking?.config?.binaryEncoding !== next.faceTracking?.config?.binaryEncoding ||

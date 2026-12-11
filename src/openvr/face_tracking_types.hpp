@@ -566,6 +566,7 @@ struct FaceTrackingTelemetry {
   bool picoNativeEyeStreaming = false;
   bool picoSteamVrEyeInjected = false;
   std::string picoHookModule;
+  std::string picoHookDiag;
   double inputHz = 0.0;
   double oscOutHz = 0.0;
   double processLatencyMs = 0.0;
@@ -969,6 +970,7 @@ inline nlohmann::json TelemetryToJson(const FaceTrackingTelemetry& t, bool inclu
     {"picoNativeEyeStreaming", t.picoNativeEyeStreaming},
     {"picoSteamVrEyeInjected", t.picoSteamVrEyeInjected},
     {"picoHookModule", t.picoHookModule},
+    {"picoHookDiag", t.picoHookDiag},
     {"inputHz", t.inputHz},
     {"oscOutHz", t.oscOutHz},
     {"processLatencyMs", t.processLatencyMs},

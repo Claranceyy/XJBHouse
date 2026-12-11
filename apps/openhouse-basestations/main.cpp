@@ -173,7 +173,7 @@ void Log(const char* level, const std::string& text) { Emit({{"type", "log"}, {"
 std::mutex g_inMutex;
 std::condition_variable g_inCv;
 std::deque<json> g_in;
-std::atomic<bool> g_eof{false};
+bool g_eof = false;  // protected by g_inMutex along with the queue
 
 void ReadInput() {
   std::string line;
@@ -184,8 +184,11 @@ void ReadInput() {
     g_in.push_back(std::move(j));
     g_inCv.notify_all();
   }
-  g_eof = true;
-  g_inCv.notify_all();
+  {
+    std::lock_guard l(g_inMutex);
+    g_eof = true;
+  }
+  g_inCv.notify_one();
 }
 
 std::string Upper(std::string s) {
@@ -449,7 +452,7 @@ class Manager {
   // One pass: the adapter, a scan when due, the waiting commands. Never throws out of here.
   bool Step() {
     const auto now = Clock::now();
-    if (!adapter_ || now >= adapterCheck_) CheckAdapter(now);
+    if (now >= adapterCheck_) CheckAdapter(now);
     if (manage_ && adapter_ && now >= scanDue_) Scan(now);
     if (manage_ && adapter_ && scanned_ && autoOn_) {
       const bool none = std::none_of(stations_.begin(), stations_.end(), [](const Station& s) { return !s.serial.empty(); });
@@ -484,8 +487,9 @@ class Manager {
     {
       std::unique_lock l(g_inMutex);
       if (g_in.empty()) {
+        if (g_eof) return false;
         if (dirty_ || now >= nextStatus_) { l.unlock(); Status(); return true; }
-        g_inCv.wait_for(l, std::chrono::milliseconds(500));
+        g_inCv.wait_for(l, std::chrono::milliseconds(500), [] { return g_eof || !g_in.empty(); });
         if (g_in.empty()) return !g_eof;
       }
       cmd = std::move(g_in.front());

@@ -423,6 +423,7 @@ export interface FaceTrackingState {
   picoNativeEyeStreaming?: boolean;
   picoSteamVrEyeInjected?: boolean;
   picoHookModule?: string;
+  picoHookDiag?: string;
   inputHz: number;
   oscOutHz: number;
   processLatencyMs: number;

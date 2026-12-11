@@ -1636,6 +1636,26 @@ void FaceTrackingEngine::SetSteamVrEyeGazeSink(
   steamVrEyeStatusFn_ = std::move(statusFn);
 }
 
+void FaceTrackingEngine::SetLogCallback(LogCallback cb) {
+  std::lock_guard<std::mutex> lk(logMu_);
+  logCb_ = std::move(cb);
+}
+
+void FaceTrackingEngine::EmitLog(int level, const std::string& text) const {
+  LogCallback cb;
+  {
+    std::lock_guard<std::mutex> lk(logMu_);
+    cb = logCb_;
+  }
+  if (cb) {
+    try {
+      cb(level, text);
+    } catch (...) {
+      // Never propagate logger exceptions into worker thread.
+    }
+  }
+}
+
 void FaceTrackingEngine::EmitSteamVrEyeGaze(const PicoOpenVrGazeSample& sample) {
   SteamVrEyeGazeSink sink;
   {
@@ -2789,6 +2809,9 @@ void FaceTrackingEngine::WorkerLoop() {
   auto lastVdTry = Clock::now() - std::chrono::seconds(5);
   auto lastVdFrame = Clock::now();
   auto lastPicoHookTry = Clock::now() - std::chrono::seconds(5);
+  bool hadPicoHookAttempt = false;
+  bool lastLoggedPicoHooked = false;
+  std::string lastLoggedPicoDiag;
   uint64_t consumedPicoNativeSeq = 0;
   bool steamVrGazeWasLive = false;
   std::string requestedAvatar;
@@ -2849,9 +2872,13 @@ void FaceTrackingEngine::WorkerLoop() {
         EmitSteamVrEyeGaze(PicoOpenVrGazeSample{});
         steamVrGazeWasLive = false;
       }
-      if (PicoSdkHook::IsInstalled()) {
+      if (hadPicoHookAttempt || PicoSdkHook::IsInstalled()) {
         PicoSdkHook::Uninstall();
+        hadPicoHookAttempt = false;
       }
+      lastPicoHookTry = now - std::chrono::seconds(5);
+      lastLoggedPicoHooked = false;
+      lastLoggedPicoDiag.clear();
       workerHasPicoNativeEye_ = false;
       if (oscQueryRunning) {
         oscQuery_.Stop();
@@ -2883,6 +2910,7 @@ void FaceTrackingEngine::WorkerLoop() {
         tel_.picoNativeEyeStreaming = false;
         tel_.picoSteamVrEyeInjected = false;
         tel_.picoHookModule.clear();
+        tel_.picoHookDiag.clear();
         tel_.lastError.clear();
         tel_.config = cfg;
       }
@@ -2913,15 +2941,29 @@ void FaceTrackingEngine::WorkerLoop() {
         EmitSteamVrEyeGaze(PicoOpenVrGazeSample{});
         steamVrGazeWasLive = false;
       }
-      if (PicoSdkHook::IsInstalled()) {
+      if (hadPicoHookAttempt || PicoSdkHook::IsInstalled()) {
         PicoSdkHook::Uninstall();
+        hadPicoHookAttempt = false;
       }
+      lastPicoHookTry = now - std::chrono::seconds(5);
+      lastLoggedPicoHooked = false;
+      lastLoggedPicoDiag.clear();
       workerHasPicoNativeEye_ = false;
     } else {
       if (!PicoSdkHook::IsInstalled() && (now - lastPicoHookTry) >= std::chrono::milliseconds(1500)) {
         lastPicoHookTry = now;
+        hadPicoHookAttempt = true;
         PicoSdkHook::SetCallback(&FaceTrackingEngine::OnPicoNativeEyeSampleStatic, this);
-        PicoSdkHook::TryInstall();
+        const PicoSdkHookStatus hookStatus = PicoSdkHook::TryInstall();
+        const bool hookedNow = (hookStatus == PicoSdkHookStatus::Installed);
+        const std::string diagNow = PicoSdkHook::LastDiagnostic();
+        if (hookedNow != lastLoggedPicoHooked || diagNow != lastLoggedPicoDiag) {
+          lastLoggedPicoHooked = hookedNow;
+          lastLoggedPicoDiag = diagNow;
+          if (!diagNow.empty()) {
+            EmitLog(hookedNow ? 0 : 1, "pico_space_pro: " + diagNow);
+          }
+        }
       }
       const bool wantSteamVr = cfg.picoSteamVrEyeGaze && PicoSdkHook::IsInstalled();
       const bool prevForward = steamVrEyeForwardEnabled_.exchange(wantSteamVr, std::memory_order_acq_rel);
@@ -3249,6 +3291,7 @@ void FaceTrackingEngine::WorkerLoop() {
     }();
     const bool picoHookedNow = PicoSdkHook::IsInstalled();
     const std::string picoHookModNow = PicoSdkHook::HookedModuleName();
+    const std::string picoHookDiagNow = plan.wantPicoNative ? PicoSdkHook::LastDiagnostic() : std::string{};
     const AvatarOscTable& displayTable =
         (avatarTable_.Loaded() || discoveredTargets_.empty())
             ? avatarTable_
@@ -3277,6 +3320,7 @@ void FaceTrackingEngine::WorkerLoop() {
       tel_.picoNativeEyeStreaming = picoNativeStreamAlive;
       tel_.picoSteamVrEyeInjected = steamVrInjectedNow;
       tel_.picoHookModule = picoHookModNow;
+      tel_.picoHookDiag = picoHookDiagNow;
       tel_.avatarId = displayTable.AvatarId();
       tel_.avatarName = displayTable.AvatarName();
       tel_.matchedParams = displayTable.MatchedParams();
@@ -3309,6 +3353,7 @@ void FaceTrackingEngine::WorkerLoop() {
       tel_.picoNativeEyeStreaming = picoNativeStreamAlive;
       tel_.picoSteamVrEyeInjected = steamVrInjectedNow;
       tel_.picoHookModule = picoHookModNow;
+      tel_.picoHookDiag = picoHookDiagNow;
       tel_.avatarId = displayTable.AvatarId();
       tel_.avatarName = displayTable.AvatarName();
       tel_.matchedParams = displayTable.MatchedParams();

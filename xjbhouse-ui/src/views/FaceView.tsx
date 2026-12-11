@@ -1543,16 +1543,29 @@ export function FaceView({
                       </div>
                     ) : (
                       <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-200/80 bg-zinc-50/70 px-3 py-2 text-[11.5px] dark:border-white/[0.07] dark:bg-white/[0.02]">
-                        {liveFt?.picoNativeEyeStreaming ? (
-                          <HBadge tone="emerald" dot>
+                        {!activeConfig.enabled ? (
+                          <HBadge tone="zinc" dot>
+                            面捕未开启 · 尚未挂钩 PICO SDK
+                          </HBadge>
+                        ) : liveFt?.picoNativeEyeStreaming ? (
+                          <HBadge tone="emerald" dot title={liveFt.picoHookDiag || undefined}>
                             原生 3D 眼追收包中
                           </HBadge>
                         ) : liveFt?.picoNativeEyeHooked ? (
-                          <HBadge tone="accent" dot>
+                          <HBadge tone="accent" dot title={liveFt.picoHookDiag || undefined}>
                             已挂钩 {liveFt.picoHookModule || 'PICO SDK'} · 等待眼追帧
                           </HBadge>
                         ) : (
-                          <HBadge tone="amber" dot>
+                          <HBadge
+                            tone="amber"
+                            dot
+                            title={
+                              liveFt?.picoHookDiag ||
+                              (liveFt?.picoHookDiag === undefined
+                                ? '驱动未上报 Hook 诊断（SteamVR 可能仍加载旧版驱动，请关闭 SteamVR 后重新注入驱动）'
+                                : '正在尝试挂钩 PICO SDK…')
+                            }
+                          >
                             未挂钩 PICO SDK · 已回退普通 UDP 29765
                           </HBadge>
                         )}
@@ -1561,6 +1574,17 @@ export function FaceView({
                             SteamVR /eyetracking 直通已挂载
                           </HBadge>
                         )}
+                        {activeConfig.enabled &&
+                          !liveFt?.picoNativeEyeStreaming &&
+                          !liveFt?.picoNativeEyeHooked && (
+                            <span className="w-full break-all font-mono text-[10.5px] text-amber-700/90 dark:text-amber-300/80">
+                              诊断：
+                              {liveFt?.picoHookDiag ||
+                                (liveFt?.picoHookDiag === undefined
+                                  ? '驱动未上报 Hook 诊断（SteamVR 可能仍加载旧版驱动，请关闭 SteamVR 后重新注入驱动）'
+                                  : '正在尝试挂钩 PICO SDK…')}
+                            </span>
+                          )}
                       </div>
                     )
                   )}
