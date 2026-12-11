@@ -60,6 +60,11 @@ inline DoormanChannelPolicy ParsePolicy(const nlohmann::json& settings) {
   const auto it = settings.find("doormanChannels");
   if (it == settings.end() || !it->is_object()) return policy;
   const nlohmann::json& c = *it;
+  if (const auto p = c.find("wiredPair"); p != c.end() && p->is_array() && p->size() == 2 &&
+      (*p)[0].is_string() && (*p)[1].is_string()) {
+    const auto pair = p->get<std::array<std::string, 2>>();
+    if (!pair[0].empty() && !pair[1].empty() && pair[0] != pair[1]) policy.wiredPair = pair;
+  }
   if (const auto bl = c.find("blacklist"); bl != c.end()) policy.globalBlacklist = MaskFromMHzArray(*bl);
   if (const auto t = c.find("tuning"); t != c.end() && t->is_object()) {
     auto clampInt = [&](const char* key, int lo, int hi, int fallback) -> uint8_t {
@@ -102,7 +107,7 @@ inline DoormanChannelPolicy ParsePolicy(const nlohmann::json& settings) {
 }
 
 inline bool IsDefaultPolicy(const DoormanChannelPolicy& policy) {
-  if (policy.globalBlacklist != 0) return false;
+  if (!policy.wiredPair[0].empty() || policy.globalBlacklist != 0) return false;
   if (policy.tuning != DoormanChannelPolicy::HopTuning{}) return false;
   for (const auto& [serial, rule] : policy.dongles)
     if (rule.mode != DoormanChannelPolicy::Mode::Auto) return false;
@@ -116,6 +121,7 @@ inline void WritePolicy(nlohmann::json& settings, const DoormanChannelPolicy& po
     return;
   }
   nlohmann::json obj = nlohmann::json::object();
+  if (!policy.wiredPair[0].empty()) obj["wiredPair"] = policy.wiredPair;
   if (policy.globalBlacklist != 0) obj["blacklist"] = MHzArrayFromMask(policy.globalBlacklist);
   if (policy.tuning != DoormanChannelPolicy::HopTuning{}) {
     nlohmann::json t = nlohmann::json::object();

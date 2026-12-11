@@ -8,6 +8,8 @@ pub mod notify;
 pub mod telemetry;
 pub mod updater;
 pub mod vr_overlay;
+mod steamvr_logs;
+mod diagnostics;
 
 use bridge::NativeBridge;
 use serde::Serialize;
@@ -307,7 +309,17 @@ async fn xjb_telemetry_snapshot(app: AppHandle) -> TelemetryCache {
 
 #[tauri::command]
 async fn xjb_telemetry_cmd(state: State<'_, AppState>, command: Value, wait_for_reply: Option<bool>) -> Result<u64, String> {
-    state.telemetry.send_command(command, wait_for_reply.unwrap_or(false)).await
+    let cmd = command.get("cmd").and_then(Value::as_str).unwrap_or("unknown").to_owned();
+    let wait = wait_for_reply.unwrap_or(false);
+    let result = state.telemetry.send_command(command, wait).await;
+    let important = ["resetRoom","saveReport","record","setDeviceEnabled","setDeviceTuning","setTrackingTuning","setTrackingParams","setImuDisabled","spaceCalibStart","spaceCalibStop"].contains(&cmd.as_str());
+    if important || result.is_err() {
+        match &result {
+            Ok(id) => diagnostics::record("telemetry.command",json!({"cmd":cmd,"id":id,"status":if wait {"acknowledged"} else {"queued"}})),
+            Err(error) => diagnostics::record("telemetry.command_error",json!({"cmd":cmd,"error":error})),
+        }
+    }
+    result
 }
 
 #[tauri::command]
@@ -1310,6 +1322,77 @@ async fn xjb_face_plugin_remove(
 }
 
 #[tauri::command]
+async fn xjb_diagnostics_export(state: State<'_, AppState>, logs: Value) -> Result<diagnostics::ReportResult, String> {
+    let bridge = state.bridge.clone();
+    let telemetry = state.telemetry.clone();
+    let overlay = state.launch.overlay_mode;
+    tauri::async_runtime::spawn_blocking(move || {
+        let cache = telemetry.snapshot();
+        let exe = std::env::current_exe().ok();
+        let package_build = exe.as_ref().and_then(|p| p.parent())
+            .and_then(|dir| std::fs::read_to_string(dir.join("BUILD.json")).ok())
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        let runtime = json!({
+            "generated_ms_utc": diagnostics::now_ms(), "ui_version": env!("CARGO_PKG_VERSION"),
+            "bridge_version": bridge.version(), "bridge_loaded": bridge.is_loaded(),
+            "bridge_path": bridge.loaded_path(), "exe": exe, "overlay": overlay,
+            "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
+            "telemetry_connected": cache.connected, "telemetry_port": cache.port,
+            "package_build": package_build,
+        });
+        diagnostics::record("diagnostics.export_start", json!({"telemetry_connected":cache.connected}));
+        let result=diagnostics::export_diagnostics(runtime, cache, logs);
+        match &result {
+            Ok(report)=>diagnostics::record("diagnostics.export_complete",json!({"path":report.path,"included":report.included,"skipped":report.skipped,"bytes":report.bytes})),
+            Err(error)=>diagnostics::record("diagnostics.export_error",json!({"error":error})),
+        }
+        result
+    }).await.map_err(|e|e.to_string())?
+}
+
+#[tauri::command]
+async fn xjb_diagnostics_open_report(file_name: Option<String>) -> Result<String,String> {
+    tauri::async_runtime::spawn_blocking(move || diagnostics::open_report(file_name)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn xjb_diagnostics_ui_messages(entries: Value) -> Result<(),String> {
+    tauri::async_runtime::spawn_blocking(move || diagnostics::ui_messages(entries)).await.map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn xjb_steamvr_log_list(origin: Option<steamvr_logs::LogOrigin>) -> Result<steamvr_logs::LogListing, String> {
+    tauri::async_runtime::spawn_blocking(move || steamvr_logs::list_logs(origin.unwrap_or_default()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn xjb_steamvr_log_read(
+    origin: Option<steamvr_logs::LogOrigin>,
+    file: String,
+    start: String,
+    pid: Option<u32>,
+) -> Result<steamvr_logs::SelectedLog, String> {
+    tauri::async_runtime::spawn_blocking(move || steamvr_logs::read_session(origin.unwrap_or_default(), file, start, pid))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn xjb_steamvr_log_open(origin: Option<steamvr_logs::LogOrigin>, file: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || steamvr_logs::open_location(origin.unwrap_or_default(), file))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn xjb_steamvr_log_export(report: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || steamvr_logs::export_report(report))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn xjb_face_plugins_open_dir(state: State<'_, AppState>) -> Result<String, String> {
     let dir = state.face_plugins.root_dir().to_path_buf();
     tauri::async_runtime::spawn_blocking(move || {
@@ -2033,11 +2116,7 @@ fn install_panic_hook() {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             use std::io::Write;
 
-            let dir = std::env::var_os("LOCALAPPDATA")
-                .filter(|v| !v.is_empty())
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir)
-                .join("xjbhouse");
+            let dir = diagnostics::logs_dir();
             let _ = std::fs::create_dir_all(&dir);
             let log_path = dir.join("crash-rust.log");
 
@@ -2156,10 +2235,18 @@ pub fn run() {
         launch.ota_rollback_error = updater::take_ota_rollback_error();
     }
 
+    diagnostics::migrate_legacy();
     let bridge = NativeBridge::load_default();
     let telemetry = TelemetryHub::new(resolve_telemetry_port());
+    diagnostics::record("app.start", json!({
+        "ui_version":env!("CARGO_PKG_VERSION"),"bridge_version":bridge.version(),
+        "bridge_loaded":bridge.is_loaded(),"bridge_path":bridge.loaded_path(),
+        "exe":std::env::current_exe().ok(),"overlay":launch.overlay_mode,
+        "telemetry_port":resolve_telemetry_port(),
+    }));
     let vr = VrOverlayController::new(launch.overlay_mode, overlay_ipc);
 
+    diagnostics::record_tracking_roles("app_start");
     let overlay_on_boot = launch.overlay_mode;
     let skip_startup_monitor = launch.initial_page.is_some();
     let app_state = AppState {
@@ -2319,6 +2406,13 @@ pub fn run() {
             xjb_face_plugin_set_enabled,
             xjb_face_plugin_remove,
             xjb_face_plugins_open_dir,
+            xjb_steamvr_log_list,
+            xjb_diagnostics_export,
+            xjb_diagnostics_open_report,
+            xjb_diagnostics_ui_messages,
+            xjb_steamvr_log_read,
+            xjb_steamvr_log_open,
+            xjb_steamvr_log_export,
             xjb_vr_overlay_set_high_fps,
             xjb_get_pico_connect_ft_status,
             xjb_configure_pico_connect_ft,
@@ -2351,6 +2445,8 @@ pub fn run() {
                 }
             }
             tauri::RunEvent::Exit => {
+                diagnostics::record("app.exit", json!({}));
+                let _ = diagnostics::flush_pending();
                 let st = app_handle.state::<AppState>();
                 st.face_plugins.stop_all();
                 st.vr.stop();

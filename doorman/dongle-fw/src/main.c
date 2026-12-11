@@ -237,6 +237,16 @@ static void nvmc_write(uint32_t addr, const uint8_t *src, uint32_t n)
 static void handle(const uint8_t *in, uint16_t len) {
     usb_rx++;
     if (len < 2) return;
+    /* A successful grant has exactly one asynchronous receipt, after the radio is quiet.
+       Keep the control endpoint free for tracking data and preserve any unrelated pending reply. */
+    if (in[0] == XJB_CMD_WIRED_TURN && len == 64) {
+        uint8_t ignored[61], status = ST_OK;
+        link_cmd(in, ignored, &status);
+        if (status == ST_OK) return;
+        memset(reply, 0, sizeof reply);
+        reply[0] = in[0]; reply[1] = in[1]; reply[2] = status; pending_reply = 1;
+        return;
+    }
     memset(reply, 0, sizeof reply);
     reply[0] = in[0]; reply[1] = in[1];
     uint8_t *d = reply + 3, st = ST_OK;

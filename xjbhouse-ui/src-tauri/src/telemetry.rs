@@ -356,6 +356,8 @@ impl TelemetryHub {
                             c.connected = true;
                             c.logs.clear();
                         }
+                        crate::diagnostics::record("telemetry.connection",json!({"connected":true,"port":port}));
+                        crate::diagnostics::record_tracking_roles("telemetry_connected");
                         if let Some(h) = &app {
                             let _ = h.emit("xjb://telemetry-status", json!({"connected": true, "port": port}));
                         }
@@ -376,6 +378,8 @@ impl TelemetryHub {
                         let mono_origin = Instant::now();
                         let mut last_settings: Option<Value> = None;
                         let mut last_face_config: Option<Value> = None;
+                        let mut last_inventory_sample: Option<Instant> = None;
+                        let mut last_inventory: Option<Value> = None;
                         loop {
                             // read_until is cancellation safe: a replay timeout retains partial bytes.
                             let remaining = MAX_FRAME + 1 - line.len();
@@ -408,6 +412,7 @@ impl TelemetryHub {
 
                             match kind.as_str() {
                                 "hello" => {
+                                    crate::diagnostics::record("telemetry.hello",json!({"name":frame.get("name"),"version":frame.get("version"),"protocol":frame.get("protocol")}));
                                     if let Some(h) = &app {
                                         let _ = h.emit("xjb://telemetry-hello", &frame);
                                     }
@@ -422,6 +427,14 @@ impl TelemetryHub {
                                         &mut last_settings,
                                         &mut last_face_config,
                                     );
+                                    if last_inventory_sample.is_none_or(|t|t.elapsed()>=Duration::from_secs(2)) {
+                                        last_inventory_sample=Some(Instant::now());
+                                        let inventory=crate::diagnostics::inventory_signature(&frame);
+                                        if last_inventory.as_ref()!=Some(&inventory) {
+                                            crate::diagnostics::record_inventory("changed",&frame);
+                                            last_inventory=Some(inventory);
+                                        }
+                                    }
                                     crate::calib_audio::update_hmd_audio_hint(&frame);
                                     if let Some(cue) = calib_audio_mon.update(&frame) {
                                         let is_overlay_proc = app
@@ -507,6 +520,7 @@ impl TelemetryHub {
                                     }
                                 }
                                 "reply" => {
+                                    if frame["ok"] == false { crate::diagnostics::record("telemetry.reply_error", json!({"id":frame.get("id"),"error":frame.get("error")})); }
                                     flush_replay_logs(&cache, &app, &mut replay_pending);
                                     if let Ok(mut c) = cache.lock() {
                                         c.last_reply = Some(frame.clone());
@@ -533,10 +547,12 @@ impl TelemetryHub {
                             *slot = None;
                             pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
                         }
-                        if let Ok(mut c) = cache.lock() {
-                            c.connected = false;
-                            c.state = None;
-                        }
+                        let last_state = cache.lock().ok().and_then(|mut c| {
+                            c.connected=false;
+                            c.state.take()
+                        });
+                        if let Some(st)=last_state.as_ref() { crate::diagnostics::record_inventory("disconnect_last_observed",st); }
+                        crate::diagnostics::record("telemetry.connection",json!({"connected":false,"port":port}));
                         if let Some(h) = &app {
                             let _ = h.emit("xjb://telemetry-status", json!({"connected": false, "port": port}));
                         }

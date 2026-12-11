@@ -209,7 +209,7 @@ struct DongleState {
   int uselessFor = 0;                  // s before a repeater that took back too little is asked again (0: none)
   uint8_t autoMask = 0;
   uint8_t autoSeen = 0;                // ids a repeater joined on its own since this app started (not one set by hand)
-  struct AutoRep { std::string serial; int board = -1, firmware = 0, state = -1, hearsMainRssi = 0, heardRssi = 0; };
+  struct AutoRep { std::string serial, hardwareId; int board = -1, firmware = 0, state = -1, hearsMainRssi = 0, heardRssi = 0; };
   std::array<AutoRep, kMaxRepeaters> autoReps{};
   bool autoRepeater = false;           // a repeater on its own (it heard a main with devices); stored role 0
   bool repeaterEnabled = true;         // repeater mode (0x31): off, it's never a repeater, on its own or by hand
@@ -227,11 +227,16 @@ struct DongleState {
   bool xjbFlashSupported = false;      // dongle answered XJB_CMD_RF_FLASH (0xE0)
   bool xjbFlashProbed = false;         // XJB_CMD_RF_FLASH (0xE0) probe has completed for current boot
   unsigned xjbExtension = 0;           // XJBHouse extension version from cmd 0xE0 data[0]
+  bool wiredArmed = false;
+  uint32_t wiredRounds = 0;
 };
+
+enum class ControlLockOwner { Worker, Bridge };
 
 class Dongle {
  public:
-  Dongle(std::array<std::string, kInterfaces> paths, std::string serial, bool streamCapture = true);
+  Dongle(std::array<std::string, kInterfaces> paths, std::string serial, bool streamCapture = true,
+         ControlLockOwner controls = ControlLockOwner::Worker);
   ~Dongle();
   const std::string& Serial() const { return serial_; }
   const std::string& Path() const { return paths_[0]; }
@@ -242,6 +247,7 @@ class Dongle {
   using Done = std::function<void(bool ok, const std::string& message)>;
   void Pair(int seconds, int slot, Done done);  // slot -1: the first free one
   void StopPairing(Done done);
+  void CheckWiredBindings(std::vector<std::string>& ids, Done done);
   void Forget(int slot, Done done);             // -1: every slot
   void PowerOff(int slot, Done done);           // host command 0x9f "off!" through the radio
   void Identify(int slot, Done done);           // read its config over the radio for its name
@@ -274,8 +280,8 @@ class Dongle {
   // Updates a slot's device radio over the air (radio-fw air_update): sends `image`, has the radio check
   // it and restart into it. done(true, "restarting"): it rejoins on the new radio; done(true, "turnOn"):
   // its radio has no restart, so the device was turned off and installs when turned on.
-  void UpdateRadio(int slot, std::string image, uint32_t version, std::function<void(float)> progress, Done done,
-                   bool callerHoldsFlashLock = false);
+  void UpdateRadio(int slot, std::string pair, std::string image, uint32_t version, std::function<void(float)> progress, Done done,
+                   bool callerHoldsFlashLock = false, bool upgradeOnly = false);
   void SetNickname(int slot, const std::string& name);
   // Stores the name on the dongle (firmware with names): it goes wherever the dongle goes.
   void SetName(int slot, std::string name, Done done);
@@ -298,7 +304,8 @@ class Dongle {
   // A repeater of this main, over the air (cmd 0x43, firmware 0x0035+ on both): its board and running bank, then
   // the firmware for its other bank, and it restarts into it. image(board, softdevice, bank) gives that firmware.
   void RepeaterBankUpdate(int satId, std::function<std::vector<uint8_t>(int board, bool softdevice, int bank)> image,
-                          std::function<void(float)> progress, Done done, bool callerHoldsFlashLock = false);
+                          std::function<void(float)> progress, Done done, bool callerHoldsFlashLock = false,
+                          std::string expectedId = {}, int expectedBoard = -1, uint16_t targetVersion = 0);
 
  private:
   struct Reply { int status = -1; std::array<uint8_t, 61> data{}; };
@@ -321,7 +328,7 @@ class Dongle {
     std::function<void()> run;
     Done done;
   };
-  void Queue(std::function<void()> action, Done done = {});
+  void Queue(std::function<void()> action, Done done = {}, bool takesFlashLock = false);
   void DrainActions(const char* reason);
   void Ident(int slot);
   void PollTiming(double now);
@@ -330,6 +337,7 @@ class Dongle {
   void TakeTiming(const uint8_t* d, double now);
   void Note(const std::string& text, bool error);
 
+  const ControlLockOwner controlOwner_;
   const std::array<std::string, kInterfaces> paths_;
   const std::string serial_;
   int nextStreamToOpen_ = 1;               // sibling interfaces 1..4 opened incrementally after dev0_ is live
@@ -431,7 +439,7 @@ class Dongle {
 // Every Doorman Dongle plugged in, found again every two seconds.
 class DongleManager {
  public:
-  DongleManager();
+  explicit DongleManager(ControlLockOwner controls = ControlLockOwner::Worker);
   ~DongleManager();
   void Poll(double now);
   void SetPaused(bool paused);
@@ -445,6 +453,7 @@ class DongleManager {
   struct Found { std::array<std::string, kInterfaces> paths; std::string serial; };
   void Scan();  // background thread: uses zero-I/O ListHid on Windows via ScanDoormanDongles()
 
+  const ControlLockOwner controlOwner_;
   std::vector<std::shared_ptr<Dongle>> dongles_;
   std::mutex foundMutex_;
   std::vector<Found> found_;

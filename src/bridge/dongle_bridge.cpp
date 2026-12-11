@@ -1,5 +1,6 @@
 #include "bridge_commands.hpp"
 #include "bridge_runtime.hpp"
+#include "ota_batch.hpp"
 #include "common/doorman_channel_settings.hpp"
 #include "common/dongle_firmware.hpp"
 #include "common/radio_image.hpp"
@@ -13,6 +14,7 @@
 #include <cstdlib>
 #include <future>
 #include <map>
+#include <set>
 
 namespace xjb::bridge {
 // ---- Dongle Manager Singleton ----
@@ -22,7 +24,7 @@ std::unique_ptr<openhouse::dongle::DongleManager> g_dongleManager;
 
 openhouse::dongle::DongleManager& EnsureDongleManager() {
   if (!g_dongleManager) {
-    g_dongleManager = std::make_unique<openhouse::dongle::DongleManager>();
+    g_dongleManager = std::make_unique<openhouse::dongle::DongleManager>(openhouse::dongle::ControlLockOwner::Bridge);
   }
   return *g_dongleManager;
 }
@@ -40,7 +42,10 @@ bool PauseAllUsbForJob(int timeoutMs) {
   return dropped;
 }
 
+static std::atomic<bool> bridgeClosing{false};
+
 void RequestStopAllDongles() {
+  bridgeClosing.store(true);
   std::lock_guard lock(g_dongleMutex);
   if (g_dongleManager) {
     g_dongleManager->RequestStopAll();
@@ -52,10 +57,15 @@ std::shared_ptr<openhouse::dongle::Dongle> FindDongleBySerial(const std::string&
   mgr.Poll(openhouse::dongle::Now());
   const auto& dongles = mgr.Dongles();
   if (serial.empty()) return dongles.size() == 1 ? dongles.front() : nullptr;
+  const auto exact = std::find_if(dongles.begin(), dongles.end(), [&](const auto& d) { return d->Serial() == serial; });
+  if (exact != dongles.end()) return *exact;
+  std::shared_ptr<openhouse::dongle::Dongle> match;
   for (const auto& d : dongles) {
-    if (d->Serial() == serial || lh::slimevr_flash::SerialMatches(d->Serial(), serial)) return d;
+    if (!lh::slimevr_flash::SerialMatches(d->Serial(), serial)) continue;
+    if (match) return nullptr;
+    match = d;
   }
-  return nullptr;
+  return match;
 }
 
 std::shared_ptr<openhouse::dongle::Dongle> FindDongleAfterResume(const std::string& serial, int timeoutMs = 1500) {
@@ -236,6 +246,7 @@ json SerializeDongleState(const openhouse::dongle::DongleState& s) {
       {"acceptedPerSec", rs.acceptedPerSec},
       {"msSinceSrep", rs.msSinceSrep},
       {"autoSerial", ar.serial},
+      {"autoHardwareId", ar.hardwareId},
       {"autoFirmware", ar.firmware},
       {"autoBoard", ar.board},
       {"autoBoardName", openhouse::dongle::BoardName(ar.board)},
@@ -329,7 +340,7 @@ json SerializeDongleState(const openhouse::dongle::DongleState& s) {
     {"extras", s.extras},
     {"haveRole", s.haveRole},
     {"role", (s.roleRunning == 1 || s.role == 1) ? "repeater" : "main"},
-    {"storedRole", s.role},
+    {"storedRole", s.autoRepeater ? 0 : s.role},
     {"satId", s.satId},
     {"netBase", netBaseHex},
     {"mainBase", mainBaseHex},
@@ -344,6 +355,7 @@ json SerializeDongleState(const openhouse::dongle::DongleState& s) {
     {"repeaterEnabled", s.repeaterEnabled},
     {"autoRepeater", s.autoRepeater},
     {"xjbFlashSupported", s.xjbFlashSupported},
+    {"wiredPolling", s.wiredArmed && s.wiredRounds > 0},
     {"update", {
       {"packaged", boardMeta.firmware},
       {"packagedExt", boardMeta.ext},
@@ -368,10 +380,110 @@ char* RunDongleAction(const std::string& serial, Fn&& queueFn, int timeoutSec = 
   });
 
   if (fut.wait_for(std::chrono::seconds(timeoutSec)) != std::future_status::ready) {
-    return Err("接收器指令响应超时");
+    dongle->RequestStop();
+    fut.wait();
+    return Err("接收器指令超时，已等待后台停止；请刷新设备状态");
   }
   const auto [ok, msg] = fut.get();
   return ok ? Ok(json{{"message", msg}}) : Err(msg.empty() ? "接收器拒绝了该指令" : msg);
+}
+
+struct SlotRadioJob {
+  std::shared_ptr<openhouse::dongle::Dongle> dongle;
+  int slot;
+  std::string pair;
+  std::string label;
+  uint32_t current;
+  openhouse::installer::RadioImage image;
+};
+
+SlotRadioJob PrepareSlotRadio(const OtaTarget& target) {
+  auto dongle = FindDongleAfterResume(target.receiver);
+  if (!dongle) throw std::runtime_error("未找到接收器 " + target.receiver);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+  auto snap = dongle->Snapshot();
+  while (dongle->Alive() && std::chrono::steady_clock::now() < deadline) {
+    const auto& s = snap.slots.at(size_t(target.slot));
+    if (snap.open && snap.firmware && target.slot < snap.slotCount && s.used && s.active &&
+        (s.radio || s.storedRadio) && (target.deviceSerial.empty() || !s.id.serial.empty())) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    snap = dongle->Snapshot();
+  }
+  const auto& s = snap.slots.at(size_t(target.slot));
+  const std::string location = target.receiver + " · S" + std::to_string(target.slot);
+  if (snap.serial != target.receiver || target.slot >= snap.slotCount || !s.used || s.pairId.empty() ||
+      (!target.pairId.empty() && s.pairId != target.pairId) ||
+      (!target.deviceSerial.empty() && s.id.serial != target.deviceSerial))
+    throw std::runtime_error(location + " 绑定已变化，请刷新设备列表");
+  if (!snap.open || !s.active || snap.pairing) throw std::runtime_error(location + " 未在线或接收器仍在配对");
+  const uint32_t current = s.radio ? s.radio : s.storedRadio;
+  const auto family = lh::radio::FamilyOf(current);
+  if (family == lh::radio::Family::Unsupported) throw std::runtime_error(location + " 未识别到受支持的 Doorman 无线电固件");
+  const auto imagePath = openhouse::installer::OurRadioImage(family == lh::radio::Family::Newer
+      ? openhouse::installer::RadioFamily::Newer : openhouse::installer::RadioFamily::Tracker10);
+  openhouse::installer::RadioImage image;
+  std::string error;
+  if (imagePath.empty() || !openhouse::installer::LoadRadioImage(imagePath, &image, &error))
+    throw std::runtime_error(location + " 无法加载配套固件 " + error);
+  return {dongle, target.slot, s.pairId,
+          location + " · " + (!s.nickname.empty() ? s.nickname : !s.id.serial.empty() ? s.id.serial : s.pairId),
+          current, std::move(image)};
+}
+
+struct OtaCounts { size_t staged = 0, skipped = 0; };
+
+bool RunSlotRadio(BackgroundJob& job, SlotRadioJob& plan, bool upgradeOnly, OtaCounts& counts) {
+  const auto version = plan.image.version;
+  job.Log(plan.label + " · " + FormatHex32(plan.current) + " → " + FormatHex32(version));
+  job.Status(0, "正在核对 TK");
+  auto done = std::make_shared<std::promise<std::pair<bool, std::string>>>();
+  auto future = done->get_future();
+  int lastMilestone = 0;
+  plan.dongle->UpdateRadio(plan.slot, plan.pair, std::move(plan.image.data), version,
+      [&](float p) {
+        job.Status(p * 0.95f, "正在写入无线电固件");
+        const int milestone = static_cast<int>(p * 100) / 25 * 25;
+        if (milestone > lastMilestone) { lastMilestone = milestone; job.Log(plan.label + " · " + std::to_string(milestone) + "%"); }
+      }, [done](bool ok, const std::string& msg) { done->set_value({ok, msg}); }, true, upgradeOnly);
+  const auto [ok, result] = job.WaitForWirelessFlash(future, [&] { plan.dongle->RequestStop(); });
+  if (!ok) { job.Fail(result.empty() ? "无线写入失败" : result); return false; }
+  std::string detail;
+  if (result == "turnOn") { ++counts.staged; detail = "已暂存，请重新打开设备电源完成安装"; }
+  else if (result == "current") { ++counts.skipped; detail = "版本已是最新或更高，已跳过"; }
+  else detail = "已重启，已确认固件版本 " + FormatHex32(version);
+  job.Log(plan.label + " · " + detail);
+  job.Status(1, detail);
+  return true;
+}
+
+std::vector<uint8_t> RepeaterImage(int board, bool sd, int bank) {
+  std::vector<uint8_t> image;
+  if (const auto* b = lh::doorman_boards::FindExact(board, sd))
+    lh::dongle_firmware::Read(DongleFwFolder(), *b, lh::doorman_boards::BankEntry(bank), &image);
+  return image;
+}
+
+bool RunBatchRepeater(BackgroundJob& job, const OtaTarget& target, OtaCounts& counts) {
+  const auto wired = lh::doorman_channels::LoadPolicyFromSettings().wiredPair;
+  for (const auto& member : wired)
+    if (!member.empty() && (lh::slimevr_flash::SerialMatches(member, target.receiver) ||
+                            lh::slimevr_flash::SerialMatches(member, target.deviceSerial)))
+      throw std::runtime_error("有线中继成员应通过 USB 升级");
+  auto dongle = FindDongleAfterResume(target.receiver);
+  if (!dongle || dongle->Serial() != target.receiver) throw std::runtime_error("无线中继的主接收器已变化");
+  const auto* board = lh::doorman_boards::Find(target.board, false);
+  const auto version = board ? lh::dongle_firmware::Version(DongleFwFolder(), *board) : 0;
+  if (!version) throw std::runtime_error("未找到中继器板型对应的固件包");
+  auto done = std::make_shared<std::promise<std::pair<bool, std::string>>>();
+  auto future = done->get_future();
+  dongle->RepeaterBankUpdate(target.slot, RepeaterImage,
+      [&](float p) { job.Status(p * 0.95f, "正在写入无线中继器"); },
+      [done](bool ok, const std::string& msg) { done->set_value({ok, msg}); },
+      true, target.deviceSerial, target.board, version);
+  const auto [ok, msg] = job.WaitForWirelessFlash(future, [&] { dongle->RequestStop(); });
+  if (!ok) { job.Fail(msg); return false; }
+  if (msg == "current") ++counts.skipped;
+  return true;
 }
 
 uint16_t PolicyMaskForDongle(const lh::DoormanChannelPolicy& policy, const std::string& serial) {
@@ -394,7 +506,115 @@ uint16_t PolicyMaskForDongle(const lh::DoormanChannelPolicy& policy, const std::
 
 }  // namespace
 
+char* StartOtaBatch(const json& params) {
+  auto reservation = BackgroundJob::ReserveFlash();
+  const auto targets = ReadOtaBatch(params.at("targets"), openhouse::dongle::kSlots, openhouse::dongle::kMaxRepeaters);
+  if (lh::platform::VrserverRunning()) return Err("请先关闭追踪服务");
+  for (const auto& t : targets) {
+    if (t.kind != OtaKind::Repeater) continue;
+    for (const auto& peer : targets) {
+      if (&peer == &t) continue;
+      if ((peer.kind == OtaKind::Receiver && lh::slimevr_flash::SerialMatches(peer.receiver, t.deviceSerial)) ||
+          (peer.kind == OtaKind::Repeater && lh::slimevr_flash::SerialMatches(peer.deviceSerial, t.deviceSerial)))
+        return Err("同一接收器通过多个路径列入升级列表");
+    }
+  }
+  if (!g_job.Start([targets](BackgroundJob& job) {
+    OtaCounts counts;
+    std::vector<SlotRadioJob> trackers;
+    std::set<std::string> pairs;
+    if (targets.front().kind != OtaKind::Receiver) {
+      std::lock_guard lock(g_dongleMutex);
+      EnsureDongleManager().SetStreamCapture(true);
+    }
+    for (const auto& target : targets) {
+      if (target.kind != OtaKind::Tracker) break;
+      auto plan = PrepareSlotRadio(target);
+      if (!pairs.insert(plan.pair).second) throw std::runtime_error("同一 TK 对应多个绑定，已中止升级");
+      trackers.push_back(std::move(plan));
+    }
+    bool usbReady = false;
+    ExecuteOtaBatch(targets, [&](const OtaTarget& target, size_t i) {
+      const std::string label = target.kind == OtaKind::Tracker ? trackers[i].label :
+          target.kind == OtaKind::Repeater ? target.receiver + " → " + target.deviceSerial : target.receiver;
+      job.BeginStep(i, targets.size(), label);
+      if (bridgeClosing.load()) throw std::runtime_error("程序正在关闭");
+      if (lh::platform::VrserverRunning()) throw std::runtime_error("追踪服务已启动");
+      const size_t oldStaged = counts.staged, oldSkipped = counts.skipped;
+      bool ok;
+      if (target.kind == OtaKind::Tracker) ok = RunSlotRadio(job, trackers[i], true, counts);
+      else if (target.kind == OtaKind::Repeater) ok = RunBatchRepeater(job, target, counts);
+      else {
+        if (!usbReady) {
+          trackers.clear();
+          if (!PauseAllUsbForJob()) throw std::runtime_error("USB 句柄未释放");
+          usbReady = true;
+        }
+        bool skipped = false;
+        ok = FlashBatchUsbReceiver(job, target.receiver, target.board, skipped);
+        if (skipped) ++counts.skipped;
+      }
+      if (!ok) throw std::runtime_error(job.Snapshot().value("error", std::string("升级失败")));
+      job.Log(label + (counts.skipped > oldSkipped ? " · 已跳过，无需升级" :
+                        counts.staged > oldStaged ? " · 已暂存，待开机" : " · 已验证版本"));
+    });
+    const auto summary = "已确认升级 " + std::to_string(targets.size() - counts.staged - counts.skipped) +
+        " 台，待开机 " + std::to_string(counts.staged) + " 台，已跳过 " + std::to_string(counts.skipped) + " 台";
+    job.FinishBatch(summary);
+    return true;
+  }, false, false, std::move(reservation))) return Err("当前已有刷写任务");
+  return Ok(g_job.Snapshot());
+}
+
 char* DongleCommand(const std::string& method, const json& params) {
+  // Synchronous control must hold the same cross-process lock as an OTA through the last HID write.
+  lh::platform::FirmwareFlashLock controlLock;
+  std::unique_ptr<lh::platform::FirmwareFlashLock> reservation;
+  if (method == "dongles.update_radio" || method == "dongles.update_repeater_ota")
+    reservation = BackgroundJob::ReserveFlash();
+  else if (method != "dongles.snapshot" && !controlLock.TryAcquire()) return Err("接收器正由另一项硬件操作使用，请稍后重试");
+
+  if (method == "dongles.set_wired_pair") {
+    std::array<std::string, 2> next{};
+    const bool enable = params.at("enabled").get<bool>();
+    const std::array<std::string, 2> selected{params.at("first").get<std::string>(), params.at("second").get<std::string>()};
+    if (enable) {
+      next = selected;
+      if (next[0].empty() || next[1].empty() || next[0] == next[1]) return Err("请选择两根不同的 USB 接收器");
+      std::set<std::string> paired;
+      for (const auto& serial : next) {
+        auto d = FindDongleAfterResume(serial);
+        if (!d || d->Serial() != serial) return Err("请选择当前已连接的两根 USB 接收器");
+        std::vector<std::string> ids;
+        auto result = std::make_shared<std::promise<std::pair<bool, std::string>>>();
+        auto completion = result->get_future();
+        d->CheckWiredBindings(ids, [result](bool ok, const std::string& msg) { result->set_value({ok, msg}); });
+        const auto [ok, message] = completion.get();
+        if (!ok) return Err(message);
+        for (const auto& id : ids)
+          if (!paired.insert(id).second) return Err("同一台 TK 出现在两个配对列表中，请先确认它归属哪根棒");
+      }
+    }
+    lh::settings::Update(lh::doorman_channels::DriverSettingsPath(), [&](json& settings) {
+      auto policy = lh::doorman_channels::ParsePolicy(settings);
+      if (enable && !policy.wiredPair[0].empty() && policy.wiredPair != next)
+        throw std::runtime_error("请先关闭已有的有线中继组合");
+      if (!enable && !policy.wiredPair[0].empty() && policy.wiredPair != selected)
+        throw std::runtime_error("有线中继组合已改变，请刷新设备后重试");
+      policy.wiredPair = next;
+      lh::doorman_channels::WritePolicy(settings, policy);
+      return true;
+    });
+    return Ok();
+  }
+  if (method == "dongles.set_role" || method == "dongles.set_repeaters" || method == "dongles.set_repeater_mode" ||
+      method == "dongles.update_repeater_ota") {
+    const auto pair = lh::doorman_channels::LoadPolicyFromSettings().wiredPair;
+    const auto serial = params.value("serial", std::string{});
+    for (const auto& member : pair)
+      if (!member.empty() && (serial.empty() || lh::slimevr_flash::SerialMatches(member, serial)))
+        return Err("请先关闭这对接收器的有线中继");
+  }
   // ---- Doorman Dongle Live USB HID Control ----
   if (method == "dongles.set_active") {
     const bool active = params.value("active", true);
@@ -419,9 +639,13 @@ char* DongleCommand(const std::string& method, const json& params) {
 
   if (method == "dongles.snapshot") {
     std::lock_guard lock(g_dongleMutex);
+    const auto policy = lh::doorman_channels::LoadPolicyFromSettings();
+    lh::platform::FirmwareFlashLock scanLease;
+    const bool jobRunning = g_job.Running() || !scanLease.TryAcquire(0);
+    if (jobRunning && !g_dongleManager)
+      return Ok({{"dongles", json::array()}, {"wiredPair", policy.wiredPair}, {"paused", true}});
     auto& mgr = EnsureDongleManager();
-    const bool jobRunning = g_job.Running();
-    if (params.contains("driverOnline") && params["driverOnline"].is_boolean()) {
+    if (!jobRunning && params.contains("driverOnline") && params["driverOnline"].is_boolean()) {
       mgr.SetStreamCapture(!params["driverOnline"].get<bool>());
     }
     if (!jobRunning && params.value("ensureActive", true)) {
@@ -436,12 +660,9 @@ char* DongleCommand(const std::string& method, const json& params) {
       mgr.Poll(openhouse::dongle::Now());
     }
     json list = json::array();
-    for (const auto& d : mgr.Dongles()) {
-      list.push_back(SerializeDongleState(d->Snapshot()));
-    }
-    const auto policy = lh::doorman_channels::LoadPolicyFromSettings();
+    for (const auto& d : mgr.Dongles()) list.push_back(SerializeDongleState(d->Snapshot()));
     return Ok({
-      {"dongles", list},
+      {"dongles", list}, {"wiredPair", policy.wiredPair},
       {"paused", mgr.Paused()},
       {"policy", {
         {"globalBlacklist", policy.globalBlacklist},
@@ -460,6 +681,16 @@ char* DongleCommand(const std::string& method, const json& params) {
     const std::string serial = params.value("serial", std::string{});
     const int seconds = params.value("seconds", 30);
     const int slot = params.value("slot", -1);
+    if (seconds > 0) {
+      const auto pair = lh::doorman_channels::LoadPolicyFromSettings().wiredPair;
+      for (int i = 0; i < 2; ++i) {
+        if (pair[i].empty() || !lh::slimevr_flash::SerialMatches(pair[i], serial)) continue;
+        if (lh::platform::VrserverRunning()) return Err("运行追踪服务时请通过驱动打开配对");
+        std::lock_guard lock(g_dongleMutex);
+        auto peer = FindDongleBySerial(pair[1 - i]);
+        if (peer && peer->Snapshot().pairing) return Err("另一根接收器正在配对，请先结束该配对窗口");
+      }
+    }
     return RunDongleAction(serial, [=](auto d, auto done) { d->Pair(seconds, slot, std::move(done)); });
   }
 
@@ -512,12 +743,8 @@ char* DongleCommand(const std::string& method, const json& params) {
     if (lh::doorman_channels::Popcount16(mask) < lh::doorman_channels::kMinHomeChannels) {
       return Err("至少需要保留 5 个可用跳频信道");
     }
-    lh::platform::FirmwareFlashLock flashGuard;
     lh::platform::FirmwareActivity activityGuard;
     if (save) {
-      if (!flashGuard.TryAcquire()) {
-        return Err("检测到其他刷写任务正在运行，请等待完成后再固化信道配置");
-      }
       if (!activityGuard.Acquire()) {
         return Err("检测到应用正在更新维护中，请等待完成后再固化信道配置");
       }
@@ -542,12 +769,8 @@ char* DongleCommand(const std::string& method, const json& params) {
     }
     const std::string serial = params.value("serial", std::string{});
     const bool save = params.value("save", false);
-    lh::platform::FirmwareFlashLock flashGuard;
     lh::platform::FirmwareActivity activityGuard;
     if (save) {
-      if (!flashGuard.TryAcquire()) {
-        return Err("检测到其他刷写任务正在运行，请等待完成后再固化信道配置");
-      }
       if (!activityGuard.Acquire()) {
         return Err("检测到应用正在更新维护中，请等待完成后再固化信道配置");
       }
@@ -591,12 +814,8 @@ char* DongleCommand(const std::string& method, const json& params) {
     tuning.lowerQuartile = params.value("lowerQuartile", false);
     tuning.lockManual = params.value("lockManual", false);
 
-    lh::platform::FirmwareFlashLock flashGuard;
     lh::platform::FirmwareActivity activityGuard;
     if (save) {
-      if (!flashGuard.TryAcquire()) {
-        return Err("检测到其他刷写任务正在运行，请等待完成后再固化跳频策略");
-      }
       if (!activityGuard.Acquire()) {
         return Err("检测到应用正在更新维护中，请等待完成后再固化跳频策略");
       }
@@ -610,10 +829,6 @@ char* DongleCommand(const std::string& method, const json& params) {
   if (method == "dongles.commit_rf_flash") {
     if (lh::platform::VrserverRunning()) {
       return Err("检测到 SteamVR 或本地追踪服务仍在运行，请先关闭后再固化信道配置到接收器 Flash");
-    }
-    lh::platform::FirmwareFlashLock flashGuard;
-    if (!flashGuard.TryAcquire()) {
-      return Err("检测到其他进程或刷写任务正在访问固件，请等待完成后再固化信道配置");
     }
     lh::platform::FirmwareActivity activityGuard;
     if (!activityGuard.Acquire()) {
@@ -734,6 +949,15 @@ char* DongleCommand(const std::string& method, const json& params) {
     const int role = params.value("role", 0);
     const int satId = params.value("satId", 0);
     const uint32_t mainBase = static_cast<uint32_t>(std::strtoul(params.value("mainBase", std::string{"0"}).c_str(), nullptr, 16));
+    if (role == 1 && mainBase) {
+      const auto pair = lh::doorman_channels::LoadPolicyFromSettings().wiredPair;
+      std::lock_guard lock(g_dongleMutex);
+      for (const auto& member : pair) {
+        if (member.empty()) continue;
+        auto d = FindDongleBySerial(member);
+        if (d && d->Snapshot().netBase == mainBase) return Err("所选主接收器正在使用有线中继");
+      }
+    }
     return RunDongleAction(serial, [=](auto d, auto done) { d->SetRole(role, satId, mainBase, std::move(done)); });
   }
 
@@ -751,7 +975,6 @@ char* DongleCommand(const std::string& method, const json& params) {
   }
 
   if (method == "dongles.update_repeater_ota") {
-    if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
     if (lh::platform::VrserverRunning()) {
       return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行中继器无线升级");
     }
@@ -793,13 +1016,7 @@ char* DongleCommand(const std::string& method, const json& params) {
       int lastMilestone = 0;
       dongle->RepeaterBankUpdate(
           satId,
-          [](int board, bool sd, int bank) {
-            std::vector<uint8_t> img;
-            if (const auto* b = lh::doorman_boards::FindExact(board, sd)) {
-              lh::dongle_firmware::Read(DongleFwFolder(), *b, lh::doorman_boards::BankEntry(bank), &img);
-            }
-            return img;
-          },
+          RepeaterImage,
           [&](float p) {
             job.Status(0.1f + p * 0.85f, "正在无线写入中继器固件分区...");
             const int milestone = (static_cast<int>(p * 100.0f) / 25) * 25;
@@ -812,15 +1029,7 @@ char* DongleCommand(const std::string& method, const json& params) {
             try { prom->set_value({ok, msg}); } catch (...) {}
           },
           /*callerHoldsFlashLock=*/true);
-      // Bounded wait prevents a wedged HID kernel call from deadlocking g_job & close-guard forever.
-      if (fut.wait_for(std::chrono::seconds(180)) != std::future_status::ready) {
-        dongle->RequestStop();
-        const std::string errText = "无线中继器 OTA 升级超时（180s 无响应），已中止任务；中继器将保留原有效分区";
-        job.Log(errText);
-        job.Fail(errText);
-        return false;
-      }
-      const auto [ok, msg] = fut.get();
+      const auto [ok, msg] = job.WaitForWirelessFlash(fut, [&] { dongle->RequestStop(); });
       if (!ok) {
         const std::string errText = msg.empty() ? "无线中继器 OTA 升级失败" : msg;
         job.Log("无线中继器升级失败: " + errText);
@@ -830,7 +1039,7 @@ char* DongleCommand(const std::string& method, const json& params) {
       if (!msg.empty()) job.Log(msg);
       job.Status(1.0f, "无线中继器升级完成，正在重启生效");
       return true;
-    }, false)) {
+    }, false, false, std::move(reservation))) {
       restorePause();
       return Err("当前已有另一个刷写任务正在运行");
     }
@@ -838,12 +1047,10 @@ char* DongleCommand(const std::string& method, const json& params) {
   }
 
   if (method == "dongles.update_radio") {
-    if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
     if (lh::platform::VrserverRunning()) {
       return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行槽位无线电升级");
     }
-    const std::string serial = params.value("serial", std::string{});
-    const int slot = params.value("slot", -1);
+    const auto target = ReadTrackerTarget(params, openhouse::dongle::kSlots);
     bool wasPaused = false;
     {
       std::lock_guard lock(g_dongleMutex);
@@ -860,112 +1067,16 @@ char* DongleCommand(const std::string& method, const json& params) {
         }
       }
     } pauseGuard{wasPaused};
-    std::shared_ptr<openhouse::dongle::Dongle> dongle = FindDongleAfterResume(serial, 1500);
-    if (!dongle) return Err("未检测到目标 Doorman 接收器");
-    auto snap = dongle->Snapshot();
-    if (slot >= 0 && slot < openhouse::dongle::kSlots) {
-      const auto slotDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
-      while (dongle->Alive() && std::chrono::steady_clock::now() < slotDeadline) {
-        const auto& cand = snap.slots[size_t(slot)];
-        if (snap.open && snap.firmware > 0 && slot < snap.slotCount && cand.used && cand.active &&
-            (cand.radio != 0 || cand.storedRadio != 0)) {
-          break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        snap = dongle->Snapshot();
-      }
+    {
+      std::lock_guard lock(g_dongleMutex);
+      EnsureDongleManager().SetStreamCapture(true);
     }
-    if (slot < 0 || slot >= snap.slotCount || slot >= openhouse::dongle::kSlots) {
-      return Err("无效的接收器槽位编号");
-    }
-    const auto& sl = snap.slots[size_t(slot)];
-    if (!sl.used) return Err("所选槽位未配对设备");
-    if (!sl.active) return Err("目标设备当前未在线，请先开机并连接至接收器后再升级无线电");
-
-    const uint32_t curRadio = sl.radio ? sl.radio : sl.storedRadio;
-    openhouse::installer::RadioFamily family = openhouse::installer::RadioFamily::Unsupported;
-    if ((curRadio >> 24) == 0x6A) {
-      family = openhouse::installer::RadioFamily::Newer;
-    } else if ((curRadio >> 24) == 0x0A) {
-      family = openhouse::installer::RadioFamily::Tracker10;
-    } else if (curRadio == 0) {
-      return Err("尚未读取到该槽位设备的无线电版本，请确认设备已开机且已刷入 Doorman 无线电固件");
-    } else {
-      return Err("该槽位设备当前运行的不是 Doorman 无线电固件，不支持通过接收器空中升级");
-    }
-
-    const fs::path imgPath = openhouse::installer::OurRadioImage(family);
-    openhouse::installer::RadioImage rImg;
-    std::string loadErr;
-    if (imgPath.empty() || !openhouse::installer::LoadRadioImage(imgPath, &rImg, &loadErr)) {
-      return Err(loadErr.empty() ? "未找到匹配的无线电固件镜像" : "读取无线电固件失败: " + loadErr);
-    }
-
-    const std::string devLabel = !sl.nickname.empty()
-        ? sl.nickname
-        : (!sl.id.serial.empty() ? sl.id.serial : ("槽位 " + std::to_string(slot + 1)));
-    const std::string dongleSerial = snap.serial;
-    const std::string imgFileName = openhouse::installer::Utf8(imgPath.filename());
-
-    if (!g_job.Start([dongle, slot, rImg = std::move(rImg), curRadio, devLabel, dongleSerial, imgFileName](BackgroundJob& job) mutable {
-      if (lh::platform::VrserverRunning()) {
-        job.Fail("检测到 SteamVR 或本地追踪服务仍在运行，已中止槽位无线电升级");
-        return false;
-      }
-      const uint32_t targetVer = rImg.version;
-      job.Log("开始通过接收器 " + dongleSerial + " 槽位 " + std::to_string(slot + 1) + " (" + devLabel +
-              ") 无线升级无线电：" + FormatHex32(curRadio) + " → " + FormatHex32(targetVer) +
-              " (" + imgFileName + ")");
-      job.Status(0.05f, "正在连接槽位设备并准备无线传输...");
-      auto prom = std::make_shared<std::promise<std::pair<bool, std::string>>>();
-      auto fut = prom->get_future();
-      int lastMilestone = 0;
-      dongle->UpdateRadio(
-          slot,
-          std::move(rImg.data),
-          targetVer,
-          [&](float p) {
-            job.Status(0.08f + p * 0.87f, "正在无线写入设备无线电固件...");
-            const int milestone = (static_cast<int>(p * 100.0f) / 25) * 25;
-            if (milestone >= 25 && milestone > lastMilestone) {
-              lastMilestone = milestone;
-              job.Log("无线传输进度: " + std::to_string(milestone) + "%");
-            }
-          },
-          [prom](bool ok, const std::string& msg) {
-            try { prom->set_value({ok, msg}); } catch (...) {}
-          },
-          /*callerHoldsFlashLock=*/true);
-      if (fut.wait_for(std::chrono::seconds(180)) != std::future_status::ready) {
-        dongle->RequestStop();
-        const std::string errText = "槽位无线电 OTA 升级超时（180s 无响应），已中止任务；设备原有无线电固件不受影响";
-        job.Log(errText);
-        job.Fail(errText);
-        return false;
-      }
-      const auto [ok, msg] = fut.get();
-      if (!ok) {
-        const std::string errText = msg.empty() ? "槽位无线电 OTA 升级失败" : msg;
-        job.Log("无线电升级失败: " + errText);
-        job.Fail(errText);
-        return false;
-      }
-      if (msg == "restarting") {
-        job.Log("槽位 " + std::to_string(slot + 1) + " (" + devLabel + ") 无线电已升级至 " +
-                FormatHex32(targetVer) + " 并重启生效");
-        job.Status(1.0f, "无线电固件升级完成，设备已重启生效");
-      } else if (msg == "turnOn") {
-        job.Log("槽位 " + std::to_string(slot + 1) + " (" + devLabel + ") 无线电固件 (" +
-                FormatHex32(targetVer) + ") 已暂存并关机，请重新开机完成安装");
-        job.Status(1.0f, "固件已暂存，请重新打开设备电源完成安装");
-      } else {
-        if (!msg.empty()) job.Log(msg);
-        job.Status(1.0f, "无线电固件升级完成");
-      }
-      return true;
-    }, false)) {
-      return Err("当前已有另一个刷写任务正在运行");
-    }
+    auto plan = PrepareSlotRadio(target);
+    if (!g_job.Start([plan = std::move(plan)](BackgroundJob& job) mutable {
+      if (lh::platform::VrserverRunning()) { job.Fail("请先关闭追踪服务"); return false; }
+      OtaCounts counts;
+      return RunSlotRadio(job, plan, false, counts);
+    }, false, false, std::move(reservation))) return Err("当前已有另一个刷写任务正在运行");
     pauseGuard.armed = false;
     return Ok(g_job.Snapshot());
   }
@@ -981,10 +1092,6 @@ char* DongleCommand(const std::string& method, const json& params) {
   if (method == "dongles.enter_bootloader") {
     if (lh::platform::VrserverRunning()) {
       return Err("检测到 SteamVR 或本地追踪服务仍在运行，请先关闭后再切换接收器至 Bootloader");
-    }
-    lh::platform::FirmwareFlashLock flashGuard;
-    if (!flashGuard.TryAcquire()) {
-      return Err("检测到其他刷写任务正在运行，请等待完成后再进入 Bootloader");
     }
     const std::string serial = params.value("serial", std::string{});
     return RunDongleAction(serial, [](auto d, auto done) { d->EnterBootloader(std::move(done)); });

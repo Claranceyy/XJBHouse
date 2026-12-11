@@ -1,6 +1,7 @@
 #include "doorman_versions.h"
 #include "radio.hpp"
 #include "common/dongle_bank.hpp"
+#include "common/doorman_ota_slot.hpp"
 #include "common/hidapi_lock.hpp"
 #include "common/nordic_dfu.hpp"
 #include "platform/platform.hpp"
@@ -388,6 +389,10 @@ class DoormanDongle {
   }
   bool Ok() const { return dev0_ != nullptr; }
   bool Failed() const { return failed_; }
+  bool HasSerial(const std::string& expected) const {
+    wchar_t actual[128]{};
+    return !expected.empty() && dev0_ && hid_get_serial_number_string(dev0_, actual, 128) == 0 && Narrow(actual) == expected;
+  }
   void Invalidate() { failed_ = true; }
 
   bool Command(uint8_t cmd, const uint8_t* args, size_t n, uint8_t* reply = nullptr, int timeoutMs = 500) {
@@ -570,6 +575,21 @@ bool FlashDoorman(const WirelessDevice& device, const RadioImage& image, const P
   if (!d.Ok()) { if (error) *error = "couldn't open the Doorman Dongle (close SteamVR and doorman-dongle-manager)"; return false; }
   const int slot = device.slot;
   if (slot < 0 || slot >= 16) { if (error) *error = "invalid Doorman Dongle slot"; return false; }
+  const uint8_t first = uint8_t(slot / 6 * 6);
+  using lh::radio::SlotPresence;
+  auto presence = [&] {
+    if (d.Failed()) return SlotPresence::Changed;
+    uint8_t reply[62]{};
+    if (!d.Command(0x25, &first, 1, reply)) return SlotPresence::Unknown;
+    return lh::radio::OtaSlotPresence(reply + 1, slot, [&](const uint8_t* id) {
+      return std::equal(device.pairId.begin(), device.pairId.end(), id);
+    });
+  };
+  auto sameTarget = [&] { return presence() == SlotPresence::Online; };
+  if (!d.HasSerial(device.dongle) || device.pairId == std::array<uint8_t, 8>{} || !sameTarget()) {
+    if (error) *error = "目标未就绪或接收器仍在配对，请关闭配对窗口并刷新设备";
+    return false;
+  }
   if (progress) progress(0, "Opening the radio's update area");
   std::string r = AirRequest(d, slot, 'Y', "");
   if (r.empty() || r[2]) { if (error) *error = "the device didn't answer (is it on and connected?)"; return false; }
@@ -588,30 +608,15 @@ bool FlashDoorman(const WirelessDevice& device, const RadioImage& image, const P
     if (progress) progress(float(off + block.size()) / float(pad.size()), "Sending the firmware");
   }
   if (progress) progress(1, "Checking it on the device");
+  if (!sameTarget()) { if (error) *error = "槽位绑定已变化，已中止固件提交"; return false; }
   r = AirRequest(d, slot, '[', Signature(image.data));
   if (r.empty() || r[2]) { if (error) *error = "the device's check of the firmware failed; its current radio firmware stays"; return false; }
+  if (!sameTarget()) { if (error) *error = "固件已暂存，目标设备已断开，请核对设备版本"; return false; }
   if (progress) progress(1, "Requesting power-off");
   const uint8_t off[] = {'P', 0x9f, 4, 'o', 'f', 'f', '!'};
-  d.Send(slot, off, sizeof off);
-  // Actively wait until the target slot actually drops offline (!active) so the device finishes
-  // powering down and applying the staged image before FirmwareFlashLock is released.
-  const uint8_t first = uint8_t((slot / 6) * 6);
-  const double waitDeadline = Now() + 5.0;
-  double resendAt = Now() + 1.5;
-  while (Now() < waitDeadline) {
-    Sleep(150);
-    uint8_t slotReply[62]{};
-    if (!d.Command(0x25, &first, 1, slotReply, 300)) {
-      if (d.Failed()) break;
-      continue;
-    }
-    const uint8_t* e = slotReply + 1 + (slot - first) * 10;  // [used][active][8-byte id]
-    const bool active = (e[0] != 0) && (e[1] != 0);
-    if (!active) break;
-    if (Now() >= resendAt) {
-      d.Send(slot, off, sizeof off);
-      resendAt = Now() + 1.5;
-    }
+  if (!lh::radio::ConfirmStagedPowerOff(presence, [&] { d.Send(slot, off, sizeof off); }, [] { Sleep(150); }, Now)) {
+    if (error) *error = "固件已暂存，未确认原 TK 关机。请手动关机再开机，核对版本后再操作";
+    return false;
   }
   Sleep(500);
   return true;
@@ -1306,6 +1311,9 @@ bool BankUpdate(const DoormanDongleInfo& d, std::vector<uint8_t> image, const st
   }
   DoormanDongle dev(d.path);
   if (!dev.Ok()) { setError("couldn't open the dongle, close SteamVR and doorman-dongle-manager"); return false; }
+  if (!d.serial.empty() && !dev.HasSerial(d.serial)) {
+    setError("USB 端口上的接收器已变化，已中止写入"); return false;
+  }
   if (!d.Banked() || image.size() < 1024 || image.size() > 0x60000 - 0x1000) {
     setError("dongle active bank or image size invalid"); return false;
   }
@@ -1340,6 +1348,7 @@ bool BankUpdate(const DoormanDongleInfo& d, std::vector<uint8_t> image, const st
 
 bool RebootToBootloader(const DoormanDongleInfo& d) {
   DoormanDongle dev(d.path);
+  if (!d.serial.empty() && !dev.HasSerial(d.serial)) return false;
   if (!dev.Ok()) return false;
   dev.Command(0x10, nullptr, 0, nullptr, 200);  // it resets right away: no reply expected
   dev.Invalidate();  // close dying handles instead of returning to HidPool

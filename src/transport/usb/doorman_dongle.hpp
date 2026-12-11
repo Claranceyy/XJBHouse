@@ -234,6 +234,10 @@ class DoormanDongle {
   // The dongle's repeater role and status (role -1: firmware without repeaters). Safe from any thread.
   DoormanRepeaterStatus Repeater() const;
   // Repeater controls queued onto the reader thread (avoids external iface 0 contention while SteamVR runs).
+  // The transport's single USB reader owns the polling scheduler and its receipts.
+  bool CanTakeWiredTurn() const { return IsOpen() && wiredCapable_; }
+  uint32_t WiredReceipt() const { return wiredReceipt_; }
+  void WiredCommand(uint8_t operation, uint32_t ticket);
   bool SetRepeaterMode(bool on);
   bool SetRepeaters(uint8_t mask, bool save);
   bool SetRole(int role, int satId, uint32_t mainBase);
@@ -299,10 +303,11 @@ class DoormanDongle {
       RadioJob(RadioJob&&) noexcept;
       RadioJob& operator=(RadioJob&&) noexcept;
       DoormanCarriers::PairId pairId{};
-      std::unique_ptr<lh::platform::FirmwareFlashLock> flashLock;
+      std::shared_ptr<lh::platform::FirmwareFlashLock> flashLock;
       std::shared_ptr<lh::platform::FirmwareActivity> activity;
       RadioUpdateState state = RadioUpdateState::None;
       std::shared_ptr<const radio::Image> image;
+      uint32_t previousVersion = 0;
       std::string padded;          // the image padded to 4 bytes
       size_t offset = 0;           // sent and taken so far
       std::string request;         // the last air request, resent until it's answered
@@ -328,7 +333,8 @@ class DoormanDongle {
   };
 
   void Drop();
-  void Send(uint8_t cmd, const uint8_t* args, size_t n);
+  using WriteLease = std::shared_ptr<lh::platform::FirmwareFlashLock>;
+  void Send(uint8_t cmd, const uint8_t* args, size_t n, WriteLease lease = {});
   void OnReport(double t, const uint8_t* r, int n, bool last);
   void OnFrame(int slot, double t, const uint8_t* f, int n, bool last);
   void WatchSilent(int slot, double now);
@@ -345,7 +351,7 @@ class DoormanDongle {
   void Detach(int slot, bool handedOver = false);   // handedOver: its USB cable carries it now
   void StartConfigFetch(int slot);
   int FeatureRead(int slot, uint8_t* data, size_t size);  // worker thread
-  void Downlink(int slot, const uint8_t* frame, size_t n);
+  void Downlink(int slot, const uint8_t* frame, size_t n, WriteLease lease = {});
   void RefreshStatsCache();
   void PollRepeater(double now);
   void OnRepeaterReply(double t, uint8_t cmd, int kind, const uint8_t* d);
@@ -375,7 +381,8 @@ class DoormanDongle {
   std::thread writer_;
   std::mutex writeMutex_;
   std::condition_variable writeCv_;
-  std::deque<std::array<uint8_t, 65>> writes_;
+  struct UsbWrite { std::array<uint8_t, 65> report; WriteLease lease; };
+  std::deque<UsbWrite> writes_;
   bool writerStop_ = false;
   std::atomic<bool> writeFailed_{false};
   void StartWriter();
@@ -423,6 +430,7 @@ class DoormanDongle {
   uint8_t nextTag_ = 0;
   std::array<double, kSlots> readsAfter_{};   // Pump thread
   std::deque<std::pair<int, std::vector<uint8_t>>> downlinks_;
+  double nextControlTry_ = 0.0;  // reader thread, only when deferred controls are pending
   std::optional<int> pairMs_;
   std::vector<std::pair<int, std::string>> nameWrites_;   // SetName, sent by Pump; under mutex_
   double nextNames_ = 0;
@@ -440,7 +448,7 @@ class DoormanDongle {
   int relayFirst_ = 0;
   int autoMask_ = 0;
   std::atomic<int> board_{-1};                      // info byte 57                                // repeaters that joined on their own (0x3E byte 38)
-  struct AutoInfo { uint32_t base = 0; std::string serial; int board = -1, firmware = 0, state = -1, hearsMain = 0; };
+  struct AutoInfo { uint32_t base = 0; std::string serial, hardwareId; int board = -1, firmware = 0, state = -1, hearsMain = 0; };
   std::array<AutoInfo, 2> autoInfo_{};              // 0x3E page 2, per repeater id                              // first slot of the last 0x3E page 1 request: 0 or 4
   double nextRep_ = 0;
   DoormanRepeaterStatus rep_;                       // the reader thread's
@@ -473,6 +481,9 @@ class DoormanDongle {
   // --- XJBHouse extensions (kept at tail to avoid upstream conflicts) ---
   std::atomic<bool> xjbHomeExplicit_{false};
   bool xjbTuningExplicit_ = false;                  // under mutex_
+  uint32_t wiredReceipt_ = 0, wiredGrant_ = 0;
+  bool wiredPolling_ = false;
+  bool wiredCapable_ = false;
   int xjbFlashState_ = -1;                          // reader thread: -1 probing 0xE0, 0 unsupported, 1 supported
   int xjbFlashTries_ = 0;                           // reader thread
   double xjbNextFlashRead_ = 0;                     // reader thread

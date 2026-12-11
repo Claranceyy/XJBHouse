@@ -1,6 +1,7 @@
 #include <cstdarg>
 #include <array>
 #include "usb_transport.hpp"
+#include "common/doorman_channel_settings.hpp"
 #include "hid_list.hpp"
 
 #include <mutex>
@@ -885,6 +886,29 @@ void UsbTransport::PumpDoorman(double now) {
   // No lock held: a device detaching here calls back into OnDeviceGone through the sink.
   for (const auto& dongle : dongles)
     if (!held(dongle->Serial())) dongle->Pump(now);
+  PumpWiredTurns(dongles, now);
+}
+
+void UsbTransport::PumpWiredTurns(const std::vector<std::shared_ptr<DoormanDongle>>& dongles, double now) {
+  const auto& names = homePlanner_.Policy().wiredPair;
+  std::array<std::shared_ptr<DoormanDongle>, 2> pair{};
+  if (!names[0].empty()) {
+    for (const auto& d : dongles) {
+      if (!d->CanTakeWiredTurn()) continue;
+      if (d->Serial() == names[0]) pair[0] = d;
+      if (d->Serial() == names[1]) pair[1] = d;
+    }
+  }
+  if (!pair[0] || !pair[1]) pair = {};
+  if (wiredActive_ != pair) {
+    for (const auto& d : wiredActive_) if (d && d->IsOpen()) d->WiredCommand(XJB_WIRED_OFF, 0);
+    wiredActive_ = pair;
+    wiredTurns_.Reset();
+  }
+  if (pair[0]) {
+    wiredTurns_.Pump(now, {pair[0]->WiredReceipt(), pair[1]->WiredReceipt()},
+      [&](int receiver, uint8_t operation, uint32_t ticket) { pair[receiver]->WiredCommand(operation, ticket); });
+  }
 }
 
 void UsbTransport::HoldDoormanDongle(const std::string& serial, double seconds) {
@@ -1018,7 +1042,19 @@ bool DoormanKeyMatches(const std::string& a, const std::string& b) {
 }
 }  // namespace
 
+bool UsbTransport::IsWiredMember(const std::string& serial) const {
+  auto contains = [&](const auto& pair) { return DoormanKeyMatches(pair[0], serial) || DoormanKeyMatches(pair[1], serial); };
+  {
+    std::lock_guard lock(channelPolicyMutex_);
+    if (contains(channelPolicy_.wiredPair)) return true;
+  }
+  // A dashboard change can precede the driver's periodic settings refresh.
+  return contains(doorman_channels::LoadPolicyFromSettings().wiredPair);
+}
+
 bool UsbTransport::SetDoormanRepeaterMode(const std::string& serial, bool enabled) {
+  lh::platform::FirmwareFlashLock control;
+  if (!control.TryAcquire() || IsWiredMember(serial)) return false;
   for (const auto& dongle : DoormanDongles()) {
     if (DoormanKeyMatches(dongle->Serial(), serial)) {
       return dongle->SetRepeaterMode(enabled);
@@ -1028,6 +1064,8 @@ bool UsbTransport::SetDoormanRepeaterMode(const std::string& serial, bool enable
 }
 
 bool UsbTransport::SetDoormanRepeaters(const std::string& serial, uint8_t mask, bool save) {
+  lh::platform::FirmwareFlashLock control;
+  if (!control.TryAcquire() || IsWiredMember(serial)) return false;
   for (const auto& dongle : DoormanDongles()) {
     if (DoormanKeyMatches(dongle->Serial(), serial)) {
       return dongle->SetRepeaters(mask, save);
@@ -1037,7 +1075,14 @@ bool UsbTransport::SetDoormanRepeaters(const std::string& serial, uint8_t mask, 
 }
 
 bool UsbTransport::SetDoormanRole(const std::string& serial, int role, int satId, uint32_t mainBase) {
-  for (const auto& dongle : DoormanDongles()) {
+  lh::platform::FirmwareFlashLock control;
+  if (!control.TryAcquire() || IsWiredMember(serial)) return false;
+  const auto dongles = DoormanDongles();
+  if (role == 1 && mainBase) {
+    for (const auto& d : dongles)
+      if (d->Repeater().netBase == mainBase && IsWiredMember(d->Serial())) return false;
+  }
+  for (const auto& dongle : dongles) {
     if (DoormanKeyMatches(dongle->Serial(), serial)) {
       return dongle->SetRole(role, satId, mainBase);
     }
@@ -1046,7 +1091,8 @@ bool UsbTransport::SetDoormanRole(const std::string& serial, int role, int satId
 }
 
 bool UsbTransport::SetPairing(const std::string& receiver, int milliseconds) {
-  for (const auto& dongle : DoormanDongles()) {   // the dongle ("OHDG-..." or raw serial) or one of its slots (".../3")
+  const auto connected = DoormanDongles();
+  for (const auto& dongle : connected) {   // the dongle ("OHDG-..." or raw serial) or one of its slots (".../3")
     const std::string& serial = dongle->Serial();
     const size_t slash = receiver.find('/');
     const std::string base = slash == std::string::npos ? receiver : receiver.substr(0, slash);
@@ -1055,6 +1101,13 @@ bool UsbTransport::SetPairing(const std::string& receiver, int milliseconds) {
     const bool slotted = rest.size() == 2 && rest[0] == '/' && rest[1] >= '0' && rest[1] < '0' + DoormanDongle::kSlots;
     if (!rest.empty() && !slotted) continue;   // another dongle whose serial starts with this one's
     if (dongle->Repeater().role == 1) return false;   // a repeater has no devices of its own
+    // Serialize a pairing request with firmware maintenance and other pairing requests.
+    lh::platform::FirmwareFlashLock control;
+    if (!control.TryAcquire()) return false;
+    if (milliseconds > 0 && IsWiredMember(serial)) {
+      for (const auto& peer : connected)
+        if (peer != dongle && IsWiredMember(peer->Serial()) && peer->Repeater().pairing) return false;
+    }
     return dongle->Pair(milliseconds, slotted ? rest[1] - '0' : -1);
   }
   {

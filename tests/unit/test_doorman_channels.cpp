@@ -5,10 +5,78 @@
 #include <vector>
 
 #include "common/doorman_channel_settings.hpp"
+#include "transport/usb/wired_poll_turns.hpp"
 
 namespace {
 
 using namespace lh::doorman_channels;
+
+TEST(WiredRelay, RequiresBothBarriersAndOnlyGrantsAfterThePreviousOwnerFinishes) {
+  lh::usb::WiredPollTurns turns;
+  using Command = std::array<uint32_t, 3>;
+  std::vector<Command> sent;
+  auto pump = [&](double now, uint32_t a, uint32_t b) {
+    sent.clear();
+    turns.Pump(now, {a, b}, [&](int owner, uint8_t op, uint32_t ticket) {
+      sent.push_back({uint32_t(owner), op, ticket});
+    });
+  };
+  pump(0, 0, 0);
+  ASSERT_EQ(sent.size(), 2u);
+  const auto barrier = sent[0][2];
+  EXPECT_NE(barrier, 0u);
+  EXPECT_EQ(sent, (std::vector<Command>{{0, XJB_WIRED_ARM, barrier}, {1, XJB_WIRED_ARM, barrier}}));
+  pump(.001, barrier, 0);
+  EXPECT_TRUE(sent.empty());
+  pump(.002, barrier, barrier);
+  ASSERT_EQ(sent.size(), 1u);
+  const auto a = sent[0][2];
+  EXPECT_EQ(sent[0], (Command{0, XJB_WIRED_POLL, a}));
+  pump(.003, barrier, a);
+  EXPECT_TRUE(sent.empty());
+  pump(.004, a, barrier);
+  ASSERT_EQ(sent.size(), 1u);
+  const auto b = sent[0][2];
+  EXPECT_EQ(sent[0], (Command{1, XJB_WIRED_POLL, b}));
+  pump(.005, a, b);
+  ASSERT_EQ(sent.size(), 1u);
+  EXPECT_EQ(sent[0][0], 0u);
+  pump(.200, a, b);
+  ASSERT_EQ(sent.size(), 2u);
+  EXPECT_EQ(sent[0][1], XJB_WIRED_ARM);
+  EXPECT_NE(sent[0][2], barrier);
+  pump(.21, barrier, barrier);
+  EXPECT_TRUE(sent.empty());
+  pump(.36, 0, 0);
+  EXPECT_EQ(sent, (std::vector<Command>{{0, XJB_WIRED_OFF, 0}, {1, XJB_WIRED_OFF, 0}}));
+  pump(.5, 0, 0);
+  EXPECT_TRUE(sent.empty());
+  pump(1.4, a, b);
+  ASSERT_EQ(sent.size(), 2u);
+  const auto old = sent[0][2];
+  turns.Reset();
+  pump(1.41, old, old);
+  ASSERT_EQ(sent.size(), 2u);
+  EXPECT_NE(sent[0][2], old);
+  pump(1.42, old, old);
+  EXPECT_TRUE(sent.empty());
+}
+
+TEST(WiredRelay, PolicyKeepsDongleOrderAndRejectsIncompleteOrDuplicatePairs) {
+  nlohmann::json settings = {{"other", 17}};
+  lh::DoormanChannelPolicy policy;
+  policy.wiredPair = {"B", "A"};
+  WritePolicy(settings, policy);
+  EXPECT_EQ(ParsePolicy(settings), policy);
+  for (const auto& malformed : {nlohmann::json{"A"}, nlohmann::json{"A", "A"},
+                                nlohmann::json{"A", ""}, nlohmann::json{"A", 2}}) {
+    settings["doormanChannels"]["wiredPair"] = malformed;
+    EXPECT_TRUE(IsDefaultPolicy(ParsePolicy(settings)));
+  }
+  WritePolicy(settings, {});
+  EXPECT_FALSE(settings.contains("doormanChannels"));
+  EXPECT_EQ(settings.at("other"), 17);
+}
 
 TEST(DoormanChannelSettings, MHzMaskRoundTripAndValidation) {
   EXPECT_EQ(HopFreqMHz(0), 2404);

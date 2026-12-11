@@ -1,4 +1,5 @@
 #include "bridge_runtime.hpp"
+#include "bridge/ota_batch.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -312,7 +313,7 @@ bool PrevalidateTransitionFirmware(int boardId, bool isNordicDfu, std::string* e
 
 bool TransitionAndFlash(BackgroundJob& job, int boardId, const std::string& expectedSoc, bool isNordicDfu,
                         const std::string& serial, const std::string& location,
-                        const std::function<bool(std::string*)>& enter) {
+                        const std::function<bool(std::string*)>& enter, bool requireBootIdentity = false) {
   std::string error;
   job.Status(0.03f, "正在预校验目标固件包...");
   if (!PrevalidateTransitionFirmware(boardId, isNordicDfu, &error)) {
@@ -326,9 +327,17 @@ bool TransitionAndFlash(BackgroundJob& job, int boardId, const std::string& expe
     job.Fail(error);
     return false;
   }
-  if (const auto* port = std::get_if<lh::dfu::BootloaderPort>(&target))
+  if (const auto* port = std::get_if<lh::dfu::BootloaderPort>(&target)) {
+    if (requireBootIdentity && !lh::slimevr_flash::MatchesNordicBootloader({port->port, port->serial, port->location}, serial, location)) {
+      job.Fail("未能通过序列号或 USB 位置确认原接收器的 DFU 端口"); return false;
+    }
     return DoFlashNordicDfu(job, *port, boardId, serial);
-  return DoFlashUf2(job, std::get<openhouse::installer::Uf2Drive>(target), boardId, serial);
+  }
+  const auto& drive = std::get<openhouse::installer::Uf2Drive>(target);
+  if (requireBootIdentity && !lh::slimevr_flash::SerialMatches(drive.usbSerial, serial)) {
+    job.Fail("无法核对原接收器的 UF2 引导盘身份，已停止自动写入"); return false;
+  }
+  return DoFlashUf2(job, drive, boardId, serial);
 }
 
 json SerializeBoardsJson() {
@@ -459,7 +468,8 @@ char* ScanUsb(const json& params) {
     return Ok({{"busy", true}});
   }
   std::lock_guard scanLock(g_scanMutex);
-  if (g_job.Running() || lh::platform::FirmwareFlashLock::IsLocked()) {
+  lh::platform::FirmwareFlashLock scanLease;
+  if (g_job.Running() || !scanLease.TryAcquire(0)) {
     return Ok({{"busy", true}});
   }
   // Keep live Doorman dongle handles untouched: do not call PauseAllUsbForJob().
@@ -496,7 +506,8 @@ char* ScanAll(const json& params) {
     return Err("固件刷写任务进行中，请稍候再扫描");
   }
   std::lock_guard scanLock(g_scanMutex);
-  if (g_job.Running() || lh::platform::FirmwareFlashLock::IsLocked()) {
+  lh::platform::FirmwareFlashLock scanLease;
+  if (g_job.Running() || !scanLease.TryAcquire(0)) {
     return Err("固件刷写任务进行中，请稍候再扫描");
   }
   if (!PauseAllUsbForJob()) {
@@ -603,7 +614,7 @@ char* ScanAll(const json& params) {
 }
 
 char* FlashBasestation(const json& params) {
-  if (g_job.Running()) return Err("当前已有另一个硬件刷写任务正在运行");
+  auto reservation = BackgroundJob::ReserveFlash();
   if (lh::platform::VrserverRunning()) {
     return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行基站固件刷写");
   }
@@ -673,14 +684,14 @@ char* FlashBasestation(const json& params) {
     job.Log("基站闪存写入完成，请拔掉 USB 线并重新插拔基站电源");
     job.Status(1.0f, "基站固件写入完成");
     return true;
-  }, /*pauseUsb=*/true, /*requireUsbDropped=*/true)) {
+  }, true, true, std::move(reservation))) {
     return Err("当前已有另一个硬件刷写任务正在运行");
   }
   return Ok(g_job.Snapshot());
 }
 
 char* FlashDongleUf2(const json& params) {
-  if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
+  auto reservation = BackgroundJob::ReserveFlash();
   if (lh::platform::VrserverRunning()) {
     return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行接收器固件刷写");
   }
@@ -729,14 +740,14 @@ char* FlashDongleUf2(const json& params) {
       return false;
     }
     return DoFlashUf2(job, target, board, target.usbSerial);
-  }, /*pauseUsb=*/true, /*requireUsbDropped=*/true)) {
+  }, true, true, std::move(reservation))) {
     return Err("当前已有另一个刷写任务正在运行");
   }
   return Ok(g_job.Snapshot());
 }
 
 char* FlashDongleDfu(const json& params) {
-  if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
+  auto reservation = BackgroundJob::ReserveFlash();
   if (lh::platform::VrserverRunning()) {
     return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行接收器固件刷写");
   }
@@ -785,14 +796,14 @@ char* FlashDongleDfu(const json& params) {
       return false;
     }
     return DoFlashNordicDfu(job, target, board, target.serial, /*isNordicDfu12Hex=*/true);
-  }, /*pauseUsb=*/true, /*requireUsbDropped=*/true)) {
+  }, true, true, std::move(reservation))) {
     return Err("当前已有另一个刷写任务正在运行");
   }
   return Ok(g_job.Snapshot());
 }
 
 char* FlashSlimevr(const json& params) {
-  if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
+  auto reservation = BackgroundJob::ReserveFlash();
   if (lh::platform::VrserverRunning()) {
     return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再转换接收器固件");
   }
@@ -839,14 +850,150 @@ char* FlashSlimevr(const json& params) {
     }
     return TransitionAndFlash(job, boardId, expectedSoc, isNordicDfu, target.serial, target.location,
       [&](std::string* err) { return lh::dfu::SendSlimeVrDfu(target, err); });
-  }, /*pauseUsb=*/true, /*requireUsbDropped=*/true)) {
+  }, true, true, std::move(reservation))) {
     return Err("当前已有另一个刷写任务正在运行");
   }
   return Ok(g_job.Snapshot());
 }
 
+bool FlashReceiver(BackgroundJob& job, const openhouse::installer::DoormanDongleInfo& targetDongle, bool updateRadios, bool batch = false) {
+  ScopedReleaseAllHandles releaseAllGuard;
+  if (lh::platform::VrserverRunning()) {
+    job.Fail("检测到 SteamVR 或本地追踪服务仍在运行，已中止接收器固件升级");
+    return false;
+  }
+  const auto* board = targetDongle.ExactBoard();
+  if (!board || !targetDongle.firmware) {
+    job.Fail(!targetDongle.firmware
+                 ? "接收器固件未应答"
+                 : "未找到与当前接收器板型及 SoftDevice 布局精确匹配的固件包 (board=" +
+                       std::to_string(targetDongle.board) +
+                       (targetDongle.softDeviceBuild ? ", sd" : ", nosd") + ")");
+    return false;
+  }
+  if (targetDongle.IndexRadio()) {
+    job.Fail("不支持 Valve Index 头显内置无线电刷机");
+    return false;
+  }
+  const auto packagedFw = lh::dongle_firmware::Version(DongleFwFolder(), *board);
+  if (!packagedFw) { job.Fail("缺少所选板型的固件版本"); return false; }
+  const auto location = lh::dfu::DoormanUsbLocation(targetDongle.serial);
+
+  if (updateRadios) {
+    const auto slots = openhouse::installer::ScanDongleSlots(targetDongle);
+    for (const auto& s : slots) {
+      if (!s.answered || !openhouse::installer::IsDoormanRadio(s.device.radioVersion)) continue;
+      if (s.device.model.family == openhouse::installer::RadioFamily::Unsupported) continue;
+      const uint32_t ourVer = openhouse::installer::OurRadioVersion(s.device.model.family);
+      if (!ourVer) {
+        job.Log("警告：缺少槽位 " + std::to_string(s.slot + 1) + " 对应的无线电固件，已跳过并继续升级接收器");
+        continue;
+      }
+      if (s.device.radioVersion >= ourVer) continue;
+      openhouse::installer::RadioImage rImg;
+      std::string err;
+      if (!openhouse::installer::LoadRadioImage(openhouse::installer::OurRadioImage(s.device.model.family), &rImg, &err)) {
+        job.Log("警告：槽位 " + std::to_string(s.slot + 1) + " 的无线电固件读取失败 (" + err + ")，已跳过并继续升级接收器");
+        continue;
+      }
+      job.Log("正在无线升级槽位 " + std::to_string(s.slot + 1) + " (" + s.device.serial + ")...");
+      if (openhouse::installer::FlashWireless(s.device, rImg, [&](float f, const std::string& st) {
+            job.Status(f * 0.45f, "无线升级槽位 " + std::to_string(s.slot + 1) + ": " + st);
+          }, &err)) {
+        job.Log("槽位 " + std::to_string(s.slot + 1) + " 固件已暂存，下次开机后核验版本");
+      } else {
+        job.Log("警告：槽位 " + std::to_string(s.slot + 1) + " 无线升级未完成 (" + err + ")，将继续升级接收器本体");
+      }
+    }
+  }
+
+  if (targetDongle.Banked()) {
+    openhouse::installer::DoormanDongleInfo liveDongle = targetDongle;
+    constexpr int kMaxAttempts = 3;
+    bool bankOk = false;
+    bool alreadySwitched = false;
+    std::string lastErr;
+    for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+      if (attempt > 1) {
+        job.Log("双分区写入第 " + std::to_string(attempt - 1) + " 次失败 (" + lastErr +
+                ")，等待 600ms 后重新查找接收器并重试 (" + std::to_string(attempt) + "/" +
+                std::to_string(kMaxAttempts) + ")...");
+        job.Status(0.45f, "正在重试写入备用固件分区 (" + std::to_string(attempt) + "/" +
+                              std::to_string(kMaxAttempts) + ")...");
+        openhouse::installer::ReleaseAllDeviceHandles();
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        const auto refreshed = openhouse::installer::FindDoormanDongles();
+        auto it = std::find_if(refreshed.begin(), refreshed.end(), [&](const auto& d) {
+          return !targetDongle.serial.empty() && d.serial == targetDongle.serial;
+        });
+        if (it == refreshed.end()) {
+          lastErr = "重试前未检测到接收器 " + targetDongle.serial;
+          continue;
+        }
+        if (it->board != targetDongle.board || it->softDeviceBuild != targetDongle.softDeviceBuild) {
+          job.Fail("重试时接收器板型或 SoftDevice 布局已改变，已中止写入");
+          return false;
+        }
+        liveDongle = *it;
+        const bool bankChanged = liveDongle.bank != 0 && liveDongle.bank != targetDongle.bank;
+        const bool fwUpgraded = targetDongle.firmware < packagedFw && liveDongle.firmware == packagedFw;
+        if (bankChanged || fwUpgraded) {
+          job.Log("重试检测发现接收器已切换至新固件分区 (" + FormatHex16(liveDongle.firmware) + ")");
+          bankOk = true;
+          alreadySwitched = true;
+          break;
+        }
+        if (!liveDongle.Banked()) {
+          lastErr = "接收器不再报告双分区状态";
+          break;
+        }
+      }
+      auto img = BankImageForDongle(liveDongle);
+      if (img.size() < 1024) {
+        job.Fail("未找到双分区升级固件包");
+        return false;
+      }
+      if (attempt == 1) {
+        job.Log("正在通过双分区写入 " + DongleLabel(liveDongle) + " (" +
+                FormatHex16(liveDongle.firmware) + " → " + FormatHex16(packagedFw) + ")...");
+      }
+      std::string err;
+      if (openhouse::installer::BankUpdate(liveDongle, std::move(img),
+                                           [&](float p) { job.Status(0.45f + p * 0.43f, "正在写入备用固件分区..."); },
+                                           &err)) {
+        bankOk = true;
+        break;
+      }
+      lastErr = err.empty() ? "双分区写入失败" : err;
+      // Stop immediately on deterministic image/layout validation errors instead of retrying 3 times.
+      if (lastErr.find("向量表") != std::string::npos ||
+          lastErr.find("SoftDevice 布局") != std::string::npos ||
+          lastErr.find("image size invalid") != std::string::npos) {
+        break;
+      }
+    }
+    if (!bankOk) {
+      job.Log("双分区升级多次尝试均失败: " + lastErr);
+      job.Fail(lastErr);
+      return false;
+    }
+    if (!alreadySwitched) {
+      return WaitBrieflyAfterDoormanFlash(job, targetDongle.serial, targetDongle.board, packagedFw,
+                                          /*isNordicDfu12Hex=*/false);
+    }
+    job.Status(1.0f, "刷写完成");
+    return true;
+  }
+
+  return TransitionAndFlash(job, targetDongle.board, board->soc, targetDongle.NordicDfu(), targetDongle.serial,
+    location, [&](std::string* err) {
+      if (openhouse::installer::RebootToBootloader(targetDongle)) return true;
+      *err = "无法切换接收器至 Bootloader 模式"; return false;
+    }, batch);
+}
+
 char* FlashDongleExisting(const json& params) {
-  if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
+  auto reservation = BackgroundJob::ReserveFlash();
   if (lh::platform::VrserverRunning()) {
     return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再升级接收器固件");
   }
@@ -868,14 +1015,20 @@ char* FlashDongleExisting(const json& params) {
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
       }
       dongles = openhouse::installer::FindDoormanDongles();
+      matched = false;
       if (dongles.empty()) continue;
-      auto it = std::find_if(dongles.begin(), dongles.end(), [&](const auto& d) {
-        return !serial.empty() && lh::slimevr_flash::SerialMatches(d.serial, serial);
-      });
+      auto it = std::find_if(dongles.begin(), dongles.end(), [&](const auto& d) { return !serial.empty() && d.serial == serial; });
+      if (it == dongles.end() && !serial.empty()) {
+        for (auto candidate = dongles.begin(); candidate != dongles.end(); ++candidate) {
+          if (!lh::slimevr_flash::SerialMatches(candidate->serial, serial)) continue;
+          if (it != dongles.end()) return Err("多个接收器匹配此序列号，请重新选择完整的 USB 序列号");
+          it = candidate;
+        }
+      }
       if (it != dongles.end()) {
         targetDongle = *it;
         matched = true;
-      } else if ((serial.empty() || dongles.front().serial.empty()) && dongles.size() == 1) {
+      } else if (serial.empty() && dongles.size() == 1 && !dongles.front().serial.empty()) {
         targetDongle = dongles.front();
         matched = true;
       }
@@ -899,143 +1052,15 @@ char* FlashDongleExisting(const json& params) {
   }
 
   if (!g_job.Start([targetDongle, updateRadios](BackgroundJob& job) {
-    ScopedReleaseAllHandles releaseAllGuard;
-    if (lh::platform::VrserverRunning()) {
-      job.Fail("检测到 SteamVR 或本地追踪服务仍在运行，已中止接收器固件升级");
-      return false;
-    }
-    const auto* board = targetDongle.ExactBoard();
-    if (!board || !targetDongle.firmware) {
-      job.Fail(!targetDongle.firmware
-                   ? "接收器固件未应答"
-                   : "未找到与当前接收器板型及 SoftDevice 布局精确匹配的固件包 (board=" +
-                         std::to_string(targetDongle.board) +
-                         (targetDongle.softDeviceBuild ? ", sd" : ", nosd") + ")");
-      return false;
-    }
-    if (targetDongle.IndexRadio()) {
-      job.Fail("不支持 Valve Index 头显内置无线电刷机");
-      return false;
-    }
-    const auto packagedFw = lh::dongle_firmware::Version(DongleFwFolder(), *board);
-    if (!packagedFw) { job.Fail("缺少所选板型的固件版本"); return false; }
-    const auto location = lh::dfu::DoormanUsbLocation(targetDongle.serial);
-
-    if (updateRadios) {
-      const auto slots = openhouse::installer::ScanDongleSlots(targetDongle);
-      for (const auto& s : slots) {
-        if (!s.answered || !openhouse::installer::IsDoormanRadio(s.device.radioVersion)) continue;
-        if (s.device.model.family == openhouse::installer::RadioFamily::Unsupported) continue;
-        const uint32_t ourVer = openhouse::installer::OurRadioVersion(s.device.model.family);
-        if (!ourVer) {
-          job.Log("警告：缺少槽位 " + std::to_string(s.slot + 1) + " 对应的无线电固件，已跳过并继续升级接收器");
-          continue;
-        }
-        if (s.device.radioVersion >= ourVer) continue;
-        openhouse::installer::RadioImage rImg;
-        std::string err;
-        if (!openhouse::installer::LoadRadioImage(openhouse::installer::OurRadioImage(s.device.model.family), &rImg, &err)) {
-          job.Log("警告：槽位 " + std::to_string(s.slot + 1) + " 的无线电固件读取失败 (" + err + ")，已跳过并继续升级接收器");
-          continue;
-        }
-        job.Log("正在无线升级槽位 " + std::to_string(s.slot + 1) + " (" + s.device.serial + ")...");
-        if (openhouse::installer::FlashWireless(s.device, rImg, [&](float f, const std::string& st) {
-              job.Status(f * 0.45f, "无线升级槽位 " + std::to_string(s.slot + 1) + ": " + st);
-            }, &err)) {
-          job.Log("槽位 " + std::to_string(s.slot + 1) + " 固件已暂存，下次开机后核验版本");
-        } else {
-          job.Log("警告：槽位 " + std::to_string(s.slot + 1) + " 无线升级未完成 (" + err + ")，将继续升级接收器本体");
-        }
-      }
-    }
-
-    if (targetDongle.Banked()) {
-      openhouse::installer::DoormanDongleInfo liveDongle = targetDongle;
-      constexpr int kMaxAttempts = 3;
-      bool bankOk = false;
-      bool alreadySwitched = false;
-      std::string lastErr;
-      for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
-        if (attempt > 1) {
-          job.Log("双分区写入第 " + std::to_string(attempt - 1) + " 次失败 (" + lastErr +
-                  ")，等待 600ms 后重新查找接收器并重试 (" + std::to_string(attempt) + "/" +
-                  std::to_string(kMaxAttempts) + ")...");
-          job.Status(0.45f, "正在重试写入备用固件分区 (" + std::to_string(attempt) + "/" +
-                                std::to_string(kMaxAttempts) + ")...");
-          openhouse::installer::ReleaseAllDeviceHandles();
-          std::this_thread::sleep_for(std::chrono::milliseconds(600));
-          const auto refreshed = openhouse::installer::FindDoormanDongles();
-          auto it = std::find_if(refreshed.begin(), refreshed.end(), [&](const auto& d) {
-            return lh::slimevr_flash::SerialMatches(d.serial, targetDongle.serial);
-          });
-          if (it == refreshed.end()) {
-            lastErr = "重试前未检测到接收器 " + targetDongle.serial;
-            continue;
-          }
-          liveDongle = *it;
-          const bool bankChanged = liveDongle.bank != 0 && liveDongle.bank != targetDongle.bank;
-          const bool fwUpgraded = targetDongle.firmware < packagedFw && liveDongle.firmware == packagedFw;
-          if (bankChanged || fwUpgraded) {
-            job.Log("重试检测发现接收器已切换至新固件分区 (" + FormatHex16(liveDongle.firmware) + ")");
-            bankOk = true;
-            alreadySwitched = true;
-            break;
-          }
-          if (!liveDongle.Banked()) {
-            lastErr = "接收器不再报告双分区状态";
-            break;
-          }
-        }
-        auto img = BankImageForDongle(liveDongle);
-        if (img.size() < 1024) {
-          job.Fail("未找到双分区升级固件包");
-          return false;
-        }
-        if (attempt == 1) {
-          job.Log("正在通过双分区写入 " + DongleLabel(liveDongle) + " (" +
-                  FormatHex16(liveDongle.firmware) + " → " + FormatHex16(packagedFw) + ")...");
-        }
-        std::string err;
-        if (openhouse::installer::BankUpdate(liveDongle, std::move(img),
-                                             [&](float p) { job.Status(0.45f + p * 0.43f, "正在写入备用固件分区..."); },
-                                             &err)) {
-          bankOk = true;
-          break;
-        }
-        lastErr = err.empty() ? "双分区写入失败" : err;
-        // Stop immediately on deterministic image/layout validation errors instead of retrying 3 times.
-        if (lastErr.find("向量表") != std::string::npos ||
-            lastErr.find("SoftDevice 布局") != std::string::npos ||
-            lastErr.find("image size invalid") != std::string::npos) {
-          break;
-        }
-      }
-      if (!bankOk) {
-        job.Log("双分区升级多次尝试均失败: " + lastErr);
-        job.Fail(lastErr);
-        return false;
-      }
-      if (!alreadySwitched) {
-        return WaitBrieflyAfterDoormanFlash(job, targetDongle.serial, targetDongle.board, packagedFw,
-                                            /*isNordicDfu12Hex=*/false);
-      }
-      job.Status(1.0f, "刷写完成");
-      return true;
-    }
-
-    return TransitionAndFlash(job, targetDongle.board, board->soc, targetDongle.NordicDfu(), targetDongle.serial,
-      location, [&](std::string* err) {
-        if (openhouse::installer::RebootToBootloader(targetDongle)) return true;
-        *err = "无法切换接收器至 Bootloader 模式"; return false;
-      });
-  }, /*pauseUsb=*/true, /*requireUsbDropped=*/true)) {
+    return FlashReceiver(job, targetDongle, updateRadios);
+  }, true, true, std::move(reservation))) {
     return Err("当前已有另一个刷写任务正在运行");
   }
   return Ok(g_job.Snapshot());
 }
 
 char* FlashWired(const json& params) {
-  if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
+  auto reservation = BackgroundJob::ReserveFlash();
   if (lh::platform::VrserverRunning()) {
     return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行有线固件刷写");
   }
@@ -1153,14 +1178,14 @@ char* FlashWired(const json& params) {
       job.Fail(combined);
     }
     return allOk;
-  }, /*pauseUsb=*/true, /*requireUsbDropped=*/true)) {
+  }, true, true, std::move(reservation))) {
     return Err("当前已有另一个刷写任务正在运行");
   }
   return Ok(g_job.Snapshot());
 }
 
 char* ExitWiredBootloader(const json& params) {
-  if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
+  auto reservation = BackgroundJob::ReserveFlash();
   if (lh::platform::VrserverRunning()) {
     return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再修复退出 Bootloader");
   }
@@ -1188,14 +1213,14 @@ char* ExitWiredBootloader(const json& params) {
     job.Log("Watchman v3 设备已退出 Bootloader 模式并恢复正常 USB 模式");
     job.Status(1.0f, "已退出 Bootloader 模式");
     return true;
-  }, /*pauseUsb=*/true, /*requireUsbDropped=*/true)) {
+  }, true, true, std::move(reservation))) {
     return Err("当前已有另一个刷写任务正在运行");
   }
   return Ok(g_job.Snapshot());
 }
 
 char* FlashWireless(const json& params) {
-  if (g_job.Running()) return Err("当前已有另一个刷写任务正在运行");
+  auto reservation = BackgroundJob::ReserveFlash();
   if (lh::platform::VrserverRunning()) {
     return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行无线固件刷写");
   }
@@ -1261,10 +1286,6 @@ char* FlashWireless(const json& params) {
   }
   if (chosen.empty()) return Err("未找到匹配的在线无线设备或对应原厂固件");
 
-  const bool anyDoorman = std::any_of(chosen.begin(), chosen.end(), [](const auto& item) {
-    return item.first.route == openhouse::installer::Route::Doorman;
-  });
-
   if (!g_job.Start([chosen](BackgroundJob& job) {
     ScopedReleaseAllHandles releaseAllGuard;
     if (lh::platform::VrserverRunning()) {
@@ -1296,7 +1317,7 @@ char* FlashWireless(const json& params) {
       }
     }
     return allOk;
-  }, /*pauseUsb=*/true, /*requireUsbDropped=*/true)) {
+  }, true, true, std::move(reservation))) {
     return Err("当前已有另一个刷写任务正在运行");
   }
   return Ok(g_job.Snapshot());
@@ -1304,7 +1325,34 @@ char* FlashWireless(const json& params) {
 
 }  // namespace
 
+bool FlashBatchUsbReceiver(BackgroundJob& job, const std::string& serial, int boardId, bool& skipped) {
+  ScopedReleaseAllHandles release;
+  const auto list = openhouse::installer::FindDoormanDongles();
+  const auto selected = [&](const auto& d) { return OtaUsbSerialMatches(d.serial, serial); };
+  if (std::count_if(list.begin(), list.end(), selected) != 1) throw std::runtime_error("目标接收器已离线或身份不唯一");
+  const auto& d = *std::find_if(list.begin(), list.end(), selected);
+  const auto* board = d.ExactBoard();
+  if (!board || d.IndexRadio() || d.board != boardId || !d.firmware) throw std::runtime_error("接收器板型、布局或在线身份已变化");
+  const auto fw = lh::dongle_firmware::Version(DongleFwFolder(), *board);
+  const auto ext = lh::dongle_firmware::ExtensionVersion(DongleFwFolder(), *board);
+  if (!fw) throw std::runtime_error("未找到该板型的固件版本");
+  skipped = d.firmware > fw || (d.firmware == fw && d.xjbExtension >= ext);
+  if (skipped) return true;
+  if (!FlashReceiver(job, d, false, true)) return false;
+  // Do not advance the queue on a bootloader timeout or on the appearance of another board.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+  do {
+    openhouse::installer::ReleaseAllDeviceHandles();
+    for (const auto& live : openhouse::installer::FindDoormanDongles())
+      if (selected(live) && live.board == boardId && live.softDeviceBuild == d.softDeviceBuild &&
+          live.firmware == fw && live.xjbExtension >= ext) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  } while (std::chrono::steady_clock::now() < deadline);
+  throw std::runtime_error("已提交固件，但未确认原接收器重连和目标版本，请检查设备");
+}
+
 char* DispatchFirmware(const std::string& method, const json& params) {
+  if (method == "firmware.flash_ota_batch") return StartOtaBatch(params);
   if (method == "firmware.scan_usb") return ScanUsb(params);
   if (method == "firmware.scan_all") return ScanAll(params);
   if (method == "firmware.flash_basestation") return FlashBasestation(params);

@@ -1,4 +1,4 @@
-// One zip with everything a bug report needs, saved to the user's Documents folder:
+// One zip with everything a bug report needs, saved to the unified XJBHouse logs/reports folder:
 // a recording (SteamVR settings > openhouse > Record Session), the room and settings
 // files, SteamVR's server logs, and a summary (version, system, devices). The driver
 // saves one when Record Session is turned off; openhouse-overlay has Save bug report.
@@ -16,8 +16,7 @@ struct BugReportOptions {
   std::string recording;
 };
 
-// <Documents>/openhouse reports (Windows: the Documents known folder; Linux: XDG
-// DOCUMENTS, else ~/Documents).
+// XJBHouse data directory / logs / reports (on Windows: %LOCALAPPDATA%\xjbhouse\logs\reports).
 std::string BugReportDirectory();
 
 // Writes openhouse-report-YYYYMMDD-HHMMSS.zip there; returns its path, or "" with

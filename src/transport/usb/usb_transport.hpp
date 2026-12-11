@@ -24,6 +24,7 @@
 #include "raw_capture.hpp"
 #include "report_parser.hpp"
 #include "doorman_dongle.hpp"
+#include "wired_poll_turns.hpp"
 
 struct hid_device_;
 struct hid_device_info;
@@ -294,6 +295,10 @@ class UsbTransport {
   void PlanDoormanHomes(const std::vector<std::shared_ptr<DoormanDongle>>& dongles, double now);
   int homesPlannedFor_ = -1;
   DoormanHomePlanner homePlanner_;
+  WiredPollTurns wiredTurns_;
+  std::array<std::shared_ptr<DoormanDongle>, 2> wiredActive_{};
+  bool IsWiredMember(const std::string& serial) const;
+  void PumpWiredTurns(const std::vector<std::shared_ptr<DoormanDongle>>& dongles, double now);
   mutable std::mutex channelPolicyMutex_;
   DoormanChannelPolicy channelPolicy_;
   bool channelPolicyDirty_ = false;

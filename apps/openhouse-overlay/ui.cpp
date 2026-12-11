@@ -1510,18 +1510,25 @@ void Ui::SettingsPage() {
     if (ImGui::SliderFloat(label, &v, 0, 100, "%.0f%%")) editing[key] = std::clamp(std::round(v / 5.f) * 5.f, 0.f, 100.f);
     if (ImGui::IsItemDeactivatedAfterEdit()) { set(key, int(std::lround(editing[key])), label); editing.erase(key); }
   };
-  auto applyPreset = [&](int pred, int jitter, int fly, const char* label) {
-    set("predictionLevel", pred, label);
-    set("antiJitterLevel", jitter, label);
-    set("antiFlyLevel", fly, label);
+  auto applyPreset = [&](int overshoot, int jitter, int fly, const char* label) {
+    Send(json{{"cmd", "setTrackingTuning"}, {"tuning", {{"overshootLevel", overshoot}, {"antiJitterLevel", jitter}, {"antiFlyLevel", fly}}}}.dump(), label);
   };
   ImGui::SeparatorText("Tracking parameters");
-  if (ImGui::Button("Pure stock")) applyPreset(100, 0, 0, "Pure stock");
+  const bool independent = st.contains("overshootLevel") && !st.contains("accelerationLevel");
+  ImGui::BeginDisabled(!independent);
+  if (ImGui::Button("Low intervention")) applyPreset(0, 0, 0, "Low intervention");
+  Tip("Damping, smoothing and additional anomaly protection set to 0. Base tracking remains active; not the stock driver.");
   ImGui::SameLine();
-  if (ImGui::Button("Balanced default")) applyPreset(50, 50, 50, "Balanced default");
-  pctSlider("predictionLevel", "Prediction");
-  pctSlider("antiJitterLevel", "Anti-jitter");
-  pctSlider("antiFlyLevel", "Anti-fly");
+  if (ImGui::Button("Balanced default")) applyPreset(0, 50, 50, "Balanced default");
+  pctSlider("overshootLevel", "Overshoot damping");
+  Tip("Damps inertial overshoot; too much may suppress real fast motion.");
+  pctSlider("antiJitterLevel", "Pose smoothing");
+  Tip("Position/rotation correction smoothing; still hold starts at 20%.");
+  pctSlider("antiFlyLevel", "Tracking anomaly protection");
+  Tip("Optical rejection, sudden jumps, coasting and reacquisition; 0 disables extra protections.");
+  ImGui::EndDisabled();
+  ImGui::TextWrapped("HMD, controllers and calibration references bypass damping and smoothing; anomaly protection still applies. Prediction is left to the runtime/application.");
+  if (!independent) ImGui::TextDisabled("Update the driver to edit independent sliders.");
   ImGui::SeparatorText("Mixed basestations (experimental)");
   toggle("mixedLight", "Enabled");
   ImGui::BeginDisabled(!st.value("mixedLight", false));

@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:steamvr": "node --test tests/steamvrLog.test.mjs"
   },
   "dependencies": {
     "@headlessui/react": "^2.2.10",

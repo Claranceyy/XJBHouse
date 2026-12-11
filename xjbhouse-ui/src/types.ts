@@ -229,6 +229,7 @@ export interface TelemetryDoormanRepeater {
   answersPerSec?: number;
   wireless?: boolean;
   serial?: string;
+  hardwareId?: string;
   board?: number;
   firmware?: number;
   state?: number;
@@ -240,6 +241,7 @@ export interface TelemetryDoormanDongle {
   serial: string;
   role: 'main' | 'repeater';
   storedRole?: number;
+  wiredPolling?: boolean;
   netBase: string;
   board?: number;
   auto?: boolean;
@@ -267,7 +269,7 @@ export interface TelemetryDoormanDongle {
 }
 
 export interface DeviceTuningEntry {
-  predictionLevel: number;
+  overshootLevel: number;
   antiJitterLevel: number;
   antiFlyLevel: number;
 }
@@ -665,6 +667,7 @@ export interface BridgeDongle {
   haveRole: boolean;
   role: 'main' | 'repeater';
   storedRole: number;
+  wiredPolling?: boolean;
   satId: number;
   netBase: string;
   mainBase: string;
@@ -683,6 +686,7 @@ export interface BridgeDongle {
     acceptedPerSec: number;
     msSinceSrep: number;
     autoSerial: string;
+    autoHardwareId?: string;
     autoFirmware: number;
     autoBoard?: number;
     autoBoardName?: string;

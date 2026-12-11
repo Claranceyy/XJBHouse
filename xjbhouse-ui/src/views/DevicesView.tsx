@@ -1,4 +1,6 @@
+import { collectOtaItems } from '../lib/otaBatch';
 import { BodyBindingsWriter, loadSharedBodyMap } from '../bodyMap';
+import { WiredRelayControls } from '../components/WiredRelayControls';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Dialog, DialogBackdrop, DialogPanel, DialogTitle } from '@headlessui/react';
 import {
@@ -397,6 +399,8 @@ interface DragPayload {
 }
 
 export function DevicesView({
+  receiverListReady,
+  wiredPair,
   isDark,
   dongles,
   selectedSerial,
@@ -419,6 +423,8 @@ export function DevicesView({
 }: {
   isDark: boolean;
   dongles: BridgeDongle[];
+  wiredPair: string[];
+  receiverListReady: boolean;
   selectedSerial: string;
   onSelectSerial: (ser: string) => void;
   refreshDongles: () => Promise<void>;
@@ -518,11 +524,14 @@ export function DevicesView({
     });
   }, [dongles, optOverrides]);
 
+  const otaItems = useMemo(() => collectOtaItems(viewDongles, wiredPair), [viewDongles, wiredPair]);
   const dongle = viewDongles.find((d) => d.serial === selectedSerial) ?? viewDongles[0] ?? null;
 
+  const peerPairing = !!dongle && wiredPair.includes(dongle.serial) &&
+    viewDongles.some(d => d.serial !== dongle.serial && wiredPair.includes(d.serial) && d.pairing);
   const mainCandidates = viewDongles.filter(
     (x) =>
-      x.serial !== dongle?.serial &&
+      x.serial !== dongle?.serial && !wiredPair.includes(x.serial) &&
       x.role === 'main' &&
       Boolean(x.netBase) &&
       x.netBase !== '00000000',
@@ -1859,7 +1868,13 @@ export function DevicesView({
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <HButton size="sm" variant="secondary" disabled={!receiverListReady || flashRunning || guideOpen}
+            title={receiverListReady ? undefined : '正在等待读取接收器列表'}
+            onClick={() => openFlashTarget({ kind: 'otaBatch', items: otaItems })}>
+            <BoltIcon className="size-3.5" />
+            一键 OTA 刷机{otaItems.length > 0 ? ` · ${otaItems.length}` : ''}
+          </HButton>
           <HButton
             variant={
               dongle?.pairing
@@ -1943,16 +1958,16 @@ export function DevicesView({
                 中继与无线链路
               </span>
               <div className="flex items-center gap-2">
-                {dongle && dongle.firmware >= 0x0035 && (
+                {dongle && !wiredPair.includes(dongle.serial) && dongle.firmware >= 0x0035 && (
                   <label
                     className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-600 dark:text-zinc-300"
                     title="控制当前接收器在空闲无设备时是否允许自动变为无线中继器 (cmd 0x31)；关闭后会立即退出中继模式并锁定为主接收器"
                   >
-                    <span>允许作为中继</span>
+                    <span>允许无线中继</span>
                     <HSwitch
-                      ariaLabel="允许作为中继"
+                      ariaLabel="允许无线中继"
                       checked={dongle.repeaterEnabled !== false}
-                      disabled={linkingRepeater}
+                      disabled={linkingRepeater || flashRunning}
                       onChange={async (next) => {
                         setLinkingRepeater(true);
                         try {
@@ -2009,9 +2024,9 @@ export function DevicesView({
                 )}
                 {dongle ? (
                   <HBadge tone="zinc" className="font-mono">
-                    {dongle.role === 'repeater'
-                      ? `中继 Sat#${dongle.satId}`
-                      : `主收 · ${dongle.netBase}`}
+                    {wiredPair.includes(dongle.serial)
+                      ? `有线 ${wiredPair[0] === dongle.serial ? 'A' : 'B'} · ${dongle.netBase}`
+                      : dongle.role === 'repeater' ? `中继 Sat#${dongle.satId}` : `主收 · ${dongle.netBase}`}
                   </HBadge>
                 ) : (
                   <HBadge tone="zinc">仅限 Doorman</HBadge>
@@ -2019,6 +2034,9 @@ export function DevicesView({
               </div>
             </div>
 
+            <WiredRelayControls dongles={viewDongles} selected={dongle} pair={wiredPair}
+              busy={linkingRepeater || flashRunning} setBusy={setLinkingRepeater} refresh={refreshDongles} toast={toast} />
+            <div className={dongle && wiredPair.includes(dongle.serial) ? 'hidden' : 'contents'}>
             <div className="grid min-h-0 flex-1 grid-cols-1 gap-2.5 lg:grid-cols-[minmax(0,1.25fr)_minmax(215px,1fr)]">
               <div className="glass-well relative min-h-[178px] overflow-hidden rounded-2xl">
                 <canvas
@@ -2359,6 +2377,7 @@ export function DevicesView({
                 </HCollapse>
               </div>
             ) : null}
+            </div>
           </HCard>
         </div>
 
@@ -2497,7 +2516,7 @@ export function DevicesView({
                           {sl.used && hasCustomTuning && (
                             <HBadge
                               tone="sky"
-                              title="该设备已启用独立定位参数（预测 / 防抖 / 防飞）"
+                              title="该设备已启用独立定位参数（过冲抑制 / 位姿平滑 / 追踪异常保护）"
                               className="px-1.5 py-0.5 text-[10.5px] font-semibold"
                             >
                               独立参数
@@ -2584,7 +2603,7 @@ export function DevicesView({
                           <HButton
                             variant="secondary"
                             size="xs"
-                            title="单独调整该设备的预测 / 防抖 / 防飞参数"
+                            title="单独调整该设备的过冲抑制 / 位姿平滑 / 追踪异常保护参数"
                             onClick={() =>
                               setTuningModalTarget({
                                 serial: tuningSerial,
@@ -2707,7 +2726,7 @@ export function DevicesView({
                                 {hasCustomTuning && (
                                   <HBadge
                                     tone="sky"
-                                    title="该设备已启用独立定位参数（预测 / 防抖 / 防飞）"
+                                    title="该设备已启用独立定位参数（过冲抑制 / 位姿平滑 / 追踪异常保护）"
                                     className="px-1.5 py-0.5 text-[10.5px] font-semibold"
                                   >
                                     独立参数
@@ -2736,7 +2755,7 @@ export function DevicesView({
                                 <HButton
                                   variant="secondary"
                                   size="xs"
-                                  title="单独调整该设备的预测 / 防抖 / 防飞参数"
+                                  title="单独调整该设备的过冲抑制 / 位姿平滑 / 追踪异常保护参数"
                                   onClick={() =>
                                     setTuningModalTarget({
                                       serial: tuningSerial,
@@ -2841,7 +2860,7 @@ export function DevicesView({
                         {hasCustomTuning && (
                           <HBadge
                             tone="sky"
-                            title="该设备已启用独立定位参数（预测 / 防抖 / 防飞）"
+                            title="该设备已启用独立定位参数（过冲抑制 / 位姿平滑 / 追踪异常保护）"
                             className="px-1.5 py-0.5 text-[10.5px] font-semibold"
                           >
                             独立参数
@@ -2868,7 +2887,7 @@ export function DevicesView({
                         <HButton
                           variant="secondary"
                           size="xs"
-                          title="单独调整该设备的预测 / 防抖 / 防飞参数"
+                          title="单独调整该设备的过冲抑制 / 位姿平滑 / 追踪异常保护参数"
                           onClick={() =>
                             setTuningModalTarget({
                               serial: tuningSerial,
@@ -3088,7 +3107,7 @@ export function DevicesView({
                         <HButton
                           variant={dongle?.pairing ? 'amber' : 'primary'}
                           size="sm"
-                          disabled={!dongle && !telemetryConnected}
+                          disabled={flashRunning || (peerPairing && !dongle?.pairing) || (!dongle && !telemetryConnected)}
                           title={
                             !dongle && !telemetryConnected
                               ? '需接入 Doorman 接收器或启动 SteamVR 定位驱动后方可配对'
@@ -3147,7 +3166,7 @@ export function DevicesView({
                           }}
                         >
                           <WifiIcon className="size-3.5" />
-                          {dongle?.pairing ? '停止配对' : '开启 30s 配对'}
+                          {dongle?.pairing ? '停止配对' : peerPairing ? '另一根棒正在配对' : '开启 30s 配对'}
                         </HButton>
                       </div>
 

@@ -16,7 +16,8 @@ char* DeviceTypeCommand(const std::string& method, const json& params) {
       return Err("检测到 SteamVR 或本地追踪服务仍在运行，请先关闭后再扫描设备类型");
     }
     std::lock_guard scanLock(g_scanMutex);
-    if (g_job.Running() || lh::platform::FirmwareFlashLock::IsLocked()) {
+    lh::platform::FirmwareFlashLock scanLease;
+    if (g_job.Running() || !scanLease.TryAcquire(0)) {
       return Err("当前有固件刷写任务正在运行，请等待完成后再扫描设备类型");
     }
     if (!PauseAllUsbForJob()) {
@@ -51,7 +52,7 @@ char* DeviceTypeCommand(const std::string& method, const json& params) {
   }
 
   if (method == "devicetype.convert") {
-    if (g_job.Running()) return Err("当前已有另一个硬件任务正在运行");
+    auto reservation = BackgroundJob::ReserveFlash();
     if (lh::platform::VrserverRunning()) {
       return Err("检测到 SteamVR 或本地追踪服务仍在运行，请先关闭后再转换设备类型");
     }
@@ -120,7 +121,7 @@ char* DeviceTypeCommand(const std::string& method, const json& params) {
       }
       job.Status(1.0f, "转换完成，请拔下 USB 线并重新开机");
       return true;
-    }, /*pauseUsb=*/true, /*requireUsbDropped=*/true)) {
+    }, true, true, std::move(reservation))) {
       return Err("当前已有另一个硬件任务正在运行");
     }
     return Ok(g_job.Snapshot());

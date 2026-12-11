@@ -3,7 +3,7 @@
 // this stays quiet), or a newer openhouse release is out. Run by the overlay when SteamVR starts
 // it (desktop dialog + dashboard banner + headset notification), and alone with --check (Linux:
 // the Monado / WiVRn service; the dialog only). On Linux every run is logged to
-// ~/.local/share/openhouse/check.log.
+// ~/.local/share/xjbhouse/logs/check.log.
 //
 // Update (after a confirmation that VR shuts down) opens the release's page for its changelog and
 // starts openhouse-installer --update, which downloads and installs it. Fix starts the installer

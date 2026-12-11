@@ -28,10 +28,12 @@ import {
   STEAMVR_ROOMS_KEY,
   STEAMVR_ROOMS_LABEL,
   TRACKING_DIMENSIONS,
+  TRACKING_SCOPE_NOTICE,
+  exemptTrackingValue,
   TRACKING_PRESETS,
   clampTrackingPercent,
   clearDeviceTrackingTuning,
-  driverSupportsThreeSliders as checkSupportsThreeSliders,
+  driverSupportsIndependentSliders as checkSupportsIndependentSliders,
   loadSavedTrackingConfig,
   matchesTrackingPreset,
   normalizeTrackingDeviceSerial,
@@ -99,6 +101,7 @@ function DimensionSliderRow({
         onChange={setDraft}
         onCommit={(v) => void commit(v)}
       />
+      <p className="mt-1 text-[10.5px] leading-snug text-zinc-500 dark:text-zinc-400">{spec.description}</p>
     </div>
   );
 }
@@ -328,7 +331,7 @@ export function RoomView({
       ? liveState?.settings
       : (savedTracking ?? lastTuningSettings.current)
   ) as Record<string, unknown> | undefined;
-  const driverSupportsThreeSliders = checkSupportsThreeSliders(telemetryConnected, settings);
+  const driverSupportsIndependentSliders = checkSupportsIndependentSliders(telemetryConnected, settings);
   const deviceTuningMap = useMemo(() => readDeviceTuningMap(tuningSource), [tuningSource]);
   const customDeviceCount = Object.keys(deviceTuningMap).length;
 
@@ -459,6 +462,11 @@ export function RoomView({
       normalizeTrackingDeviceSerial(liveState.spaceCalib.contTrackerSerial) === effectiveTarget,
   );
 
+  const isTargetOutputExempt = driverSupportsIndependentSliders && (isTargetExemptByCalib || Boolean(
+    liveState?.devices?.some((d) => normalizeTrackingDeviceSerial(d.serial) === effectiveTarget &&
+      (d.role === 'controller' || d.role === 'hmd')),
+  ));
+
   const isPureStockPreset = matchesTrackingPreset(
     resolvedTuning.values as unknown as Record<string, unknown>,
     TRACKING_PRESETS.pureStock,
@@ -467,7 +475,7 @@ export function RoomView({
     resolvedTuning.values as unknown as Record<string, unknown>,
     TRACKING_PRESETS.balanced,
   );
-  const canEditSliders = (!telemetryConnected || driverSupportsThreeSliders) && !presetBusy;
+  const canEditSliders = (!telemetryConnected || driverSupportsIndependentSliders) && !presetBusy;
   const fmtGutter = (n: number) => String(n).padStart(2, '0');
 
   const applySliderDimension = async (key: TrackingDimensionSpec['key'], value: number) => {
@@ -484,8 +492,8 @@ export function RoomView({
     }
   };
 
-  const applyTriplePreset = async (preset: (typeof TRACKING_PRESETS)[keyof typeof TRACKING_PRESETS]) => {
-    if (!canEditSliders) return;
+  const applyTrackingPreset = async (preset: (typeof TRACKING_PRESETS)[keyof typeof TRACKING_PRESETS]) => {
+    if (!canEditSliders || isTargetOutputExempt) return;
     setPresetBusy(true);
     try {
       const updated = await saveTrackingPreset({
@@ -618,9 +626,9 @@ export function RoomView({
             <div className="glass-well flex items-center gap-1 rounded-lg p-0.5">
               <button
                 type="button"
-                disabled={!canEditSliders}
+                disabled={!canEditSliders || isTargetOutputExempt}
                 title={TRACKING_PRESETS.pureStock.title}
-                onClick={() => void applyTriplePreset(TRACKING_PRESETS.pureStock)}
+                onClick={() => void applyTrackingPreset(TRACKING_PRESETS.pureStock)}
                 className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-semibold transition-all duration-150 disabled:pointer-events-none disabled:opacity-40 ${
                   isPureStockPreset
                     ? 'xjb-chip-active'
@@ -631,9 +639,9 @@ export function RoomView({
               </button>
               <button
                 type="button"
-                disabled={!canEditSliders}
+                disabled={!canEditSliders || isTargetOutputExempt}
                 title={TRACKING_PRESETS.balanced.title}
-                onClick={() => void applyTriplePreset(TRACKING_PRESETS.balanced)}
+                onClick={() => void applyTrackingPreset(TRACKING_PRESETS.balanced)}
                 className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-semibold transition-all duration-150 disabled:pointer-events-none disabled:opacity-40 ${
                   isBalancedPreset
                     ? 'xjb-chip-active'
@@ -687,10 +695,11 @@ export function RoomView({
               )}
             </div>
 
-            {isTargetExemptByCalib && (
-              <div className="ml-9 rounded-lg bg-amber-500/[0.08] px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-800 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-400/10 dark:text-amber-200/90 dark:ring-amber-300/20">
-                头顶连续校准启用期间，该追踪器自动保持原厂直出以保障校准基准精度。
-              </div>
+            <div className="ml-9 rounded-lg bg-zinc-900/[0.035] px-2.5 py-1.5 text-[11px] leading-relaxed text-zinc-600 dark:bg-white/[0.05] dark:text-zinc-300">
+              {isTargetOutputExempt ? '当前设备已豁免前两项，仅可调整追踪异常保护。' : TRACKING_SCOPE_NOTICE}
+            </div>
+            {telemetryConnected && !driverSupportsIndependentSliders && (
+              <p className="ml-9 text-[11px] text-amber-600 dark:text-amber-300">当前运行的是旧版驱动，更新驱动并重启 SteamVR 后可使用独立滑条。</p>
             )}
 
             <div className="space-y-3">
@@ -705,8 +714,8 @@ export function RoomView({
                   <DimensionSliderRow
                     spec={spec}
                     targetKey={effectiveTarget}
-                    reported={resolvedTuning.values[spec.key]}
-                    disabled={!canEditSliders}
+                    reported={(isTargetOutputExempt ? exemptTrackingValue(spec.key) : undefined) ?? resolvedTuning.values[spec.key]}
+                    disabled={!canEditSliders || (isTargetOutputExempt && exemptTrackingValue(spec.key) !== undefined)}
                     save={(k, v) => applySliderDimension(k, v)}
                   />
                 </div>

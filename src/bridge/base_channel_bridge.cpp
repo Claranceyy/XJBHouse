@@ -6,7 +6,9 @@
 namespace xjb::bridge {
 
 char* BaseChannelCommand(const std::string& method, const json& params) {
-  // ---- Base Station BLE Channel Control & Conflict Resolver ----
+  lh::platform::FirmwareFlashLock writeLease;
+  if ((method == "ble.set_base_channel" || method == "ble.auto_resolve_channels") && !writeLease.TryAcquire())
+    return Err("设备维护中，请等待完成后再修改基站信道");
   if (method == "ble.set_base_channel") {
     if (!openhouse::overlay::HaveBaseChannelBackend()) {
       return Err("未加载蓝牙基站控制组件 lighthouse.dll / liblighthouse.so");

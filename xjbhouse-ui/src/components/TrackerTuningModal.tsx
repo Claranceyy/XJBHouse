@@ -7,10 +7,12 @@ import {
 } from '@heroicons/react/20/solid';
 import {
   TRACKING_DIMENSIONS,
+  TRACKING_SCOPE_NOTICE,
+  exemptTrackingValue,
   TRACKING_PRESETS,
   clampTrackingPercent,
   clearDeviceTrackingTuning,
-  driverSupportsThreeSliders as checkSupportsThreeSliders,
+  driverSupportsIndependentSliders as checkSupportsIndependentSliders,
   matchesTrackingPreset,
   normalizeTrackingDeviceSerial,
   resolveEffectiveTrackingValues,
@@ -81,6 +83,7 @@ function ModalSliderRow({
         onChange={setDraft}
         onCommit={(v) => void commit(v)}
       />
+      <p className="mt-1 text-[10.5px] leading-snug text-zinc-500 dark:text-zinc-400">{spec.description}</p>
     </div>
   );
 }
@@ -109,7 +112,7 @@ export function TrackerTuningModal({
     telemetryConnected ? liveState?.settings : savedTracking
   ) as Record<string, unknown> | undefined;
 
-  const supportsSliders = checkSupportsThreeSliders(
+  const supportsSliders = checkSupportsIndependentSliders(
     telemetryConnected,
     liveState?.settings ?? {},
   );
@@ -136,6 +139,11 @@ export function TrackerTuningModal({
       normalizeTrackingDeviceSerial(liveState.spaceCalib.contTrackerSerial) === normSerial,
   );
 
+  const isOutputExempt = supportsSliders && (isExemptByCalib || Boolean(
+    liveState?.devices?.some((d) => normalizeTrackingDeviceSerial(d.serial) === normSerial &&
+      (d.role === 'controller' || d.role === 'hmd')),
+  ));
+
   const handleSaveSlider = async (key: TrackingDimensionSpec['key'], value: number) => {
     if (!normSerial) return;
     try {
@@ -154,7 +162,7 @@ export function TrackerTuningModal({
   const handleApplyPreset = async (
     preset: (typeof TRACKING_PRESETS)[keyof typeof TRACKING_PRESETS],
   ) => {
-    if (!normSerial || !canEdit) return;
+    if (!normSerial || !canEdit || isOutputExempt) return;
     setBusy(true);
     try {
       const updated = await saveTrackingPreset({
@@ -192,7 +200,7 @@ export function TrackerTuningModal({
       <DialogBackdrop className="fixed inset-0 z-40 bg-black/50 backdrop-blur-[3px] transition-opacity dark:bg-black/70" />
 
       <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-        <DialogPanel className="glass-modal flex w-full max-w-md flex-col overflow-hidden rounded-2xl shadow-2xl dark:shadow-[0_24px_64px_rgba(0,0,0,0.85)]">
+        <DialogPanel className="glass-modal flex w-full max-w-md max-h-[90vh] flex-col overflow-hidden rounded-2xl shadow-2xl dark:shadow-[0_24px_64px_rgba(0,0,0,0.85)]">
           <div className="h-[3px] w-full shrink-0 bg-[var(--xjb-accent)]" />
 
           {/* Header */}
@@ -267,7 +275,7 @@ export function TrackerTuningModal({
               <div className="glass-well flex items-center gap-1 rounded-lg p-0.5">
                 <button
                   type="button"
-                  disabled={!canEdit}
+                  disabled={!canEdit || isOutputExempt}
                   title={TRACKING_PRESETS.pureStock.title}
                   onClick={() => void handleApplyPreset(TRACKING_PRESETS.pureStock)}
                   className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-semibold transition-all duration-150 disabled:pointer-events-none disabled:opacity-40 ${
@@ -280,7 +288,7 @@ export function TrackerTuningModal({
                 </button>
                 <button
                   type="button"
-                  disabled={!canEdit}
+                  disabled={!canEdit || isOutputExempt}
                   title={TRACKING_PRESETS.balanced.title}
                   onClick={() => void handleApplyPreset(TRACKING_PRESETS.balanced)}
                   className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-semibold transition-all duration-150 disabled:pointer-events-none disabled:opacity-40 ${
@@ -296,11 +304,12 @@ export function TrackerTuningModal({
           </div>
 
           {/* Sliders Body */}
-          <div className="space-y-3.5 px-5 py-4">
-            {isExemptByCalib && (
-              <div className="rounded-xl bg-amber-500/[0.08] px-3 py-2 text-[11.5px] leading-relaxed text-amber-800 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-400/10 dark:text-amber-200/90 dark:ring-amber-300/20">
-                头顶连续校准启用期间，该追踪器自动保持原厂直出以保障校准基准精度。
-              </div>
+          <div className="min-h-0 space-y-3.5 overflow-y-auto px-5 py-4">
+            <div className="rounded-xl bg-zinc-900/[0.035] px-3 py-2 text-[11px] leading-relaxed text-zinc-600 dark:bg-white/[0.05] dark:text-zinc-300">
+              {isOutputExempt ? '当前设备已豁免前两项，仅可调整追踪异常保护。' : TRACKING_SCOPE_NOTICE}
+            </div>
+            {telemetryConnected && !supportsSliders && (
+              <p className="text-[11px] text-amber-600 dark:text-amber-300">当前驱动版本不支持独立滑条，请更新驱动并重启 SteamVR。</p>
             )}
 
             {TRACKING_DIMENSIONS.map((spec, idx) => (
@@ -317,8 +326,8 @@ export function TrackerTuningModal({
                 <ModalSliderRow
                   spec={spec}
                   targetSerial={normSerial}
-                  reported={resolved.values[spec.key]}
-                  disabled={!canEdit}
+                  reported={(isOutputExempt ? exemptTrackingValue(spec.key) : undefined) ?? resolved.values[spec.key]}
+                  disabled={!canEdit || (isOutputExempt && exemptTrackingValue(spec.key) !== undefined)}
                   onCommitValue={handleSaveSlider}
                 />
               </div>

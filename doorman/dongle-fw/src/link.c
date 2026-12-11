@@ -202,6 +202,12 @@ static slot_t sl[DML_SLOTS];
 static uint8_t link_on = 1;
 static uint32_t net_base;
 static uint8_t cycle;
+/* USB grants exactly one local polling round. Completion is reported only at a radio-idle
+   boundary; a repeated grant can request its lost receipt without polling twice. */
+static struct {
+  uint32_t ticket, touched, previous_start, rounds;
+  uint8_t armed, pending, receipt, barrier;
+} wired;
 static uint16_t mask = 0xFFFF, next_mask = 0xFFFF;
 static uint8_t cur_ch;
 /* Home (cmd 0x36): the channels this dongle may hop on at all, default all 16. Two dongles side by side hop
@@ -1098,6 +1104,7 @@ static void join_beacon(void)
   }
   const uint8_t *r = pkt_rx + 1;
   if (n >= DML_SREQ_LEN && r[0] == DML_SREQ) {               /* a repeater asking for (or keeping) a place */
+    if (wired.armed) return;
     uint32_t rb, mb; memcpy(&rb, r + 1, 4); memcpy(&mb, r + 5, 4);
     if (mb != net_base) return;
     int id = -1;
@@ -2090,7 +2097,7 @@ static int own_join(void)
   __enable_irq();
   return 0;
 }
-void link_poll(void)
+static void link_cycle(void)
 {
   load_tick();
   if (pairs_dirty) { pairs_dirty = 0; pairs_save(); }
@@ -2139,12 +2146,12 @@ void link_poll(void)
      (72 B gave 12.9 kB/s, too little headroom for resends; queues overflowed). 7-8 devices: 176 B, 9.9 ms
      and ~17.7 kB/s each at 8, over the ~13 kB/s a device sends at its worst (LH1, two bases) */
   plan_n = n;
-  if (auto_may_listen(n)) {
+  if (!wired.armed && auto_may_listen(n)) {
     auto_listen_ms = ms_ticks;
     if (hear_busy_main(AUTO_LISTEN_US)) { auto_rep = 1; auto_busy_ms = ms_ticks; return; }   /* a repeater from the next call */
   }
   /* Find other mains, or reacquire the leader when the scheduled listens have gone quiet. */
-  if (sy_discover_due(n)) {
+  if (!wired.armed && sy_discover_due(n)) {
     sy_disc_ms = ms_ticks;
     sy_listen(us_now() + sy_discover_us(), 1, sy_mode == SY_FOLLOW);
   }
@@ -2175,7 +2182,8 @@ void link_poll(void)
     r = (r + 7u) / 8u;
     sy_need_r8 = (uint8_t)(r > 255u ? 255u : r);
   }
-  sy_decide(n, sat);
+  if (wired.armed) sy_mode = SY_ALONE;
+  else sy_decide(n, sat);
   const int sync = sy_mode != SY_ALONE && sy_slot8;
   if (sync) {
     const uint32_t own = slot_us;
@@ -2209,7 +2217,14 @@ void link_poll(void)
   } else sat_next_ok = 0;
   t_c += cycle_len;                                         /* the previous cycle's own length */
   cycle_len = period_us;
-  late_tick(period_us, sat);                                /* off while relaying: early POLLs doubled the loss */
+  if (wired.armed) {
+    const uint32_t start = us_now();
+    const uint32_t elapsed = start - wired.previous_start;
+    if (wired.previous_start && elapsed >= 100)
+      period_us = elapsed > PERIOD_MAX_US ? PERIOD_MAX_US : elapsed;
+    wired.previous_start = t_c = start;
+  }
+  late_tick(period_us, sat || wired.armed);
   if ((int32_t)(us_now() - t_c) > (int32_t)period_us || (int32_t)(t_c - us_now()) > (int32_t)period_us)
   {                                                         /* fell behind / first run: restart the plan */
     t_c = us_now();
@@ -2251,7 +2266,10 @@ void link_poll(void)
     uint32_t t0 = hw ? target : us_now();
     uint8_t ch = cur_ch;
     const slot_t *g = &sl[i];
-    if (ghost && g->g_have && g->g_miss % 3 != 0 && t0 - g->g_t[0] < 1000000u) {
+    /* USB grants can arrive off the previous grid. A TK keeps hopping on the last
+       acknowledged POLL's clock even when the host takes longer than a representable period. */
+    if (g->g_have && g->g_per[0] && t0 - g->g_t[0] < 1000000u &&
+        ((wired.armed && !g->g_miss) || ((wired.armed || ghost) && g->g_miss % 3 != 0))) {
       const int e = g->g_miss % 3 == 2 && g->g_per[1] ? 1 : 0;   /* misses 1, 4, ..: last record; 2, 5, ..: the one before */
       uint32_t j = (t0 - g->g_t[e] + g->g_per[e] / 2u) / g->g_per[e];   /* the device's own rule */
       if (j < 1) j = 1;                                    /* it went to the next cycle's channel on that POLL */
@@ -2294,7 +2312,7 @@ void link_poll(void)
      window, while a whole slot still fits): its data waited a full cycle otherwise, and a weak link
      losing a few in a row piled those up. Off by default: with six devices only 106 of 1357 re-polls
      were answered (whatever lost the POLL was still there on the same channel). On: cmd 0x2F 1. */
-  if (repoll && !join && sy_rx != SY_RX_SIBLING)            /* leave the join window for a sibling */
+  if (repoll && !wired.armed && !join && sy_rx != SY_RX_SIBLING)            /* leave the join window for a sibling */
     for (uint8_t i = 0; i < DML_SLOTS && missed; i++) {
       if (!((missed >> i) & 1)) continue;
       missed &= ~(1u << i);
@@ -2334,8 +2352,36 @@ static int stream_pop_packed(uint8_t *rep, slot_t *s, uint8_t si)
   rep[0] = 0x82; rep[1] = si; rep[2] = (uint8_t)n; rep[3] = s->pk_seq++; rep[4] = (uint8_t)first;
   return 1;
 }
+void link_poll(void)
+{
+  if (wired.armed && ms_ticks - wired.touched >= 1000u) memset(&wired, 0, sizeof wired);
+  if (!wired.armed) { link_cycle(); return; }
+  if (wired.barrier) {
+    NRF_RADIO->INTENCLR = 0xFFFFFFFF;
+    radio_off();
+    NVIC_ClearPendingIRQ(RADIO_IRQn);
+    role_run = auto_rep = sv_started = sv_bye = 0;
+    sat_on &= (uint8_t)~sat_auto; sat_auto = 0; sat_r = 0; sat_next_ok = 0;
+    sy_mode = SY_ALONE;
+    wired.barrier = 0; wired.receipt = 1;
+    return;
+  }
+  if (!wired.pending) return;
+  const uint32_t grant = wired.ticket;
+  link_cycle();
+  /* USB is serviced inside link_cycle. An OFF or a new barrier supersedes this grant. */
+  if (wired.armed && !wired.barrier && wired.ticket == grant) {
+    radio_off();
+    wired.pending = 0; wired.receipt = 1; wired.rounds++;
+  }
+}
+
 int link_stream_pop(uint8_t *rep, int itf)
 {
+  if (!itf && wired.receipt) {
+    memset(rep, 0, 64); rep[0] = XJB_REPORT_WIRED_IDLE; memcpy(rep + 1, &wired.ticket, 4);
+    wired.receipt = 0; return 1;
+  }
   static uint8_t rrs[DONGLE_NIF];                /* round-robin position per interface */
   uint8_t rr = rrs[itf];
   for (int k = 0; k < DML_SLOTS; k++) {
@@ -2379,11 +2425,38 @@ int link_stream_pop(uint8_t *rep, int itf)
 static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static void put16_(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
 
+static int wired_available(void)
+{
+  return link_on && !pairs.r.role && !pairs.r.sat_mask && !(sat_on & ~sat_auto) && rc_state != 1;
+}
+
 int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43, 0x44; d = 61 bytes */
 {
   uint8_t i = in[2] < DML_SLOTS ? in[2] : 0;
   slot_t *s = &sl[i];
+  if (wired.armed && (in[0] == 0x31 || in[0] == 0x3C || in[0] == 0x3F || in[0] == 0x43) && in[2] != 0xFF) {
+    *st = 2; return 1;
+  }
   switch (in[0]) {
+  case XJB_CMD_WIRED_TURN: {
+    uint32_t ticket;
+    memcpy(&ticket, in + 3, 4);
+    if (in[2] == XJB_WIRED_OFF) { memset(&wired, 0, sizeof wired); return 1; }
+    if (!ticket || !wired_available()) { *st = 2; return 1; }
+    if (in[2] == XJB_WIRED_ARM) {
+      if (!wired.armed || ticket != wired.ticket) {
+        wired.pending = wired.receipt = 0; wired.barrier = 1; wired.previous_start = 0;
+        wired.ticket = ticket; wired.armed = 1;
+      } else if (!wired.barrier && !wired.pending) wired.receipt = 1;
+    } else if (in[2] == XJB_WIRED_POLL && wired.armed && !wired.barrier) {
+      if (ticket == wired.ticket) { if (!wired.pending) wired.receipt = 1; }
+      else if (!wired.pending && (int32_t)(ticket - wired.ticket) > 0) {
+        wired.ticket = ticket; wired.pending = 1; wired.receipt = 0;
+      } else { *st = 2; return 1; }
+    } else { *st = 2; return 1; }
+    wired.touched = ms_ticks;
+    return 1;
+  }
   case 0x20: if (in[2] != 0xFF) link_on = in[2]; d[0] = link_on; return 1;   /* radio_off happens in link_poll */
   case 0x21: {                                              /* down: [slot][len][frame] */
     uint8_t n = in[3];
@@ -2747,6 +2820,7 @@ static int xjb_link_cmd_rf_flash(const uint8_t *in, uint8_t *d, uint8_t *st)
     pairs_save();
     hmatch = tmatch = 1;
   }
+  d[12] = wired.armed; put32(d + 13, wired.rounds); d[17] = (uint8_t)wired_available(); d[18] = DML_SLOTS;
   d[0] = XJB_DONGLE_EXT_VERSION;
   d[1] = (uint8_t)(XJB_RF_F_FLASH_VALID | (hmatch ? XJB_RF_F_HOME_MATCH : 0) | (tmatch ? XJB_RF_F_TUNING_MATCH : 0));
   memcpy(d + 2, &xjb_hop.home, 6);

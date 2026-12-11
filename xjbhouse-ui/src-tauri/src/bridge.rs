@@ -1,4 +1,6 @@
 use libloading::Library;
+#[path = "wired_trace.rs"]
+mod wired_trace;
 use serde_json::{json, Value};
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_ulonglong, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
@@ -313,6 +315,17 @@ impl NativeBridge {
     }
 
     pub fn call_checked(&self, method: &str, params: &Value) -> Result<Value, BridgeError> {
+        let ticket = crate::diagnostics::bridge_begin(method, params);
+        let bridge = self.loaded_path.as_deref();
+        wired_trace::observe(method, params, None, bridge);
+        let result = self.call_inner(method, params);
+        let observed = result.as_ref().map_err(|error| error.message.as_str());
+        wired_trace::observe(method, params, Some(observed), bridge);
+        crate::diagnostics::bridge_end(method, ticket, &result);
+        result
+    }
+
+    fn call_inner(&self, method: &str, params: &Value) -> Result<Value, BridgeError> {
         let Some(b) = &self.inner else {
             return Err(BridgeError {
                 message: format!("未找到 {}，请完整解压发行包后运行", Self::lib_filename()),
@@ -519,6 +532,7 @@ mod tests {
         assert_eq!(usb_lock_mode("firmware.scan_all"), UsbLockMode::Exclusive);
         assert_eq!(usb_lock_mode("firmware.scan_usb"), UsbLockMode::Exclusive);
         assert_eq!(usb_lock_mode("firmware.flash_dongle"), UsbLockMode::Exclusive);
+        assert_eq!(usb_lock_mode("firmware.flash_ota_batch"), UsbLockMode::Exclusive);
         assert_eq!(usb_lock_mode("devicetype.scan"), UsbLockMode::Exclusive);
         assert_eq!(usb_lock_mode("dongles.update_radio"), UsbLockMode::Exclusive);
         assert_eq!(usb_lock_mode("dongles.update_repeater_ota"), UsbLockMode::Exclusive);

@@ -1678,7 +1678,7 @@ struct RepeaterFirmware {
       put(d + 1 + 16 + 12, 0xFFFFFFFFu);
       d[33] = uint8_t(mask); d[36] = relaying; d[38] = autoBase ? 1 : 0; put(d + 39, autoBase);
     } else if (cmd == 0x3E && w[3] == 2) {
-      put(d + 1, autoBase); put(d + 1 + 4, autoId);   // the auto repeater's net base and device id
+      put(d + 1, autoBase); put(d + 1 + 4, autoId); put(d + 1 + 8, 0xFEED0123);
     } else if (cmd == 0x3E && w[3] == 1 && w[4] == 0) {
       put(d + 1, 50 * s); put(d + 1 + 4, 40 * s);   // slot 0: relayed, taken
     } else if (cmd == 0x3E && w[3] == 1 && w[4] == 4) {
@@ -1761,6 +1761,64 @@ uint8_t LastSeq(const std::string& path, uint8_t cmd) {
         if (w->size() > 3 && (*w)[1] == cmd) return (*w)[2];
   return 0;
 }
+TEST_F(Doorman, WiredPairCoordinatesActualHidCommandsAndBlocksWirelessRoles) {
+  Plug("A", L"TESTA");
+  Plug("B", L"TESTB");
+  Step();
+  lh::DoormanChannelPolicy policy;
+  policy.wiredPair = {"OHDG-TESTA", "OHDG-TESTB"};
+  transport->SetDoormanChannelPolicy(policy);
+  auto extension = [&](const char* path, uint8_t version) {
+    std::vector<uint8_t> report(64);
+    report[0] = XJB_CMD_RF_FLASH; report[1] = 1; report[3] = version;
+    Queue(path, std::move(report));
+  };
+  extension("A0", 3);
+  extension("B0", 2);
+  auto pump = [&] { t += .002; Access::Pump(*transport, t); };
+  pump();
+  EXPECT_EQ(Sent("A0", XJB_CMD_WIRED_TURN), 0u);
+  extension("B0", 3);
+  pump();
+  auto last = [](const char* path) {
+    std::lock_guard lock(fake::m);
+    const auto* h = fake::Open(path);
+    if (h) for (auto it = h->written.rbegin(); it != h->written.rend(); ++it)
+      if (it->size() >= 8 && (*it)[1] == XJB_CMD_WIRED_TURN) return *it;
+    return std::vector<uint8_t>{};
+  };
+  auto armA = last("A0"), armB = last("B0");
+  ASSERT_GE(armA.size(), 8u);
+  ASSERT_GE(armB.size(), 8u);
+  ASSERT_EQ(armA[3], XJB_WIRED_ARM);
+  ASSERT_EQ(armB[3], XJB_WIRED_ARM);
+  auto ack = [&](const char* path, const std::vector<uint8_t>& grant) {
+    std::vector<uint8_t> reply(64);
+    reply[0] = XJB_REPORT_WIRED_IDLE;
+    std::copy_n(grant.begin() + 4, 4, reply.begin() + 1);
+    Queue(path, std::move(reply));
+  };
+  ack("B0", armB);
+  pump();
+  EXPECT_EQ(Sent("A0", XJB_CMD_WIRED_TURN), 1u);
+  ack("A0", armA);
+  pump();
+  ASSERT_EQ(last("A0")[3], XJB_WIRED_POLL);
+  EXPECT_EQ(Sent("B0", XJB_CMD_WIRED_TURN), 1u);
+  ack("A0", last("A0"));
+  pump();
+  ASSERT_EQ(last("B0")[3], XJB_WIRED_POLL);
+  EXPECT_FALSE(transport->SetDoormanRole("OHDG-TESTA", 1, 0, 0));
+  EXPECT_FALSE(transport->SetDoormanRepeaters("OHDG-TESTB", 1, true));
+  EXPECT_FALSE(transport->SetDoormanRepeaterMode("TESTA", true));
+  EXPECT_TRUE(transport->SetPairing("OHDG-TESTA", 30000));
+  EXPECT_FALSE(transport->SetPairing("OHDG-TESTB", 30000));
+  transport->SetDoormanChannelPolicy({});
+  pump();
+  EXPECT_EQ(last("A0")[3], XJB_WIRED_OFF);
+  EXPECT_EQ(last("B0")[3], XJB_WIRED_OFF);
+}
+
 // Command 0x23's reply: a slot's counters since the dongle started.
 std::vector<uint8_t> LinkStats(uint8_t seq, uint32_t polls, uint32_t ok, uint32_t bytes, uint32_t drops) {
   std::vector<uint8_t> r(63, 0);
@@ -2257,6 +2315,222 @@ TEST_F(DoormanRadioUpdate, MultiSlotOtaOnSameDongleRunsStrictlySerially) {
   EXPECT_TRUE(finalLock.TryAcquire());
 }
 
+TEST_F(Doorman, FirmwareWaitsForAnInFlightUsbControlWriteToReturn) {
+  lh::usb::g_doormanInlineIo = false;
+  Plug("A", L"TESTA");
+  ASSERT_TRUE(WaitFor([&] { Step(); return sink.Count("Doorman Dongle OHDG-TESTA opened") != 0; }));
+  struct Gate { bool entered = false, release = false; };
+  auto gate = std::make_shared<Gate>();
+  {
+    std::lock_guard lock(fake::m);
+    fake::onWrite = [gate](fake::Handle&, const std::vector<uint8_t>& w) {
+      if (w.size() < 4 || w[1] != 0x24) return;
+      gate->entered = true;
+      fake::changed.notify_all();
+      // hid_write holds fake::m. Release it while stalled so the reader can finish its pass.
+      EXPECT_TRUE(fake::changed.wait_for(fake::m, fake::kHangCap, [&] { return gate->release; }));
+    };
+  }
+  ASSERT_TRUE(transport->SetPairing("OHDG-TESTA", 0));
+  Step();
+  lh::platform::FirmwareFlashLock writer;
+  {
+    std::unique_lock lock(fake::m);
+    EXPECT_TRUE(fake::changed.wait_for(lock, fake::kHangCap, [&] { return gate->entered; }));
+    EXPECT_FALSE(writer.TryAcquire(0));
+    gate->release = true;
+    fake::changed.notify_all();
+  }
+  EXPECT_TRUE(WaitFor([&] { return writer.TryAcquire(0); }));
+}
+
+TEST_F(Doorman, QueuedPairingAndRoleWritesWaitForFirmwareAndOwnTheLockAtUsb) {
+  Plug("A", L"TESTA");
+  Step();
+  ASSERT_TRUE(transport->SetPairing("OHDG-TESTA", 1000));
+  ASSERT_TRUE(transport->SetDoormanRole("OHDG-TESTA", 0, 0, 0));
+  unsigned pairs = 0, roles = 0;
+  struct ResetHandler {
+    ~ResetHandler() { std::lock_guard lock(fake::m); fake::onWrite = {}; }
+  } resetHandler;
+  fake::onWrite = [&](fake::Handle&, const std::vector<uint8_t>& w) {
+    if (w.size() < 4) return;
+    if (w[1] == 0x24) ++pairs;
+    else if (w[1] == 0x3F && w[3] == 0) ++roles;
+    else return;
+    lh::platform::FirmwareFlashLock contender;
+    EXPECT_FALSE(contender.TryAcquire(0));
+  };
+  lh::platform::FirmwareFlashLock firmware;
+  ASSERT_TRUE(firmware.TryAcquire());
+  Step();
+  EXPECT_EQ(pairs, 0u);
+  EXPECT_EQ(roles, 0u);
+  firmware.Release();
+  Step();
+  EXPECT_EQ(pairs, 1u);
+  EXPECT_EQ(roles, 1u);
+  EXPECT_TRUE(firmware.TryAcquire());
+}
+
+TEST_F(DoormanRadioUpdate, ReinstallingSameVersionRequiresAnObservedRestart) {
+  radio.version = DML_VERSION_HTC;
+  Restart(false);
+  Plug("A", L"TESTA");
+  Step();
+  Connect("A", 1, kA1, 0b10);
+  StepUntil([&] { return Slot1().radio == DML_VERSION_HTC; });
+  ASSERT_TRUE(transport->StartRadioUpdate("OHDG-TESTA/1"));
+  StepUntil([&] { return radio.restartAsked; });
+  ASSERT_TRUE(radio.committed);
+  for (int i = 0; i < 8; ++i) Step();
+  EXPECT_EQ(Slot1().update, "turnOn");
+  lh::platform::FirmwareFlashLock contender;
+  EXPECT_FALSE(contender.TryAcquire(0));
+  contender.Release();
+  Queue("A0", Live(0));
+  Step(); Step();
+  Connect("A", 1, kA1, 0b10);
+  StepUntil([&] { return Slot1().update == "done"; }, 60);
+  EXPECT_EQ(Slot1().update, "done");
+  EXPECT_TRUE(contender.TryAcquire(0));
+}
+
+TEST_F(DoormanRadioUpdate, RebindingDuringTransferRejectsLateAcknowledgementAndCommit) {
+  radio.version = DML_RADIO_MIN_HTC;
+  Restart(false);
+  std::vector<uint8_t> delayed;
+  struct ResetHandler {
+    ~ResetHandler() { std::lock_guard lock(fake::m); fake::onWrite = {}; }
+  } resetHandler;
+  fake::onWrite = [&](fake::Handle& h, const std::vector<uint8_t>& w) {
+    radio(h, w);
+    if (h.path == "A0" && w.size() >= 7 && w[1] == 0x21 && w[5] == 0xF0 && w[6] == 'Z') {
+      auto* replies = fake::Open("A1");
+      ASSERT_NE(replies, nullptr);
+      ASSERT_FALSE(replies->input.empty());
+      delayed = std::move(replies->input.back());
+      replies->input.pop_back();
+    }
+  };
+  Plug("A", L"TESTA");
+  Step();
+  Connect("A", 1, kA1, 0b10);
+  StepUntil([&] { return Slot1().radio != 0; });
+  ASSERT_TRUE(transport->StartRadioUpdate("OHDG-TESTA/1"));
+  StepUntil([&] { return !delayed.empty(); });
+  ASSERT_FALSE(delayed.empty());
+  const auto partial = radio.staged;
+  radio.pairId = 0xDEAD;
+  StepUntil([&] { return Slot1().update == "failed"; }, 30);
+  ASSERT_NE(Slot1().updateError.find("pairing changed"), std::string::npos);
+  Queue("A1", std::move(delayed));
+  for (int i = 0; i < 12; ++i) Step();
+  EXPECT_EQ(radio.staged, partial);
+  EXPECT_FALSE(radio.committed);
+  EXPECT_FALSE(radio.restartAsked);
+  lh::platform::FirmwareFlashLock next;
+  EXPECT_TRUE(next.TryAcquire());
+}
+
+TEST_F(DoormanRadioUpdate, WiredPeerWaitsThroughRepeatedRequestsWhileOwnerIsRestarting) {
+  radio.version = DML_RADIO_MIN_HTC;
+  Restart(false);
+  FakeRadio peer;
+  peer.dongle = "B";
+  peer.pairId = 0x202;
+  peer.version = DML_RADIO_MIN_HTC;
+  unsigned opensA = 0, opensB = 0, grantsA = 0, grantsB = 0;
+  struct ResetHandler {
+    ~ResetHandler() { std::lock_guard lock(fake::m); fake::onWrite = {}; }
+  } resetHandler;
+  fake::onWrite = [&](fake::Handle& h, const std::vector<uint8_t>& w) {
+    radio(h, w);
+    peer(h, w);
+    if (w.size() >= 7 && w[1] == 0x21 && w[5] == 0xF0 && w[6] == 'Y')
+      ++(h.path == "A0" ? opensA : opensB);
+    if (w.size() >= 8 && w[1] == XJB_CMD_WIRED_TURN && w[3] != XJB_WIRED_OFF) {
+      if (w[3] == XJB_WIRED_POLL) ++(h.path == "A0" ? grantsA : grantsB);
+      std::vector<uint8_t> idle(64);
+      idle[0] = XJB_REPORT_WIRED_IDLE;
+      std::copy_n(w.begin() + 4, 4, idle.begin() + 1);
+      h.input.push_back(std::move(idle));
+    }
+  };
+  Plug("A", L"TESTA");
+  Plug("B", L"TESTB");
+  Step();
+  lh::DoormanChannelPolicy policy;
+  policy.wiredPair = {"OHDG-TESTA", "OHDG-TESTB"};
+  transport->SetDoormanChannelPolicy(policy);
+  for (const char* path : {"A0", "B0"}) {
+    std::vector<uint8_t> extension(64);
+    extension[0] = XJB_CMD_RF_FLASH; extension[1] = 1; extension[3] = 3;
+    Queue(path, std::move(extension));
+  }
+  Connect("A", 1, kA1, 0b10);
+  Connect("B", 1, kB1, 0b10);
+  auto pump = [&] { t += .01; Access::Pump(*transport, t); };
+  auto pumpUntil = [&](auto done) {
+    for (int i = 0; i < 1200 && !done(); ++i) pump();
+  };
+  pumpUntil([&] { return Slot1().radio != 0 && grantsA && grantsB; });
+  ASSERT_GT(grantsA, 0u);
+  ASSERT_GT(grantsB, 0u);
+  ASSERT_TRUE(transport->StartRadioUpdate("OHDG-TESTB/1"));
+  pumpUntil([&] { return peer.restartAsked; });
+  ASSERT_TRUE(peer.committed);
+  ASSERT_TRUE(peer.restartAsked);
+  pump();
+  ASSERT_TRUE(transport->StartRadioUpdate("OHDG-TESTA/1"));
+  for (int i = 0; i < 8; ++i) {
+    ASSERT_TRUE(transport->StartRadioUpdate("OHDG-TESTB/1"));
+    pump();
+    ASSERT_EQ(opensB, 1u) << "a duplicate request reopened the staged radio";
+    ASSERT_EQ(opensA, 0u);
+    ASSERT_FALSE(transport->SetPairing("OHDG-TESTA", 30000));
+    lh::platform::FirmwareFlashLock contender;
+    ASSERT_FALSE(contender.TryAcquire());
+  }
+  peer.version = DML_VERSION_HTC;
+  Queue("B0", Live(0));
+  pump();
+  Connect("B", 1, kB1, 0b10);
+  pumpUntil([&] { return radio.restartAsked; });
+  ASSERT_TRUE(radio.committed);
+  EXPECT_EQ(opensA, 1u);
+  EXPECT_EQ(opensB, 1u);
+  EXPECT_EQ(radio.staged, peer.staged);
+  EXPECT_EQ(radio.staged.substr(0, 0x480), TestRadioImage(DML_VERSION_HTC));
+}
+
+TEST_F(DoormanRadioUpdate, StagedRadioCannotPowerOffDuringAnotherWritersReservation) {
+  radio.version = DML_RADIO_MIN_HTC;
+  radio.answersRestart = false;
+  Restart(false);
+  Plug("A", L"TESTA");
+  Step();
+  Connect("A", 1, kA1, 0b10);
+  StepUntil([&] { return Slot1().radio != 0; });
+  ASSERT_TRUE(transport->StartRadioUpdate("OHDG-TESTA/1"));
+  StepUntil([&] { return radio.poweredOff; });
+  ASSERT_TRUE(radio.committed);
+  ASSERT_TRUE(radio.poweredOff);
+  lh::platform::FirmwareFlashLock otherWriter;
+  StepUntil([&] { return otherWriter.Held() || otherWriter.TryAcquire(); });
+  ASSERT_TRUE(otherWriter.Held());
+  radio.poweredOff = false;
+  for (int i = 0; i < 100; ++i) Step();
+  EXPECT_FALSE(radio.poweredOff) << "a previous job sent a power-off while another writer owned the lock";
+  radio.version = DML_VERSION_HTC;
+  Queue("A0", Live(0));
+  Step();
+  Connect("A", 1, kA1, 0b10);
+  StepUntil([&] { return Slot1().update == "done"; }, 60);
+  EXPECT_EQ(Slot1().update, "done");
+  EXPECT_EQ(Sent("A0", 0x39), 0u);
+}
+
 TEST_F(DoormanRadioUpdate, MultiDongleOtaRunsStrictlySeriallyViaFlashLock) {
   Restart(false);
   FakeRadio rA;
@@ -2388,6 +2662,11 @@ TEST_F(Doorman, AMainLogsItsRepeatersJoiningLeavingAndRelaying) {
   run(10);
   EXPECT_EQ(sink.Count(head + "0x1, repeater 0 (0000C0DE) joined, standby"), 1u);
   EXPECT_EQ(lines(), 1u) << "one line, with its serial";
+  const auto status = transport->DoormanRepeaters();
+  ASSERT_EQ(status.size(), 1u);
+  ASSERT_EQ(status[0].repeaters.size(), 1u);
+  EXPECT_EQ(status[0].repeaters[0].hardwareId, "0000C0DEFEED0123");
+
   run(60);
   EXPECT_EQ(lines(), 1u) << "nothing while it stays as it is";
   fw.relaying = true;

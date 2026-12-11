@@ -67,6 +67,7 @@ extern char** environ;
 #include "watchdog.hpp"
 #include "platform/platform.hpp"
 #include "common/driver_settings.hpp"
+#include "common/tracking_tuning_settings.hpp"
 #include "openvr/pico_sdk_hook.hpp"
 
 namespace {
@@ -921,7 +922,7 @@ class Device : public ITrackedDeviceServerDriver {
     for (int i = 0; i < 3; ++i) {
       p.vecPosition[i] = scale_ * pose.worldFromImu.position[size_t(i)];
       p.vecVelocity[i] = scale_ * pose.velocity[size_t(i)];
-      p.vecAcceleration[i] = scale_ * pose.acceleration[size_t(i)];  // SteamVR predicts with it (swings curve)
+      p.vecAcceleration[i] = scale_ * pose.acceleration[size_t(i)];  // Full data; OpenVR documents this field as unused by SteamVR prediction.
     }
     // Angular velocity in the device (IMU) frame, as the stock driver reports it.
     const auto& o = pose.worldFromImu.orientation;
@@ -2759,6 +2760,7 @@ class Provider : public IServerTrackedDeviceProvider {
   static std::optional<SettingType> OverlaySetting(const std::string& key) {
     static const std::map<std::string, SettingType> keys = {
         {"predictionLevel", SettingType::Number},
+        {"overshootLevel", SettingType::Number},
         {"antiJitterLevel", SettingType::Number},
         {"antiFlyLevel", SettingType::Number},
         {"smoothingMode", SettingType::Number},
@@ -2767,7 +2769,6 @@ class Provider : public IServerTrackedDeviceProvider {
         {"fastRecoveryMs", SettingType::Number},
         {"antiOvershootPosSmoothingMs", SettingType::Number}, {"antiOvershootRotSmoothingMs", SettingType::Number},
         {"antiOvershootRecoveryMs", SettingType::Number}, {"antiOvershootStrength", SettingType::Number},
-        {"predictWithAcceleration", SettingType::Bool},
         {"stockFilter", SettingType::Bool},
         {"mixedLight", SettingType::Bool}, {"mixedLightControllers", SettingType::Bool},
         {"mixedLightTrackers", SettingType::Bool}, {"mixedLightScout", SettingType::Bool},
@@ -3047,7 +3048,12 @@ class Provider : public IServerTrackedDeviceProvider {
       if (!type || value == j.end()) { *error = "unknown setting " + key; return false; }
       if (*type == SettingType::Bool && !value->is_boolean()) { *error = key + " takes true or false"; return false; }
       if (*type == SettingType::Number && !value->is_number()) { *error = key + " takes a number"; return false; }
-      if (!UpdateSettings([&](nlohmann::json& s) { SetSetting(s, key, *value); return true; })) {
+      if (!UpdateSettings([&](nlohmann::json& s) {
+            if (lh::tracking_settings::IsKey(key))
+              return lh::tracking_settings::PatchGlobal(s, nlohmann::json::object(), key, *value);
+            SetSetting(s, key, *value);
+            return true;
+          })) {
         *error = "couldn't save " + SettingsPath();
         return false;
       }
@@ -3056,70 +3062,26 @@ class Provider : public IServerTrackedDeviceProvider {
       Log("overlay set " + key + " to " + value->dump());
       return true;
     }
-    if (cmd == "setDeviceTuning") {
-      const std::string targetSerial = NormalizeDeviceSerialKey(text("serial"));
-      if (targetSerial.empty()) { *error = "missing serial"; return false; }
-      const nlohmann::json& src = (j.contains("tuning") && j["tuning"].is_object()) ? j["tuning"] : j;
-      const std::string singleKey = text("key");
-      const bool validSingleKey = (singleKey == "predictionLevel" || singleKey == "antiJitterLevel" || singleKey == "antiFlyLevel");
-      if (!singleKey.empty() && !validSingleKey) { *error = "unknown device tuning key " + singleKey; return false; }
-      bool hasAny = false;
-      double patchPred = -1.0, patchJitter = -1.0, patchFly = -1.0;
-      if (validSingleKey) {
-        const auto v = j.find("value");
-        if (v == j.end() || !v->is_number()) { *error = singleKey + " takes a number"; return false; }
-        const double clamped = std::clamp(v->get<double>(), 0.0, 100.0);
-        if (singleKey == "predictionLevel") patchPred = clamped;
-        else if (singleKey == "antiJitterLevel") patchJitter = clamped;
-        else patchFly = clamped;
-        hasAny = true;
+    if (cmd == "setDeviceTuning" || cmd == "setTrackingTuning") {
+      const bool device = cmd == "setDeviceTuning";
+      const auto serial = NormalizeDeviceSerialKey(text("serial"));
+      if (device && serial.empty()) { *error = "missing serial"; return false; }
+      const nlohmann::json& patch = (j.contains("tuning") && j["tuning"].is_object()) ? j["tuning"] : j;
+      const auto key = text("key");
+      const auto value = j.value("value", nlohmann::json{});
+      if (!key.empty() && (!lh::tracking_settings::IsKey(key) || !value.is_number())) {
+        *error = "invalid tracking tuning key or value"; return false;
       }
-      auto readOptNum = [&](const char* k, double& dst) {
-        const auto it = src.find(k);
-        if (it != src.end() && it->is_number()) {
-          dst = std::clamp(it->get<double>(), 0.0, 100.0);
-          hasAny = true;
-        }
-      };
-      readOptNum("predictionLevel", patchPred);
-      readOptNum("antiJitterLevel", patchJitter);
-      readOptNum("antiFlyLevel", patchFly);
-      if (!hasAny) { *error = "no tuning values provided"; return false; }
       if (!UpdateSettings([&](nlohmann::json& s) {
-            const bool legacyStock = JsonBool(s, "stockFilter", false);
-            const auto numRoot = [&](const char* k, double fb) {
-              const auto it = s.find(k);
-              return it != s.end() && it->is_number() ? std::clamp(it->get<double>(), 0.0, 100.0) : fb;
-            };
-            const double gp = numRoot("predictionLevel", legacyStock ? 100.0 : 50.0);
-            const double gj = numRoot("antiJitterLevel", legacyStock ? 0.0 : 50.0);
-            const double gf = numRoot("antiFlyLevel", legacyStock ? 0.0 : 50.0);
-            if (!s.contains("deviceTuning") || !s["deviceTuning"].is_object()) s["deviceTuning"] = nlohmann::json::object();
-            auto& dtMap = s["deviceTuning"];
-            nlohmann::json cur = nlohmann::json::object();
-            for (auto it = dtMap.begin(); it != dtMap.end();) {
-              if (NormalizeDeviceSerialKey(it.key()) == targetSerial) {
-                if (it.value().is_object()) cur = it.value();
-                if (it.key() != targetSerial) { it = dtMap.erase(it); continue; }
-              }
-              ++it;
-            }
-            const auto numEntry = [&](const char* k, double fb) {
-              const auto it = cur.find(k);
-              return it != cur.end() && it->is_number() ? std::clamp(it->get<double>(), 0.0, 100.0) : fb;
-            };
-            const int fp = int(std::lround(patchPred >= 0.0 ? patchPred : numEntry("predictionLevel", gp)));
-            const int fj = int(std::lround(patchJitter >= 0.0 ? patchJitter : numEntry("antiJitterLevel", gj)));
-            const int ff = int(std::lround(patchFly >= 0.0 ? patchFly : numEntry("antiFlyLevel", gf)));
-            dtMap[targetSerial] = {{"predictionLevel", fp}, {"antiJitterLevel", fj}, {"antiFlyLevel", ff}};
-            return true;
+            return device ? lh::tracking_settings::PatchDevice(s, serial, patch, key, value)
+                          : lh::tracking_settings::PatchGlobal(s, patch, key, value);
           })) {
-        *error = "couldn't save " + SettingsPath();
+        *error = "couldn't save tracking tuning to " + SettingsPath();
         return false;
       }
       ApplyTuning(false);
       PublishSettings();
-      Log("overlay setDeviceTuning " + targetSerial);
+      Log("overlay " + cmd + (device ? " " + serial : ""));
       return true;
     }
     if (cmd == "clearDeviceTuning") {
@@ -3449,58 +3411,27 @@ class Provider : public IServerTrackedDeviceProvider {
     if (!session_) return;
     const nlohmann::json diskSettings = preloaded ? nlohmann::json{} : ReadSettings();
     const nlohmann::json& f = preloaded ? *preloaded : diskSettings;
-    auto number = [&](const char* key, double fallback) {
-      const auto it = f.find(key);
-      return it != f.end() && it->is_number() ? it->get<double>() : fallback;
-    };
     auto flag = [&](const nlohmann::json& j, const char* key, bool fallback) {
       const auto it = j.find(key);
       return it != j.end() && it->is_boolean() ? it->get<bool>() : fallback;
     };
-    const bool legacyStock = flag(f, "stockFilter", false);
-    const int legacyMode = int(std::lround(std::clamp(number("smoothingMode", 0), 0.0, 3.0)));
-    const double defaultPred = legacyStock ? 100.0 : 50.0;
-    const double defaultJitter = (legacyStock || legacyMode == 3) ? 0.0 : 50.0;
-    const double defaultFly = legacyStock ? 0.0 : 50.0;
-    const double predPct = std::clamp(number("predictionLevel", defaultPred), 0.0, 100.0);
-    const double jitterPct = std::clamp(number("antiJitterLevel", defaultJitter), 0.0, 100.0);
-    const double flyPct = std::clamp(number("antiFlyLevel", defaultFly), 0.0, 100.0);
-    const lh::OutputTuning tuning = lh::OutputTuning::FromSliders(predPct, jitterPct, flyPct);
+    const auto saved = lh::tracking_settings::ReadSaved(f);
+    auto makeTuning = [](const nlohmann::json& values) {
+      return lh::OutputTuning::FromTrackingSliders(
+          values.at("overshootLevel").get<double>(), values.at("antiJitterLevel").get<double>(),
+          values.at("antiFlyLevel").get<double>());
+    };
+    const auto tuning = makeTuning(saved);
     session_->SetOutputTuning(tuning);
     std::map<std::string, lh::OutputTuning> devTunings;
-    nlohmann::json devTuningApplied = nlohmann::json::object();
-    if (const auto dt = f.find("deviceTuning"); dt != f.end() && dt->is_object()) {
-      for (const auto& [rawSer, val] : dt->items()) {
-        if (!val.is_object()) continue;
-        const std::string ser = NormalizeDeviceSerialKey(rawSer);
-        if (ser.empty()) continue;
-        auto numEntry = [&](const char* k, double fb) {
-          const auto it = val.find(k);
-          return it != val.end() && it->is_number() ? std::clamp(it->get<double>(), 0.0, 100.0) : fb;
-        };
-        const lh::OutputTuning dtOut = lh::OutputTuning::FromSliders(
-            numEntry("predictionLevel", predPct),
-            numEntry("antiJitterLevel", jitterPct),
-            numEntry("antiFlyLevel", flyPct));
-        devTunings[ser] = dtOut;
-        devTuningApplied[ser] = {
-            {"predictionLevel", int(std::lround(dtOut.predictionLevel))},
-            {"antiJitterLevel", int(std::lround(dtOut.antiJitterLevel))},
-            {"antiFlyLevel", int(std::lround(dtOut.antiFlyLevel))},
-        };
-      }
-    }
+    for (const auto& [serial, values] : saved.at("deviceTuning").items())
+      devTunings[serial] = makeTuning(values);
     session_->SetDeviceOutputTunings(devTunings);
-    applied_ = {
-        {"predictionLevel", int(std::lround(tuning.predictionLevel))},
-        {"antiJitterLevel", int(std::lround(tuning.antiJitterLevel))},
-        {"antiFlyLevel", int(std::lround(tuning.antiFlyLevel))},
-        {"deviceTuning", std::move(devTuningApplied)},
-        {"positionSmoothingMs", tuning.positionSmoothing * 1000},
-        {"rotationSmoothingMs", tuning.rotationSmoothing * 1000},
-        {"predictWithAcceleration", tuning.reportAcceleration},
-        {"useSteamVRRooms", flag(f, "useSteamVRRooms", true)},
-    };
+    applied_ = saved;
+    applied_["positionSmoothingMs"] = tuning.positionSmoothing * 1000;
+    applied_["rotationSmoothingMs"] = tuning.rotationSmoothing * 1000;
+    applied_["predictWithAcceleration"] = tuning.reportAcceleration;
+    applied_["useSteamVRRooms"] = flag(f, "useSteamVRRooms", true);
     if (const auto names = f.find("trackerNames"); names != f.end() && names->is_object())
       applied_["trackerNames"] = *names;
     // 1.0 and 2.0 base stations together (ai/driver/mixed_stations.md): settings.json

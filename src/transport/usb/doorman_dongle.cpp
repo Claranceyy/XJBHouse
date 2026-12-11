@@ -812,6 +812,7 @@ bool DoormanDongle::TakeOpened() {
   satTotals_ = slotTotals_[0] = slotTotals_[1] = heardTotals_ = {};
   repPage0_ = repInWindow_ = false;
   syncSeq_ = syncMode_ = -1; nextSync_ = 0; haveSync_ = false;
+  wiredReceipt_ = wiredGrant_ = 0; wiredPolling_ = wiredCapable_ = false;
   xjbFlashState_ = -1; xjbFlashTries_ = 0; xjbNextFlashRead_ = 0;
   xjbFlashHome_ = 0xFFFF; xjbFlashTuning_ = {};
   log_(LogLevel::Info, "Doorman Dongle " + serial_ + " opened");
@@ -825,15 +826,15 @@ void DoormanDongle::StartWriter() {
   writeFailed_ = false;
   writer_ = std::thread([this] {
     for (;;) {
-      std::array<uint8_t, 65> buf;
+      UsbWrite write;
       {
         std::unique_lock lock(writeMutex_);
         writeCv_.wait(lock, [&] { return writerStop_ || !writes_.empty(); });
         if (writerStop_) return;
-        buf = writes_.front();
+        write = std::move(writes_.front());
         writes_.pop_front();
       }
-      if (hid_write(writeDev_, buf.data(), buf.size()) < 0) { writeFailed_ = true; return; }
+      if (hid_write(writeDev_, write.report.data(), write.report.size()) < 0) { writeFailed_ = true; return; }
     }
   });
 }
@@ -889,6 +890,9 @@ void DoormanDongle::Drop() {
   {
     std::lock_guard lock(mutex_);
     opened_ = false;
+    repCache_ = {};
+    pairMs_.reset();
+    nextControlTry_ = 0.0;
     pendingRepeaterMode_.reset();
     pendingRepeaters_.reset();
     pendingRole_.reset();
@@ -921,7 +925,7 @@ void DoormanDongle::Close() {
   }
 }
 
-void DoormanDongle::Send(uint8_t cmd, const uint8_t* args, size_t n) {
+void DoormanDongle::Send(uint8_t cmd, const uint8_t* args, size_t n, WriteLease lease) {
   if (!dev_) return;
   // Every program on the dongle sees every reply, matched by [cmd][seq]: the driver numbers its
   // commands 1..127, the tools (dongle manager, installer, scripts) 128..255, so a reply to one
@@ -932,7 +936,7 @@ void DoormanDongle::Send(uint8_t cmd, const uint8_t* args, size_t n) {
   if (writeDev_) {
     {
       std::lock_guard lock(writeMutex_);
-      writes_.push_back(buf);
+      writes_.push_back({buf, std::move(lease)});
     }
     writeCv_.notify_one();
   } else if (hid_write(dev_, buf.data(), buf.size()) < 0) {
@@ -940,10 +944,19 @@ void DoormanDongle::Send(uint8_t cmd, const uint8_t* args, size_t n) {
   }
 }
 
-void DoormanDongle::Downlink(int slot, const uint8_t* frame, size_t n) {
+void DoormanDongle::WiredCommand(uint8_t operation, uint32_t ticket) {
+  wiredReceipt_ = 0;
+  wiredGrant_ = operation == XJB_WIRED_POLL ? ticket : 0;
+  if (!wiredGrant_) wiredPolling_ = false;
+  uint8_t args[5] = {operation};
+  std::memcpy(args + 1, &ticket, sizeof ticket);
+  Send(XJB_CMD_WIRED_TURN, args, sizeof args);
+}
+
+void DoormanDongle::Downlink(int slot, const uint8_t* frame, size_t n, WriteLease lease) {
   uint8_t a[62] = {uint8_t(slot), uint8_t(n)};
   std::memcpy(a + 2, frame, std::min<size_t>(n, 60));
-  Send(kCmdDown, a, 2 + std::min<size_t>(n, 60));
+  Send(kCmdDown, a, 2 + std::min<size_t>(n, 60), std::move(lease));
 }
 
 bool DoormanDongle::TakeChannels(ChannelReport* out) {
@@ -1160,6 +1173,7 @@ void DoormanDongle::Pump(double now) {
       }
     }
   }
+  WriteLease control;
   std::optional<int> pair;
   int pairSlot = -1;
   std::optional<PendingRepeaterMode> repModeCmd;
@@ -1170,11 +1184,20 @@ void DoormanDongle::Pump(double now) {
   std::vector<Request> requests;
   {
     std::lock_guard lock(mutex_);
-    pair.swap(pairMs_);
-    pairSlot = pairSlot_;
-    repModeCmd.swap(pendingRepeaterMode_);
-    repMaskCmd.swap(pendingRepeaters_);
-    repRoleCmd.swap(pendingRole_);
+    // A firmware writer can start after a UI command is accepted but before the USB thread runs.
+    if ((pairMs_ || pendingRepeaterMode_ || pendingRepeaters_ || pendingRole_) && now >= nextControlTry_) {
+      auto lease = std::make_shared<lh::platform::FirmwareFlashLock>();
+      if (lease->TryAcquire(0)) {
+        control = std::move(lease);
+        pair.swap(pairMs_);
+        pairSlot = pairSlot_;
+        repModeCmd.swap(pendingRepeaterMode_);
+        repMaskCmd.swap(pendingRepeaters_);
+        repRoleCmd.swap(pendingRole_);
+      } else {
+        nextControlTry_ = now + 0.1;
+      }
+    }
     // The main MCU's answers carry no id and the radio tags them in order, so an answer to a write
     // must not land while a read waits: writes to a device wait for its read's answer, and a read
     // waits 50 ms after a write (time for the write's answer, if there is one).
@@ -1198,7 +1221,7 @@ void DoormanDongle::Pump(double now) {
     // [secs][slot + 1] (0: the first free slot; older dongle firmware ignores it)
     const int secs = std::clamp((*pair + 999) / 1000, 0, 255);
     const uint8_t args[2] = {uint8_t(secs), uint8_t(pairSlot + 1)};
-    Send(kCmdPair, args, 2);
+    Send(kCmdPair, args, 2, control);
     pairing_ = secs > 0;
     pairUntil_ = secs > 0 ? now + secs : 0.0;
     nextPairCheck_ = secs > 0 ? now + 0.5 : 0.0;
@@ -1217,7 +1240,7 @@ void DoormanDongle::Pump(double now) {
   }
   if (repModeCmd) {
     const uint8_t a = repModeCmd->enabled ? 1 : 0;
-    Send(kCmdRepeaterMode, &a, 1);
+    Send(kCmdRepeaterMode, &a, 1, control);
     rep_.haveRepeaterEnabled = true;
     rep_.repeaterEnabled = repModeCmd->enabled;
     if (!repModeCmd->enabled) {
@@ -1235,7 +1258,7 @@ void DoormanDongle::Pump(double now) {
   if (repRoleCmd) {
     uint8_t a[6] = {uint8_t(repRoleCmd->role), uint8_t(repRoleCmd->satId)};
     std::memcpy(a + 2, &repRoleCmd->mainBase, 4);
-    Send(kCmdRole, a, sizeof a);
+    Send(kCmdRole, a, sizeof a, control);
     rep_.role = repRoleCmd->role;
     rep_.storedRole = repRoleCmd->role;
     rep_.id = repRoleCmd->satId;
@@ -1251,7 +1274,7 @@ void DoormanDongle::Pump(double now) {
   }
   if (repMaskCmd) {
     const uint8_t a[2] = {repMaskCmd->mask, uint8_t(repMaskCmd->save ? 1 : 0)};
-    Send(kCmdRepeaters, a, 2);
+    Send(kCmdRepeaters, a, 2, control);
     rep_.mask = repMaskCmd->mask | (autoMask_ & 3);
     repSeq_ = {-1, -1, -1, -1};
     nextRep_ = now + 0.08;
@@ -1341,6 +1364,11 @@ void DoormanDongle::Pump(double now) {
 
 void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
   if (n < 3) return;
+  if (r[0] == XJB_REPORT_WIRED_IDLE && n >= 5) {
+    wiredReceipt_ = Rd32(r + 1);
+    if (wiredGrant_ && wiredReceipt_ == wiredGrant_) wiredPolling_ = true;
+    return;
+  }
   if (r[0] == 0x82 && n >= 5) {
     // Packed (cmd 0x37): the slot's [len][frame] items back to back across reports. A missing report
     // (seq gap) loses what was being put together; reading starts again where an item begins.
@@ -1602,6 +1630,7 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
       log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": hop tuning refused (status " + std::to_string(r[2]) + ")");
     }
   } else if (r[0] == XJB_CMD_RF_FLASH) {
+    wiredCapable_ = r[2] == 0 && n >= 16 && d[0] >= 3;
     if (r[2] != 0) {
       xjbFlashState_ = 0;   // stock upstream firmware (no XJB tail extension): fall back to host RAM replay
     } else if (n >= 15 && d[0] >= 1) {
@@ -1756,7 +1785,7 @@ void DoormanDongle::OnRepeaterReply(double t, uint8_t cmd, int kind, const uint8
       if (firmware_ >= 0x0032 && d[52 + k]) x.heardRssi = -int(d[52 + k]);
       if (x.wireless) {   // what page 2 said last, if it's the same repeater
         const auto& w = autoInfo_[size_t(k)];
-        if (w.base == Rd32(d + 39 + 4 * k)) { x.serial = w.serial; x.board = w.board; x.firmware = w.firmware; x.state = w.state; x.hearsMainRssi = w.hearsMain; }
+        if (w.base == Rd32(d + 39 + 4 * k)) { x.serial = w.serial; x.hardwareId = w.hardwareId; x.board = w.board; x.firmware = w.firmware; x.state = w.state; x.hearsMainRssi = w.hearsMain; }
       }
       rep_.repeaters.push_back(x);
     }
@@ -1771,10 +1800,15 @@ void DoormanDongle::OnRepeaterReply(double t, uint8_t cmd, int kind, const uint8
       if (!w.base) continue;
       char b[9];
       std::snprintf(b, sizeof b, "%08X", unsigned(Rd32(e + 4)));
-      if (Rd32(e + 4)) w.serial = b;
+      if (Rd32(e + 4)) {
+        w.serial = b;
+        char full[17];
+        std::snprintf(full, sizeof full, "%08X%08X", unsigned(Rd32(e + 4)), unsigned(Rd32(e + 8)));
+        w.hardwareId = full;
+      }
       w.board = e[12]; w.firmware = e[13] | e[14] << 8; w.state = e[16]; w.hearsMain = e[15] ? -int(e[15]) : 0;
       for (auto& x : rep_.repeaters)
-        if (x.id == k && x.wireless) { x.serial = w.serial; x.board = w.board; x.firmware = w.firmware; x.state = w.state; x.hearsMainRssi = w.hearsMain; }
+        if (x.id == k && x.wireless) { x.serial = w.serial; x.hardwareId = w.hardwareId; x.board = w.board; x.firmware = w.firmware; x.state = w.state; x.hearsMainRssi = w.hearsMain; }
     }
   } else if (cmd == kCmdRelay && kind == 2 && rep_.role == 0) {   // 0x3E page 1: 6 slots from relayFirst_
     const int first = relayFirst_;
@@ -2504,8 +2538,9 @@ void DoormanDongle::RefreshStatsCache() {     // reader thread: slots_ is its ow
   std::lock_guard lock(mutex_);
   statsCache_.swap(out);
   repCache_ = rep_;
+  repCache_.wiredPolling = wiredPolling_;
   repCache_.autoMask = autoMask_;
-  repCache_.pairing = pairing_;
+  repCache_.pairing = pairMs_ ? *pairMs_ > 0 : pairing_;
   repCache_.haveChannelStats = chStatsValid_;
   if (chStatsValid_) {
     repCache_.channelMask = chLastMask_;
@@ -2537,7 +2572,7 @@ void DoormanDongle::AirSend(int slot, double now, const std::string& request) {
   Slot& s = slots_[slot];
   s.job.request = request;
   s.job.sentT = now;
-  Downlink(slot, reinterpret_cast<const uint8_t*>(request.data()), request.size());
+  Downlink(slot, reinterpret_cast<const uint8_t*>(request.data()), request.size(), s.job.flashLock);
 }
 
 bool DoormanDongle::AnyOtherSlotUpdating(int exceptSlot) const {
@@ -2557,7 +2592,7 @@ void DoormanDongle::EndRadioUpdate(int slot, double now, RadioUpdateState state,
   Slot& s = slots_[slot];
   // Canonical release order (reverse of acquisition): FirmwareActivity first, then FirmwareFlashLock.
   s.job.activity.reset();
-  s.job.flashLock.reset();
+  auto lease = std::move(s.job.flashLock);
   s.job.state = state;
   s.job.error = error;
   s.job.endT = now;
@@ -2571,7 +2606,13 @@ void DoormanDongle::EndRadioUpdate(int slot, double now, RadioUpdateState state,
     uint8_t set[5] = {uint8_t(slot)};
     const uint32_t v = s.radio;
     std::memcpy(set + 1, &v, 4);
-    Send(0x39, set, sizeof set);
+    // The radio can come back after its original reservation expired. Its version is already
+    // confirmed; skip the optional dongle cache write if a newer job owns the hardware.
+    if (!lease) {
+      auto cacheLease = std::make_shared<lh::platform::FirmwareFlashLock>();
+      if (cacheLease->TryAcquire(0)) lease = std::move(cacheLease);
+    }
+    if (lease) Send(0x39, set, sizeof set, std::move(lease));
     char b[96];
     std::snprintf(b, sizeof b, ": radio updated to 0x%08X", unsigned(s.radio));
     log_(LogLevel::Info, who + b);
@@ -2590,6 +2631,7 @@ void DoormanDongle::BeginRadioUpdate(int slot, double now) {
     job.state = RadioUpdateState::WaitingForDevice;
     return;
   }
+  if (pairing_) { job.nextLockTryT = now + 1.0; return; }
   if (AnyOtherSlotUpdating(slot)) {
     job.state = RadioUpdateState::WaitingForDevice;
     job.nextLockTryT = now + 1.0;
@@ -2600,7 +2642,7 @@ void DoormanDongle::BeginRadioUpdate(int slot, double now) {
     return;
   }
   // Canonical lock acquisition order: cross-process exclusive FirmwareFlashLock FIRST, then FirmwareActivity.
-  auto flashLock = std::make_unique<lh::platform::FirmwareFlashLock>();
+  auto flashLock = std::make_shared<lh::platform::FirmwareFlashLock>();
   if (!flashLock->TryAcquire()) {
     job.state = RadioUpdateState::WaitingForDevice;
     job.nextLockTryT = now + 1.0;
@@ -2627,6 +2669,7 @@ void DoormanDongle::BeginRadioUpdate(int slot, double now) {
   job.flashLock = std::move(flashLock);
   job.activity = std::move(activity);
   job.image = image;
+  job.previousVersion = s.radio;
   job.padded = image->data;
   job.padded.resize((job.padded.size() + 3) & ~size_t(3), '\xFF');
   job.offset = 0;
@@ -2671,10 +2714,8 @@ void DoormanDongle::RunRadioUpdate(int slot, double now) {
                   unsigned(s.radio));
     log_(LogLevel::Error, (s.serial.empty() ? "Doorman Dongle " + serial_ + " slot " + std::to_string(slot) : std::string(s.serial)) + b);
   }
-  if (want && (idle || job.state == RadioUpdateState::TurnOn || job.state == RadioUpdateState::WaitingForDevice)) {
-    // Release any previous lock held by this same slot (e.g. retrying from TurnOn) before re-acquiring.
-    job.activity.reset();
-    job.flashLock.reset();
+  // A repeat request joins the existing job, including its wait for the staged radio to reboot.
+  if (want && idle) {
     job.pairId = s.pairId;
     job.state = RadioUpdateState::WaitingForDevice;
     job.error.clear();
@@ -2711,7 +2752,7 @@ void DoormanDongle::RunRadioUpdate(int slot, double now) {
           if (job.state == RadioUpdateState::Restarting) {
             // HTC's (1.0 devices): no restart; it installs at the next power-on. Turned off, as the installer does.
             const uint8_t off[] = {'P', 0x9f, 4, 'o', 'f', 'f', '!'};
-            Downlink(slot, off, sizeof off);
+            Downlink(slot, off, sizeof off, job.flashLock);
             job.state = RadioUpdateState::TurnOn;
             job.request.clear();
             job.sentT = now;
@@ -2735,7 +2776,11 @@ void DoormanDongle::RunRadioUpdate(int slot, double now) {
       }
       if (job.left) job.flashLock.reset();
       if (!s.radio || !job.image) return;
-      if (s.radio == job.image->version) { EndRadioUpdate(slot, now, RadioUpdateState::Done); return; }
+      // A reinstall already reported the target version before staging. That reading cannot prove a restart.
+      if (s.radio == job.image->version && (job.left || s.radio != job.previousVersion)) {
+        EndRadioUpdate(slot, now, RadioUpdateState::Done);
+        return;
+      }
       if (job.left) {
         // Back after going away, still on the old radio: the bootloader didn't install it. Only after a while
         // back: the version it had just before it went can still be the one read first.
@@ -2745,17 +2790,12 @@ void DoormanDongle::RunRadioUpdate(int slot, double now) {
         EndRadioUpdate(slot, now, RadioUpdateState::Failed, "it didn't restart into the new radio; turn it off and on");
       } else if (job.image->family != radio::Family::Tracker10 && now - job.rebootT > 5) {
         static const uint8_t reboot[] = {'P', 0x95, 0};   // not gone yet: the reboot again (a lost downlink)
-        Downlink(slot, reboot, sizeof reboot);
+        Downlink(slot, reboot, sizeof reboot, job.flashLock);
         job.rebootT = now;
-      } else if (now - job.sentT > 20) {
-        // A 1.0 device's radio never restarts: it installs at the next power-on. Release the global
-        // cross-process flash lock once we have waited 20 s (e.g. device stays powered on USB charge)
-        // so other slots, desktop flashing, and runtimes.close are never deadlocked forever.
+      } else if (now - job.sentT > 20 && job.flashLock) {
+        // A 1.0 device may stay powered over USB. After surrendering the lock, only observe
+        // its power cycle and version: another writer may already be using this same radio.
         job.flashLock.reset();
-        const uint8_t off[] = {'P', 0x9f, 4, 'o', 'f', 'f', '!'};
-        Downlink(slot, off, sizeof off);
-        job.sentT = now;   // (again in 20 s if it's still on)
-        log_(LogLevel::Warn, std::string(s.serial) + ": radio update sent; turn the device on to finish it");
       }
       return;
     default:
@@ -2793,7 +2833,7 @@ void DoormanDongle::OnAirReply(int slot, double now, const uint8_t* f, int n) {
         // Valve's radios: the whole device restarts (host reboot 0x95), which installs the staged radio. A
         // restart of the radio alone ('R') left the main MCU deaf to the new radio until a power cycle.
         static const uint8_t reboot[] = {'P', 0x95, 0};
-        Downlink(slot, reboot, sizeof reboot);
+        Downlink(slot, reboot, sizeof reboot, job.flashLock);
         job.state = RadioUpdateState::TurnOn;
         job.request.clear();
         job.sentT = job.rebootT = now;

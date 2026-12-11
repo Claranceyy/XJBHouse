@@ -2,6 +2,7 @@
 #include "bridge_runtime.hpp"
 #include "common/doorman_channel_settings.hpp"
 #include "common/driver_settings.hpp"
+#include "common/tracking_tuning_settings.hpp"
 #include "openvr/face_tracking_types.hpp"
 
 #include <algorithm>
@@ -67,99 +68,39 @@ std::string GetJsonString(const json& obj, const char* key, const std::string& f
   return it != obj.end() && it->is_string() ? it->get<std::string>() : fallback;
 }
 
-std::string NormalizeSerialKey(std::string s) {
-  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
-  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
-  for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-  return s;
-}
-
-int ClampPctInt(double v) {
-  return int(std::lround(std::clamp(std::isfinite(v) ? v : 50.0, 0.0, 100.0)));
-}
-
 json ReadTrackingSavedJson(const json& root) {
-  const bool legacyStock = root.is_object() && root.contains("stockFilter") && root["stockFilter"].is_boolean() &&
-                           root["stockFilter"].get<bool>();
-  auto numRoot = [&](const char* k, double fb) {
-    if (!root.is_object()) return ClampPctInt(fb);
-    const auto it = root.find(k);
-    return ClampPctInt(it != root.end() && it->is_number() ? it->get<double>() : fb);
-  };
-  const int gp = numRoot("predictionLevel", legacyStock ? 100.0 : 50.0);
-  const int gj = numRoot("antiJitterLevel", legacyStock ? 0.0 : 50.0);
-  const int gf = numRoot("antiFlyLevel", legacyStock ? 0.0 : 50.0);
-  json dtOut = json::object();
-  if (root.is_object()) {
-    if (const auto dt = root.find("deviceTuning"); dt != root.end() && dt->is_object()) {
-      for (const auto& [rawSer, val] : dt->items()) {
-        if (!val.is_object()) continue;
-        const std::string ser = NormalizeSerialKey(rawSer);
-        if (ser.empty()) continue;
-        auto numEntry = [&](const char* k, int fb) {
-          const auto it = val.find(k);
-          return it != val.end() && it->is_number() ? ClampPctInt(it->get<double>()) : fb;
-        };
-        dtOut[ser] = {
-            {"predictionLevel", numEntry("predictionLevel", gp)},
-            {"antiJitterLevel", numEntry("antiJitterLevel", gj)},
-            {"antiFlyLevel", numEntry("antiFlyLevel", gf)},
-        };
-      }
-    }
-  }
-  return {
-      {"predictionLevel", gp},
-      {"antiJitterLevel", gj},
-      {"antiFlyLevel", gf},
-      {"deviceTuning", std::move(dtOut)},
-  };
+  return lh::tracking_settings::ReadSaved(root);
 }
 
 void PatchTrackingSavedRoot(json& root, const json& params) {
   if (!root.is_object()) root = json::object();
-  const json cur = ReadTrackingSavedJson(root);
   const std::string action = GetJsonString(params, "action", "set_global");
   const json& patch = (params.contains("tuning") && params["tuning"].is_object()) ? params["tuning"] : params;
+  const auto key = GetJsonString(params, "key");
+  const auto value = params.value("value", json{});
   if (action == "set_global") {
-    for (const char* k : {"predictionLevel", "antiJitterLevel", "antiFlyLevel"}) {
-      if (patch.contains(k) && patch[k].is_number()) root[k] = ClampPctInt(patch[k].get<double>());
-    }
-    const std::string singleKey = GetJsonString(params, "key");
-    if ((singleKey == "predictionLevel" || singleKey == "antiJitterLevel" || singleKey == "antiFlyLevel") &&
-        params.contains("value") && params["value"].is_number()) {
-      root[singleKey] = ClampPctInt(params["value"].get<double>());
-    }
+    if (!lh::tracking_settings::PatchGlobal(root, patch, key, value))
+      throw std::invalid_argument("No tracking tuning values provided");
     return;
   }
-  const std::string ser = NormalizeSerialKey(GetJsonString(params, "serial"));
-  if (ser.empty()) throw std::invalid_argument("缺少设备序列号");
-  json dtMap = cur["deviceTuning"];
+  const auto ser = lh::tracking_settings::NormalizeSerial(GetJsonString(params, "serial"));
+  if (ser.empty()) throw std::invalid_argument("Missing device serial");
   if (action == "clear_device") {
-    if (ser == "*") dtMap = json::object();
-    else dtMap.erase(ser);
-    root["deviceTuning"] = std::move(dtMap);
+    if (!root.contains("deviceTuning") || !root["deviceTuning"].is_object()) return;
+    auto& devices = root["deviceTuning"];
+    if (ser == "*") devices = json::object();
+    else for (auto it = devices.begin(); it != devices.end();) {
+      if (lh::tracking_settings::NormalizeSerial(it.key()) == ser) it = devices.erase(it);
+      else ++it;
+    }
     return;
   }
   if (action == "set_device") {
-    json entry = dtMap.contains(ser) && dtMap[ser].is_object()
-        ? dtMap[ser]
-        : json{{"predictionLevel", cur["predictionLevel"]},
-               {"antiJitterLevel", cur["antiJitterLevel"]},
-               {"antiFlyLevel", cur["antiFlyLevel"]}};
-    for (const char* k : {"predictionLevel", "antiJitterLevel", "antiFlyLevel"}) {
-      if (patch.contains(k) && patch[k].is_number()) entry[k] = ClampPctInt(patch[k].get<double>());
-    }
-    const std::string singleKey = GetJsonString(params, "key");
-    if ((singleKey == "predictionLevel" || singleKey == "antiJitterLevel" || singleKey == "antiFlyLevel") &&
-        params.contains("value") && params["value"].is_number()) {
-      entry[singleKey] = ClampPctInt(params["value"].get<double>());
-    }
-    dtMap[ser] = std::move(entry);
-    root["deviceTuning"] = std::move(dtMap);
+    if (!lh::tracking_settings::PatchDevice(root, ser, patch, key, value))
+      throw std::invalid_argument("No tracking tuning values provided");
     return;
   }
-  throw std::invalid_argument("未知的定位参数设置操作");
+  throw std::invalid_argument("Unknown tracking tuning action");
 }
 
 json PatchFaceConfig(const json& section, const json& params) {

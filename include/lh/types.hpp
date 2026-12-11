@@ -105,6 +105,7 @@ struct DoormanRepeaterStatus {
   std::string serial;       // the dongle's serial ("OHDG-...")
   int board = -1;           // 0 Pro Micro, 1 Holyiot, 2 PCA10059, 3 Kuroshin (info byte 57), -1 not known
   int role = -1;            // -1: firmware without repeaters (or not read yet), 0 main, 1 repeater
+  bool wiredPolling = false; // a USB-coordinated polling grant completed
   bool autoRole = false;    // a repeater on its own (it heard a main with devices): still a dongle to pair to
   uint32_t netBase = 0;     // its own network base
   // main: the repeater ids it uses now (one bit each), and the status of each
@@ -118,6 +119,7 @@ struct DoormanRepeaterStatus {
     // shows too.
     bool wireless = false;
     std::string serial;       // its 8-hex short serial (the first half of "OHDG-..."), "" not known yet
+    std::string hardwareId;   // full 64-bit ID used to confirm a wireless flash target
     int board = -1;           // 0 Pro Micro, 1 Holyiot, 2 PCA10059, 3 Kuroshin
     int firmware = 0;
     int state = -1;           // its LED state: 0 looking for a main, 1 standby, 2 relaying, 3 weak signal

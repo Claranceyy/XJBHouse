@@ -31,9 +31,11 @@ import {
 } from '../faceTracking';
 import {
   TRACKING_DIMENSIONS,
+  TRACKING_SCOPE_NOTICE,
+  exemptTrackingValue,
   TRACKING_PRESETS,
   clearDeviceTrackingTuning,
-  driverSupportsThreeSliders as checkDriverSupportsThreeSliders,
+  driverSupportsIndependentSliders as checkDriverSupportsIndependentSliders,
   loadSavedTrackingConfig,
   matchesTrackingPreset,
   normalizeTrackingDeviceSerial,
@@ -667,7 +669,7 @@ function isSameDeviceTuningRecord(
     if (
       !av ||
       !bv ||
-      av.predictionLevel !== bv.predictionLevel ||
+      av.overshootLevel !== bv.overshootLevel ||
       av.antiJitterLevel !== bv.antiJitterLevel ||
       av.antiFlyLevel !== bv.antiFlyLevel
     ) {
@@ -947,6 +949,8 @@ export function VrOverlayView({
           prev.spaceCalib?.manual?.rollDeg !== next.spaceCalib?.manual?.rollDeg ||
           prev.spaceCalib?.manual?.scalePct !== next.spaceCalib?.manual?.scalePct ||
           prev.settings?.predictionLevel !== next.settings?.predictionLevel ||
+          prev.settings?.accelerationLevel !== next.settings?.accelerationLevel ||
+          prev.settings?.overshootLevel !== next.settings?.overshootLevel ||
           prev.settings?.antiJitterLevel !== next.settings?.antiJitterLevel ||
           prev.settings?.antiFlyLevel !== next.settings?.antiFlyLevel ||
           !isSameDeviceTuningRecord(prev.settings?.deviceTuning, next.settings?.deviceTuning) ||
@@ -2104,7 +2108,7 @@ export function VrOverlayView({
   const vrTuningSource = (
     telemetryConnected ? settingsObj : (savedTrackingConfig ?? settingsObj)
   ) as Record<string, unknown>;
-  const driverSupportsThreeSliders = checkDriverSupportsThreeSliders(
+  const driverSupportsIndependentSliders = checkDriverSupportsIndependentSliders(
     telemetryConnected,
     settingsObj,
   );
@@ -2177,7 +2181,12 @@ export function VrOverlayView({
       normalizeTrackingDeviceSerial(sc.contTrackerSerial) === effectiveVrTuningTarget,
   );
 
-  const canEditVrTracking = (!telemetryConnected || driverSupportsThreeSliders) && !trackingBusy;
+  const isVrTargetOutputExempt = driverSupportsIndependentSliders && (isVrTargetExemptByCalib || lhDevices.some(
+    (d) => normalizeTrackingDeviceSerial(d.serial) === effectiveVrTuningTarget &&
+      (d.role === 'controller' || d.role === 'hmd'),
+  ));
+
+  const canEditVrTracking = (!telemetryConnected || driverSupportsIndependentSliders) && !trackingBusy;
 
   const getTrackingLevel = (key: TrackingSliderKey): number => {
     if (typeof trackingDraft[key] === 'number') return trackingDraft[key]!;
@@ -2242,11 +2251,11 @@ export function VrOverlayView({
   };
 
   const handleApplyTrackingPreset = async (presetId: keyof typeof TRACKING_PRESETS) => {
-    if (!canEditVrTracking) return;
+    if (!canEditVrTracking || isVrTargetOutputExempt) return;
     const preset = TRACKING_PRESETS[presetId];
     setTrackingBusy(true);
     setTrackingDraft({
-      predictionLevel: preset.predictionLevel,
+      overshootLevel: preset.overshootLevel,
       antiJitterLevel: preset.antiJitterLevel,
       antiFlyLevel: preset.antiFlyLevel,
     });
@@ -3659,7 +3668,7 @@ export function VrOverlayView({
                     <div className="glass-well inline-flex items-center gap-1 rounded-xl p-1">
                       <button
                         type="button"
-                        disabled={!canEditVrTracking}
+                        disabled={!canEditVrTracking || isVrTargetOutputExempt}
                         onClick={() => void handleApplyTrackingPreset('pureStock')}
                         className={`min-h-[30px] cursor-pointer rounded-lg px-2.5 text-xs font-bold transition-colors disabled:pointer-events-none disabled:opacity-40 ${
                           vrIsPureStock
@@ -3671,7 +3680,7 @@ export function VrOverlayView({
                       </button>
                       <button
                         type="button"
-                        disabled={!canEditVrTracking}
+                        disabled={!canEditVrTracking || isVrTargetOutputExempt}
                         onClick={() => void handleApplyTrackingPreset('balanced')}
                         className={`min-h-[30px] cursor-pointer rounded-lg px-2.5 text-xs font-bold transition-colors disabled:pointer-events-none disabled:opacity-40 ${
                           vrIsBalanced
@@ -3761,25 +3770,27 @@ export function VrOverlayView({
                     );
                   })()}
 
-                  {isVrTargetExemptByCalib && (
-                    <div className="rounded-xl bg-amber-400/12 px-3 py-2 text-[11.5px] leading-relaxed text-amber-200 ring-1 ring-inset ring-amber-300/25">
-                      头顶连续校准启用期间，该追踪器自动保持原厂直出以保障基准精度。
-                    </div>
+                  <p className="text-[11px] leading-snug text-zinc-300">
+                    {isVrTargetOutputExempt ? '当前设备已豁免前两项，仅追踪异常保护可调。' : TRACKING_SCOPE_NOTICE}
+                  </p>
+                  {telemetryConnected && !driverSupportsIndependentSliders && (
+                    <p className="text-[11px] text-amber-300">请更新驱动并重启 SteamVR 后使用独立滑条。</p>
                   )}
 
                   <div className="flex shrink-0 flex-col gap-2.5">
                     {TRACKING_DIMENSIONS.map((spec) => {
-                      const val = getTrackingLevel(spec.key);
+                      const fixed = isVrTargetOutputExempt ? exemptTrackingValue(spec.key) : undefined;
+                      const val = fixed ?? getTrackingLevel(spec.key);
                       return (
+                        <div key={spec.key}>
                         <VrParamSliderRow
-                          key={spec.key}
                           label={spec.label}
                           value={val}
                           min={0}
                           max={100}
                           step={5}
                           unit="%"
-                          disabled={!canEditVrTracking}
+                          disabled={!canEditVrTracking || fixed !== undefined}
                           onDragStateChange={handleSliderDragStateChange}
                           onChange={(nextVal) =>
                             setTrackingDraft((prev) => ({ ...prev, [spec.key]: nextVal }))
@@ -3789,6 +3800,8 @@ export function VrOverlayView({
                             void handleCommitTrackingSlider(spec.key, clamp(val + delta, 0, 100))
                           }
                         />
+                          <p className="mt-0.5 text-[10.5px] leading-snug text-zinc-400">{spec.description}</p>
+                        </div>
                       );
                     })}
                   </div>

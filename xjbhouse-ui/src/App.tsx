@@ -16,6 +16,7 @@ import {
   WrenchScrewdriverIcon,
 } from '@heroicons/react/20/solid';
 import {
+  appendDiagnosticMessages,
   callBridge,
   checkAppUpdate,
   closeMainWindow,
@@ -500,14 +501,15 @@ export function App() {
   const pendingLogsRef = useRef<TelemetryLog[]>([]);
   const logFlushTimerRef = useRef<number | null>(null);
 
-  const [dongles, setDongles] = useState<BridgeDongle[]>([]);
+  const [dongles, setDongles] = useState<BridgeDongle[] | null>(null);
+  const [wiredPair, setWiredPair] = useState<string[]>([]);
   const [selectedDongleSerial, setSelectedDongleSerial] = useState('');
   const effectiveDongles = useMemo(
-    () => mergeDonglesWithTelemetry(dongles, liveState),
+    () => mergeDonglesWithTelemetry(dongles ?? [], liveState),
     [dongles, liveState],
   );
   const fastRfPollRef = useRef(false);
-  fastRfPollRef.current = activeTab === 'rf' && dongles.some((d) => Boolean(d?.diag?.active));
+  fastRfPollRef.current = activeTab === 'rf' && !!dongles?.some((d) => Boolean(d?.diag?.active));
 
   const [firmwareRoute, setFirmwareRoute] = useState<FirmwareRoute>();
   const [guideRoute, setGuideRoute] = useState<FirmwareRoute>();
@@ -892,6 +894,7 @@ export function App() {
   toastFnRef.current = toast;
 
   const pushLocalLog = useCallback((level: string, text: string) => {
+    appendDiagnosticMessages([{ level, text }]);
     setLiveLogs((prev) => [
       ...prev.slice(-599),
       { type: 'log', t: Date.now() / 1000, level, serial: 'XJBHouse', text },
@@ -916,6 +919,7 @@ export function App() {
         });
       }
       if (items.length === 0) return;
+      appendDiagnosticMessages(items.map(item => ({ level: item.level, text: item.text })));
       setLiveLogs((prev) => {
         const combined = [...prev, ...items];
         return combined.length > 600 ? combined.slice(-600) : combined;
@@ -1065,7 +1069,7 @@ export function App() {
   }, [pausingFaceConflict, telemetryConnected, toast]);
 
   const dongleCountRef = useRef(0);
-  dongleCountRef.current = dongles.length;
+  dongleCountRef.current = dongles?.length ?? 0;
   const selectedDongleSerialRef = useRef(selectedDongleSerial);
   selectedDongleSerialRef.current = selectedDongleSerial;
 
@@ -1079,12 +1083,13 @@ export function App() {
     let task: Promise<void> | null = null;
     task = (async () => {
       try {
-        const res = await callBridge<{ dongles: BridgeDongle[] }>('dongles.snapshot', {
+        const res = await callBridge<{ dongles: BridgeDongle[]; wiredPair?: string[]; paused?: boolean }>('dongles.snapshot', {
           ensureActive: true,
           driverOnline: prevTelemetryConnectedRef.current,
         });
         const list = res.dongles ?? [];
-        setDongles(list);
+        setDongles(res.paused ? null : list);
+        setWiredPair((res.wiredPair ?? []).filter(Boolean));
         setSelectedDongleSerial((prev) =>
           list.length > 0 && !list.some((d) => d.serial === prev) ? list[0].serial : prev,
         );
@@ -1683,6 +1688,7 @@ export function App() {
         }
       } catch (err) {
         console.error('[XJBHouse App startup]', err);
+        appendDiagnosticMessages([{level:'error',text:'App startup: '+String(err)}]);
       }
     })();
 
@@ -3044,6 +3050,8 @@ export function App() {
           )}
           {activeTab === 'devices' && (
             <DevicesView
+              receiverListReady={dongles !== null}
+              wiredPair={wiredPair}
               isDark={isDark}
               dongles={effectiveDongles}
               selectedSerial={selectedDongleSerial}

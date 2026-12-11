@@ -1,4 +1,5 @@
 #include "common/ootx_frame.hpp"
+#include "common/tracking_tuning_settings.hpp"
 #include "common/test_paths.hpp"
 #include <set>
 // Tests for the lh runtime: room map, Index input, device roles, and an end-to-end
@@ -622,7 +623,66 @@ TEST(DeviceTrackerOutput, StockFilterHotToggleDisablesImprovementsAndSmoothingWh
   EXPECT_LT(afterSwitchX, beforeSwitchX + 0.10);
 }
 
-TEST(DeviceTrackerOutput, ThreeSlidersOrthogonalFormulasAndExemptionsForHmdAndCalibTracker) {
+TEST(OutputTuning, ThreeIndependentSlidersAndLegacyDampingMigration) {
+  const auto baseline = OutputTuning::FromTrackingSliders(0.0, 50.0, 50.0);
+  const auto damping = OutputTuning::FromTrackingSliders(80.0, 50.0, 50.0);
+  EXPECT_TRUE(baseline.reportAcceleration);
+  EXPECT_TRUE(damping.reportAcceleration);
+  EXPECT_NEAR(damping.antiOvershootStrength, 0.68, 1e-9);
+  EXPECT_EQ(damping.positionSmoothing, baseline.positionSmoothing);
+  EXPECT_EQ(damping.gateSigmaOverride, baseline.gateSigmaOverride);
+  const auto unsmoothed = OutputTuning::FromTrackingSliders(80.0, 0.0, 50.0);
+  EXPECT_EQ(unsmoothed.mode, OutputSmoothingMode::Off);
+  EXPECT_EQ(unsmoothed.antiOvershootStrength, damping.antiOvershootStrength);
+  EXPECT_TRUE(unsmoothed.reportAcceleration);
+  EXPECT_EQ(unsmoothed.gateSigmaOverride, damping.gateSigmaOverride);
+  const auto unprotected = OutputTuning::FromTrackingSliders(80.0, 50.0, 0.0);
+  EXPECT_TRUE(unprotected.stockFilter);
+  EXPECT_TRUE(unprotected.reportAcceleration);
+  EXPECT_EQ(unprotected.antiOvershootStrength, damping.antiOvershootStrength);
+  EXPECT_EQ(unprotected.positionSmoothing, damping.positionSmoothing);
+  for (int p = 0; p <= 100; ++p) {
+    const auto migrated = OutputTuning::FromSliders(p, 37, 62);
+    EXPECT_NEAR(migrated.antiOvershootStrength, 0.85 * std::clamp(1.0 - 2.0 * p / 100.0, 0.0, 1.0), 1e-12);
+    EXPECT_TRUE(migrated.reportAcceleration);
+    EXPECT_EQ(migrated, OutputTuning::FromTrackingSliders(std::max(0, 100-2*p), 37, 62));
+  }
+}
+
+TEST(TrackingTuningSettings, MigratesLegacyAndIgnoresRemovedAccelerationControls) {
+  using namespace lh::tracking_settings;
+  json root = {{"predictionLevel", 20}, {"accelerationLevel", 5}, {"antiJitterLevel", 35}, {"antiFlyLevel", 80},
+               {"unrelated", true}, {"deviceTuning", {
+                   {" lhr-hand ", {{"predictionLevel", 75}, {"accelerationLevel", 50}, {"antiJitterLevel", 15}, {"overshootLevel", 40}}},
+                   {"LHR-TK", {{"antiFlyLevel", 30}, {"accelerationLevel", 0}}}}}};
+  auto saved = ReadSaved(root);
+  EXPECT_FALSE(saved.contains("accelerationLevel"));
+  EXPECT_EQ(saved["overshootLevel"], 60);
+  EXPECT_FALSE(saved["deviceTuning"]["LHR-HAND"].contains("accelerationLevel"));
+  EXPECT_EQ(saved["deviceTuning"]["LHR-HAND"]["overshootLevel"], 40);
+  EXPECT_EQ(saved["deviceTuning"]["LHR-TK"]["overshootLevel"], 60);
+  EXPECT_FALSE(PatchGlobal(root, json::object(), "accelerationLevel", 90));
+  EXPECT_FALSE(PatchDevice(root, "LHR-HAND", json::object(), "accelerationLevel", 0));
+  ASSERT_TRUE(PatchGlobal(root, json::object(), "overshootLevel", 90));
+  saved = ReadSaved(root);
+  EXPECT_FALSE(root.contains("accelerationLevel"));
+  EXPECT_EQ(saved["overshootLevel"], 90);
+  EXPECT_EQ(saved["deviceTuning"]["LHR-HAND"]["overshootLevel"], 40);
+  EXPECT_EQ(saved["deviceTuning"]["LHR-TK"]["overshootLevel"], 90);
+  ASSERT_TRUE(PatchDevice(root, "LHR-HAND", json::object(), "overshootLevel", 35));
+  saved = ReadSaved(root);
+  EXPECT_EQ(saved["deviceTuning"]["LHR-HAND"]["overshootLevel"], 35);
+  EXPECT_EQ(saved["deviceTuning"]["LHR-HAND"]["antiJitterLevel"], 15);
+  EXPECT_EQ(saved["deviceTuning"]["LHR-HAND"]["antiFlyLevel"], 80);
+  EXPECT_EQ(root["unrelated"], true);
+  EXPECT_FALSE(root["deviceTuning"].contains(" lhr-hand "));
+  ASSERT_TRUE(PatchGlobal(root, {{"predictionLevel", 70}}));
+  EXPECT_EQ(ReadGlobal(root)["overshootLevel"], 0);
+  EXPECT_EQ(ReadGlobal(json{{"stockFilter", true}}), Defaults(true));
+  EXPECT_EQ(ReadGlobal(json{{"smoothingMode", 3}})["antiJitterLevel"], 0);
+}
+
+TEST(DeviceTrackerOutput, IndependentSlidersAndRoleExemptions) {
   RoomMap room;
   room.OnBaseSeen(Config(1), {});
   ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
@@ -632,47 +692,58 @@ TEST(DeviceTrackerOutput, ThreeSlidersOrthogonalFormulasAndExemptionsForHmdAndCa
   model.normals.assign(4, {0, 0, 1});
   for (int i = 0; i < 4; ++i) model.channelToIndex[i] = i;
 
-  DeviceTracker limb("LHR-BODY-TK", model, &room);
-  DeviceTracker hmd("LHR-NATIVE-HMD", model, &room);
+  // Even a physical controller assigned the tracker role must keep TK tuning.
+  model.deviceClass = "controller";
+  DeviceTracker limb("LHR-BODY-TK", model, &room, DeviceRole::Tracker);
+  DeviceTracker controller("LHR-HAND", model, &room, DeviceRole::Controller);
+  DeviceTracker hmd("LHR-NATIVE-HMD", model, &room, DeviceRole::Hmd);
   DeviceTracker calibTk("LHR-HEAD-CALIB", model, &room);
-  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) d->OnBaseConfig(Config(1), {});
+  for (DeviceTracker* d : {&limb, &controller, &hmd, &calibTk}) d->OnBaseConfig(Config(1), {});
   limb.SetHoldStill(true);
   hmd.SetHoldStill(false);
   calibTk.SetHoldStill(true);
   calibTk.SetCalibrationExempt(true);
 
-  auto seedAll = [&](double t, double x, double vx = 0.0) {
-    for (DeviceTracker* d : {&limb, &hmd, &calibTk}) {
+  auto seedAll = [&](double t, double x, double vx = 0.0, double yaw = 0.0) {
+    for (DeviceTracker* d : {&limb, &controller, &hmd, &calibTk}) {
       LighthouseDirect::Seed s;
       s.base = 1;
       s.calibrated = true;
       s.time = t;
       s.baseFromImu.translation() = Eigen::Vector3d(x, 1.0, -2.0);
+      s.baseFromImu.linear() = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
       s.velocity = Eigen::Vector3d(vx, 0.0, 0.0);
       ASSERT_TRUE(DeviceTrackerTestAccess::Core(*d).SeedPose(s));
       DeviceTrackerTestAccess::SetNow(*d, t);
     }
   };
 
-  // 1. 预测 100% / 防抖 0% / 防飞 0% = 纯正原厂直出（无门控、零平滑、100% 加速度预测）
-  const OutputTuning pureStock = OutputTuning::FromSliders(100.0, 0.0, 0.0);
-  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) d->SetOutputTuning(pureStock);
+  // 1. All three controls off; raw fused output and full acceleration.
+  const OutputTuning pureStock = OutputTuning::FromTrackingSliders(0.0, 0.0, 0.0);
+  for (DeviceTracker* d : {&limb, &controller, &hmd, &calibTk}) d->SetOutputTuning(pureStock);
+  EXPECT_FALSE(limb.IsStyleExempt());
+  EXPECT_TRUE(controller.IsStyleExempt());
+  EXPECT_TRUE(hmd.IsStyleExempt());
+  EXPECT_TRUE(calibTk.IsStyleExempt());
+  EXPECT_FALSE(controller.IsHmdDevice());
   EXPECT_DOUBLE_EQ(DeviceTrackerTestAccess::Core(limb).Filter().gateSigma, 0.0);
+  EXPECT_DOUBLE_EQ(DeviceTrackerTestAccess::Core(controller).Filter().gateSigma, 0.0);
   seedAll(60.00, 0.0);
-  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) DeviceTrackerTestAccess::UpdateOutput(*d);
+  for (DeviceTracker* d : {&limb, &controller, &hmd, &calibTk}) DeviceTrackerTestAccess::UpdateOutput(*d);
   seedAll(60.01, 0.12);
-  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) {
+  for (DeviceTracker* d : {&limb, &controller, &hmd, &calibTk}) {
     DeviceTrackerTestAccess::UpdateOutput(*d);
     EXPECT_NEAR(d->Output().worldFromImu.translation().x(), 0.12, 1e-9);
   }
 
-  // 2. 预测 75% / 防抖 50% / 防飞 50% -> 追踪器加速度权重连续为 50%，防飞门控 = 4.0 sigma，而 HMD 与校准 TK 保持 100% 加速度
-  const OutputTuning midPred = OutputTuning::FromSliders(75.0, 50.0, 50.0);
-  EXPECT_NEAR(midPred.accelerationWeight, 0.5, 1e-9);
+  // 2. Full measured acceleration is invariant across all device roles.
+  const OutputTuning midPred = OutputTuning::FromTrackingSliders(0.0, 50.0, 50.0);
+  EXPECT_TRUE(midPred.reportAcceleration);
   EXPECT_NEAR(midPred.gateSigmaOverride, 4.0, 1e-9);
-  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) d->SetOutputTuning(midPred);
+  for (DeviceTracker* d : {&limb, &controller, &hmd, &calibTk}) d->SetOutputTuning(midPred);
   EXPECT_NEAR(DeviceTrackerTestAccess::Core(limb).Filter().gateSigma, 4.0, 1e-9);
-  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) {
+  EXPECT_NEAR(DeviceTrackerTestAccess::Core(controller).Filter().gateSigma, 4.0, 1e-9);
+  for (DeviceTracker* d : {&limb, &controller, &hmd, &calibTk}) {
     ImuSample imu{};
     imu.time = 60.014;
     imu.accel = {20.0, 9.80665, 0.0};
@@ -682,17 +753,19 @@ TEST(DeviceTrackerOutput, ThreeSlidersOrthogonalFormulasAndExemptionsForHmdAndCa
   const double fullAccelX = hmd.Output().acceleration.x();
   EXPECT_GT(fullAccelX, 15.0);
   EXPECT_NEAR(calibTk.Output().acceleration.x(), fullAccelX, 1e-9);
-  EXPECT_NEAR(limb.Output().acceleration.x(), 0.5 * fullAccelX, 1e-9);
+  EXPECT_NEAR(controller.Output().acceleration.x(), fullAccelX, 1e-9);
+  EXPECT_NEAR(limb.Output().acceleration.x(), fullAccelX, 1e-9);
 
-  // 3. 正交解耦测试：预测 0%（强急停防甩）+ 防抖 0%（零平滑）+ 防飞 100%（强反光剔除 2.8 sigma）
-  const OutputTuning ortho = OutputTuning::FromSliders(0.0, 0.0, 100.0);
+  // 3. Strong overshoot damping works even with pose smoothing off.
+  const OutputTuning ortho = OutputTuning::FromTrackingSliders(100.0, 0.0, 100.0);
   EXPECT_NEAR(ortho.antiOvershootStrength, 0.85, 1e-9);
   EXPECT_NEAR(ortho.gateSigmaOverride, 2.8, 1e-9);
-  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) d->SetOutputTuning(ortho);
+  for (DeviceTracker* d : {&limb, &controller, &hmd, &calibTk}) d->SetOutputTuning(ortho);
   EXPECT_NEAR(DeviceTrackerTestAccess::Core(limb).Filter().gateSigma, 2.8, 1e-9);
+  EXPECT_NEAR(DeviceTrackerTestAccess::Core(controller).Filter().gateSigma, 2.8, 1e-9);
   seedAll(60.50, 0.0, 3.0);
   for (int i = 1; i <= 20; ++i) {
-    for (DeviceTracker* d : {&limb, &hmd, &calibTk}) {
+    for (DeviceTracker* d : {&limb, &controller, &hmd, &calibTk}) {
       ImuSample imu{};
       imu.time = 60.50 + i * 0.004;
       imu.accel = {78.0, 9.80665, 0.0};
@@ -700,20 +773,26 @@ TEST(DeviceTrackerOutput, ThreeSlidersOrthogonalFormulasAndExemptionsForHmdAndCa
       d->OnImu(imu);
     }
   }
-  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) d->Process();
-  // 即使防抖=0%，预测=0% 的去程急停软拴绳仍独立压制普通 TK 削波前冲；HMD 与校准 TK 豁免不限幅
+  for (DeviceTracker* d : {&limb, &controller, &hmd, &calibTk}) d->Process();
+  // Body trackers damp clipped extrapolation; exempt devices remain equal.
   EXPECT_LT(limb.Output().worldFromImu.translation().x(), hmd.Output().worldFromImu.translation().x() - 0.08);
   EXPECT_NEAR(calibTk.Output().worldFromImu.translation().x(), hmd.Output().worldFromImu.translation().x(), 1e-6);
+  EXPECT_NEAR((controller.Output().worldFromImu.translation() - hmd.Output().worldFromImu.translation()).norm(), 0.0, 1e-6);
+  EXPECT_NEAR((controller.Output().velocity - hmd.Output().velocity).norm(), 0.0, 1e-6);
+  EXPECT_NEAR((controller.Output().acceleration - hmd.Output().acceleration).norm(), 0.0, 1e-6);
 
   // 4. 防抖 100%：普通 TK 平滑推进，HMD 与校准 TK 严格 0 延迟单帧直达；取消校准豁免后立即恢复平滑
-  const OutputTuning strongJitter = OutputTuning::FromSliders(50.0, 100.0, 50.0);
-  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) d->SetOutputTuning(strongJitter);
+  const OutputTuning strongJitter = OutputTuning::FromTrackingSliders(0.0, 100.0, 50.0);
+  for (DeviceTracker* d : {&limb, &controller, &hmd, &calibTk}) d->SetOutputTuning(strongJitter);
   seedAll(61.00, 0.0);
-  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) DeviceTrackerTestAccess::UpdateOutput(*d);
+  for (DeviceTracker* d : {&limb, &controller, &hmd, &calibTk}) DeviceTrackerTestAccess::UpdateOutput(*d);
+  DeviceTrackerTestAccess::SetHeldPose(controller, Pose(0.0, 1.0, -2.0, 0.0));
   seedAll(61.01, 0.15);
-  for (DeviceTracker* d : {&limb, &hmd, &calibTk}) DeviceTrackerTestAccess::UpdateOutput(*d);
+  for (DeviceTracker* d : {&limb, &controller, &hmd, &calibTk}) DeviceTrackerTestAccess::UpdateOutput(*d);
   EXPECT_LT(limb.Output().worldFromImu.translation().x(), 0.10);
   EXPECT_NEAR(hmd.Output().worldFromImu.translation().x(), 0.15, 1e-9);
+  EXPECT_NEAR(controller.Output().worldFromImu.translation().x(), 0.15, 1e-9);
+  EXPECT_FALSE(DeviceTrackerTestAccess::HasHeldPose(controller));
   EXPECT_NEAR(calibTk.Output().worldFromImu.translation().x(), 0.15, 1e-9);
 
   calibTk.SetCalibrationExempt(false);
@@ -721,6 +800,11 @@ TEST(DeviceTrackerOutput, ThreeSlidersOrthogonalFormulasAndExemptionsForHmdAndCa
   DeviceTrackerTestAccess::UpdateOutput(calibTk);
   EXPECT_GT(calibTk.Output().worldFromImu.translation().x(), 0.16);
   EXPECT_LT(calibTk.Output().worldFromImu.translation().x(), 0.26);
+
+  seedAll(61.03, 0.30, 0.0, 0.2);
+  for (DeviceTracker* d : {&limb, &controller, &hmd}) DeviceTrackerTestAccess::UpdateOutput(*d);
+  EXPECT_NEAR((controller.Output().worldFromImu.rotation() - hmd.Output().worldFromImu.rotation()).norm(), 0.0, 1e-9);
+  EXPECT_GT((limb.Output().worldFromImu.rotation() - hmd.Output().worldFromImu.rotation()).norm(), 0.01);
 }
 
 TEST(DeviceRole, ComesFromDeviceClassOnly) {
@@ -2375,8 +2459,10 @@ TEST(SessionDeviceOutputTuning, PerSerialOverrideAppliesIndependentlyAndFallsBac
   input->OnDeviceAttached("LHR-WAIST001", kTestTrackerConfig);
   input->OnDeviceAttached("LHR-CHEST002", kTestTrackerConfig);
 
-  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").predictionLevel, 50.0);
-  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-CHEST002").predictionLevel, 50.0);
+  EXPECT_TRUE(session->EffectiveOutputTuning("LHR-WAIST001").reportAcceleration);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").overshootLevel, 0.0);
+  EXPECT_TRUE(session->EffectiveOutputTuning("LHR-CHEST002").reportAcceleration);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-CHEST002").overshootLevel, 0.0);
 
   // Set overrides for attached waist tracker and not-yet-attached foot tracker
   session->SetDeviceOutputTunings({
@@ -2384,21 +2470,26 @@ TEST(SessionDeviceOutputTuning, PerSerialOverrideAppliesIndependentlyAndFallsBac
       {"LHR-FOOT0003", preconfiguredFoot},
   });
 
-  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").predictionLevel, 20.0);
+  EXPECT_TRUE(session->EffectiveOutputTuning("LHR-WAIST001").reportAcceleration);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").overshootLevel, 60.0);
   EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").antiJitterLevel, 85.0);
   EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").antiFlyLevel, 90.0);
-  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-CHEST002").predictionLevel, 50.0);
+  EXPECT_TRUE(session->EffectiveOutputTuning("LHR-CHEST002").reportAcceleration);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-CHEST002").overshootLevel, 0.0);
 
   // Changing global tuning updates non-overridden chest tracker, keeping waist override intact
   session->SetOutputTuning(globalPureStock);
-  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-CHEST002").predictionLevel, 100.0);
+  EXPECT_TRUE(session->EffectiveOutputTuning("LHR-CHEST002").reportAcceleration);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-CHEST002").overshootLevel, 0.0);
   EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-CHEST002").antiJitterLevel, 0.0);
-  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").predictionLevel, 20.0);
+  EXPECT_TRUE(session->EffectiveOutputTuning("LHR-WAIST001").reportAcceleration);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").overshootLevel, 60.0);
   EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").antiJitterLevel, 85.0);
 
   // Newly attached foot tracker immediately inherits its preconfigured override
   input->OnDeviceAttached("LHR-FOOT0003", kTestTrackerConfig);
-  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-FOOT0003").predictionLevel, 75.0);
+  EXPECT_TRUE(session->EffectiveOutputTuning("LHR-FOOT0003").reportAcceleration);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-FOOT0003").overshootLevel, 0.0);
   EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-FOOT0003").antiJitterLevel, 30.0);
   EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-FOOT0003").antiFlyLevel, 65.0);
 
@@ -2406,14 +2497,18 @@ TEST(SessionDeviceOutputTuning, PerSerialOverrideAppliesIndependentlyAndFallsBac
   session->SetDeviceEnabled("LHR-WAIST001", false);
   session->SetDeviceEnabled("LHR-WAIST001", true);
   session->ResetRoom();
-  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").predictionLevel, 20.0);
+  EXPECT_TRUE(session->EffectiveOutputTuning("LHR-WAIST001").reportAcceleration);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").overshootLevel, 60.0);
   EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").antiFlyLevel, 90.0);
-  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-CHEST002").predictionLevel, 100.0);
+  EXPECT_TRUE(session->EffectiveOutputTuning("LHR-CHEST002").reportAcceleration);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-CHEST002").overshootLevel, 0.0);
 
   // Clearing overrides immediately restores all trackers back to global tuning
   session->SetDeviceOutputTunings({});
-  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").predictionLevel, 100.0);
+  EXPECT_TRUE(session->EffectiveOutputTuning("LHR-WAIST001").reportAcceleration);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").overshootLevel, 0.0);
   EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-WAIST001").antiJitterLevel, 0.0);
-  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-FOOT0003").predictionLevel, 100.0);
+  EXPECT_TRUE(session->EffectiveOutputTuning("LHR-FOOT0003").reportAcceleration);
+  EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-FOOT0003").overshootLevel, 0.0);
   EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-FOOT0003").antiFlyLevel, 0.0);
 }

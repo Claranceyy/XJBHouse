@@ -58,9 +58,8 @@ class DeviceTracker {
   // Whether the output carries the acceleration (hosts predict with it; settings.json
   // "acceleration").
   void SetReportAcceleration(bool on) {
-    reportAcceleration_ = on;
-    tuning_.reportAcceleration = on;
-    tuning_.accelerationWeight = on ? 1.0 : 0.0;
+    reportAcceleration_ = tuning_.useSliderTuning || on;
+    tuning_.reportAcceleration = reportAcceleration_;
   }
   // Disable IMU integration for this device (optical-only tracking for a defective IMU).
   void SetImuDisabled(bool on);
@@ -85,8 +84,13 @@ class DeviceTracker {
     ApplyFilterMode();
   }
   bool CalibrationExempt() const { return calibExempt_; }
-  bool IsHmdDevice() const { return !allowHold_ || model_.deviceClass == "hmd"; }
-  bool IsStyleExempt() const { return IsHmdDevice() || calibExempt_; }
+  bool IsHmdDevice() const { return role_ == DeviceRole::Hmd || !allowHold_ || model_.deviceClass == "hmd"; }
+  // Controllers share the HMD output-style exemption in the independent-slider UI. Resolve the
+  // role in Session (including role overrides), not from the model name or raw device_class.
+  // Keep the legacy tuning/replay path unchanged; optical/IMU protection is independent.
+  bool IsStyleExempt() const {
+    return IsHmdDevice() || calibExempt_ || (tuning_.useSliderTuning && role_ == DeviceRole::Controller);
+  }
   void SetSmoothing(double position, double rotation) {
     smoothPosition_ = std::max(0.0, position);
     smoothRotation_ = std::max(0.0, rotation);
@@ -105,12 +109,12 @@ class DeviceTracker {
     tuning_.antiOvershootRotSmoothing = std::clamp(tuning_.antiOvershootRotSmoothing, 0.0, 1.0);
     tuning_.antiOvershootRecovery = std::clamp(tuning_.antiOvershootRecovery, 0.0, 1.0);
     tuning_.antiOvershootStrength = std::clamp(tuning_.antiOvershootStrength, 0.0, 1.0);
-    tuning_.predictionLevel = std::clamp(tuning_.predictionLevel, 0.0, 100.0);
+    tuning_.overshootLevel = std::clamp(tuning_.overshootLevel, 0.0, 100.0);
     tuning_.antiJitterLevel = std::clamp(tuning_.antiJitterLevel, 0.0, 100.0);
     tuning_.antiFlyLevel = std::clamp(tuning_.antiFlyLevel, 0.0, 100.0);
-    tuning_.accelerationWeight = std::clamp(tuning_.accelerationWeight, 0.0, 1.0);
     smoothPosition_ = tuning_.positionSmoothing;
     smoothRotation_ = tuning_.rotationSmoothing;
+    if (tuning_.useSliderTuning) tuning_.reportAcceleration = true;
     reportAcceleration_ = tuning_.reportAcceleration;
     ApplyFilterMode();
     if (!smoothOutput_ || tuning_.mode == OutputSmoothingMode::Off) {
@@ -127,9 +131,9 @@ class DeviceTracker {
     }
   }
   void SetStockFilter(bool on) {
-    if (tuning_.stockFilter == on && !tuning_.useThreeSliders) return;
+    if (tuning_.stockFilter == on && !tuning_.useSliderTuning) return;
     tuning_.stockFilter = on;
-    if (tuning_.useThreeSliders && on) tuning_.antiFlyLevel = 0.0;
+    if (tuning_.useSliderTuning && on) tuning_.antiFlyLevel = 0.0;
     ApplyFilterMode();
   }
   const OutputTuning& CurrentOutputTuning() const { return tuning_; }
@@ -152,7 +156,7 @@ class DeviceTracker {
   // Frames of sorted hits so far, and of those the ones the rotor reference corrected.
   uint64_t SortedFrames() const { return sortedFrames_; }
   uint64_t ReferencedFrames() const { return referencedFrames_; }
-  DeviceTracker(std::string id, TrackedObjectModel model, RoomMap* room);
+  DeviceTracker(std::string id, TrackedObjectModel model, RoomMap* room, DeviceRole role = DeviceRole::Tracker);
 
   void OnBaseConfig(const BaseConfig&, const BaseDynamicState&);
   void OnImu(const ImuSample&);
@@ -202,6 +206,7 @@ class DeviceTracker {
   std::string id_;
   TrackedObjectModel model_;
   RoomMap* room_;
+  DeviceRole role_;
   TrackingSource source_;
   std::unique_ptr<LighthouseDirect> filter_;
   std::array<double, 4> mixedScatter_{};  // SetMixedLightScatter

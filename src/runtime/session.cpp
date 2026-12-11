@@ -348,6 +348,9 @@ class SessionImpl final : public Session, public InputSinkBase {
     bool preinitConnected = false;
     double lastData = -1e300;  // host time
     TrackingState lastState = TrackingState::Disconnected;
+    double coastingSince = -1;  // observed host-clock transition, diagnostic only
+    double coastSummarySince = -1, lastCoastSummary = -1e300;
+    uint64_t coastCount = 0, coastTotalMs = 0, coastMaxMs = 0, coastTracking = 0, coastLost = 0;
     // Light mode (live only): 0 = LH1 pulses, 1 = LH2 words; -1 not set yet.
     int lightMode = -1;
     double modeSince = 0, lastGoodLight = -1e300;  // host time
@@ -386,6 +389,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   void Tick() { if (options_.replayPath.empty()) now_ = std::max(now_, SteadyNow()); }
   void Touch(Device& d, double deviceTime);
   void Process(const DeviceId& id, Device& d);
+  void FlushCoastingDiagnostics(const DeviceId& id, Device& d, bool force = false);
   void ObserveBaseConfig(const DeviceId& id, const BaseConfig& config, const BaseDynamicState& dynamic);
   void ApplyBaseCalibration(const SessionBase& base);
 #ifdef LH_RUNTIME_USB
@@ -886,7 +890,7 @@ bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
     }
     d.imuFromHead = objectFromImu.inverse() * objectFromHead;
     model.serial = id;
-    d.tracker = std::make_unique<DeviceTracker>(id, model, &room_);
+    d.tracker = std::make_unique<DeviceTracker>(id, model, &room_, d.info.role);
     d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
     d.tracker->SetCalibrationExempt(calibExemptDevices_.count(id) > 0);
     d.tracker->SetOutputTuning(EffectiveTuningFor(id));
@@ -986,6 +990,8 @@ void SessionImpl::OnDeviceDetached(const DeviceId& id) {
   auto found = devices_.find(id);
   if (found == devices_.end()) return;
   found->second.attached = false;
+  FlushCoastingDiagnostics(id, found->second, true);
+  found->second.coastingSince = -1;
   if (mixedActive_) found->second.lightMode = -1;  // a device starts in LH1 mode: choose again
   Emit(SessionEventType::DeviceDisconnected, id, id + " disconnected");
 }
@@ -1326,6 +1332,18 @@ void SessionImpl::OnBattery(const DeviceId& id, const BatteryReport& b) {
   found->second.info.charging = charging;
 }
 
+void SessionImpl::FlushCoastingDiagnostics(const DeviceId& id, Device& d, bool force) {
+  if (!d.coastCount || (!force && now_ - d.lastCoastSummary < 10.0)) return;
+  const auto span = std::llround(std::max(0.0, now_ - d.coastSummarySince) * 1000.0);
+  Emit(SessionEventType::Log, id,
+       id + ": coasting diagnostics (" + std::to_string(span) + " ms): " +
+       std::to_string(d.coastCount) + " intervals, total " + std::to_string(d.coastTotalMs) +
+       " ms, max " + std::to_string(d.coastMaxMs) + " ms, ended tracking " +
+       std::to_string(d.coastTracking) + ", lost " + std::to_string(d.coastLost), LogLevel::Info);
+  d.coastCount = d.coastTotalMs = d.coastMaxMs = d.coastTracking = d.coastLost = 0;
+  d.coastSummarySince = -1;
+  d.lastCoastSummary = now_;
+}
 void SessionImpl::Process(const DeviceId& id, Device& d) {
   if (now_ - lastAdvance_ >= 0.01) {
     lastAdvance_ = now_;
@@ -1359,10 +1377,26 @@ void SessionImpl::Process(const DeviceId& id, Device& d) {
   CollectLogs(&d);
   const auto out = d.tracker->Output();
   if (out.state != d.lastState) {
+    // Track completed intervals >=100 ms using counters only. Flush a compact
+    // INFO summary at most every 10 s per device; don't write every transition.
+    if (d.lastState == TrackingState::Coasting && d.coastingSince >= 0) {
+      const double milliseconds = (now_ - d.coastingSince) * 1000.0;
+      if (milliseconds >= 100.0 && std::isfinite(milliseconds)) {
+        const auto ms = static_cast<uint64_t>(std::llround(milliseconds));
+        if (!d.coastCount) d.coastSummarySince = d.coastingSince;
+        ++d.coastCount;
+        d.coastTotalMs += ms;
+        d.coastMaxMs = std::max(d.coastMaxMs, ms);
+        d.coastTracking += out.state == TrackingState::Tracking;
+        d.coastLost += out.state == TrackingState::Lost;
+      }
+    }
+    d.coastingSince = out.state == TrackingState::Coasting ? now_ : -1;
     Emit(SessionEventType::TrackingStateChanged, id,
          id + ": " + ToString(d.lastState) + " -> " + ToString(out.state));
     d.lastState = out.state;
   }
+  FlushCoastingDiagnostics(id, d);
   MaybeSave();
   NotifyUpdate();
 }
@@ -2104,11 +2138,10 @@ void SessionImpl::SetOutputTuning(double positionSmoothing, double rotationSmoot
     std::lock_guard lock(mutex_);
     next = outputTuning_;
   }
-  next.useThreeSliders = false;
+  next.useSliderTuning = false;
   next.positionSmoothing = positionSmoothing;
   next.rotationSmoothing = rotationSmoothing;
   next.reportAcceleration = reportAcceleration;
-  next.accelerationWeight = reportAcceleration ? 1.0 : 0.0;
   SetOutputTuning(next);
 }
 
@@ -2135,10 +2168,10 @@ static OutputTuning SanitizeOutputTuning(OutputTuning tuning) {
   tuning.antiOvershootRotSmoothing = std::clamp(tuning.antiOvershootRotSmoothing, 0.0, 1.0);
   tuning.antiOvershootRecovery = std::clamp(tuning.antiOvershootRecovery, 0.0, 1.0);
   tuning.antiOvershootStrength = std::clamp(tuning.antiOvershootStrength, 0.0, 1.0);
-  tuning.predictionLevel = std::clamp(tuning.predictionLevel, 0.0, 100.0);
+  tuning.overshootLevel = std::clamp(tuning.overshootLevel, 0.0, 100.0);
   tuning.antiJitterLevel = std::clamp(tuning.antiJitterLevel, 0.0, 100.0);
   tuning.antiFlyLevel = std::clamp(tuning.antiFlyLevel, 0.0, 100.0);
-  tuning.accelerationWeight = std::clamp(tuning.accelerationWeight, 0.0, 1.0);
+  if (tuning.useSliderTuning) tuning.reportAcceleration = true;
   return tuning;
 }
 
@@ -2152,11 +2185,11 @@ void SessionImpl::SetOutputTuning(const OutputTuning& rawTuning) {
     d.tracker->SetOutputTuning(EffectiveTuningFor(id));
   }
   char text[320];
-  if (outputTuning_.useThreeSliders) {
+  if (outputTuning_.useSliderTuning) {
     std::snprintf(text, sizeof text,
-                  "output tuning [pred %.0f%% | jitter %.0f%% | fly %.0f%%]: accel %.0f%%, anti %.0f%%, micro %.0f ms, rec %.0f ms, gate %.2f sigma (HMD & calib tracker exempt)",
-                  outputTuning_.predictionLevel, outputTuning_.antiJitterLevel, outputTuning_.antiFlyLevel,
-                  outputTuning_.accelerationWeight * 100, outputTuning_.antiOvershootStrength * 100,
+                  "output tuning [overshoot %.0f%% | smoothing %.0f%% | protection %.0f%%]: full acceleration report, anti %.0f%%, micro %.0f ms, rec %.0f ms, gate %.2f sigma (HMD, controller & calib tracker output-style exempt)",
+                  outputTuning_.overshootLevel, outputTuning_.antiJitterLevel, outputTuning_.antiFlyLevel,
+                  outputTuning_.antiOvershootStrength * 100,
                   outputTuning_.antiOvershootPosSmoothing * 1000, outputTuning_.antiOvershootRecovery * 1000,
                   outputTuning_.gateSigmaOverride);
   } else {
@@ -2320,6 +2353,7 @@ void SessionImpl::SetDeviceImuDisabled(const std::string& serial, bool disabled)
     found->second.tracker->SetImuDisabled(disabled);
     found->second.tracker->Restart();
     found->second.lastState = TrackingState::Disconnected;
+    found->second.coastingSince = -1;
   }
   Emit(SessionEventType::Log, serial, serial + (disabled ? ": IMU disabled (optical-only)" : ": IMU enabled"), LogLevel::Info);
   SaveSettings();
@@ -2339,7 +2373,7 @@ void SessionImpl::SetDeviceEnabled(const std::string& serial, bool enabled) {
       ApplyModelScale(serial, d.info.resourceRoot, &model);
       ApplyLearnedImu(serial, d.info.configJson, &model);
       model.serial = serial;
-      d.tracker = std::make_unique<DeviceTracker>(serial, model, &room_);
+      d.tracker = std::make_unique<DeviceTracker>(serial, model, &room_, d.info.role);
       d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
       d.tracker->SetCalibrationExempt(calibExemptDevices_.count(serial) > 0);
       d.tracker->SetOutputTuning(EffectiveTuningFor(serial));
@@ -2355,6 +2389,7 @@ void SessionImpl::SetDeviceEnabled(const std::string& serial, bool enabled) {
       PushIdentities();
     }
     d.lastState = TrackingState::Disconnected;
+    d.coastingSince = -1;
   }
   Emit(SessionEventType::DeviceEnabledChanged, serial, serial + (enabled ? " enabled" : " disabled"));
   SaveSettings();
@@ -2381,7 +2416,7 @@ void SessionImpl::ResetRoomLocked(const std::string& why) {
     ApplyModelScale(id, d.info.resourceRoot, &model);
     ApplyLearnedImu(id, d.info.configJson, &model);
     model.serial = id;
-    d.tracker = std::make_unique<DeviceTracker>(id, model, &room_);
+    d.tracker = std::make_unique<DeviceTracker>(id, model, &room_, d.info.role);
     d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
     d.tracker->SetCalibrationExempt(calibExemptDevices_.count(id) > 0);
     d.tracker->SetOutputTuning(EffectiveTuningFor(id));
@@ -2395,6 +2430,7 @@ void SessionImpl::ResetRoomLocked(const std::string& why) {
     d.tracker->Source().SetMultiLayout(roomMulti_);   // the room's layout, from the devices before it
     d.multiLayout = roomMulti_;
     d.lastState = TrackingState::Disconnected;
+    d.coastingSince = -1;
   }
   PushIdentities();
   // The new room has only the bases seen from now on: one switched off stays out instead of

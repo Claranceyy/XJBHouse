@@ -1,11 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowDownTrayIcon,
+  ChartBarIcon,
+  ArrowPathIcon,
+  FolderOpenIcon,
   PauseIcon,
   PlayIcon,
   TrashIcon,
 } from '@heroicons/react/20/solid';
-import { sendTelemetryCmd } from '../backend';
+import { sendTelemetryCmd, exportDiagnosticBundle, openDiagnosticBundle, type DiagnosticBundleResult } from '../backend';
+import { SteamVrLogAnalyzer } from '../components/SteamVrLogAnalyzer';
 import { HBadge, HButton, HCard, HSwitch } from '../components/ui';
 import type { TelemetryLog } from '../types';
 
@@ -19,7 +23,10 @@ export function LogsView({
   toast: (msg: string, err?: boolean) => void;
 }) {
   const [showDebug, setShowDebug] = useState(false);
+  const [showSteamVr, setShowSteamVr] = useState(false);
   const [paused, setPaused] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [lastZip, setLastZip] = useState<DiagnosticBundleResult | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const safeLogs = Array.isArray(logs) ? logs : [];
@@ -48,7 +55,11 @@ export function LogsView({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <HButton variant="secondary" size="sm" onClick={() => setShowSteamVr(true)}>
+              <ChartBarIcon className="size-3.5" />
+              XJBHouse 日志分析
+            </HButton>
             <HButton variant="secondary" size="sm" onClick={() => setPaused((p) => !p)}>
               {paused ? (
                 <PlayIcon className="size-3.5 text-emerald-600/90 dark:text-emerald-400/90" />
@@ -62,23 +73,48 @@ export function LogsView({
               清空视图
             </HButton>
             <HButton
-              variant="primary"
-              size="sm"
+              variant="secondary"
+              size="xs"
+              title="保留原有驱动报告功能（SteamVR 在线时，可能包含最新录制及追踪配置）"
               onClick={async () => {
-                try {
-                  await sendTelemetryCmd({ cmd: 'saveReport' });
-                  toast('已请求驱动导出诊断包 (.zip)');
-                } catch (e) {
-                  toast(String(e), true);
-                }
+                try { await sendTelemetryCmd({cmd:'saveReport'}); toast('已请求驱动生成含录制的原始报告'); }
+                catch(e){toast(String(e),true);}
               }}
             >
-              <ArrowDownTrayIcon className="size-3.5" />
-              导出诊断包 (.zip)
+              含录制报告
+            </HButton>
+            <HButton
+              variant="primary"
+              size="sm"
+              disabled={exporting}
+              title="本地导出所有相关日志和诊断快照；包含设备序列号及本机路径，分享前请核对"
+              onClick={async () => {
+                if(exporting)return;
+                setExporting(true);
+                try {
+                  const report=await exportDiagnosticBundle(safeLogs);
+                  setLastZip(report);
+                  toast('诊断 ZIP 已保存：'+report.included+' 个原始文件'+(report.skipped?'，'+report.skipped+' 项需关注':''));
+                } catch(e){toast('导出失败：'+String(e),true);}
+                finally{setExporting(false);}
+              }}
+            >
+              {exporting ? <ArrowPathIcon className="size-3.5 animate-spin" /> : <ArrowDownTrayIcon className="size-3.5" />}
+              {exporting?'正在打包…':'导出诊断包 (.zip)'}
+            </HButton>
+            <HButton size="sm" variant="secondary" onClick={async()=>{
+              try{const path=await openDiagnosticBundle(lastZip?.fileName);toast('已定位：'+path);}
+              catch(e){toast(String(e),true);}
+            }}>
+              <FolderOpenIcon className="size-3.5" /> 打开 ZIP 位置
             </HButton>
           </div>
         </div>
 
+        <div className="shrink-0 border-b border-zinc-900/[0.06] px-4 py-1.5 text-[10.5px] text-zinc-500 dark:border-white/[0.06] dark:text-zinc-400">
+          诊断数据统一存放在 XJBHouse 日志目录 / reports；ZIP 仅在本地生成，含原始日志及追踪配置，请核对后分享。
+          {lastZip && <span className="ml-2 font-mono break-all text-zinc-700 dark:text-zinc-200">最近：{lastZip.fileName} · {(lastZip.bytes/1024/1024).toFixed(2)} MB</span>}
+        </div>
         <div
           ref={scrollRef}
           className="glass-well min-h-0 flex-1 overflow-y-auto border-0 py-3.5 pr-4 pl-2 font-mono text-xs leading-relaxed"
@@ -133,6 +169,7 @@ export function LogsView({
           )}
         </div>
       </HCard>
+      {showSteamVr && <SteamVrLogAnalyzer open={showSteamVr} onClose={() => setShowSteamVr(false)} toast={toast} />}
     </div>
   );
 }

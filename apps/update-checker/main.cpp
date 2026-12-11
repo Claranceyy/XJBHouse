@@ -10,7 +10,7 @@
 // newer than this one, offers it: "Ok" or "Open link" to the release page. No network or
 // no answer within a few seconds: nothing is shown.
 //
-// On Linux every run is logged to ~/.local/share/openhouse/check.log.
+// Every run is logged under the XJBHouse data directory / logs / check.log.
 #include <lh/github.hpp>
 #include <lh/version.hpp>
 
@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -50,20 +51,28 @@ const char* kText =
     "A SteamVR update replaced the openhouse driver.\n\n"
     "Close SteamVR and run the openhouse installer again.";
 
-#ifdef _WIN32
-void Log(const std::string&) {}
-#else
 void Log(const std::string& line) {
+  std::filesystem::path dir;
+#ifdef _WIN32
+  const wchar_t* data = _wgetenv(L"LOCALAPPDATA");
+  if (!data) return;
+  dir = std::filesystem::path(data) / L"xjbhouse" / L"logs";
+  const auto pid = GetCurrentProcessId();
+#else
   const char* data = std::getenv("XDG_DATA_HOME");
   const char* home = std::getenv("HOME");
   if (!data && !home) return;
+  dir = std::filesystem::path(data ? data : std::string(home) + "/.local/share") / "xjbhouse" / "logs";
+  const auto pid = getpid();
+#endif
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
   const auto t = std::time(nullptr);
   char stamp[32];
   std::strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", std::localtime(&t));
-  std::ofstream(std::filesystem::path(data ? data : std::string(home) + "/.local/share") / "openhouse/check.log",
-                std::ios::app)
-      << stamp << " [" << getpid() << "] " << line << std::endl;
+  std::ofstream(dir / "check.log", std::ios::app) << stamp << " [" << pid << "] " << line << std::endl;
 }
+#ifndef _WIN32
 std::string Env(const char* name) {
   const char* v = std::getenv(name);
   return v ? v : "(unset)";

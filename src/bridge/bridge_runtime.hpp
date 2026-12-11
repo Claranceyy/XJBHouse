@@ -4,6 +4,7 @@
 #include <atomic>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -59,21 +60,25 @@ class BackgroundJob {
     logs_.clear();
   }
 
-  bool Start(std::function<bool(BackgroundJob&)> fn, bool pauseUsb = true, bool requireUsbDropped = false) {
+  static std::unique_ptr<lh::platform::FirmwareFlashLock> ReserveFlash() {
+    auto lock = std::make_unique<lh::platform::FirmwareFlashLock>();
+    if (!lock->TryAcquire()) throw std::runtime_error("接收器正由另一项硬件操作使用，请等待完成后再试");
+    return lock;
+  }
+
+  bool Start(std::function<bool(BackgroundJob&)> fn, bool pauseUsb = true, bool requireUsbDropped = false,
+             std::unique_ptr<lh::platform::FirmwareFlashLock> flashLock = {}) {
     std::lock_guard lifecycle(lifecycle_);
     if (running_.load()) return false;
     if (thread_.joinable()) thread_.join();
     // Canonical lock acquisition order: FirmwareFlashLock FIRST, then FirmwareActivity.
-    auto flashLock = std::make_unique<lh::platform::FirmwareFlashLock>();
-    if (!flashLock->TryAcquire()) {
-      throw std::runtime_error(
-          "检测到其他进程或任务（如 SteamVR 后台驱动或其他刷机窗口）正在刷写固件，已拦截并发写入，请等待完成或关闭 SteamVR 后再试");
-    }
+    if (!flashLock) flashLock = ReserveFlash();
     auto activity = std::make_unique<lh::platform::FirmwareActivity>();
     if (!activity->Acquire()) throw std::runtime_error("桌面更新占用维护通道，无法开始硬件任务");
     running_.store(true);
     {
       std::lock_guard lock(mu_);
+      step_ = 0; steps_ = 1; stepLabel_.clear();
       finished_ = false;
       ok_ = false;
       progress_ = 0.0f;
@@ -111,10 +116,46 @@ class BackgroundJob {
     return true;
   }
 
+  void BeginStep(size_t index, size_t count, const std::string& label) {
+    std::lock_guard lock(mu_);
+    step_ = index;
+    steps_ = count;
+    stepLabel_ = std::to_string(index + 1) + "/" + std::to_string(count) + " · " + label + " · ";
+    progress_ = float(index) / count;
+    status_ = stepLabel_ + "正在核对设备";
+    logs_.push_back(status_);
+  }
+
+  void FinishBatch(const std::string& summary) {
+    std::lock_guard lock(mu_);
+    progress_ = 1.0f;
+    status_ = summary;
+    logs_.push_back(summary);
+  }
+
   void Status(float p, const std::string& text) {
     std::lock_guard lock(mu_);
-    progress_ = std::clamp(p, 0.0f, 1.0f);
-    status_ = text;
+    progress_ = (float(step_) + std::clamp(p, 0.0f, 1.0f)) / steps_;
+    status_ = stepLabel_ + text;
+  }
+
+  std::pair<bool, std::string> WaitForWirelessFlash(
+      std::future<std::pair<bool, std::string>>& completion, const std::function<void()>& requestStop,
+      std::chrono::milliseconds timeout = std::chrono::minutes(3)) {
+    if (completion.wait_for(timeout) == std::future_status::ready) return completion.get();
+    requestStop();
+    // The radio worker borrows this job's flash lock and progress callback until it acknowledges completion.
+    try {
+      std::lock_guard lock(mu_);
+      status_ = "无线刷写超时，正在等待接收器停止写入，刷机锁仍在占用";
+      logs_.push_back(status_);
+    } catch (...) {
+      completion.wait();
+      throw;
+    }
+    auto result = completion.get();
+    if (!result.first) result.second = "无线刷写超时，接收器已停止写入。请确认设备固件版本。" + result.second;
+    return result;
   }
 
   void Log(const std::string& line) {
@@ -146,6 +187,8 @@ class BackgroundJob {
   std::atomic<bool> running_{false};
   bool finished_ = false;
   bool ok_ = false;
+  size_t step_ = 0, steps_ = 1;
+  std::string stepLabel_;
   float progress_ = 0.0f;
   std::string status_;
   std::string error_;
@@ -154,6 +197,8 @@ class BackgroundJob {
 };
 
 extern BackgroundJob g_job;
+char* StartOtaBatch(const json& params);
+bool FlashBatchUsbReceiver(BackgroundJob& job, const std::string& serial, int board, bool& skipped);
 extern std::mutex g_scanMutex;
 char* DispatchFirmware(const std::string& method, const json& params);
 }  // namespace xjb::bridge

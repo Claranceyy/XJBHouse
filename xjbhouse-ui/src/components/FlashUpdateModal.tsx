@@ -35,7 +35,11 @@ import {
 } from './BoardBootloaderGuide';
 import { HBadge, HButton, HCollapse, HSegmented, HSelect, HSwitchRow } from './ui';
 
+import { otaCommandTarget, type OtaItem } from '../lib/otaBatch';
+import { OtaBatchList } from './OtaBatchList';
+
 export type FlashTarget =
+  | { kind: 'otaBatch'; items: OtaItem[] }
   | {
       kind: 'dongle';
       dongle: BridgeDongle;
@@ -270,6 +274,8 @@ function buildSuccessSummary(
   }
   if (jobStatusText) return jobStatusText;
   switch (target.kind) {
+    case 'otaBatch':
+      return '批量升级已结束，请查看逐台设备的结果。';
     case 'dongle':
       return `${target.dongle.boardName} (${target.dongle.serial}) 固件刷写完成，正在后台刷新设备状态。`;
     case 'repeater':
@@ -370,6 +376,8 @@ export function FlashUpdateModal({
   const targetKey = useMemo(() => {
     if (!target) return '';
     switch (target.kind) {
+      case 'otaBatch':
+        return 'otaBatch:' + JSON.stringify(target.items.map(otaCommandTarget));
       case 'dongle':
         return `dongle:${target.dongle.serial}`;
       case 'repeater':
@@ -490,6 +498,7 @@ export function FlashUpdateModal({
     const steamvr = effectiveSteamvrRootRef.current;
     const needsDongles =
       currentTarget.kind === 'dongle' ||
+      currentTarget.kind === 'otaBatch' ||
       currentTarget.kind === 'repeater' ||
       currentTarget.kind === 'slotRadio' ||
       currentTarget.kind === 'uf2' ||
@@ -985,6 +994,10 @@ export function FlashUpdateModal({
     const steamvr = synced.steamvrRoot;
 
     switch (target.kind) {
+      case 'otaBatch':
+        await startBridgeJobAfterPreflight(runId, 'firmware.flash_ota_batch',
+          { targets: target.items.map(otaCommandTarget) }, '正在核对升级顺序和设备绑定...');
+        return;
       case 'dongle': {
         await startBridgeJobAfterPreflight(
           runId,
@@ -1019,6 +1032,8 @@ export function FlashUpdateModal({
           {
             serial: target.dongle.serial,
             slot: target.slot.slot,
+            pairId: target.slot.pairId,
+            deviceSerial: target.slot.serial,
           },
           `正在通过接收器 ${target.dongle.serial} 升级槽位 S${target.slot.slot} 无线电...`,
         );
@@ -1192,6 +1207,9 @@ export function FlashUpdateModal({
     }
 
     switch (target.kind) {
+      case 'otaBatch':
+        return { title: '一键 OTA 刷机', subtitle: target.items.length ? `本次升级 · ${target.items.length} 台设备` : '暂无可升级设备',
+          badgeText: '顺序升级', badgeTone: 'amber' as const, stripClass };
       case 'dongle':
         return {
           title: 'Doorman 接收器固件升级',
@@ -1346,8 +1364,14 @@ export function FlashUpdateModal({
   const isWiredKind = target?.kind === 'wired' || target?.kind === 'wiredBootloader';
 
   // Determine whether primary start action is disabled (SteamVR running does NOT disable — clicking force-closes it automatically!)
+  const emptyBatch = target?.kind === 'otaBatch' && !target.items.length;
   const startDisabledReason = useMemo(() => {
     if (!target) return '无目标设备';
+    if (target.kind === 'otaBatch' && !target.items.length) return '没有待升级的在线设备';
+    if (target.kind === 'otaBatch' && target.items.some(item =>
+        item.kind === 'repeater' && !/^[0-9A-F]{16}$/.test(item.deviceSerial))) {
+      return '尚未读到无线中继棒的完整序列号。请关闭此窗口，退出 SteamVR，待设备列表刷新后重试。';
+    }
     if (target.kind === 'dongle' && target.dongle.update?.blocked) {
       return target.dongle.update.blocked;
     }
@@ -1392,7 +1416,7 @@ export function FlashUpdateModal({
   const primaryActionLabel = useMemo(() => {
     if (!target) return '开始刷写';
     const baseVerb =
-      target.kind === 'dongle'
+      target.kind === 'otaBatch' ? `开始升级 ${target.items.length} 台设备` : target.kind === 'dongle'
         ? '开始升级接收器'
         : target.kind === 'repeater'
           ? '开始无线 OTA 升级'
@@ -1410,7 +1434,7 @@ export function FlashUpdateModal({
                     ? '串口 DFU 刷入'
                     : '转为 Doorman';
     const shortVerb =
-      target.kind === 'dongle'
+      target.kind === 'otaBatch' ? `升级 ${target.items.length} 台设备` : target.kind === 'dongle'
         ? '升级接收器'
         : target.kind === 'repeater'
           ? '无线升级'
@@ -1541,7 +1565,7 @@ export function FlashUpdateModal({
                 )}
 
                 {/* SteamVR / Steam Running Warning & Auto Force-Terminate Prompt (ALL flash targets) */}
-                {steamvrActive && (
+                {!emptyBatch && steamvrActive && (
                   <div
                     role="alert"
                     className="flex items-start gap-2.5 rounded-xl bg-amber-500/[0.12] px-3.5 py-2.5 text-xs leading-relaxed ring-1 ring-inset ring-amber-600/28 dark:bg-amber-400/[0.11] dark:ring-amber-300/28"
@@ -1566,7 +1590,7 @@ export function FlashUpdateModal({
                 )}
 
                 {/* Pre-flash SteamVR Driver Auto-Sync Warning Banner */}
-                {canAutoSyncDriver && (
+                {!emptyBatch && canAutoSyncDriver && (
                   <div
                     role="alert"
                     className="flex items-start gap-2.5 rounded-xl bg-amber-500/[0.12] px-3.5 py-3 text-xs leading-relaxed ring-1 ring-inset ring-amber-600/28 dark:bg-amber-400/[0.11] dark:ring-amber-300/28"
@@ -1594,7 +1618,7 @@ export function FlashUpdateModal({
                   </div>
                 )}
 
-                {needsDriverSync && !canAutoSyncDriver && (
+                {!emptyBatch && needsDriverSync && !canAutoSyncDriver && (
                   <div
                     role="alert"
                     className="flex items-start gap-2.5 rounded-xl bg-rose-500/[0.10] px-3.5 py-3 text-xs leading-relaxed ring-1 ring-inset ring-rose-500/25 dark:bg-rose-400/[0.10] dark:ring-rose-400/25"
@@ -1614,6 +1638,8 @@ export function FlashUpdateModal({
                 )}
 
                 {/* Kind-Specific Preflight Controls */}
+                {target.kind === 'otaBatch' && <OtaBatchList items={target.items} />}
+
                 {target.kind === 'dongle' && (
                   <div className="glass-well space-y-2.5 rounded-xl p-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -1830,7 +1856,7 @@ export function FlashUpdateModal({
                 )}
 
                 {/* Disabled Reason Hint */}
-                <HCollapse open={Boolean(startDisabledReason)}>
+                <HCollapse open={!emptyBatch && Boolean(startDisabledReason)}>
                   <div className="rounded-xl bg-zinc-900/[0.045] px-3.5 py-2.5 text-xs font-medium text-zinc-700 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-white/[0.045] dark:text-zinc-300 dark:ring-white/10">
                     {startDisabledReason}
                   </div>
@@ -2004,10 +2030,10 @@ export function FlashUpdateModal({
               {phase === 'preflight' && target && (
                 <>
                   <HButton variant="secondary" size="sm" onClick={onClose}>
-                    取消
+                    {emptyBatch ? '关闭' : '取消'}
                   </HButton>
 
-                  {target.kind === 'basestation' ? (
+                  {emptyBatch ? null : target.kind === 'basestation' ? (
                     <>
                       <HButton
                         variant="amber"

@@ -210,7 +210,7 @@ json BuildStateBaseJson(double time, const SessionSnapshot& snapshot, const std:
   for (const auto& p : doormanDongles) {
     char base[12];
     std::snprintf(base, sizeof base, "%08X", unsigned(p.netBase));
-    json e = {{"serial", p.serial}, {"role", p.role == 1 ? "repeater" : "main"}, {"storedRole", p.storedRole},
+    json e = {{"serial", p.serial}, {"role", p.role == 1 ? "repeater" : "main"}, {"storedRole", p.storedRole}, {"wiredPolling", p.wiredPolling},
               {"netBase", base}, {"board", p.board}, {"auto", p.autoRole}, {"autoMask", p.autoMask},
               {"pairing", p.pairing}};
     if (p.haveRepeaterEnabled) e["repeaterEnabled"] = p.repeaterEnabled;
@@ -219,7 +219,7 @@ json BuildStateBaseJson(double time, const SessionSnapshot& snapshot, const std:
       for (const auto& x : p.repeaters)
         reps.push_back({{"id", x.id}, {"answering", x.answering}, {"lastAnswer", x.lastAnswer},
                         {"asksPerSec", x.asksPerSec}, {"answersPerSec", x.answersPerSec}, {"wireless", x.wireless},
-                        {"serial", x.serial}, {"board", x.board}, {"firmware", x.firmware}, {"state", x.state},
+                        {"serial", x.serial}, {"hardwareId", x.hardwareId}, {"board", x.board}, {"firmware", x.firmware}, {"state", x.state},
                         {"hearsMainRssi", x.hearsMainRssi}, {"heardRssi", x.heardRssi}});
       e["repeaterMask"] = p.mask; e["repeaters"] = reps; e["relaying"] = p.relaying; e["uselessFor"] = p.uselessFor;
     } else {

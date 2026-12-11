@@ -429,6 +429,7 @@ export function mergeDonglesWithTelemetry(
                   ? Math.round(rep.lastAnswer * 1000)
                   : (prev?.msSinceSrep ?? 0xffffffff),
               autoSerial,
+              autoHardwareId: rep?.hardwareId || (prev?.autoSerial === autoSerial ? prev?.autoHardwareId : undefined),
               autoFirmware,
               autoBoard:
                 typeof rep?.board === 'number' && rep.board >= 0
@@ -471,6 +472,7 @@ export function mergeDonglesWithTelemetry(
       haveRole: nextHaveRole,
       role: nextRole,
       storedRole: nextStoredRole,
+      wiredPolling: td ? td.wiredPolling === true : dongle.wiredPolling,
       netBase: nextNetBase,
       mainBase: nextMainBase,
       satMask: nextSatMask,

@@ -1,4 +1,5 @@
 import React from 'react';
+import { appendDiagnosticMessages } from '../backend';
 import { ArrowPathIcon, ExclamationTriangleIcon } from '@heroicons/react/20/solid';
 
 export interface ErrorBoundaryProps {
@@ -35,6 +36,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
       componentStack: info?.componentStack ?? '',
     });
     console.error('[XJBHouse ErrorBoundary]', error, info?.componentStack);
+    appendDiagnosticMessages([{level:'error',text:'ErrorBoundary '+(this.props.scope??'app')+': '+(error.stack??error.message)+'\\n'+(info.componentStack??'')}]);
     this.props.onError?.(error, info);
   }
 

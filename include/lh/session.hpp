@@ -236,6 +236,7 @@ struct DoormanChannelPolicy {
     bool lockManual = false;     // true = disable firmware auto-drop inside `home`
     bool operator==(const HopTuning&) const = default;
   };
+  std::array<std::string, 2> wiredPair{};         // USB serials of two independent polling receivers
   uint16_t globalBlacklist = 0;                 // excluded across all dongles (unless overridden)
   std::map<std::string, DongleRule> dongles;    // per-dongle overrides, keyed by USB serial ("OHDG-...")
   HopTuning tuning;                             // firmware adaptive-hopping thresholds (cmd 0x30, fw 0x0034+)
@@ -317,42 +318,48 @@ struct OutputTuning {
   // 原版滤波热开关（旧接口兼容）：关闭非原版 EKF 补丁与输出平滑，保留 120 ms 2.0 收光等待。
   bool stockFilter = false;
 
-  // 三维正交滑条模式（预测 / 防抖 / 防飞，各 0..100%）：
-  // 启用后 HMD 与空间校准基准追踪器自动豁免防抖平滑/静止锁/急停限幅并保持 100% 二阶加速度预测。
-  bool useThreeSliders = false;
-  double predictionLevel = 50.0;      // 0% 急停防甩 <-> 50% 均衡标准 <-> 100% 满预测跟手
-  double antiJitterLevel = 50.0;      // 0% 关闭直出 <-> 50% 均衡推荐 <-> 100% 强力稳态
-  double antiFlyLevel = 50.0;         // 0% 关闭原版 <-> 50% 标准抗反光 <-> 100% 强力防飞
-  double accelerationWeight = 1.0;    // 0..1 (连续缩放线性加速度上报)
+  // Output tuning: overshoot damping, pose smoothing, and tracking-anomaly protection.
+  // All devices report full linear acceleration; HMD, controllers and calibration
+  // references bypass the first two output-style controls.
+  bool useSliderTuning = false;
+  double overshootLevel = 0.0;       // 0..100% of available overshoot damping (max strength 0.85)
+  double antiJitterLevel = 50.0;      // pose smoothing and still-hold
+  double antiFlyLevel = 50.0;         // filter anomaly protection
   double gateSigmaOverride = 4.0;     // >0 时单行野值剔除门限 (sigma)
   double frameRejectMove = 0.10;      // m: 单帧异常跳变整帧拒绝门限
   double blindMaxSpeed = 6.0;         // m/s: 失光 >100ms 盲飞速度上限
   double blindFade = 0.20;            // s: 失光盲飞衰减时间常数
   double refusedLightReset = 0.50;    // s: 连续拒光快速重捕阈值
 
+  static double ClampSliderPercent(double v, double fallback = 50.0) {
+    return std::clamp(std::isfinite(v) ? v : fallback, 0.0, 100.0);
+  }
+
+  // Compatibility for the old 02 prediction slider. Only its overshoot-damping
+  // half remains configurable; acceleration reporting is now always complete.
   static OutputTuning FromSliders(double predictionPct, double antiJitterPct, double antiFlyPct) {
-    const auto clampPct = [](double v) { return std::clamp(std::isfinite(v) ? v : 50.0, 0.0, 100.0); };
-    const double predPct = clampPct(predictionPct);
-    const double jitterPct = clampPct(antiJitterPct);
-    const double flyPct = clampPct(antiFlyPct);
-    const double p = predPct / 100.0;
+    const double p = ClampSliderPercent(predictionPct);
+    return FromTrackingSliders(std::clamp(100.0 - 2.0 * p, 0.0, 100.0), antiJitterPct, antiFlyPct);
+  }
+
+  static OutputTuning FromTrackingSliders(double overshootPct, double antiJitterPct, double antiFlyPct) {
+    const double overPct = ClampSliderPercent(overshootPct, 0.0);
+    const double jitterPct = ClampSliderPercent(antiJitterPct);
+    const double flyPct = ClampSliderPercent(antiFlyPct);
     const double j = jitterPct / 100.0;
     const double f = flyPct / 100.0;
 
     OutputTuning t;
-    t.useThreeSliders = true;
-    t.predictionLevel = predPct;
+    t.useSliderTuning = true;
+    t.overshootLevel = overPct;
     t.antiJitterLevel = jitterPct;
     t.antiFlyLevel = flyPct;
 
-    // 1. 预测滑条：50% 为标准一阶预测；往右平滑拉满二阶加速度预测；往左平滑拉起急停软拴绳与遮挡刹车
-    const double wAccel = std::clamp(2.0 * p - 1.0, 0.0, 1.0);
-    const double kAnti = 0.85 * std::clamp(1.0 - 2.0 * p, 0.0, 1.0);
-    t.accelerationWeight = wAccel;
-    t.reportAcceleration = (wAccel > 1e-6);
-    t.antiOvershootStrength = kAnti;
+    // Report measured acceleration without changing host/application prediction.
+    t.reportAcceleration = true;
+    t.antiOvershootStrength = 0.85 * overPct / 100.0;
 
-    // 2. 防抖滑条：0% 彻底关闭平滑直出；>0% 连续调节微抖平滑与归位收口
+    // Pose smoothing: 0 bypasses smoothing/still-hold; >0 adjusts glide and recovery.
     if (j <= 1e-4) {
       t.mode = OutputSmoothingMode::Off;
       t.positionSmoothing = t.rotationSmoothing = 0.0;

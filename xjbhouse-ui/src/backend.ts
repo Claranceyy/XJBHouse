@@ -13,6 +13,34 @@ export function formatBridgeError(err: unknown): string {
 }
 
 
+export interface DiagnosticBundleResult {
+  fileName: string;
+  path: string;
+  directory: string;
+  included: number;
+  skipped: number;
+  bytes: number;
+}
+
+export async function exportDiagnosticBundle(logs: TelemetryLog[]): Promise<DiagnosticBundleResult> {
+  if (!hasTauri()) throw new Error('浏览器预览无法导出本机真实诊断 ZIP，请使用桌面版。');
+  return invoke<DiagnosticBundleResult>('xjb_diagnostics_export', { logs: logs.slice(-600) });
+}
+
+export async function openDiagnosticBundle(fileName?: string): Promise<string> {
+  if (!hasTauri()) throw new Error('浏览器预览无法打开本机文件。');
+  return invoke<string>('xjb_diagnostics_open_report', { fileName: fileName ?? null });
+}
+
+export function appendDiagnosticMessages(entries: Array<{ level: string; text: string }>): void {
+  if (!hasTauri() || !entries.length) return;
+  const time = Date.now();
+  // Persist only UI-origin messages; the driver's own on-disk stream is not duplicated.
+  for (let i=0; i<entries.length; i+=100) {
+    const batch=entries.slice(i,i+100).map(e=>({level:e.level,text:e.text.slice(0,4096),time_ms_utc:time}));
+    void invoke('xjb_diagnostics_ui_messages',{entries:batch}).catch(()=>{});
+  }
+}
 export async function getAppInfo(): Promise<AppInfo> {
   if (!hasTauri()) {
     const searchParams =

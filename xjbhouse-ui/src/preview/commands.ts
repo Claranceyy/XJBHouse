@@ -1,3 +1,5 @@
+import { TRACKING_KEYS, readTrackingConfig } from '../lib/trackingTuningValues';
+import { collectOtaItems, otaCommandTarget } from '../lib/otaBatch';
 import {
   popcount16,
   syncMockActiveMask,
@@ -31,26 +33,7 @@ function clampMockPct(v: unknown, fb = 50): number {
 
 function readMockTrackingConfig(st: WebPreviewState): SavedTrackingConfig {
   const s = st.telemetry.settings ?? {};
-  const gp = clampMockPct(s.predictionLevel, 50);
-  const gj = clampMockPct(s.antiJitterLevel, 50);
-  const gf = clampMockPct(s.antiFlyLevel, 50);
-  const dtRaw = (s.deviceTuning as Record<string, DeviceTuningEntry> | undefined) ?? {};
-  const dt: Record<string, DeviceTuningEntry> = {};
-  for (const [k, v] of Object.entries(dtRaw)) {
-    const ser = k.trim().toUpperCase();
-    if (!ser || !v) continue;
-    dt[ser] = {
-      predictionLevel: clampMockPct(v.predictionLevel, gp),
-      antiJitterLevel: clampMockPct(v.antiJitterLevel, gj),
-      antiFlyLevel: clampMockPct(v.antiFlyLevel, gf),
-    };
-  }
-  return {
-    predictionLevel: gp,
-    antiJitterLevel: gj,
-    antiFlyLevel: gf,
-    deviceTuning: dt,
-  };
+  return readTrackingConfig(s);
 }
 
 function applyMockTrackingPatch(
@@ -68,16 +51,14 @@ function applyMockTrackingPatch(
   const singleKey = typeof params.key === 'string' ? params.key : '';
 
   if (action === 'set_global') {
-    for (const k of ['predictionLevel', 'antiJitterLevel', 'antiFlyLevel'] as const) {
+    for (const k of TRACKING_KEYS) {
       if (typeof patch[k] === 'number') s[k] = clampMockPct(patch[k], cur[k]);
     }
     if (
-      (singleKey === 'predictionLevel' ||
-        singleKey === 'antiJitterLevel' ||
-        singleKey === 'antiFlyLevel') &&
+      TRACKING_KEYS.some((k) => k === singleKey) &&
       typeof params.value === 'number'
     ) {
-      s[singleKey] = clampMockPct(params.value, cur[singleKey]);
+      s[singleKey] = clampMockPct(params.value, cur[singleKey as keyof DeviceTuningEntry]);
     }
     return readMockTrackingConfig(st);
   }
@@ -99,20 +80,19 @@ function applyMockTrackingPatch(
   const entry: DeviceTuningEntry = dtMap[ser]
     ? { ...dtMap[ser] }
     : {
-        predictionLevel: cur.predictionLevel,
+        overshootLevel: cur.overshootLevel,
         antiJitterLevel: cur.antiJitterLevel,
         antiFlyLevel: cur.antiFlyLevel,
       };
-  for (const k of ['predictionLevel', 'antiJitterLevel', 'antiFlyLevel'] as const) {
+  for (const k of TRACKING_KEYS) {
     if (typeof patch[k] === 'number') entry[k] = clampMockPct(patch[k], entry[k]);
   }
   if (
-    (singleKey === 'predictionLevel' ||
-      singleKey === 'antiJitterLevel' ||
-      singleKey === 'antiFlyLevel') &&
+    TRACKING_KEYS.some((k) => k === singleKey) &&
     typeof params.value === 'number'
   ) {
-    entry[singleKey] = clampMockPct(params.value, entry[singleKey]);
+    const key = singleKey as keyof DeviceTuningEntry;
+    entry[key] = clampMockPct(params.value, entry[key]);
   }
   dtMap[ser] = entry;
   s.deviceTuning = dtMap;
@@ -233,10 +213,23 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
         typeof window !== 'undefined' &&
         new URLSearchParams(window.location.search).get('stock') === '1';
       return {
+        wiredPair: [...st.wiredPair],
         dongles: stockPreview
           ? []
           : [cloneMockDongle(d), ...st.extraDongles.map(cloneMockDongle)],
       } as unknown as T;
+    }
+
+    case 'dongles.set_wired_pair': {
+      const next = params.enabled ? [String(params.first), String(params.second)] : [];
+      const receivers = [d, ...st.extraDongles];
+      if (next.length && (next[0] === next[1] || !next.every(s => receivers.some(r => r.open && r.serial === s))))
+        throw new Error('请选择两根不同的 USB 接收器');
+      st.wiredPair = next;
+      for (const receiver of receivers) {
+        receiver.wiredPolling = next.includes(receiver.serial);
+      }
+      return { ok: true } as T;
     }
 
     case 'dongles.set_name': {
@@ -1025,6 +1018,39 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
       }) as unknown as T;
     }
 
+    case 'firmware.flash_ota_batch': {
+      const connected = [d, ...st.extraDongles];
+      const available = collectOtaItems(connected, st.wiredPair);
+      const selected = params.targets as ReturnType<typeof otaCommandTarget>[];
+      if (!Array.isArray(selected) || !selected.length) throw new Error('请选择至少一台可升级设备');
+      const items = available.filter(item => selected.some(target => {
+        const expected = otaCommandTarget(item);
+        return Object.entries(expected).every(([key, value]) => Reflect.get(target, key) === value);
+      }));
+      if (items.length !== selected.length) throw new Error('设备绑定已变化，请刷新');
+      return startMockFlashJob(st, {
+        steps: items.map((item, i) => ({ progress: (i + 0.7) / items.length, statusText: `${i + 1}/${items.length} · ${item.label}`, log: `${item.serial} · ${item.label} · 正在升级` })),
+        ok: true, finalStatusText: `已确认升级 ${items.length} 台，待开机 0 台，已跳过 0 台`,
+        finalLogs: items.map(item => item.label + ' · 已验证版本'),
+        onFinish: () => {
+          for (const item of items) {
+            const owner = connected.find(x => x.serial === item.serial)!;
+            if (item.kind === 'receiver' && owner.update) {
+              owner.firmware = item.next; owner.update.ext = owner.update.packagedExt; owner.update.available = false;
+            } else if (item.kind === 'repeater') {
+              const relay = owner.relaySats.find(x => x.id === item.satId)!;
+              relay.autoFirmware = item.next; relay.updateAvailable = false;
+            } else if (item.kind === 'tracker') {
+              const slot = owner.slots.find(x => x.slot === item.slot)!;
+              slot.radio = slot.storedRadio = item.next; slot.radioUpdate = slot.radioIncompatible = false;
+              const rx = st.telemetry.receivers.find(x => x.slot === item.slot && x.connected === item.deviceSerial);
+              if (rx) { rx.radio = item.next; rx.radioOld = rx.radioIncompatible = false; }
+            }
+          }
+        },
+      }) as unknown as T;
+    }
+
     case 'firmware.flash_wireless':
       return startMockFlashJob(st, {
         steps: [
@@ -1629,6 +1655,8 @@ export function mockHandleTelemetryCmd(command: Record<string, unknown>): number
   }
   if (command.cmd === 'set' && typeof command.key === 'string' && st.telemetry.settings) {
     st.telemetry.settings[command.key] = command.value;
+  } else if (command.cmd === 'setTrackingTuning') {
+    applyMockTrackingPatch(st, { ...command, action: 'set_global' });
   } else if (command.cmd === 'setDeviceTuning') {
     applyMockTrackingPatch(st, { ...command, action: 'set_device' });
   } else if (command.cmd === 'clearDeviceTuning') {

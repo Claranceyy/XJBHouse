@@ -224,32 +224,7 @@ fs::path NewestRecording(const fs::path& dir) {
 }  // namespace
 
 std::string BugReportDirectory() {
-#ifdef _WIN32
-  PWSTR path = nullptr;
-  std::string documents;
-  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &path))) {
-    try {
-      documents = Utf8(fs::path(path));
-    } catch (const std::exception&) {  // not in the code page: the home fallback below
-    }
-  }
-  CoTaskMemFree(path);
-  if (documents.empty()) documents = platform::Home() + "/Documents";
-#else
-  std::string documents;
-  // ~/.config/user-dirs.dirs: XDG_DOCUMENTS_DIR="$HOME/Documents" (localized names too).
-  const std::string config = platform::Env("XDG_CONFIG_HOME").empty() ? platform::Home() + "/.config"
-                                                                       : platform::Env("XDG_CONFIG_HOME");
-  std::ifstream dirs(config + "/user-dirs.dirs");
-  for (std::string line; std::getline(dirs, line);)
-    if (line.rfind("XDG_DOCUMENTS_DIR=", 0) == 0) {
-      documents = line.substr(18);
-      documents.erase(std::remove(documents.begin(), documents.end(), '"'), documents.end());
-      if (documents.rfind("$HOME", 0) == 0) documents = platform::Home() + documents.substr(5);
-    }
-  if (documents.empty()) documents = platform::Home() + "/Documents";
-#endif
-  return documents + "/openhouse reports";
+  return platform::DataDirectory() + "/logs/reports";
 }
 
 namespace {
@@ -283,13 +258,38 @@ std::string SaveBugReportOnce(const BugReportOptions& options, std::string* erro
     if (fs::exists(poses, ec)) files.push_back({"recording/" + Utf8(poses.filename()), poses});
   }
   const fs::path logs = platform::FsPath(platform::SteamRoot()) / "logs";
-  for (const char* name : {"vrserver.txt", "vrserver.previous.txt"})
-    files.push_back({std::string("steamvr/") + name, logs / name});
+  // Collect all relevant SteamVR components, not just vrserver. Do not include
+  // unrelated Steam account/content logs, previous ZIPs or raw memory dumps.
+  for (fs::directory_iterator it(logs, fs::directory_options::skip_permission_denied, ec), end;
+       !ec && it != end; it.increment(ec)) {
+    const auto name = Utf8(it->path().filename());
+    const bool vr = name.starts_with("vr") || name.starts_with("driver_") ||
+                    name.starts_with("lighthouse") || name.starts_with("openvr") || name.starts_with("steamvr") ||
+                    name.starts_with("watchman") || name == "basestation_wireless.txt" || name == "controller.txt";
+    if (it->is_regular_file(ec) && !it->is_symlink(ec) &&
+        ((vr && (name.ends_with(".txt") || name.ends_with(".log"))) ||
+         name == "vrhw_steamvr.vdf" || name == "vrhw_usb.vdf" ||
+         (name.starts_with("index.") && name.ends_with(".vrstats")) ||
+         (name.starts_with("vrlink_aftm_") && name.ends_with(".csv"))))
+      files.push_back({"steamvr/logs/" + name, it->path()});
+    ec.clear();
+  }
+  ec.clear();
   const fs::path ourLogs = platform::FsPath(platform::DataDirectory()) / "logs";
-  for (const char* name : {"openhouse.txt", "openhouse.previous.txt"})
-    files.push_back({std::string("logs/") + name, ourLogs / name});
-  for (const auto& e : fs::directory_iterator(ourLogs, ec))   // the apps' crash records (common/crash_log.hpp)
-    if (Utf8(e.path().filename()).ends_with("-crash.txt")) files.push_back({"logs/" + Utf8(e.path().filename()), e.path()});
+  for (fs::recursive_directory_iterator it(ourLogs, fs::directory_options::skip_permission_denied, ec), end;
+       !ec && it != end; it.increment(ec)) {
+    const auto name = Utf8(it->path().filename());
+    if (it->is_directory(ec) && (name == "reports" || it->is_symlink(ec))) {
+      it.disable_recursion_pending();
+    } else if (it->is_regular_file(ec) && !it->is_symlink(ec) &&
+               (name.ends_with(".txt") || name.ends_with(".log") || name.ends_with(".jsonl") ||
+                name.ends_with(".json") || name.ends_with(".log.gz") || name.ends_with(".jsonl.gz") || name.ends_with(".txt.gz"))) {
+      const auto relative = it->path().lexically_relative(ourLogs).generic_u8string();
+      files.push_back({"logs/" + std::string(relative.begin(), relative.end()), it->path()});
+    }
+    ec.clear();
+  }
+  ec.clear();
 
   std::ostringstream info;
   info << "openhouse " << kVersion << "\n"
@@ -313,7 +313,7 @@ std::string SaveBugReportOnce(const BugReportOptions& options, std::string* erro
     if (all.is_object()) {
       nlohmann::json kept = nlohmann::json::object();
       for (const auto& [key, value] : all.items())
-        if (key == "steamvr" || key == "lighthouse" || key.rfind("driver_", 0) == 0) kept[key] = value;
+        if (key == "steamvr" || key == "lighthouse" || key == "trackers" || key.rfind("driver_", 0) == 0) kept[key] = value;
       vrsettings = kept.dump(2);
     }
   }

@@ -56,7 +56,7 @@ std::mutex g_mutex;
 NoticeState g_notice;
 
 void Log(const std::string& line) {
-  const fs::path dir = lh::platform::FsPath(lh::platform::DataDirectory());
+  const fs::path dir = lh::platform::FsPath(lh::platform::DataDirectory()) / "logs";
 #ifdef _WIN32
   const auto pid = GetCurrentProcessId();
 #else

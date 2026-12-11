@@ -1,4 +1,5 @@
 #include "dongle.hpp"
+#include "common/doorman_ota_slot.hpp"
 #include "common/radio_image.hpp"
 #include "doorman_versions.h"
 
@@ -172,6 +173,8 @@ void ParseHopTuningReply(DongleState& st, const uint8_t* d) {
 
 void ApplyXjbRfFlashReply(DongleState& st, const uint8_t* d) {
   st.xjbExtension = d[0];
+  st.wiredArmed = d[0] >= 3 && d[12] != 0;
+  st.wiredRounds = d[0] >= 3 ? Rd32(d + 13) : 0;
   st.xjbFlashSupported = (d[0] >= 1);
   if (!st.xjbFlashSupported) return;
   const uint16_t saved = uint16_t(d[2] | (d[3] << 8));
@@ -200,8 +203,8 @@ void ApplyXjbRfFlashReply(DongleState& st, const uint8_t* d) {
 double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 // ---------------------------------------------------------------------------------------------
-Dongle::Dongle(std::array<std::string, kInterfaces> paths, std::string serial, bool streamCapture)
-    : paths_(std::move(paths)),
+Dongle::Dongle(std::array<std::string, kInterfaces> paths, std::string serial, bool streamCapture, ControlLockOwner controls)
+    : controlOwner_(controls), paths_(std::move(paths)),
       serial_(std::move(serial)),
       streamCapture_(streamCapture),
       autoIdentify_(streamCapture) {
@@ -227,7 +230,18 @@ DongleState Dongle::Snapshot() const {
   return copy;
 }
 
-void Dongle::Queue(std::function<void()> action, Done done) {
+void Dongle::Queue(std::function<void()> action, Done done, bool takesFlashLock) {
+  if (controlOwner_ == ControlLockOwner::Worker && !takesFlashLock) {
+    action = [this, action = std::move(action), done] {
+      lh::platform::FirmwareFlashLock control;
+      if (!control.TryAcquire()) {
+        if (done) done(false, "接收器正在维护中");
+        else Note("接收器正在维护中", true);
+        return;
+      }
+      action();
+    };
+  }
   {
     std::lock_guard lock(actionMutex_);
     if (!queueClosed_ && !stop_.load() && alive_.load()) {
@@ -1067,6 +1081,9 @@ void Dongle::PollRepeater(double now) {
       char b[9];
       std::snprintf(b, sizeof b, "%08X", unsigned(Rd32(e + 4)));
       x.serial = Rd32(e + 4) ? b : "";
+      char full[17];
+      std::snprintf(full, sizeof full, "%08X%08X", unsigned(Rd32(e + 4)), unsigned(Rd32(e + 8)));
+      x.hardwareId = x.serial.empty() ? "" : full;
       x.board = e[12]; x.firmware = e[13] | e[14] << 8; x.state = e[16]; x.hearsMainRssi = e[15] ? -int(e[15]) : 0;
     }
     for (int k = 0; k < kMaxRepeaters; ++k) {
@@ -1159,7 +1176,8 @@ std::vector<uint8_t> Dongle::RepeaterCommand(int satId, const std::vector<uint8_
 }
 
 void Dongle::RepeaterBankUpdate(int satId, std::function<std::vector<uint8_t>(int, bool, int)> image,
-                                std::function<void(float)> progress, Done done, bool callerHoldsFlashLock) {
+                                std::function<void(float)> progress, Done done, bool callerHoldsFlashLock,
+                                std::string expectedId, int expectedBoard, uint16_t targetVersion) {
   Queue([=, this] {
     // Canonical lock acquisition order: FirmwareFlashLock FIRST, then FirmwareActivity.
     lh::platform::FirmwareFlashLock flashLock;
@@ -1182,6 +1200,23 @@ void Dongle::RepeaterBankUpdate(int satId, std::function<std::vector<uint8_t>(in
     const bool repSoftDevice = info[3 + 6] != 0;
     const int repRunningBank = int(info[3 + 59]);
     const auto* repBoard = lh::doorman_boards::FindExact(repBoardId, repSoftDevice);
+    const uint32_t hi = Rd32(info.data() + 3 + 24), lo = Rd32(info.data() + 3 + 20);
+    auto sameRoute = [&] {
+      if (expectedId.empty()) return true;
+      Reply page;
+      const uint8_t query[] = {2, 0};
+      if (!Command(kRelayStats, query, sizeof query, &page) || page.status != 0) return false;
+      const auto* entry = page.data.data() + 1 + satId * 20;
+      return Rd32(entry + 4) == hi && Rd32(entry + 8) == lo;
+    };
+    if (!expectedId.empty()) {
+      char fullId[17];
+      std::snprintf(fullId, sizeof fullId, "%08X%08X", unsigned(hi), unsigned(lo));
+      if (expectedId != fullId || (!hi && !lo) || expectedBoard != repBoardId ||
+          (repRunningBank != 1 && repRunningBank != 2) || !repBoard || repBoard->indexRadio || !sameRoute())
+        return fail("中继器绑定、板型或分区已变化");
+      if ((info[7] | info[8] << 8) >= targetVersion) return finish(true, "current");
+    }
     if (!repBoard) return fail("unsupported repeater board or SoftDevice variant");
     std::vector<uint8_t> img = image(repBoardId, repSoftDevice, repRunningBank);
     if (img.size() < 1024) return fail("its firmware is missing next to the app");
@@ -1196,6 +1231,7 @@ void Dongle::RepeaterBankUpdate(int satId, std::function<std::vector<uint8_t>(in
     for (int b = 0; b < 4; ++b) begin.push_back(uint8_t(size >> (8 * b)));
     for (int b = 0; b < 4; ++b) begin.push_back(uint8_t(crc >> (8 * b)));
     // it erases first, its radio stopped for seconds: it comes back and answers then
+    if (!sameRoute()) return fail("中继器归属已变化，已中止写入");
     auto r = RepeaterCommand(satId, begin, 30);
     if (r.size() < 3 || r[2] != 0) return fail("the repeater didn't start the update");
     if (r.size() < 7) return fail("repeater bank begin reply missing target bank address");
@@ -1212,16 +1248,30 @@ void Dongle::RepeaterBankUpdate(int satId, std::function<std::vector<uint8_t>(in
       w.insert(w.end(), img.begin() + off, img.begin() + off + n);
       bool ok = false;
       for (int attempt = 0; attempt < 5 && !ok; ++attempt) {   // the same bytes again: harmless
+        if (!sameRoute()) return fail("中继器归属已变化，已中止写入");
         r = RepeaterCommand(satId, w, 2);
         ok = r.size() >= 3 && r[2] == 0;
       }
       if (!ok) return fail("sending failed at byte " + std::to_string(off) + " (weak signal?); it keeps its firmware");
       if (progress) progress(float(off + n) / float(size));
     }
+    if (!sameRoute()) return fail("中继器归属已变化，已中止提交");
     r = RepeaterCommand(satId, {lh::dongle_bank::kCommit, 0x82}, 5);
     if (r.size() < 3 || r[2] != 0) return fail("the new firmware didn't check out; it keeps its firmware");
+    if (!expectedId.empty()) {
+      const double deadline = Now() + 12;
+      do {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        auto check = RepeaterCommand(satId, {0x01, 0x80}, 1);
+        if (check.size() >= 63 && check[2] == 0 && std::memcmp(check.data() + 3, "OHDG", 4) == 0 &&
+            Rd32(check.data() + 27) == hi && Rd32(check.data() + 23) == lo && check[60] == repBoardId &&
+            (check[7] | check[8] << 8) == targetVersion && check[62] != repRunningBank && sameRoute())
+          return finish(true, "verified");
+      } while (alive_ && !stop_ && Now() < deadline);
+      return fail("中继器已提交固件，未确认原设备重启后的版本");
+    }
     finish(true, "Done: the repeater restarts with the new firmware");
-  }, done);
+  }, done, /*takesFlashLock=*/true);
 }
 
 void Dongle::SetRepeaterMode(bool on, Done done) {
@@ -1342,6 +1392,27 @@ void Dongle::Pair(int seconds, int slot, Done done) {
   }, done);
 }
 
+void Dongle::CheckWiredBindings(std::vector<std::string>& ids, Done done) {
+  Queue([this, &ids, done] {
+    Reply reply;
+    const uint8_t get = XJB_RF_SUB_GET;
+    if (!Command(XJB_CMD_RF_FLASH, &get, 1, &reply) || reply.data[0] < 3)
+      return done(false, "有线中继需要两根支持扩展 v3 的接收器");
+    if (!reply.data[17]) return done(false, "接收器无线电忙或已手动绑定无线中继，请先解除后重试");
+    const int slots = reply.data[18];
+    if (slots < 1 || slots > kSlots) return done(false, "接收器返回了无效的槽位数");
+    for (uint8_t first = 0; first < slots; first += 6) {
+      if (!Command(kSlotsCmd, &first, 1, &reply)) return done(false, "读取接收器绑定列表失败，请刷新重试");
+      if (reply.data[60] & 1) return done(false, "请先结束配对，再启用有线中继");
+      for (int i = 0; i < 6 && first + i < slots; ++i) {
+        const uint8_t* entry = reply.data.data() + 10 * i;
+        if (entry[0]) ids.push_back(Hex(entry + 2, 8));
+      }
+    }
+    done(true, {});
+  }, done);
+}
+
 void Dongle::StopPairing(Done done) {
   Queue([=, this] {
     const uint8_t a[2] = {0, 0};
@@ -1444,6 +1515,8 @@ void Dongle::PollDiag(double now) {
   }
   if (diagMode_ == DiagMode::Passive) return;
   if (now < nextDiagRf_) return;
+  lh::platform::FirmwareFlashLock scan;
+  if (!scan.TryAcquire(0)) { nextDiagRf_ = now + 0.25; return; }
   std::vector<uint8_t> sweep;
   if (!RunOneScanSweep(&sweep)) {
     nextDiagRf_ = Now() + 0.15;
@@ -1895,7 +1968,7 @@ void Dongle::BankUpdate(std::vector<uint8_t> image, std::function<void(float)> p
     }
     if (!Command(lh::dongle_bank::kCommit, nullptr, 0, &r, 2000) || r.status) return finish(false, "the new firmware didn't check out");
     finish(true, "Done: the dongle restarts with the new firmware");
-  }, done);
+  }, done, /*takesFlashLock=*/true);
 }
 
 std::vector<uint8_t> Dongle::AirRequest(int slot, char sub, const std::string& payload,
@@ -1918,14 +1991,9 @@ std::vector<uint8_t> Dongle::AirRequest(int slot, char sub, const std::string& p
   return airDone_ ? airReply_ : std::vector<uint8_t>();
 }
 
-void Dongle::UpdateRadio(int slot, std::string image, uint32_t version, std::function<void(float)> progress, Done done,
-                         bool callerHoldsFlashLock) {
-  std::string pair;
-  {
-    std::lock_guard lock(mutex_);
-    if (slot >= 0 && slot < state_.slotCount && slot < kSlots) pair = state_.slots[size_t(slot)].pairId;
-  }
-  if (pair.empty() || pair == "0000000000000000") { if (done) done(false, "no identified paired device"); return; }
+void Dongle::UpdateRadio(int slot, std::string pair, std::string image, uint32_t version, std::function<void(float)> progress, Done done,
+                         bool callerHoldsFlashLock, bool upgradeOnly) {
+  if (slot < 0 || slot >= kSlots || pair.empty() || pair == "0000000000000000") { if (done) done(false, "no identified paired device"); return; }
   Queue([=, this, image = std::move(image)]() mutable {
     // Canonical lock acquisition order: FirmwareFlashLock FIRST, then FirmwareActivity.
     lh::platform::FirmwareFlashLock flashLock;
@@ -1940,16 +2008,20 @@ void Dongle::UpdateRadio(int slot, std::string image, uint32_t version, std::fun
       if (done) done(ok, msg);
     };
     if (!activity.Acquire()) return finish(false, "desktop update in progress");
-    const auto readSlotPair = [&](bool requireActive) {
+    using lh::radio::SlotPresence;
+    const auto presence = [&] {
       const uint8_t first = uint8_t(slot / 6 * 6);
       Reply page;
-      if (!Command(kSlotsCmd, &first, 1, &page)) return false;
-      const uint8_t* entry = page.data.data() + (slot - first) * 10;
-      return entry[0] && (!requireActive || entry[1]) && Hex(entry + 2, 8) == pair;
+      if (!alive_ || stop_) return SlotPresence::Changed;
+      if (!Command(kSlotsCmd, &first, 1, &page)) return SlotPresence::Unknown;
+      return lh::radio::OtaSlotPresence(page.data.data(), slot, [&](const uint8_t* id) { return Hex(id, 8) == pair; });
     };
-    const auto samePair = [&] { return readSlotPair(true); };
-    const auto sameSlotPair = [&] { return readSlotPair(false); };
-    if (!samePair()) return finish(false, "the selected slot's pairing changed");
+    const auto samePair = [&] { return presence() == SlotPresence::Online; };
+    const auto sameSlotPair = [&] {
+      const auto state = presence();
+      return state == SlotPresence::Online || state == SlotPresence::Offline;
+    };
+    if (!samePair()) return finish(false, "目标未就绪或接收器仍在配对，请关闭配对窗口并刷新设备");
     lh::radio::Image parsed;
     if (!lh::radio::Parse(image, &parsed, nullptr) || parsed.data.size() != image.size() || parsed.version != version) {
       return finish(false, "invalid radio firmware image");
@@ -1958,6 +2030,7 @@ void Dongle::UpdateRadio(int slot, std::string image, uint32_t version, std::fun
     if (current.size() < 6 || lh::radio::FamilyOf(Rd32(current.data() + 2)) != parsed.family) {
       return finish(false, "the live radio family did not match");
     }
+    if (upgradeOnly && Rd32(current.data() + 2) >= version) return finish(true, "current");
     const std::string sig = lh::radio::Signature(image);
     image.resize((image.size() + 3) & ~size_t(3), '\xFF');
     auto r = AirRequest(slot, 'Y', "");
@@ -1992,9 +2065,16 @@ void Dongle::UpdateRadio(int slot, std::string image, uint32_t version, std::fun
       // alone ('R') left the main MCU deaf to the new radio until a power cycle.
       const uint8_t reboot[] = {uint8_t(slot), 3, 'P', 0x95, 0};
       Command(kDown, reboot, sizeof reboot, nullptr);
+      // On a reinstall the pre-reboot version already matches the image.
+      bool needOffline = Rd32(current.data() + 2) == version;
       double again = Now() + 5;
       const double until = Now() + 25;
       while (Now() < until && alive_ && !stop_) {
+        if (needOffline) {
+          const auto state = presence();
+          if (state == SlotPresence::Changed) return finish(false, "the selected slot's pairing changed");
+          if (state == SlotPresence::Offline) needOffline = false;
+        }
         if (Now() > again) {
           if (!sameSlotPair()) return finish(false, "the selected slot's pairing changed");
           // Only re-send reboot if the device is still online (active); while rebooting into its
@@ -2003,7 +2083,7 @@ void Dongle::UpdateRadio(int slot, std::string image, uint32_t version, std::fun
           again = Now() + 5;
         }
         r = AirRequest(slot, 'X', "", nullptr, 1);
-        if (r.size() >= 6 && Rd32(r.data() + 2) == version && sameSlotPair()) {
+        if (!needOffline && r.size() >= 6 && Rd32(r.data() + 2) == version && samePair()) {
           remember();
           radioTries_[size_t(slot)] = 0;
           return finish(true, "restarting");
@@ -2012,9 +2092,11 @@ void Dongle::UpdateRadio(int slot, std::string image, uint32_t version, std::fun
       return finish(false, "it didn't restart into the new radio; turn it off and on");
     }
     const uint8_t off[] = {uint8_t(slot), 7, 'P', 0x9f, 4, 'o', 'f', 'f', '!'};
-    Command(kDown, off, sizeof off, nullptr);
+    if (!lh::radio::ConfirmStagedPowerOff(presence, [&] { Command(kDown, off, sizeof off, nullptr); },
+                                          [] { std::this_thread::sleep_for(std::chrono::milliseconds(150)); }, Now))
+      return finish(false, "固件已暂存，未确认原 TK 关机。请手动关机再开机，核对版本后再操作");
     finish(true, "turnOn");
-  }, done);
+  }, done, /*takesFlashLock=*/true);
 }
 
 void Dongle::SetTimingMode(int mode, Done done) {
@@ -2066,7 +2148,7 @@ static void DropLater(std::shared_ptr<Dongle> d) {
   }
 }
 
-DongleManager::DongleManager() {
+DongleManager::DongleManager(ControlLockOwner controls) : controlOwner_(controls) {
   {
     std::lock_guard<std::mutex> lock(lh::HidApiMutex());
     hid_init();
@@ -2180,11 +2262,11 @@ void DongleManager::Poll(double) {
         have = true;
         if (!x->Alive()) {  // retry one that failed to open
           DropLater(std::move(x));
-          x = std::make_shared<Dongle>(f.paths, f.serial, captureStreams);
+          x = std::make_shared<Dongle>(f.paths, f.serial, captureStreams, controlOwner_);
         }
       }
     if (!have) {
-      dongles_.push_back(std::make_shared<Dongle>(f.paths, f.serial, captureStreams));
+      dongles_.push_back(std::make_shared<Dongle>(f.paths, f.serial, captureStreams, controlOwner_));
     }
   }
 }

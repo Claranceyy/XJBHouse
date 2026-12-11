@@ -19,7 +19,12 @@
 #define DML_DONGLE_MIN     0x0036
 
 /* --- XJBHouse extensions (kept at tail to avoid upstream version/opcode collisions) --- */
-#define XJB_DONGLE_EXT_VERSION  2u
+#define XJB_DONGLE_EXT_VERSION  3u
+#define XJB_CMD_WIRED_TURN      0xE1u
+#define XJB_REPORT_WIRED_IDLE   0x83u
+#define XJB_WIRED_OFF  0u
+#define XJB_WIRED_ARM  1u
+#define XJB_WIRED_POLL 2u
 #define XJB_CMD_RF_FLASH        0xE0u   /* vendor-tail opcode range 0xE0..0xEF (upstream uses 0x01..0x4F, 0xF0) */
 #define XJB_RF_SUB_GET          0x00u
 #define XJB_RF_SUB_COMMIT       0x01u

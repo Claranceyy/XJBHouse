@@ -759,6 +759,49 @@ static void xjb_test_rf_flash_persistence(void)
         "migrated record resides at PAIR_PAGE tail offset");
 }
 
+static uint8_t wired_command(uint8_t op, uint32_t ticket)
+{
+  uint8_t in[64] = {XJB_CMD_WIRED_TURN, 1, op}, data[61] = {0}, status = 0;
+  memcpy(in + 3, &ticket, 4);
+  CHECK(link_cmd(in, data, &status), "wired opcode recognized");
+  return status;
+}
+
+static void test_wired_turns(void)
+{
+  uint8_t rep[64] = {0}, cmd[64] = {0x3F, 0, 1}, data[61] = {0}, status = 0;
+  run_radio_clock = 1;
+  memset(&pairs, 0, sizeof pairs); memset(sl, 0, sizeof sl);
+  memset(&wired, 0, sizeof wired);
+  pairs_dirty = 0; sat_on = sat_auto = sat_r = rc_state = 0; link_on = 1;
+  last_join_ms = ms_ticks = 10;
+  const unsigned erases = nvmc_erases;
+  pairs.r.role = 1;
+  CHECK(wired_command(XJB_WIRED_ARM, 10) == 2, "a saved repeater cannot join");
+  pairs.r.role = 0; sat_on = 1;
+  CHECK(wired_command(XJB_WIRED_ARM, 10) == 2, "manual satellite conflict");
+  sat_auto = 1;
+  CHECK(wired_command(XJB_WIRED_ARM, 10) == 0, "automatic satellite use may yield to USB");
+  CHECK(!link_stream_pop(rep, 0), "no receipt before the idle boundary");
+  link_poll();
+  CHECK(sat_on == 0 && link_stream_pop(rep, 0) && rep[0] == XJB_REPORT_WIRED_IDLE && rep[1] == 10, "barrier receipt");
+  CHECK(link_cmd(cmd, data, &status) && status == 2, "wireless role changes refused during wired scheduling");
+  CHECK(wired_command(XJB_WIRED_POLL, 11) == 0 && wired_command(XJB_WIRED_POLL, 11) == 0, "repeated pending grant");
+  CHECK(!link_stream_pop(rep, 0), "no receipt before poll");
+  link_poll();
+  CHECK(link_stream_pop(rep, 0) && rep[1] == 11 && wired.rounds == 1, "one complete round");
+  CHECK(wired_command(XJB_WIRED_POLL, 11) == 0 && link_stream_pop(rep, 0), "replay lost receipt");
+  link_poll();
+  CHECK(wired.rounds == 1 && wired_command(XJB_WIRED_POLL, 9) == 2, "no duplicate or stale poll");
+  CHECK(wired_command(XJB_WIRED_OFF, 0) == 0 && !wired.armed, "stop restores standalone operation");
+  CHECK(wired_command(XJB_WIRED_POLL, 12) == 2, "a late grant cannot arm a stopped radio");
+  CHECK(wired_command(XJB_WIRED_ARM, 13) == 0, "can re-arm");
+  link_on = 0; ms_ticks += 1001;
+  link_poll();
+  CHECK(!wired.armed && nvmc_erases == erases, "lost USB lease expires without writing flash");
+  run_radio_clock = 0;
+}
+
 int main(void)
 {
   test_master_equal(0, 20000);
@@ -779,6 +822,7 @@ int main(void)
   test_sync_missed_period();
   test_sync_follower_rank();
   xjb_test_rf_flash_persistence();
+  test_wired_turns();
   printf("hop_test: %d checks, %d failed\n", checks, fails);
   return fails != 0;
 }

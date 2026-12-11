@@ -92,6 +92,7 @@ export interface MockFlashJobRuntime {
 export interface WebPreviewState {
   dongle: BridgeDongle;
   extraDongles: BridgeDongle[];
+  wiredPair: string[];
   runningRuntimes: string[];
   installer: InstallerStatus;
   deviceTypes: DeviceTypeEntry[];
@@ -273,6 +274,7 @@ export function getWebPreviewState(): WebPreviewState {
           acceptedPerSec: 42,
           msSinceSrep: 12,
           autoSerial: 'DML-REP001A2',
+          autoHardwareId: '35A81002C01201A2',
           autoFirmware: 0x0036,
           autoBoard: 1,
           autoBoardName: 'Holyiot 21017',
@@ -483,6 +485,7 @@ export function getWebPreviewState(): WebPreviewState {
   webPreviewState = {
     dongle: primaryDongle,
     extraDongles: [],
+    wiredPair: [],
     runningRuntimes: isOfflineMock ? [] : ['vrserver.exe', 'vrmonitor.exe', 'steam.exe'],
     installer: {
       product: 'XJBHouse',
@@ -1156,7 +1159,7 @@ export function getWebPreviewState(): WebPreviewState {
         },
       },
       settings: {
-        predictionLevel: 50,
+        overshootLevel: 0,
         antiJitterLevel: 50,
         antiFlyLevel: 50,
         deviceTuning: {},
