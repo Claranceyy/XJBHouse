@@ -480,7 +480,7 @@ function SetupGuideModalInner({
   refreshInstallerStatus,
   steamvrRunning = false,
   telemetryConnected = false,
-  appVersion = '1.3.6.02',
+  appVersion = '1.3.6.05',
   dongles,
   refreshDongles,
   pushLocalLog,
@@ -1447,7 +1447,7 @@ function SetupGuideModalInner({
         // Pre-flash driver sync
         const st = liveSt ?? installerStatusRef.current;
         if (st && (st.installed || st.replaced)) {
-          const curAppVer = appVersionRef.current || st.version || '1.3.6.02';
+          const curAppVer = appVersionRef.current || st.version || '1.3.6.05';
           const replaced = Boolean(st.replaced);
           const outdated = !replaced && isInstalledDriverOutdated(st, curAppVer);
           if (replaced || outdated) {
@@ -1592,7 +1592,7 @@ function SetupGuideModalInner({
       const needsClose =
         liveRunning.length > 0 || steamvrRunningRef.current || telemetryConnectedRef.current;
       if (needsClose) {
-        const curAppVer = appVersionRef.current || liveSt?.version || '1.3.6.02';
+        const curAppVer = appVersionRef.current || liveSt?.version || '1.3.6.05';
         const willSyncDriver = Boolean(
           liveSt &&
             (liveSt.replaced ||
