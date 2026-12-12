@@ -1,4 +1,6 @@
 #include "stock_driver.hpp"
+#include "driver_install.hpp"
+#include "platform/flash_interlock_version.hpp"
 
 #include <gtest/gtest.h>
 #include <chrono>
@@ -87,6 +89,44 @@ TEST_F(StockDriver, InstallersExcludeOneAnotherAndReleaseTheLock) {
 }
 
 #ifdef _WIN32
+TEST_F(StockDriver, OtaRejectsOtherBuildsAndMissingInterlockBeforeSwap) {
+  const auto image = stock + kOpenhouseDriverMarker + "xjbhouse-version:2.0.0;";
+  ASSERT_TRUE(WriteFileAtomic(target, image));
+  EXPECT_THROW(CheckPackagedDriver(target, "2.0.0"), std::runtime_error);
+  ASSERT_TRUE(WriteFileAtomic(target, image + LH_FLASH_INTERLOCK_MARKER));
+  EXPECT_THROW(CheckPackagedDriver(target, "2.0.1"), std::runtime_error);
+  EXPECT_EQ(CheckPackagedDriver(target, "2.0.0"), DriverSha256(target));
+  EXPECT_EQ(DriverSha256(target).size(), 64u);
+}
+
+TEST_F(StockDriver, OtaPreparesOnlyExistingInstallAndRechecksReplacement) {
+  auto live = dir / "drivers/lighthouse/bin/win64/driver_lighthouse.dll";
+  auto saved = fs::path(live) += ".stock";
+  fs::create_directories(live.parent_path());
+  ASSERT_TRUE(WriteFileAtomic(live, stock));
+  EXPECT_THROW(PrepareDriverUpdate(dir, true), std::runtime_error);
+  KeepStockDriver(live, saved, log);
+  ASSERT_TRUE(WriteFileAtomic(live, stock + kOpenhouseDriverMarker));
+  EXPECT_THROW(PrepareDriverUpdate(dir, true), std::runtime_error);
+  auto current = PrepareDriverUpdate(dir, false);
+  EXPECT_EQ(current.currentHash, DriverSha256(live));
+  EXPECT_EQ(current.stockHash, DriverSha256(saved));
+  ASSERT_TRUE(WriteFileAtomic(live, stock + "steam update"));
+  EXPECT_THROW(PrepareDriverUpdate(dir, false), std::runtime_error);
+  {
+    DriverInstallLock busy(live.parent_path());
+    EXPECT_THROW(PrepareDriverUpdate(dir, true), std::runtime_error);
+  }
+  auto updated = PrepareDriverUpdate(dir, true);
+  EXPECT_EQ(updated.target, live);
+  EXPECT_EQ(updated.currentHash, updated.stockHash);
+  EXPECT_EQ(Bytes(saved), stock + "steam update");
+  EXPECT_EQ(Bytes(fs::path(saved) += ".previous"), stock);
+  ASSERT_TRUE(WriteFileAtomic(saved, stock + "damaged"));
+  EXPECT_THROW(PrepareDriverUpdate(dir, true), std::runtime_error);
+  EXPECT_EQ(Bytes(live), stock + "steam update");
+}
+
 TEST_F(StockDriver, AccessDeniedWhileOpeningTheLockReachesTheElevationHandler) {
   const auto lockFile = dir / ".xjbhouse-install.lock";
   ASSERT_TRUE(WriteFileAtomic(lockFile, "test"));

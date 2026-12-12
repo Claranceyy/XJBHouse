@@ -88,6 +88,7 @@ fn usb_lock_mode(method: &str) -> UsbLockMode {
         || method.starts_with("devicetype.")
         || method == "dongles.update_radio"
         || method == "dongles.update_repeater_ota"
+        || method == "dongles.enter_bootloader"
     {
         UsbLockMode::Exclusive
     } else if method.starts_with("dongles.") {
@@ -95,6 +96,20 @@ fn usb_lock_mode(method: &str) -> UsbLockMode {
     } else {
         UsbLockMode::None
     }
+}
+
+// The C++ worker does not exist yet while the bridge selects devices and drains
+// USB handles. Cover this interval without blocking status reads on usb_rwlock.
+#[derive(Default)]
+struct FirmwareDispatch {
+    submitting: RwLock<()>,
+    needs_confirmation: AtomicBool,
+}
+
+pub(crate) fn starts_hardware_job(method: &str) -> bool {
+    method.starts_with("firmware.flash_")
+        || matches!(method, "firmware.exit_wired_bootloader" | "devicetype.convert"
+            | "dongles.update_radio" | "dongles.update_repeater_ota" | "dongles.enter_bootloader")
 }
 
 struct LoadedBridge {
@@ -112,6 +127,7 @@ struct LoadedBridge {
     fn_vr_notify: Option<FnVrNotify>,
     fn_vr_stop: Option<FnVrStop>,
     usb_rwlock: RwLock<()>,
+    firmware: FirmwareDispatch,
     in_flight: AtomicUsize,
     shutting_down: AtomicBool,
     shutdown_called: AtomicBool,
@@ -281,6 +297,7 @@ impl NativeBridge {
             fn_vr_notify,
             fn_vr_stop,
             usb_rwlock: RwLock::new(()),
+            firmware: FirmwareDispatch::default(),
             in_flight: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
             shutdown_called: AtomicBool::new(false),
@@ -315,6 +332,36 @@ impl NativeBridge {
     }
 
     pub fn call_checked(&self, method: &str, params: &Value) -> Result<Value, BridgeError> {
+        // A partial update can fall back to an older DLL in package/ or apps/.
+        // Ask the loaded binary itself before stopping hosts or submitting a write.
+        #[cfg(windows)]
+        if self.inner.is_some() && (starts_hardware_job(method) || matches!(method, "runtimes.close" | "installer.prepare_update")) {
+            let capabilities = self.call_inner("bridge.capabilities", &json!({}));
+            if !matches!(capabilities, Ok(ref c) if c["flashInterlock"].as_u64() == Some(1)) {
+                return Err(BridgeError {
+                    message: "无法确认能否防止 SteamVR 与 XJBHouse 同时刷写设备，操作已取消。请完整解压同一版本的 XJBHouse 安装包，避免混用不同版本的文件。".into(),
+                    access_denied: false,
+                });
+            }
+        }
+        let _submission = if starts_hardware_job(method) {
+            if let Some(b) = &self.inner {
+                let guard = match b.firmware.submitting.try_write() {
+                    Ok(g) => g,
+                    Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(TryLockError::WouldBlock) => return Err(BridgeError {
+                        message: "正在核对硬件任务，请稍后再试".to_string(),
+                        access_denied: false,
+                    }),
+                };
+                b.firmware.needs_confirmation.store(true, Ordering::Release);
+                Some(guard)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let ticket = crate::diagnostics::bridge_begin(method, params);
         let bridge = self.loaded_path.as_deref();
         wired_trace::observe(method, params, None, bridge);
@@ -404,10 +451,25 @@ impl NativeBridge {
     }
 
     pub fn is_job_running(&self) -> bool {
-        self.call_checked("job.status", &json!({}))
+        let Some(b) = &self.inner else { return false };
+        if b.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
+        let _check = match b.firmware.submitting.try_read() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return true,
+        };
+        let observed = self.call_checked("job.status", &json!({}))
             .ok()
-            .and_then(|data| data.get("running").and_then(Value::as_bool))
-            .unwrap_or(false)
+            .and_then(|data| data.get("running").and_then(Value::as_bool));
+        if let Some(running) = observed {
+            b.firmware.needs_confirmation.store(running, Ordering::Release);
+            running
+        } else {
+            // A broken status reply is not an acknowledgement that writing stopped.
+            b.firmware.needs_confirmation.load(Ordering::Acquire)
+        }
     }
 
     pub fn call(&self, method: &str, params: &Value) -> Result<Value, String> {
@@ -586,6 +648,7 @@ mod tests {
             fn_vr_notify: None,
             fn_vr_stop: None,
             usb_rwlock: RwLock::new(()),
+            firmware: FirmwareDispatch::default(),
             in_flight: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
             shutdown_called: AtomicBool::new(false),
@@ -613,20 +676,32 @@ mod tests {
     #[test]
     fn is_job_running_shutdown_once_and_rgba_overflow_guard() {
         static SHUTDOWN_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static LEGACY: AtomicBool = AtomicBool::new(false);
+        static SUBMITTED: AtomicUsize = AtomicUsize::new(0);
         static JOB_ACTIVE: AtomicBool = AtomicBool::new(true);
+        static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
         unsafe extern "C" fn mock_version() -> *const c_char {
             b"1.3.5\0".as_ptr() as *const c_char
         }
         unsafe extern "C" fn mock_call(method: *const c_char, _params: *const c_char) -> *mut c_char {
             let m = CStr::from_ptr(method).to_string_lossy();
-            let reply = if m == "job.status" {
-                if JOB_ACTIVE.load(Ordering::SeqCst) {
+            let reply = if m == "bridge.capabilities" {
+                if LEGACY.load(Ordering::SeqCst) {
+                    r#"{"ok":false,"error":"unknown method"}"#
+                } else {
+                    r#"{"ok":true,"data":{"flashInterlock":1}}"#
+                }
+            } else if m == "job.status" {
+                if UNAVAILABLE.load(Ordering::SeqCst) {
+                    r#"{"ok":false,"error":"offline"}"#
+                } else if JOB_ACTIVE.load(Ordering::SeqCst) {
                     r#"{"ok":true,"data":{"running":true,"finished":false}}"#
                 } else {
                     r#"{"ok":true,"data":{"running":false,"finished":true}}"#
                 }
             } else {
+                SUBMITTED.fetch_add(1, Ordering::SeqCst);
                 r#"{"ok":true,"data":{}}"#
             };
             CString::new(reply).unwrap().into_raw()
@@ -665,6 +740,7 @@ mod tests {
             fn_vr_notify: None,
             fn_vr_stop: None,
             usb_rwlock: RwLock::new(()),
+            firmware: FirmwareDispatch::default(),
             in_flight: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
             shutdown_called: AtomicBool::new(false),
@@ -681,6 +757,34 @@ mod tests {
             JOB_ACTIVE.store(false, Ordering::SeqCst);
             assert!(!bridge.is_job_running());
         }
+
+        {
+            let _submitting = loaded.firmware.submitting.write().unwrap();
+            assert!(bridge.is_job_running());
+            for method in ["devicetype.convert", "dongles.update_radio", "firmware.flash_wired",
+                           "firmware.exit_wired_bootloader", "dongles.update_repeater_ota",
+                           "firmware.flash_ota_batch"] {
+                assert!(bridge.call_checked(method, &json!({})).is_err());
+            }
+        }
+        #[cfg(windows)]
+        {
+            LEGACY.store(true, Ordering::SeqCst);
+            for method in ["runtimes.close", "installer.prepare_update", "dongles.enter_bootloader", "devicetype.convert",
+                           "firmware.flash_ota_batch", "firmware.flash_wired", "dongles.update_radio"] {
+                let error = bridge.call_checked(method, &json!({})).unwrap_err();
+                assert!(error.message.contains("同时刷写设备") && error.message.contains("操作已取消"));
+            }
+            assert_eq!(SUBMITTED.load(Ordering::SeqCst), 0);
+            assert!(!bridge.is_job_running());
+            LEGACY.store(false, Ordering::SeqCst);
+        }
+        bridge.call_checked("firmware.flash_ota_batch", &json!({})).unwrap();
+        assert_eq!(SUBMITTED.load(Ordering::SeqCst), 1);
+        UNAVAILABLE.store(true, Ordering::SeqCst);
+        assert!(bridge.is_job_running());
+        UNAVAILABLE.store(false, Ordering::SeqCst);
+        assert!(!bridge.is_job_running());
 
         // vr_submit_rgba guards multiplication overflow and zero dimensions.
         assert!(!bridge.vr_submit_rgba(&[0_u8; 16], u32::MAX, u32::MAX));
@@ -737,6 +841,7 @@ mod tests {
                     fn_vr_notify: None,
                     fn_vr_stop: None,
                     usb_rwlock: RwLock::new(()),
+                    firmware: FirmwareDispatch::default(),
                     in_flight: AtomicUsize::new(0),
                     shutting_down: AtomicBool::new(false),
                     shutdown_called: AtomicBool::new(false),
@@ -804,6 +909,7 @@ mod tests {
             fn_vr_notify: None,
             fn_vr_stop: None,
             usb_rwlock: RwLock::new(()),
+            firmware: FirmwareDispatch::default(),
             in_flight: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
             shutdown_called: AtomicBool::new(false),
@@ -877,6 +983,7 @@ mod tests {
             fn_vr_notify: None,
             fn_vr_stop: None,
             usb_rwlock: RwLock::new(()),
+            firmware: FirmwareDispatch::default(),
             in_flight: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
             shutdown_called: AtomicBool::new(false),

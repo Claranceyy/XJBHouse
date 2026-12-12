@@ -470,18 +470,6 @@ impl TelemetryHub {
                                             if let Some(st) = h.try_state::<crate::AppState>() {
                                                 let suppress_desktop =
                                                     st.launch.initial_page.is_some();
-                                                let title = format!(
-                                                    "Doorman 接收器 {} 检测到近场射频干扰",
-                                                    alert.short_id
-                                                );
-                                                let body = format!(
-                                                    "近场信号良好但平均丢包达 {:.0}%，建议远离路由器、USB 3.0 端口及无线音箱，点击查看信道分析。",
-                                                    alert.avg_loss
-                                                );
-                                                let vr_text = format!(
-                                                    "Doorman 接收器 {} 检测到近场 2.4GHz 干扰（丢包 {:.0}%），请远离路由器或 USB 3.0 端口",
-                                                    alert.short_id, alert.avg_loss
-                                                );
                                                 let app_handle = h.clone();
                                                 let bridge = st.bridge.clone();
                                                 let vr = st.vr.clone();
@@ -491,9 +479,10 @@ impl TelemetryHub {
                                                         &bridge,
                                                         vr.is_running(),
                                                         suppress_desktop,
-                                                        &title,
-                                                        &body,
-                                                        Some(&vr_text),
+                                                        crate::notify::Notice::Interference {
+                                                            short_id: &alert.short_id,
+                                                            avg_loss: alert.avg_loss,
+                                                        },
                                                         false,
                                                         None,
                                                         Some("rf"),

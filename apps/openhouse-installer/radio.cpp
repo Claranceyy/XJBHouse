@@ -567,7 +567,7 @@ std::string Signature(const std::string& img) {
 }
 
 bool FlashDoorman(const WirelessDevice& device, const RadioImage& image, const Progress& progress, std::string* error) {
-  if (lh::platform::VrserverRunning()) {
+  if (lh::platform::OfflineRuntimeRunning()) {
     if (error) *error = "检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行无线固件刷写";
     return false;
   }
@@ -625,7 +625,7 @@ bool FlashDoorman(const WirelessDevice& device, const RadioImage& image, const P
 // Through a Valve/HTC Watchman dongle (index_radio_ota.py): feature 0xff with 0x97 open,
 // 0x98 [n][block] write, 0x99 [signature] commit, then 0x94 status.
 bool FlashWatchman(const WirelessDevice& device, const RadioImage& image, const Progress& progress, std::string* error) {
-  if (lh::platform::VrserverRunning()) {
+  if (lh::platform::OfflineRuntimeRunning()) {
     if (error) *error = "检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行无线固件刷写";
     return false;
   }
@@ -958,12 +958,12 @@ fs::path WatchmanUpdateTool(const fs::path& steamvr) {
 #endif
 }
 
-bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::path& image, const Progress& progress,
+bool FlashWired(const lh::platform::OfflineFlash& permit, const fs::path& steamvr, const WiredDevice& device, const fs::path& image, const Progress& progress,
                 std::string* error, const std::function<void(const std::string&)>& log) {
   auto setError = [&](const std::string& msg) {
     if (error) *error = msg;
   };
-  if (lh::platform::VrserverRunning()) {
+  if (lh::platform::OfflineRuntimeRunning()) {
     setError("检测到 SteamVR 或刷写工具仍在运行，请先关闭 SteamVR 后再进行有线固件刷写");
     return false;
   }
@@ -998,7 +998,7 @@ bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::pa
         RunProcess({Utf8(tool), "-bn"}, [&](const std::string& line) {
           if (log) log(line);
           if (progress) progress(0, line);
-        }, 30000);
+        }, 30000, &permit);
         for (int i = 0; i < 100 && !HidPresent(kValve, kWandBootloader); ++i) Sleep(100);
       }
       if (!HidPresent(kValve, kWandBootloader)) {
@@ -1038,7 +1038,7 @@ bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::pa
       }
     }
     if (progress) progress(fraction, line);
-  });
+  }, 180000, &permit);
 
   std::string reason;
   const WatchmanOutcome outcome = ClassifyWatchmanOutput(rc, outputLines, &reason);
@@ -1069,12 +1069,12 @@ bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::pa
   return true;
 }
 
-bool ExitWatchmanBootloader(const fs::path& steamvr, const Progress& progress, std::string* error,
+bool ExitWatchmanBootloader(const lh::platform::OfflineFlash& permit, const fs::path& steamvr, const Progress& progress, std::string* error,
                             const std::function<void(const std::string&)>& log) {
   auto setError = [&](const std::string& msg) {
     if (error) *error = msg;
   };
-  if (lh::platform::VrserverRunning()) {
+  if (lh::platform::OfflineRuntimeRunning()) {
     setError("检测到 SteamVR 或刷写工具仍在运行，请先关闭 SteamVR 后再修复退出 Bootloader");
     return false;
   }
@@ -1106,7 +1106,7 @@ bool ExitWatchmanBootloader(const fs::path& steamvr, const Progress& progress, s
     lastLine = line;
     if (log) log(line);
     if (progress) progress(0.55f, line);
-  }, 30000);
+  }, 30000, &permit);
   if (rc != 0) {
     std::string reason;
     ClassifyWatchmanOutput(rc, lines, &reason);
@@ -1261,7 +1261,7 @@ void PowerOffDevice(const WirelessDevice& device) {
 
 bool FlashWireless(const WirelessDevice& device, const RadioImage& image, const Progress& progress, std::string* error) {
   if (device.model.family != image.family) { if (error) *error = "this firmware is for another kind of device"; return false; }
-  if (lh::platform::VrserverRunning()) {
+  if (lh::platform::OfflineRuntimeRunning()) {
     if (error) *error = "检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行无线固件刷写";
     return false;
   }
@@ -1329,6 +1329,7 @@ bool BankUpdate(const DoormanDongleInfo& d, std::vector<uint8_t> image, const st
   uint8_t args[62];
   std::memcpy(args, &size, 4); std::memcpy(args + 4, &crc, 4);
   uint8_t beginReply[62]{};
+  if (!lh::platform::CanStartOfflineWrite(error)) return false;
   if (!dev.Command(bank::kBegin, args, 8, beginReply, 15000)) { setError("the dongle didn't start the update"); return false; }  // erases first
   const uint32_t targetBank = Rd32(beginReply + 1);
   if (!ValidateBankImageVectorTable(image, targetBank, exactBoard, &vecErr)) {
@@ -1350,6 +1351,7 @@ bool RebootToBootloader(const DoormanDongleInfo& d) {
   DoormanDongle dev(d.path);
   if (!d.serial.empty() && !dev.HasSerial(d.serial)) return false;
   if (!dev.Ok()) return false;
+  if (lh::platform::OfflineRuntimeRunning()) return false;
   dev.Command(0x10, nullptr, 0, nullptr, 200);  // it resets right away: no reply expected
   dev.Invalidate();  // close dying handles instead of returning to HidPool
   return true;

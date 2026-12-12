@@ -101,7 +101,7 @@ export const EYE_SOURCE_OPTIONS: Array<{ value: FaceEyeSource; label: string }> 
   { value: 'mobile', label: '手机' },
   { value: 'etvr', label: 'EyeTrackVR' },
   { value: 'osc', label: 'OSC 插件' },
-  { value: 'none', label: '关闭' },
+  { value: 'none', label: '关闭追踪' },
 ];
 
 export const FACE_SOURCE_SELECT_OPTIONS: Array<{ value: FaceMouthSource; label: string }> = [
@@ -112,7 +112,7 @@ export const FACE_SOURCE_SELECT_OPTIONS: Array<{ value: FaceMouthSource; label: 
   { value: 'mobile', label: '手机' },
   { value: 'babble', label: 'Project Babble' },
   { value: 'osc', label: 'OSC 插件' },
-  { value: 'none', label: '关闭' },
+  { value: 'none', label: '关闭追踪' },
 ];
 
 export const FACE_REGION_ITEMS: ReadonlyArray<{ key: FaceRegionKey; label: string }> = [
@@ -127,6 +127,7 @@ export const FACE_REGION_ITEMS: ReadonlyArray<{ key: FaceRegionKey; label: strin
 export interface FaceTuningSliderSpec {
   key: FaceNumericTuningKey;
   label: string;
+  help: string;
   vrLabel?: string;
   min: number;
   max: number;
@@ -144,7 +145,8 @@ export interface FaceTuningSliderSpec {
 export const FACE_TUNING_SLIDER_SPECS: readonly FaceTuningSliderSpec[] = [
   {
     key: 'eyeSmoothing',
-    label: '眼球 1€ 平滑',
+    label: '眼球平滑',
+    help: '减少视线抖动。调高会更稳，快速转动眼球时也会稍慢。',
     vrLabel: '眼球平滑',
     min: 0,
     max: 100,
@@ -156,7 +158,8 @@ export const FACE_TUNING_SLIDER_SPECS: readonly FaceTuningSliderSpec[] = [
   },
   {
     key: 'faceSmoothing',
-    label: '面捕 1€ 平滑',
+    label: '表情平滑',
+    help: '减少表情跳动。调得太高时，眨眼和说话等快速动作可能跟不上。',
     vrLabel: '面捕平滑',
     min: 0,
     max: 100,
@@ -169,6 +172,7 @@ export const FACE_TUNING_SLIDER_SPECS: readonly FaceTuningSliderSpec[] = [
   {
     key: 'blinkSensitivity',
     label: '眨眼灵敏度',
+    help: '调高后，轻轻眯眼就能让模型闭眼。经常误闭眼时请调低。',
     min: 50,
     max: 200,
     step: 5,
@@ -179,7 +183,8 @@ export const FACE_TUNING_SLIDER_SPECS: readonly FaceTuningSliderSpec[] = [
   },
   {
     key: 'gazeScaleX',
-    label: '视线水平幅度',
+    label: '视线左右幅度',
+    help: '调整眼球左右转动的幅度。100% 保持原幅度。',
     min: 50,
     max: 200,
     step: 5,
@@ -188,7 +193,8 @@ export const FACE_TUNING_SLIDER_SPECS: readonly FaceTuningSliderSpec[] = [
   },
   {
     key: 'gazeScaleY',
-    label: '视线垂直幅度',
+    label: '视线上下幅度',
+    help: '调整眼球上下转动的幅度。100% 保持原幅度。',
     min: 50,
     max: 200,
     step: 5,
@@ -197,7 +203,8 @@ export const FACE_TUNING_SLIDER_SPECS: readonly FaceTuningSliderSpec[] = [
   },
   {
     key: 'browGain',
-    label: '眉部增益',
+    label: '眉毛幅度',
+    help: '控制挑眉、皱眉等动作的幅度。表情太夸张时调低。',
     min: 50,
     max: 200,
     step: 5,
@@ -206,7 +213,8 @@ export const FACE_TUNING_SLIDER_SPECS: readonly FaceTuningSliderSpec[] = [
   },
   {
     key: 'cheekGain',
-    label: '脸颊增益',
+    label: '脸颊幅度',
+    help: '调整脸颊和鼻翼的动作幅度。鼓腮不明显时可以调高。',
     min: 50,
     max: 200,
     step: 5,
@@ -215,7 +223,8 @@ export const FACE_TUNING_SLIDER_SPECS: readonly FaceTuningSliderSpec[] = [
   },
   {
     key: 'tongueGain',
-    label: '舌部增益',
+    label: '舌头幅度',
+    help: '调整舌头的动作幅度。需要数据源和模型都支持舌头追踪。',
     min: 50,
     max: 200,
     step: 5,
@@ -224,7 +233,8 @@ export const FACE_TUNING_SLIDER_SPECS: readonly FaceTuningSliderSpec[] = [
   },
   {
     key: 'gazeOffsetY',
-    label: '视线垂直偏移',
+    label: '视线上下偏移',
+    help: '平视时模型总看向上方或下方，可整体移动视线的中心位置。',
     min: -40,
     max: 40,
     step: 2,
@@ -235,7 +245,8 @@ export const FACE_TUNING_SLIDER_SPECS: readonly FaceTuningSliderSpec[] = [
   },
   {
     key: 'jawGain',
-    label: '下巴张嘴增益',
+    label: '下巴幅度',
+    help: '调整张嘴和下巴移动的幅度。说话时嘴张不开可以调高。',
     vrLabel: '张嘴增益',
     min: 50,
     max: 200,
@@ -247,7 +258,8 @@ export const FACE_TUNING_SLIDER_SPECS: readonly FaceTuningSliderSpec[] = [
   },
   {
     key: 'mouthGain',
-    label: '嘴部微笑增益',
+    label: '嘴唇幅度',
+    help: '调整微笑、抿嘴等嘴部表情的幅度。下巴动作可单独调整。',
     vrLabel: '微笑增益',
     min: 50,
     max: 200,
@@ -259,7 +271,8 @@ export const FACE_TUNING_SLIDER_SPECS: readonly FaceTuningSliderSpec[] = [
   },
   {
     key: 'deadband',
-    label: '微表情防抖死区',
+    label: '微表情防抖',
+    help: '忽略过小的变化，减少细微抖动。调得太高会丢失细微表情。',
     min: 0,
     max: 50,
     step: 1,

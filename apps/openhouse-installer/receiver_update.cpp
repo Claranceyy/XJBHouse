@@ -5,7 +5,7 @@
 #include <thread>
 
 #include "common/slimevr_flash.hpp"
-#include "platform/platform.hpp"
+#include "platform/firmware_access.hpp"
 #include "radio.hpp"
 
 namespace openhouse::installer {
@@ -37,23 +37,18 @@ bool ReadReceiver(const std::string& serial, DoormanDongleInfo* target) {
 
 bool EnterReceiverBootloader(bool nordic, const std::string& soc, const std::string& serial,
                              const std::string& location, const std::function<bool(std::string*)>& enter,
-                             ReceiverBootloader* target, std::string* error, bool callerHoldsFlashLock) {
-  if (lh::platform::VrserverRunning()) {
+                             ReceiverBootloader* target, std::string* error, lh::platform::OfflineFlash::Permit permit) {
+  if (lh::platform::OfflineRuntimeRunning()) {
     if (error) *error = "检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再将接收器切入刷写模式";
     return false;
   }
-  lh::platform::FirmwareFlashLock flashLock;
-  if (!callerHoldsFlashLock && !flashLock.TryAcquire()) {
-    if (error) {
-      *error = "检测到其他进程或任务（如 SteamVR 后台驱动或其他刷机窗口）正在刷写固件，已拦截并发写入，请等待完成或关闭 SteamVR 后再试";
-    }
-    return false;
-  }
+  if (!permit) permit = lh::platform::OfflineFlash::Reserve(error);
+  if (!permit) return false;
   std::vector<Uf2Candidate> drivesBefore;
   std::vector<SerialCandidate> portsBefore;
   if (nordic) portsBefore = Identities(lh::dfu::FindBootloaderPortsWithIdentity());
   else drivesBefore = Identities(FindUf2Drives());
-  if (!enter(error)) return false;
+  if (!lh::platform::CanStartOfflineWrite(error) || !enter(error)) return false;
   const auto deadline = std::chrono::steady_clock::now() + 20s;
   while (std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(100ms);
@@ -83,24 +78,16 @@ bool EnterReceiverBootloader(bool nordic, const std::string& soc, const std::str
 
 bool UpdateLegacyReceiver(const std::string& serial, int boardId, bool softDevice, const fs::path& file,
                           const std::function<void(float)>& progress, uint16_t* runningVersion, std::string* error,
-                          bool callerHoldsFlashLock) {
-  if (lh::platform::VrserverRunning()) {
+                          lh::platform::OfflineFlash::Permit permit) {
+  if (lh::platform::OfflineRuntimeRunning()) {
     if (error) *error = "检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再升级接收器固件";
     return false;
   }
   const auto* board = lh::doorman_boards::FindExact(boardId, softDevice);
   if (!board) board = lh::doorman_boards::Find(boardId, false);
   if (!board || serial.empty() || board->indexRadio) { *error = "unknown receiver or unsupported board"; return false; }
-  // Canonical lock acquisition order: FirmwareFlashLock FIRST, then FirmwareActivity.
-  lh::platform::FirmwareFlashLock flashLock;
-  if (!callerHoldsFlashLock && !flashLock.TryAcquire()) {
-    if (error) {
-      *error = "检测到其他进程或任务（如 SteamVR 后台驱动或其他刷机窗口）正在刷写固件，已拦截并发写入，请等待完成或关闭 SteamVR 后再试";
-    }
-    return false;
-  }
-  lh::platform::FirmwareActivity activity;
-  if (!activity.Acquire()) { *error = "a desktop update is in progress"; return false; }
+  if (!permit) permit = lh::platform::OfflineFlash::Reserve(error);
+  if (!permit) return false;
   const bool nordic = std::string(board->bootloader) == "nordic_dfu";
   lh::dfu::Image hex;
   std::vector<uint8_t> uf2;
@@ -125,7 +112,7 @@ bool UpdateLegacyReceiver(const std::string& serial, int boardId, bool softDevic
     return true;
   };
   if (!EnterReceiverBootloader(nordic, board->soc, serial, location, enter, &target, error,
-                               /*callerHoldsFlashLock=*/true)) return false;
+                               permit)) return false;
   if (const auto* port = std::get_if<lh::dfu::BootloaderPort>(&target)) {
     if (!lh::dfu::Flash(port->port, hex, progress, error)) return false;
   } else if (!CopyUf2Image(std::get<Uf2Drive>(target), *board, uf2, error, progress)) return false;

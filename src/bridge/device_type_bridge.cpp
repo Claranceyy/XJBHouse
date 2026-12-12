@@ -12,18 +12,15 @@ char* DeviceTypeCommand(const std::string& method, const json& params) {
     if (g_job.Running() || lh::platform::FirmwareFlashLock::IsLocked()) {
       return Err("当前有固件刷写任务正在运行，请等待完成后再扫描设备类型");
     }
-    if (lh::platform::VrserverRunning()) {
+    if (lh::platform::OfflineRuntimeRunning()) {
       return Err("检测到 SteamVR 或本地追踪服务仍在运行，请先关闭后再扫描设备类型");
     }
     std::lock_guard scanLock(g_scanMutex);
-    lh::platform::FirmwareFlashLock scanLease;
-    if (g_job.Running() || !scanLease.TryAcquire(0)) {
-      return Err("当前有固件刷写任务正在运行，请等待完成后再扫描设备类型");
-    }
+    const fs::path steamvr = ResolveSteamVR(params);
+    auto scanLease = BackgroundJob::ReserveFlash(steamvr);
     if (!PauseAllUsbForJob()) {
       return Err("接收器后台线程未能及时释放 USB 句柄，请稍后重试");
     }
-    const fs::path steamvr = ResolveSteamVR(params);
     if (steamvr.empty()) return Err("未找到有效的 SteamVR 目录");
     const auto wired = openhouse::installer::FindWiredDevices();
     // Release pooled HID handles BEFORE spawning lighthouse_console.exe so our own process
@@ -52,11 +49,11 @@ char* DeviceTypeCommand(const std::string& method, const json& params) {
   }
 
   if (method == "devicetype.convert") {
-    auto reservation = BackgroundJob::ReserveFlash();
-    if (lh::platform::VrserverRunning()) {
+    const fs::path steamvr = ResolveSteamVR(params);
+    auto reservation = BackgroundJob::ReserveFlash(steamvr);
+    if (lh::platform::OfflineRuntimeRunning()) {
       return Err("检测到 SteamVR 或本地追踪服务仍在运行，请先关闭后再转换设备类型");
     }
-    const fs::path steamvr = ResolveSteamVR(params);
     if (steamvr.empty()) return Err("未找到有效的 SteamVR 目录");
     const std::string serial = params.value("serial", std::string{});
     const uint16_t pid = static_cast<uint16_t>(params.value("pid", 0));
@@ -104,7 +101,7 @@ char* DeviceTypeCommand(const std::string& method, const json& params) {
 
     if (!g_job.Start([steamvr, serial, pid, toKind](BackgroundJob& job) {
       openhouse::installer::ReleaseAllDeviceHandles();
-      if (lh::platform::VrserverRunning()) {
+      if (lh::platform::OfflineRuntimeRunning()) {
         job.Fail("检测到 SteamVR 或本地追踪服务仍在运行，已中止设备类型转换");
         return false;
       }

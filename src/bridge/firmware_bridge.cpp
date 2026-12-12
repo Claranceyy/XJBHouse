@@ -323,7 +323,7 @@ bool TransitionAndFlash(BackgroundJob& job, int boardId, const std::string& expe
   openhouse::installer::ReceiverBootloader target;
   job.Status(0.08f, "正在等待所选接收器进入刷机模式...");
   if (!openhouse::installer::EnterReceiverBootloader(isNordicDfu, expectedSoc, serial, location, enter, &target, &error,
-                                                     /*callerHoldsFlashLock=*/true)) {
+                                                     job.FlashPermit())) {
     job.Fail(error);
     return false;
   }
@@ -614,13 +614,13 @@ char* ScanAll(const json& params) {
 }
 
 char* FlashBasestation(const json& params) {
-  auto reservation = BackgroundJob::ReserveFlash();
-  if (lh::platform::VrserverRunning()) {
+  const fs::path steamvr = ResolveSteamVR(params);
+  auto reservation = BackgroundJob::ReserveFlash(steamvr);
+  if (lh::platform::OfflineRuntimeRunning()) {
     return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行基站固件刷写");
   }
   const bool restore = params.value("restore", false);
   const std::string mount = params.value("driveMount", std::string{});
-  const fs::path steamvr = ResolveSteamVR(params);
   const fs::path imgPath = restore ? StockBaseStationImage(steamvr) : OurBaseStationImage();
   if (imgPath.empty()) return Err(restore ? "未在 SteamVR 目录中找到原厂 1.0 基站固件" : "未在 firmwares/basestation 中找到 lhbs 固件");
 
@@ -662,7 +662,7 @@ char* FlashBasestation(const json& params) {
 
   const std::string imgFilename = openhouse::installer::Utf8(imgPath.filename());
   if (!g_job.Start([target, imgBytes, restore, imgFilename](BackgroundJob& job) {
-    if (lh::platform::VrserverRunning()) {
+    if (lh::platform::OfflineRuntimeRunning()) {
       job.Fail("检测到 SteamVR 或本地追踪服务仍在运行，已中止基站固件刷写");
       return false;
     }
@@ -691,8 +691,8 @@ char* FlashBasestation(const json& params) {
 }
 
 char* FlashDongleUf2(const json& params) {
-  auto reservation = BackgroundJob::ReserveFlash();
-  if (lh::platform::VrserverRunning()) {
+  auto reservation = BackgroundJob::ReserveFlash(ResolveSteamVR(params));
+  if (lh::platform::OfflineRuntimeRunning()) {
     return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行接收器固件刷写");
   }
   const int board = params.value("board", -1);
@@ -735,7 +735,7 @@ char* FlashDongleUf2(const json& params) {
   }
 
   if (!g_job.Start([target, board](BackgroundJob& job) {
-    if (lh::platform::VrserverRunning()) {
+    if (lh::platform::OfflineRuntimeRunning()) {
       job.Fail("检测到 SteamVR 或本地追踪服务仍在运行，已中止 UF2 刷写");
       return false;
     }
@@ -747,8 +747,8 @@ char* FlashDongleUf2(const json& params) {
 }
 
 char* FlashDongleDfu(const json& params) {
-  auto reservation = BackgroundJob::ReserveFlash();
-  if (lh::platform::VrserverRunning()) {
+  auto reservation = BackgroundJob::ReserveFlash(ResolveSteamVR(params));
+  if (lh::platform::OfflineRuntimeRunning()) {
     return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行接收器固件刷写");
   }
   const int board = params.value("board", -1);
@@ -791,7 +791,7 @@ char* FlashDongleDfu(const json& params) {
   }
 
   if (!g_job.Start([target, board](BackgroundJob& job) {
-    if (lh::platform::VrserverRunning()) {
+    if (lh::platform::OfflineRuntimeRunning()) {
       job.Fail("检测到 SteamVR 或本地追踪服务仍在运行，已中止串口 DFU 刷写");
       return false;
     }
@@ -803,8 +803,8 @@ char* FlashDongleDfu(const json& params) {
 }
 
 char* FlashSlimevr(const json& params) {
-  auto reservation = BackgroundJob::ReserveFlash();
-  if (lh::platform::VrserverRunning()) {
+  auto reservation = BackgroundJob::ReserveFlash(ResolveSteamVR(params));
+  if (lh::platform::OfflineRuntimeRunning()) {
     return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再转换接收器固件");
   }
   const std::string port = params.value("port", std::string{});
@@ -844,7 +844,7 @@ char* FlashSlimevr(const json& params) {
   const std::string expectedSoc = board->soc;
   const bool isNordicDfu = std::strcmp(board->bootloader, "nordic_dfu") == 0;
   if (!g_job.Start([target, boardId, expectedSoc, isNordicDfu](BackgroundJob& job) {
-    if (lh::platform::VrserverRunning()) {
+    if (lh::platform::OfflineRuntimeRunning()) {
       job.Fail("检测到 SteamVR 或本地追踪服务仍在运行，已中止 SlimeVR 接收器转换");
       return false;
     }
@@ -858,7 +858,7 @@ char* FlashSlimevr(const json& params) {
 
 bool FlashReceiver(BackgroundJob& job, const openhouse::installer::DoormanDongleInfo& targetDongle, bool updateRadios, bool batch = false) {
   ScopedReleaseAllHandles releaseAllGuard;
-  if (lh::platform::VrserverRunning()) {
+  if (lh::platform::OfflineRuntimeRunning()) {
     job.Fail("检测到 SteamVR 或本地追踪服务仍在运行，已中止接收器固件升级");
     return false;
   }
@@ -914,6 +914,10 @@ bool FlashReceiver(BackgroundJob& job, const openhouse::installer::DoormanDongle
     bool alreadySwitched = false;
     std::string lastErr;
     for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+      if (lh::platform::OfflineRuntimeRunning()) {
+        job.Fail("追踪服务或刷写工具已启动，已中止后续分区升级");
+        return false;
+      }
       if (attempt > 1) {
         job.Log("双分区写入第 " + std::to_string(attempt - 1) + " 次失败 (" + lastErr +
                 ")，等待 600ms 后重新查找接收器并重试 (" + std::to_string(attempt) + "/" +
@@ -993,8 +997,8 @@ bool FlashReceiver(BackgroundJob& job, const openhouse::installer::DoormanDongle
 }
 
 char* FlashDongleExisting(const json& params) {
-  auto reservation = BackgroundJob::ReserveFlash();
-  if (lh::platform::VrserverRunning()) {
+  auto reservation = BackgroundJob::ReserveFlash(ResolveSteamVR(params));
+  if (lh::platform::OfflineRuntimeRunning()) {
     return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再升级接收器固件");
   }
   const std::string serial = params.value("serial", std::string{});
@@ -1060,12 +1064,12 @@ char* FlashDongleExisting(const json& params) {
 }
 
 char* FlashWired(const json& params) {
-  auto reservation = BackgroundJob::ReserveFlash();
-  if (lh::platform::VrserverRunning()) {
+  const fs::path steamvr = ResolveSteamVR(params);
+  auto reservation = BackgroundJob::ReserveFlash(steamvr);
+  if (lh::platform::OfflineRuntimeRunning()) {
     return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行有线固件刷写");
   }
   const bool restore = params.value("restore", false);
-  const fs::path steamvr = ResolveSteamVR(params);
   if (steamvr.empty()) return Err("有线刷写需要使用 SteamVR 工具链，请先确认 SteamVR 目录");
 
   std::vector<std::string> requestedSerials;
@@ -1126,7 +1130,7 @@ char* FlashWired(const json& params) {
     bool allOk = true;
     std::vector<std::string> failureErrors;
     for (size_t i = 0; i < chosen.size(); ++i) {
-      if (lh::platform::VrserverRunning()) {
+      if (lh::platform::OfflineRuntimeRunning()) {
         const std::string msg = "检测到 SteamVR 或本地追踪服务仍在运行，已中止后续有线刷写";
         job.Log(msg);
         failureErrors.push_back(msg);
@@ -1148,7 +1152,7 @@ char* FlashWired(const json& params) {
               " (" + openhouse::installer::Utf8(img.filename()) + ")");
       std::string err;
       const bool ok = openhouse::installer::FlashWired(
-          steamvr, d, img,
+          *job.FlashPermit(), steamvr, d, img,
           [&](float f, const std::string& st) {
             const float overall = (float(i) + f) / float(chosen.size());
             job.Status(overall, d.serial + ": " + st);
@@ -1185,22 +1189,22 @@ char* FlashWired(const json& params) {
 }
 
 char* ExitWiredBootloader(const json& params) {
-  auto reservation = BackgroundJob::ReserveFlash();
-  if (lh::platform::VrserverRunning()) {
+  const fs::path steamvr = ResolveSteamVR(params);
+  auto reservation = BackgroundJob::ReserveFlash(steamvr);
+  if (lh::platform::OfflineRuntimeRunning()) {
     return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再修复退出 Bootloader");
   }
-  const fs::path steamvr = ResolveSteamVR(params);
   if (steamvr.empty()) return Err("退出 Bootloader 需要使用 SteamVR 工具链，请先确认 SteamVR 目录");
 
   if (!g_job.Start([steamvr](BackgroundJob& job) {
-    if (lh::platform::VrserverRunning()) {
+    if (lh::platform::OfflineRuntimeRunning()) {
       job.Fail("检测到 SteamVR 或本地追踪服务仍在运行，已中止退出 Bootloader");
       return false;
     }
     job.Log("正在执行 Watchman v3 Bootloader 退出指令 (-Rw3)...");
     std::string err;
     const bool ok = openhouse::installer::ExitWatchmanBootloader(
-        steamvr,
+        *job.FlashPermit(), steamvr,
         [&](float f, const std::string& st) { job.Status(f, st); },
         &err,
         [&](const std::string& line) { job.Log(line); });
@@ -1220,12 +1224,12 @@ char* ExitWiredBootloader(const json& params) {
 }
 
 char* FlashWireless(const json& params) {
-  auto reservation = BackgroundJob::ReserveFlash();
-  if (lh::platform::VrserverRunning()) {
+  const fs::path steamvr = ResolveSteamVR(params);
+  auto reservation = BackgroundJob::ReserveFlash(steamvr);
+  if (lh::platform::OfflineRuntimeRunning()) {
     return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行无线固件刷写");
   }
   const bool restore = params.value("restore", false);
-  const fs::path steamvr = ResolveSteamVR(params);
   if (restore && steamvr.empty()) return Err("还原原厂无线电固件需要指定 SteamVR 目录");
   const int stockIdx = params.value("stockModelIndex", -1);
 
@@ -1288,13 +1292,13 @@ char* FlashWireless(const json& params) {
 
   if (!g_job.Start([chosen](BackgroundJob& job) {
     ScopedReleaseAllHandles releaseAllGuard;
-    if (lh::platform::VrserverRunning()) {
+    if (lh::platform::OfflineRuntimeRunning()) {
       job.Fail("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行无线固件刷写");
       return false;
     }
     bool allOk = true;
     for (size_t i = 0; i < chosen.size(); ++i) {
-      if (i > 0 && lh::platform::VrserverRunning()) {
+      if (i > 0 && lh::platform::OfflineRuntimeRunning()) {
         const std::string msg = "检测到 SteamVR 或本地追踪服务在批量刷写中途启动，已中止后续无线刷写";
         job.Log(msg);
         job.Fail(msg);

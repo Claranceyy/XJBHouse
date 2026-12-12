@@ -328,9 +328,17 @@ async fn xjb_bridge_invoke(
     method: String,
     params: Value,
 ) -> Result<Value, String> {
+    if method == "installer.prepare_update" {
+        return Err("仅允许已验签的桌面更新任务准备驱动".into());
+    }
     let bridge = state.bridge.clone();
     tokio::task::spawn_blocking(move || {
         let installing = matches!(method.as_str(), "installer.install" | "installer.uninstall");
+        if updater::update_in_progress() && (installing || bridge::starts_hardware_job(&method)
+            || matches!(method.as_str(), "installer.pick_steamvr" | "installer.set_steamvr" | "runtimes.close"))
+        {
+            return Err("正在更新 XJBHouse，请在更新完成后再操作驱动或刷写设备".into());
+        }
         #[cfg(target_os = "windows")]
         let _installation = installing.then(elevated::install_guard).transpose()?;
         #[cfg(not(target_os = "windows"))]
@@ -972,6 +980,7 @@ async fn xjb_fetch_changelog(
 #[tauri::command]
 async fn xjb_apply_update(
     app: AppHandle,
+    confirmation: updater::UpdateConfirmation,
     download_url: String,
     channel: Option<String>,
     custom_mirror: Option<String>,
@@ -979,7 +988,7 @@ async fn xjb_apply_update(
     let ch = channel.unwrap_or_else(|| "auto".to_string());
     let mirror = custom_mirror.unwrap_or_default();
     tokio::task::spawn_blocking(move || {
-        updater::download_and_apply_update(app, &download_url, &ch, &mirror)
+        updater::download_and_apply_update(app, &download_url, &ch, &mirror, &confirmation)
     })
     .await
     .map_err(|e| format!("更新任务异常: {}", e))?
@@ -990,6 +999,25 @@ async fn xjb_open_external(url: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || updater::open_external_url(&url))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn xjb_system_ui_language() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
+        // The current user's display language can differ from regional formats
+        // and the language selected for text input.
+        const LOCALE_NAME_MAX_LENGTH: usize = 85;
+        let mut name = [0u16; LOCALE_NAME_MAX_LENGTH];
+        let length = unsafe {
+            LCIDToLocaleName(u32::from(GetUserDefaultUILanguage()), Some(&mut name), 0)
+        };
+        if length > 1 {
+            return String::from_utf16(&name[..length as usize - 1]).ok();
+        }
+    }
+    None
 }
 
 #[tauri::command]
@@ -1851,9 +1879,7 @@ async fn xjb_notify_user(
             &bridge,
             vr.is_running(),
             suppress_desktop,
-            &title,
-            &body,
-            vr_text.as_deref(),
+            notify::Notice::FromUi(title, body, vr_text),
             persistent.unwrap_or(false),
             dedupe_key.as_deref(),
             target_tab.as_deref(),
@@ -1905,12 +1931,10 @@ fn spawn_startup_monitor(
                         &bridge,
                         vr.is_running(),
                         false,
-                        "XJBHouse · 驱动已被覆盖",
-                        "检测到 SteamVR 更新覆盖了 XJBHouse 驱动，点击前往一键修复。",
-                        Some("SteamVR 更新已覆盖 XJBHouse 驱动，请打开 XJBHouse 一键重新注入"),
+                        notify::Notice::DriverReplaced,
                         true,
                         Some("driver-replaced"),
-                        Some("room"),
+                        Some("firmware"),
                     );
                 } else if is_driver_outdated_status(&status, &current) {
                     let _ = app.emit("xjb://driver-replaced", &status);
@@ -1919,9 +1943,7 @@ fn spawn_startup_monitor(
                         &bridge,
                         vr.is_running(),
                         false,
-                        "XJBHouse · 驱动版本待升级",
-                        "桌面端已更新，点击前往「驱动固件」页同步升级 SteamVR 驱动。",
-                        Some("XJBHouse 桌面端已更新，请前往「驱动固件」页同步升级 SteamVR 驱动"),
+                        notify::Notice::DriverOutdated,
                         false,
                         Some("driver-outdated"),
                         Some("firmware"),
@@ -1933,21 +1955,13 @@ fn spawn_startup_monitor(
             if res.has_update && res.error.is_empty() {
                 let _ = app.emit("xjb://ota-update", &res);
                 let ver = &res.latest_version;
-                let title = format!("发现新版本 {}", ver);
-                let body = "点击打开 XJBHouse「驱动固件」页一键在线更新。";
-                let vr_text = format!(
-                    "XJBHouse 发现新版本 {}，可在桌面端或 VR 面板「驱动固件」页一键更新",
-                    ver
-                );
                 let dedupe_key = format!("ota:{}", ver);
                 notify::notify_user(
                     Some(&app),
                     &bridge,
                     vr.is_running(),
                     false,
-                    &title,
-                    body,
-                    Some(&vr_text),
+                    notify::Notice::Update(ver),
                     false,
                     Some(&dedupe_key),
                     Some("firmware"),
@@ -1963,15 +1977,13 @@ fn run_cli_check() {
     if let Ok(status) = bridge.call_checked("installer.status", &json!({})) {
         if status.get("replaced").and_then(Value::as_bool) == Some(true) {
             notify::notify_desktop_blocking(
-                "XJBHouse · 驱动已被覆盖",
-                "检测到 SteamVR 更新覆盖了 XJBHouse 驱动，点击前往一键修复。",
+                notify::Notice::DriverReplaced,
                 Some("driver-replaced"),
-                Some("room"),
+                Some("firmware"),
             );
         } else if is_driver_outdated_status(&status, &current) {
             notify::notify_desktop_blocking(
-                "XJBHouse · 驱动版本待升级",
-                "桌面端已更新，点击前往「驱动固件」页同步升级 SteamVR 驱动。",
+                notify::Notice::DriverOutdated,
                 Some("driver-outdated"),
                 Some("firmware"),
             );
@@ -1981,11 +1993,9 @@ fn run_cli_check() {
     let res = updater::check_update(&current, "auto", "");
     if res.has_update && res.error.is_empty() {
         let ver = &res.latest_version;
-        let title = format!("发现新版本 {}", ver);
         let dedupe_key = format!("ota:{}", ver);
         notify::notify_desktop_blocking(
-            &title,
-            "点击打开 XJBHouse「驱动固件」页一键在线更新。",
+            notify::Notice::Update(ver),
             Some(&dedupe_key),
             Some("firmware"),
         );
@@ -2396,6 +2406,7 @@ pub fn run() {
             xjb_apply_update,
             xjb_open_external,
             xjb_notify_user,
+            xjb_system_ui_language,
             xjb_load_body_map,
             xjb_save_body_map,
             xjb_set_hud_window_mode,
@@ -2462,6 +2473,14 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_returns_a_display_language_tag() {
+        let tag = xjb_system_ui_language().expect("Windows display language");
+        assert!(tag.split('-').next().is_some_and(|lang|
+            lang.len() >= 2 && lang.bytes().all(|ch| ch.is_ascii_alphabetic())));
+    }
 
     #[test]
     fn tab_wparam_roundtrip() {

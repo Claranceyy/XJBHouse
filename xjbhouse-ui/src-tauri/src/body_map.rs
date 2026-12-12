@@ -81,6 +81,12 @@ pub fn save(path: &Path, payload: &Value, expected_slots: Option<&Value>) -> Res
         let slots = object.get("slots").filter(|v| v.is_object()).ok_or("身体映射缺少槽位列表")?;
         current["slots"] = slots.clone();
     }
+    if let Some(locale) = object.get("locale") {
+        if !matches!(locale.as_str(), Some("zh" | "en" | "ja" | "ko")) {
+            return Err("Unsupported UI language".into());
+        }
+        current["locale"] = locale.clone();
+    }
     if let Some(skin) = object.get("skin") {
         if !matches!(skin.as_str(), Some("tarkov" | "girl" | "cat")) {
             return Err("未知的 HUD 皮肤".into());
@@ -107,7 +113,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn concurrent_slot_and_skin_edits_keep_every_binding() {
+    fn concurrent_slot_skin_and_locale_edits_keep_every_binding() {
         let dir = std::env::temp_dir().join(format!("xjb-body-map-slots-{}", std::process::id()));
         let path = dir.join("tarkov-body-map.json");
         let _ = fs::remove_dir_all(&dir);
@@ -122,15 +128,18 @@ mod tests {
                 });
             }
             scope.spawn(|| save(&path, &json!({"skin":"cat"}), Some(&json!({}))).unwrap());
+            scope.spawn(|| save(&path, &json!({"locale":"ko"}), Some(&json!({}))).unwrap());
         });
         let saved = load(&path).unwrap().unwrap();
         assert_eq!(saved["slots"].as_object().unwrap().len(), 16);
         assert_eq!(saved["skin"], "cat");
+        assert_eq!(saved["locale"], "ko");
+        assert!(save(&path, &json!({"locale":"other"}), Some(&json!({}))).is_err());
         assert!(save(&path, &json!({"slots":{"slot-1":null}}),
                      Some(&json!({"slot-1":"old"}))).is_err());
         assert_eq!(load(&path).unwrap().unwrap(), saved);
         save(&path, &json!({"version":1,"slots":{}}), None).unwrap();
-        assert_eq!(load(&path).unwrap().unwrap(), json!({"version":1,"slots":{},"skin":"cat"}));
+        assert_eq!(load(&path).unwrap().unwrap(), json!({"version":1,"slots":{},"skin":"cat","locale":"ko"}));
         fs::write(&path, "{").unwrap();
         assert!(save(&path, &json!({"slots":{}}), None).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"{");

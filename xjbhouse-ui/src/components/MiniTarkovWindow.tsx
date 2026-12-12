@@ -1,3 +1,4 @@
+import { tr } from '../i18n';
 import { loadSharedBodyMap } from '../bodyMap';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
@@ -455,39 +456,39 @@ export function MiniTarkovWindow({
           <>
             <button
               type="button"
-              title="展开为带状态框的 Mini 小窗"
+              title={tr('展开为带状态框的 Mini 小窗')}
               onClick={() => onSetMode('mini')}
               className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors hover:bg-white/12"
             >
               <Square2StackIcon className="size-3 shrink-0 text-emerald-400" />
-              <span>展开</span>
+              <span>{tr('展开')}</span>
             </button>
             <button
               type="button"
-              title="还原完整主界面"
+              title={tr('还原完整主界面')}
               onClick={() => onSetMode('normal')}
               className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors hover:bg-white/12"
             >
               <ArrowsPointingOutIcon className="size-3 shrink-0 text-zinc-300" />
-              <span>还原</span>
+              <span>{tr('还原')}</span>
             </button>
           </>
         ) : (
           <>
             <button
               type="button"
-              title="还原完整主界面"
+              title={tr('还原完整主界面')}
               onClick={() => onSetMode('normal')}
               className={`inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors ${
                 isDark ? 'hover:bg-white/12' : 'hover:bg-zinc-900/[0.07]'
               }`}
             >
               <ArrowsPointingOutIcon className="size-3 shrink-0" />
-              <span>还原</span>
+              <span>{tr('还原')}</span>
             </button>
             <button
               type="button"
-              title="切换为 Mini Mini 纯透明底小人（适合 OBS 直接叠加）"
+              title={tr('切换为 Mini Mini 纯透明底小人（适合 OBS 直接叠加）')}
               onClick={() => onSetMode('silhouette')}
               className={`inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors ${
                 isDark
@@ -510,7 +511,7 @@ export function MiniTarkovWindow({
 
         <button
           type="button"
-          title={alwaysOnTop ? '取消窗口置顶' : '窗口置顶'}
+          title={tr(alwaysOnTop ? '取消窗口置顶' : '窗口置顶')}
           onClick={onToggleAlwaysOnTop}
           className={`inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors ${
             alwaysOnTop
@@ -520,7 +521,7 @@ export function MiniTarkovWindow({
                 : 'text-zinc-500 hover:bg-zinc-900/[0.07] hover:text-zinc-900'
           }`}
         >
-          <span>{alwaysOnTop ? '已置顶' : '置顶'}</span>
+          <span>{tr(alwaysOnTop ? '已置顶' : '置顶')}</span>
         </button>
       </div>
     </div>

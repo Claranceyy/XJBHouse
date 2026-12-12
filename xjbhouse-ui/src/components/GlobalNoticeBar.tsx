@@ -1,3 +1,4 @@
+import { tr } from '../i18n';
 import { useEffect, useRef, useState } from 'react';
 import {
   ArrowDownTrayIcon,
@@ -139,11 +140,11 @@ export function GlobalNoticeBar({ items }: { items: GlobalNoticeItem[] }) {
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                     <span className={`font-semibold ${titleToneClass(top.tone)}`}>
-                      {top.title}
+                      {tr(top.title)}
                     </span>
                     {top.detail && (
                       <span className={`truncate text-[11px] ${detailToneClass(top.tone)}`}>
-                        {top.detail}
+                        {tr(top.detail)}
                       </span>
                     )}
                   </div>
@@ -168,7 +169,7 @@ export function GlobalNoticeBar({ items }: { items: GlobalNoticeItem[] }) {
                     onClick={() => setExpanded((v) => !v)}
                     className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-zinc-900/12 bg-white/55 px-2 py-1 text-[11px] font-semibold text-zinc-800 transition-colors duration-150 hover:bg-white/80 dark:border-white/14 dark:bg-white/[0.07] dark:text-zinc-100 dark:hover:bg-white/[0.13]"
                   >
-                    <span>{showDrawer ? '收起其余' : `还有 ${extraCount} 条`}</span>
+                    <span>{tr(showDrawer ? '收起其余' : `还有 ${extraCount} 条`)}</span>
                     <ChevronDownIcon
                       className={`size-3.5 transition-transform duration-200 ${
                         showDrawer ? 'rotate-180' : ''
@@ -184,7 +185,7 @@ export function GlobalNoticeBar({ items }: { items: GlobalNoticeItem[] }) {
                     disabled={top.primaryAction.disabled}
                     onClick={top.primaryAction.onClick}
                   >
-                    {top.primaryAction.label}
+                    {tr(top.primaryAction.label)}
                   </HButton>
                 )}
 
@@ -195,15 +196,15 @@ export function GlobalNoticeBar({ items }: { items: GlobalNoticeItem[] }) {
                     disabled={top.secondaryAction.disabled}
                     onClick={top.secondaryAction.onClick}
                   >
-                    {top.secondaryAction.label}
+                    {tr(top.secondaryAction.label)}
                   </HButton>
                 )}
 
                 {top.onDismiss && (
                   <button
                     type="button"
-                    aria-label="暂时收起提示"
-                    title="暂时收起至顶栏提醒胶囊"
+                    aria-label={tr('暂时收起提示')}
+                    title={tr('暂时收起至顶栏提醒胶囊')}
                     onClick={top.onDismiss}
                     className={`flex size-6 cursor-pointer items-center justify-center rounded-md transition-colors duration-150 ${dismissBtnToneClass(top.tone)}`}
                   >
@@ -230,11 +231,11 @@ export function GlobalNoticeBar({ items }: { items: GlobalNoticeItem[] }) {
                           <NoticeIcon item={item} />
                           <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
                             <span className="font-semibold text-zinc-900 dark:text-zinc-100">
-                              {item.title}
+                              {tr(item.title)}
                             </span>
                             {item.detail && (
                               <span className="truncate text-[11px] text-zinc-600 dark:text-zinc-400">
-                                {item.detail}
+                                {tr(item.detail)}
                               </span>
                             )}
                           </div>
@@ -248,7 +249,7 @@ export function GlobalNoticeBar({ items }: { items: GlobalNoticeItem[] }) {
                               disabled={item.primaryAction.disabled}
                               onClick={item.primaryAction.onClick}
                             >
-                              {item.primaryAction.label}
+                              {tr(item.primaryAction.label)}
                             </HButton>
                           )}
 
@@ -259,15 +260,15 @@ export function GlobalNoticeBar({ items }: { items: GlobalNoticeItem[] }) {
                               disabled={item.secondaryAction.disabled}
                               onClick={item.secondaryAction.onClick}
                             >
-                              {item.secondaryAction.label}
+                              {tr(item.secondaryAction.label)}
                             </HButton>
                           )}
 
                           {item.onDismiss && (
                             <button
                               type="button"
-                              aria-label="暂时收起提示"
-                              title="暂时收起至顶栏提醒胶囊"
+                              aria-label={tr('暂时收起提示')}
+                              title={tr('暂时收起至顶栏提醒胶囊')}
                               onClick={item.onDismiss}
                               className="flex size-6 cursor-pointer items-center justify-center rounded-md text-zinc-500 transition-colors duration-150 hover:bg-zinc-900/10 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-white/10 dark:hover:text-white"
                             >

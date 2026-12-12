@@ -14,7 +14,7 @@
 // them, or Steam is starting.
 #include "watchdog.hpp"
 
-#include "../platform/platform.hpp"
+#include "../platform/tracking_usb_lease.hpp"
 #include "../transport/usb/hid_list.hpp"
 #include "../transport/usb/usb_transport.hpp"
 
@@ -80,6 +80,7 @@ class Watchdog final : public IVRWatchdogProvider {
       if (r.dev) hid_close(r.dev);
     receivers_.clear();
     wired_.clear();
+    usbLease_.Release();
   }
 
   void Main() {
@@ -89,7 +90,7 @@ class Watchdog final : public IVRWatchdogProvider {
       if (!lh::platform::VrserverRunning() && !lh::platform::FirmwareFlashLock::IsLocked()) {
         lh::platform::DongleQueryLock lock;   // the driver starting in vrserver waits for it
         if (lock.Acquire(std::chrono::milliseconds(0)) && !lh::platform::VrserverRunning() &&
-            !lh::platform::FirmwareFlashLock::IsLocked()) {
+            !lh::platform::FirmwareFlashLock::IsLocked() && usbLease_.TryAcquire()) {
           Poll(first);
           polled = true;
         }
@@ -158,6 +159,7 @@ class Watchdog final : public IVRWatchdogProvider {
     if (VRWatchdogHost()) VRWatchdogHost()->WatchdogWakeUp(cls);
   }
 
+  lh::platform::TrackingUsbLease usbLease_;
   std::atomic<bool> stop_{false};
   std::thread thread_;
   std::map<std::string, Receiver> receivers_;  // by HID path

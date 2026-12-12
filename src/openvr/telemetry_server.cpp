@@ -102,6 +102,12 @@ void TelemetryServer::Broadcast(const std::string& line) {
   if (!clients_.empty()) wake_.notify_all();
 }
 
+void TelemetryServer::UpdateClientCount() {
+  // A pose queued just before the last viewer left would suppress the idle wait forever.
+  if (clients_.empty()) pendingState_.reset();
+  clientCount_.store(clients_.size(), std::memory_order_release);
+}
+
 void TelemetryServer::Log(double time, LogLevel level, const std::string& serial, const std::string& text) {
   if (!thread_.joinable()) return;
   {
@@ -131,6 +137,7 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
     std::lock_guard lock(mutex_);
     if (clients_.empty()) return;
     st.seq = nextEventSeq_++;
+    st.nextClient = nextClient_;
     pendingState_ = std::move(st);
   }
   wake_.notify_one();
@@ -420,11 +427,11 @@ void TelemetryServer::Main() {
         if (drop) { net::Close(it->socket); it = clients_.erase(it); }
         else ++it;
       }
-      clientCount_.store(clients_.size(), std::memory_order_release);
+      UpdateClientCount();
       if (!pendingLogs_.empty()) {
         logsBatch.swap(pendingLogs_);
       }
-      if (pendingState_.has_value() && !clients_.empty()) {
+      if (pendingState_.has_value()) {
         toSerialize = std::move(pendingState_);
         pendingState_.reset();
         settingsCopy = settings_;
@@ -493,7 +500,7 @@ void TelemetryServer::Main() {
       }
       if (toSerialize.has_value()) {
         for (auto& c : clients_) {
-          if (c.out.size() > kMaxQueued) continue;
+          if (c.id >= toSerialize->nextClient || c.out.size() > kMaxQueued) continue;
           const bool needSettings = !c.delta || c.sentSettingsRev != settingsRevCopy;
           const bool needFaceCfg = hasFace && (!c.delta || c.sentFaceConfigRev != curFaceRev);
           const std::string* chosen = nullptr;
@@ -535,7 +542,7 @@ void TelemetryServer::Main() {
         if (drop) { net::Close(it->socket); it = clients_.erase(it); }
         else ++it;
       }
-      clientCount_.store(clients_.size(), std::memory_order_release);
+      UpdateClientCount();
       if (!pendingState_.has_value() && pendingLogs_.empty() && !stop_) {
         wake_.wait_for(lock, std::chrono::milliseconds(20));
       }

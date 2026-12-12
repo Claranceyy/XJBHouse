@@ -81,7 +81,9 @@ struct Trace {
     stop_marker: Option<PathBuf>,
     last_receiver_sample: Option<Instant>,
     last: HashMap<&'static str, Value>,
-    job_lines: Vec<Value>,
+    job_id: Option<u64>,
+    next_line: usize,
+    legacy_lines: Vec<Value>,
 }
 
 impl Trace {
@@ -98,7 +100,9 @@ impl Trace {
             stop_marker: explicit.then(|| directory.join("finished.marker")),
             last_receiver_sample: None,
             last: HashMap::new(),
-            job_lines: Vec::new(),
+            job_id: None,
+            next_line: 0,
+            legacy_lines: Vec::new(),
         };
         trace.write(
             "capture.open",
@@ -120,22 +124,38 @@ impl Trace {
     }
 
     fn job(&mut self, data: &Value) {
+        let id = data["jobId"].as_u64();
+        if matches!((id, self.job_id), (Some(new), Some(old)) if new < old) {
+            return; // A delayed poll must not rewind the output cursor.
+        }
+        if self.job_id != id {
+            self.legacy_lines.clear();
+            self.next_line = 0;
+            self.job_id = id;
+        }
         if let Some(lines) = data["logs"].as_array() {
-            let start = if lines.starts_with(&self.job_lines) {
-                self.job_lines.len()
-            } else {
-                0
-            };
-            if start < lines.len() {
-                self.write("job.output", json!({"first":start,"lines":&lines[start..]}));
+            let offset = data["logOffset"].as_u64().unwrap_or(0) as usize;
+            // A trace may start partway through a batch. New bridges supply
+            // absolute offsets, so only legacy snapshots need a copy of the text.
+            if id.is_none() {
+                if !lines.starts_with(&self.legacy_lines) {
+                    self.next_line = 0;
+                }
+                self.legacy_lines.clone_from(lines);
             }
-            self.job_lines.clone_from(lines);
+            let first = self.next_line.max(offset);
+            let skip = first - offset;
+            if skip < lines.len() {
+                self.write("job.output", json!({"first":first,"lines":&lines[skip..]}));
+                self.next_line = offset.saturating_add(lines.len());
+            }
         }
         self.changed(
             "job.state",
             fields(
                 data,
                 &[
+                    "jobId",
                     "running",
                     "finished",
                     "ok",
@@ -193,8 +213,9 @@ pub(super) fn observe(
     if action {
         trace.last_action = Instant::now();
         if response.is_none() {
-            if method == "firmware.flash_wired" {
-                trace.job_lines.clear();
+            if method == "firmware.flash_wired" && trace.job_id.is_none() {
+                trace.legacy_lines.clear();
+                trace.next_line = 0;
                 trace.last.remove("job.state");
             }
             trace.write("request", json!({"method":method,"params":params}));
@@ -245,6 +266,35 @@ pub(super) fn observe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logs_are_indexed_by_job_across_incremental_and_full_responses() {
+        let dir = std::env::temp_dir().join(format!(
+            "xjb-wire-trace-slices-{}-{}", std::process::id(), timestamp_ms()
+        ));
+        let mut trace = Trace::open(dir.clone(), true, None).unwrap();
+        trace.job(&json!({"jobId":1,"logs":["same"]}));
+        trace.job(&json!({"jobId":1,"logOffset":1,"logs":["next"]}));
+        trace.job(&json!({"jobId":1,"logOffset":1,"logs":["next","end"]}));
+        trace.job(&json!({"jobId":1,"logs":["same","next","end"]}));
+        trace.job(&json!({"jobId":2,"logs":["same"]}));
+        trace.job(&json!({"jobId":1,"logs":["stale"]}));
+        trace.job(&json!({"jobId":3,"logOffset":9,"logs":["tail"]}));
+        trace.job(&json!({"jobId":3,"logOffset":9,"logs":["tail"]}));
+        drop(trace);
+        let path = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        let output: Vec<_> = fs::read_to_string(&path).unwrap().lines()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap())
+            .filter(|v| v["event"] == "job.output")
+            .map(|v| v["data"].clone()).collect();
+        assert_eq!(output, vec![
+            json!({"first":0,"lines":["same"]}), json!({"first":1,"lines":["next"]}),
+            json!({"first":2,"lines":["end"]}), json!({"first":0,"lines":["same"]}),
+            json!({"first":9,"lines":["tail"]}),
+        ]);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn captures_tool_output_once_and_distinguishes_live_from_stored_version() {

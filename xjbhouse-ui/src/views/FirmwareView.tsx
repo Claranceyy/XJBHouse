@@ -1,3 +1,5 @@
+import { useLocale, type UiLocale, tr, msg } from '../i18n';
+import { LanguagePicker } from '../components/LanguagePicker';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownTrayIcon,
@@ -29,7 +31,6 @@ import {
   HCollapse,
   HConfirmDialog,
   HInput,
-  HSegmented,
   HSelect,
   PixelBrandMark,
 } from '../components/ui';
@@ -56,23 +57,16 @@ import {
   type OtaProgressEvent,
 } from '../types';
 
+import { driverSetup } from '../lib/onboarding';
+import { useUpdateConfirmation } from '../components/useUpdateConfirmation';
 import { DeviceTypePanel } from '../components/DeviceTypePanel';
 import type { FirmwareRoute } from '../firmwareRoute';
 import type { GuideStepId } from '../components/SetupGuideModal';
-export type UiLocale = 'zh' | 'en' | 'ja' | 'ko';
 
 const OTA_CHANNEL_STORAGE_KEY = 'xjb-ota-channel';
 const OTA_MIRROR_STORAGE_KEY = 'xjb-ota-mirror';
-const UI_LOCALE_STORAGE_KEY = 'xjb-locale';
 const GITHUB_REPO_URL = 'https://github.com/Claranceyy/XJBHouse';
 const GITHUB_RELEASES_URL = 'https://github.com/Claranceyy/XJBHouse/releases';
-
-const LOCALE_ITEMS: Array<{ id: UiLocale; label: string }> = [
-  { id: 'zh', label: '中 · 简体' },
-  { id: 'en', label: 'EN · English' },
-  { id: 'ja', label: '日 · 日本語' },
-  { id: 'ko', label: '韩 · 한국어' },
-];
 
 interface AboutCopy {
   cardTitle: string;
@@ -87,48 +81,45 @@ interface AboutCopy {
     desc: string;
   }>;
   ecosystemNote: string;
-  langLabel: string;
-  langHint?: string;
 }
 
 const ABOUT_COPY_BY_LOCALE: Record<UiLocale, AboutCopy> = {
   zh: {
     cardTitle: '关于',
     repoBtn: 'GitHub 开源仓库',
-    releasesBtn: '版本发行日志',
+    releasesBtn: '版本与下载',
     intro:
-      'XJBHouse 由 XJBstudio 面向 VR 全身追踪与混搭玩家打造，集成了原生低延迟 Lighthouse 光学定位驱动、Doorman 多槽跳频无线管理与内置头显空间自动对齐。软件遵循 MIT 协议完全免费开源，站在众多杰出开源前辈的肩膀之上诞生。',
+      'XJBHouse 是 XJBstudio 开发的开源 VR 追踪工具，支持安装驱动、管理接收器和空间校准。项目采用 MIT 许可，与 Valve 及 HTC 官方无关联。',
     creditsTitle: '鸣谢开源作者与上游项目',
     credits: [
       {
         title: 'OpenHouse & Doorman Firmware',
         author: 'YusufOzmen01',
         url: 'https://github.com/YusufOzmen01/openhouse',
-        desc: '原生开源 Lighthouse 光学解算驱动与高密度低延迟 nRF52 Doorman 无线协议栈核心作者，奠定了本项目的光学定位与射频通信基石。',
+        desc: '提供 Lighthouse 定位驱动和 Doorman 无线通信协议。',
       },
       {
         title: 'OpenVR-SpaceCalibrator',
         author: 'pushrax · hyblocker 及社区贡献者',
         url: 'https://github.com/hyblocker/OpenVR-SpaceCalibrator',
-        desc: '跨追踪系混搭空间对齐与连续头追校准的先驱开源方案，深刻启发了内置低开销空间校准引擎的设计。',
+        desc: 'XJBHouse 的连续空间校准参考了这一项目。',
       },
       {
         title: 'Lighthouse BLE',
         author: 'ShayBox · btleplug',
         url: 'https://github.com/ShayBox/Lighthouse',
-        desc: '提供跨平台 Lighthouse 2.0 光学基站低功耗蓝牙发现与信道写入底层支持。',
+        desc: '支持通过蓝牙查找 Lighthouse 2.0 基站并更改信道。',
       },
     ],
     ecosystemNote:
-      '同时致敬 Valve OpenVR SDK、Ceres Solver、Eigen、hidapi 与 Tauri 开源生态的所有维护者。',
-    langLabel: '界面语言',
-  },
+      '感谢 Valve OpenVR SDK、Ceres Solver、Eigen、hidapi 和 Tauri 的维护者。',
+    },
   en: {
     cardTitle: 'About',
     repoBtn: 'GitHub Repository',
     releasesBtn: 'Release Notes',
     intro:
-      'Built by XJBstudio for VR full-body tracking and mixed-VR enthusiasts, XJBHouse unifies a low-latency native Lighthouse driver, Doorman multi-slot RF management, and built-in continuous space calibration. Free and open-source under the MIT License.',
+      'XJBHouse is a free, open-source VR tracking tool by XJBstudio for driver installation, receiver management and space calibration. Licensed under MIT. Unaffiliated with Valve or HTC.',
     creditsTitle: 'Open-Source Acknowledgements',
     credits: [
       {
@@ -152,15 +143,13 @@ const ABOUT_COPY_BY_LOCALE: Record<UiLocale, AboutCopy> = {
     ],
     ecosystemNote:
       'Special thanks to the maintainers of Valve OpenVR SDK, Ceres Solver, Eigen, hidapi, and Tauri.',
-    langLabel: 'Language',
-    langHint: 'Full-app English localization is being rolled out incrementally.',
-  },
+    },
   ja: {
     cardTitle: '概要',
     repoBtn: 'GitHub リポジトリ',
     releasesBtn: 'リリースノート',
     intro:
-      'XJBHouse は XJBstudio が VR フルトラッキングおよび異種 HMD 混在環境向けに開発したデスクトップ統合ツールです。低遅延 Lighthouse ドライバ、Doorman 多スロット無線管理、内蔵スペースキャリブレーションを一つに統合し、MIT ライセンスのもと無償公開しています。',
+      'XJBHouse は XJBstudio が開発した無料の VR トラッキングツールです。ドライバーの導入、受信機の管理、空間補正ができます。MIT ライセンスで公開され、Valve および HTC とは無関係です。',
     creditsTitle: 'オープンソース謝辞',
     credits: [
       {
@@ -184,15 +173,13 @@ const ABOUT_COPY_BY_LOCALE: Record<UiLocale, AboutCopy> = {
     ],
     ecosystemNote:
       'Valve OpenVR SDK、Ceres Solver、Eigen、hidapi、Tauri コミュニティの皆様にも深く感謝いたします。',
-    langLabel: '表示言語',
-    langHint: '他タブの日本語翻訳も順次対応予定です。',
-  },
+    },
   ko: {
     cardTitle: '정보',
     repoBtn: 'GitHub 저장소',
     releasesBtn: '릴리스 노트',
     intro:
-      'XJBHouse는 XJBstudio가 VR 풀바디 트래킹 및 하이브리드 HMD 사용자를 위해 제작한 통합 데스크톱 도구입니다. 저지연 네이티브 Lighthouse 드라이버, Doorman 다중 슬롯 무선 관리, 내장 연속 공간 캘리브레이션을 하나로 결합했으며 MIT 라이선스로 무료 공개됩니다.',
+      'XJBHouse는 XJBstudio에서 개발한 무료 오픈 소스 VR 추적 도구입니다. 드라이버 설치, 수신기 관리 및 공간 보정을 지원합니다. MIT 라이선스가 적용되며 Valve 및 HTC와 관련이 없습니다.',
     creditsTitle: '오픈소스 원작자 및 프로젝트 감사',
     credits: [
       {
@@ -216,20 +203,8 @@ const ABOUT_COPY_BY_LOCALE: Record<UiLocale, AboutCopy> = {
     ],
     ecosystemNote:
       'Valve OpenVR SDK, Ceres Solver, Eigen, hidapi, Tauri 오픈소스 생태계 기여자분들께도 감사드립니다.',
-    langLabel: '인터페이스 언어',
-    langHint: '나머지 패널의 한국어 번역도 순차적으로 업데이트될 예정입니다.',
-  },
+    },
 };
-
-function loadStoredLocale(): UiLocale {
-  try {
-    const raw = window.localStorage.getItem(UI_LOCALE_STORAGE_KEY);
-    if (raw === 'zh' || raw === 'en' || raw === 'ja' || raw === 'ko') return raw;
-  } catch {
-    // ignore storage errors
-  }
-  return 'zh';
-}
 
 function loadStoredOtaChannel(): OtaChannelMode {
   try {
@@ -289,6 +264,7 @@ function GithubMarkIcon({ className = 'size-4' }: { className?: string }) {
 
 export function FirmwareView({
   installerStatus,
+  statusFailed = false,
   refreshInstallerStatus,
   pushLocalLog,
   toast,
@@ -301,6 +277,7 @@ export function FirmwareView({
   onRouteHandled,
 }: {
   installerStatus: InstallerStatus | null;
+  statusFailed?: boolean;
   refreshInstallerStatus: (customPath?: string) => Promise<void>;
   pushLocalLog: (level: string, text: string) => void;
   pushLocalLogsBatch?: (entries: Array<{ level: string; text: string }>) => void;
@@ -336,12 +313,14 @@ export function FirmwareView({
   const [driverActionPrompted, setDriverActionPrompted] = useState(false);
   const mountedRef = useRef(true);
 
-  const [locale, setLocale] = useState<UiLocale>(() => loadStoredLocale());
+  const locale = useLocale();
   const [localOtaInfo, setLocalOtaInfo] = useState<OtaCheckResult | null>(null);
   const [otaChannel, setOtaChannel] = useState<OtaChannelMode>(() => loadStoredOtaChannel());
   const [customMirror, setCustomMirror] = useState<string>(() => loadStoredOtaMirror());
   const [otaChecking, setOtaChecking] = useState(false);
   const [otaApplying, setOtaApplying] = useState(false);
+  const [awaitingConfirmation, setAwaitingConfirmation] = useState(false);
+  const updateConfirmation = useUpdateConfirmation();
   const [otaProgress, setOtaProgress] = useState<OtaProgressEvent | null>(null);
   const otaUnlistenRef = useRef<(() => void) | null>(null);
   const [remoteChangelog, setRemoteChangelog] = useState<ChangelogEntry[]>([]);
@@ -391,17 +370,17 @@ export function FirmwareView({
           setRemoteChangelog(res.entries);
           setChangelogSource(res.source || 'GitHub Releases');
           if (forceRefresh) {
-            toast('更新日志已同步最新发行记录');
+            toast('已从 GitHub 获取更新日志');
           }
         } else if (forceRefresh) {
           toast(
-            res?.error ? `在线同步失败，已显示本地记录（${res.error}）` : '已显示当前内置更新日志',
+            res?.error ? `获取失败，已显示本地记录（${res.error}）` : '已显示软件自带的更新日志',
             Boolean(res?.error),
           );
         }
       } catch (e) {
         if (mountedRef.current && forceRefresh) {
-          toast(`同步更新日志失败: ${String(e)}`, true);
+          toast(`获取更新日志失败: ${String(e)}`, true);
         }
       } finally {
         if (mountedRef.current) {
@@ -424,24 +403,6 @@ export function FirmwareView({
     }
   }, [installerStatus?.steamvrRoot]);
 
-  const handleLocaleChange = (next: UiLocale) => {
-    setLocale(next);
-    try {
-      window.localStorage.setItem(UI_LOCALE_STORAGE_KEY, next);
-      document.documentElement.lang =
-        next === 'zh' ? 'zh-CN' : next === 'ja' ? 'ja' : next === 'ko' ? 'ko' : 'en';
-    } catch {
-      // ignore storage errors
-    }
-    const labelMap: Record<UiLocale, string> = {
-      zh: '已切换为简体中文',
-      en: 'Language set to English',
-      ja: '表示言語を日本語に切り替えました',
-      ko: '언어가 한국어로 변경되었습니다',
-    };
-    toast(labelMap[next]);
-  };
-
   const handleOpenUrl = async (url: string) => {
     try {
       await openExternalUrl(url);
@@ -458,8 +419,8 @@ export function FirmwareView({
     setInstallerLogs([
       method === 'installer.install'
         ? upgrading
-          ? '正在同步升级 XJBHouse 驱动...'
-          : '正在注入 XJBHouse 驱动...'
+          ? '正在更新 XJB 定位驱动…'
+          : '正在安装 XJB 定位驱动…'
         : '正在卸载驱动并恢复原厂备份...',
     ]);
     try {
@@ -472,8 +433,8 @@ export function FirmwareView({
       toast(
         method === 'installer.install'
           ? upgrading
-            ? 'SteamVR 驱动已同步升级至新版'
-            : 'SteamVR 驱动注入成功'
+            ? 'XJB 定位驱动已更新，重启 SteamVR 后生效'
+            : 'XJB 定位驱动已安装，重启 SteamVR 后生效'
           : '已还原 SteamVR 原厂驱动',
       );
       await refreshInstallerStatus();
@@ -493,10 +454,10 @@ export function FirmwareView({
   const hasRunning = stRunningRuntimes.length > 0;
   const runningRuntimesKey = stRunningRuntimes.join('|');
   const cleanVersion = (appVersion || st?.version || '1.3.6.05').split('-')[0].replace(/^v/i, '');
+  const driver = driverSetup(st, appVersion);
+  const pathEdited = Boolean(st && steamvrDraft.trim() !== st.steamvrRoot);
   const outdated = isInstalledDriverOutdated(st, appVersion);
-  const needsDriverInstall = Boolean(
-    st?.steamvrValid && (!st.installed || outdated || Boolean(st.replaced)),
-  );
+  const needsDriverInstall = Boolean(st?.steamvrValid && !driver.ready);
   const showRunningBanner = Boolean(
     st && hasRunning && (needsDriverInstall || driverActionPrompted),
   );
@@ -559,7 +520,13 @@ export function FirmwareView({
   };
 
   const handleApplyUpdate = async () => {
-    if (!effectiveOtaInfo?.downloadUrl || otaApplying || otaChecking) return;
+    if (!effectiveOtaInfo?.downloadUrl || otaApplying || otaChecking || awaitingConfirmation) return;
+    setAwaitingConfirmation(true);
+    const approval = await updateConfirmation.ask('desktop', effectiveOtaInfo.latestVersion)
+      .catch((e) => { toast(String(e), true); return null; });
+    if (!mountedRef.current) return;
+    setAwaitingConfirmation(false);
+    if (!approval) return;
     setOtaApplying(true);
     setOtaProgress({
       stage: 'checking',
@@ -587,7 +554,7 @@ export function FirmwareView({
       otaUnlistenRef.current = unlisten;
 
       const mirrorArg = otaChannel === 'mirror' ? customMirror.trim() : '';
-      await downloadAndApplyUpdate(effectiveOtaInfo.downloadUrl, otaChannel, mirrorArg);
+      await downloadAndApplyUpdate(effectiveOtaInfo.downloadUrl, approval, otaChannel, mirrorArg);
       if (mountedRef.current && !applyingStarted) {
         setOtaApplying(false);
         otaUnlistenRef.current?.();
@@ -603,7 +570,7 @@ export function FirmwareView({
           totalBytes: prev?.totalBytes ?? 0,
           message: msg,
         }));
-        toast(`自动更新失败: ${msg}`, true);
+        toast(`更新失败，${msg}`, true);
         setOtaApplying(false);
       }
       otaUnlistenRef.current?.();
@@ -706,6 +673,7 @@ export function FirmwareView({
   }, []);
 
   const aboutCopy = ABOUT_COPY_BY_LOCALE[locale];
+  const aboutLanguage = locale === 'zh' ? 'zh-CN' : locale;
 
   const changelogEntries = useMemo(
     () =>
@@ -729,17 +697,13 @@ export function FirmwareView({
   }, [changelogEntries, selectedChangelogTag]);
 
   const activeChangelogBlocks = useMemo(
-    () => (activeChangelog ? parseChangelogBlocks(activeChangelog.notes) : []),
-    [activeChangelog],
+    () => (activeChangelog ? parseChangelogBlocks(activeChangelog.notes.split('\n').map(line => tr(line)).join('\n')) : []),
+    [activeChangelog, locale],
   );
   const activeChangelogDate = formatPublishedDate(activeChangelog?.publishedAt);
 
-  const driverUpToDate = Boolean(
-    st && st.steamvrValid && st.installed && !outdated && !st.replaced,
-  );
-  const driverNeedsAction = Boolean(
-    st && st.steamvrValid && (!st.installed || outdated || st.replaced),
-  );
+  const driverUpToDate = driver.ready;
+  const driverNeedsAction = needsDriverInstall;
   const driverInvalid = Boolean(st && !st.steamvrValid);
 
   const appUpToDate = Boolean(
@@ -748,9 +712,9 @@ export function FirmwareView({
   const appHasUpdate = Boolean(effectiveOtaInfo?.hasUpdate);
 
   return (
-    <div className="grid h-full grid-cols-12 gap-4 overflow-y-auto pr-0.5">
+    <div className="grid h-full grid-cols-1 content-start gap-4 overflow-y-auto pr-0.5 lg:grid-cols-2 lg:grid-rows-1">
       {/* LEFT COLUMN: SteamVR Driver Status + Software Update + Changelog */}
-      <div className="col-span-12 flex min-h-0 flex-col gap-3.5 lg:col-span-6">
+      <div className="flex flex-col gap-3.5 lg:min-h-0 lg:overflow-y-auto">
         <div className="shrink-0">
           <HCollapse open={showDeviceTypes} innerClassName="pb-3.5" unmountOnExit>
             <DeviceTypePanel
@@ -766,7 +730,7 @@ export function FirmwareView({
                 <ShieldCheckIcon className="size-4" />
               </div>
               <span className="text-sm font-semibold text-zinc-900 dark:text-white">
-                SteamVR 驱动状态
+                {tr('XJB 定位驱动')}
               </span>
             </div>
 
@@ -777,12 +741,12 @@ export function FirmwareView({
                 disabled={deviceTypeBusy}
                 onClick={() => setShowDeviceTypes((v) => !v)}
               >
-                设备类型
+                {tr('设备类型')}
               </HButton>
               {onOpenGuide && (
                 <HButton variant="soft" size="xs" onClick={(e) => onOpenGuide(e.currentTarget)}>
                   <BookOpenIcon className="size-3.5" />
-                  配置向导
+                  {tr('配置向导')}
                 </HButton>
               )}
               <HButton
@@ -791,7 +755,7 @@ export function FirmwareView({
                 onClick={() => void refreshInstallerStatus()}
               >
                 <ArrowPathIcon className="size-3.5 text-zinc-500 dark:text-zinc-300" />
-                刷新
+                {tr('刷新')}
               </HButton>
             </div>
           </div>
@@ -810,54 +774,58 @@ export function FirmwareView({
           >
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               {!st ? (
-                <HBadge tone="zinc">读取中</HBadge>
+                <HBadge tone={statusFailed ? 'amber' : 'zinc'}>
+                  {tr(statusFailed ? '驱动检测失败，请点击「刷新」重试' : '读取中')}
+                </HBadge>
               ) : !st.steamvrValid ? (
                 <div className="flex items-center gap-1.5 text-sm font-bold text-rose-700 dark:text-rose-300">
                   <ExclamationTriangleIcon className="size-4 shrink-0" />
-                  <span>目录无效，请重新指定</span>
+                  <span>{tr('请点「浏览」选择 SteamVR 安装目录')}</span>
                 </div>
               ) : driverUpToDate ? (
                 <>
                   <div className="flex items-center gap-1.5 font-mono text-sm font-bold text-emerald-800 dark:text-emerald-200">
                     <CheckCircleIcon className="size-4.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                    <span>已注入 {formatVersionTag(st.installedVersion || st.version)}</span>
+                    <span>{tr('已安装')} {formatVersionTag(st.installedVersion || st.version)}</span>
                   </div>
                   <span className="inline-flex items-center rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300">
-                    最新版本
+                    {tr('已就绪')}
                   </span>
                 </>
+              ) : st.installed && (!st.hasStockBackup || st.driverRepairRequired) ? (
+                <span className="text-xs font-semibold text-amber-900 dark:text-amber-100">{tr(driver.hint)}</span>
               ) : outdated ? (
                 <>
                   <div className="flex items-center gap-1.5 font-mono text-sm font-bold text-amber-900 dark:text-amber-100">
                     <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-300" />
                     <span>
-                      {(st.installedVersion ?? '').trim()
+                      {tr((st.installedVersion ?? '').trim()
                         ? `${formatVersionTag(st.installedVersion)} → v${cleanVersion}`
-                        : `待升级 → v${cleanVersion}`}
+                        : `待升级 → v${cleanVersion}`)}
                     </span>
                   </div>
                   <span className="inline-flex items-center rounded-full bg-amber-500/18 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-400/18 dark:text-amber-200">
-                    需要更新
+                    {tr('需要更新')}
                   </span>
                 </>
-              ) : st.replaced ? (
+              ) : st.replaced || st.driverRepairRequired || st.hasStockBackup ? (
                 <>
                   <div className="flex items-center gap-1.5 text-sm font-bold text-amber-900 dark:text-amber-100">
                     <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-300" />
-                    <span>驱动已被覆盖</span>
+                    <span>{tr(st.replaced ? '驱动已被覆盖' : '定位驱动缺失')}</span>
                   </div>
                   <span className="inline-flex items-center rounded-full bg-amber-500/18 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-400/18 dark:text-amber-200">
-                    需要修复
+                    {tr('需要修复')}
                   </span>
                 </>
               ) : (
                 <>
                   <div className="flex items-center gap-1.5 text-sm font-bold text-amber-900 dark:text-amber-100">
                     <ExclamationTriangleIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-300" />
-                    <span>SteamVR 原厂驱动</span>
+                    <span>{tr('SteamVR 原厂驱动')}</span>
                   </div>
                   <span className="inline-flex items-center rounded-full bg-amber-500/18 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-400/18 dark:text-amber-200">
-                    待注入
+                    {tr('待安装')}
                   </span>
                 </>
               )}
@@ -868,35 +836,30 @@ export function FirmwareView({
                 variant="primary"
                 size="xs"
                 disabled={
-                  installerBusy ||
+                  installerBusy || pathEdited ||
                   (showRunningBanner && hasRunning) ||
                   !st?.steamvrValid ||
-                  !st?.packageHasDriver
+                  !st?.packageHasDriver ||
+                  (st.installed && !st.hasStockBackup)
                 }
                 onClick={() => {
                   if (hasRunning) {
                     setDriverActionPrompted(true);
-                    toast('请先关闭运行中的 Steam / SteamVR 再注入驱动');
+                    toast('请先保存游戏进度，退出 Steam 和 SteamVR 后再安装驱动');
                     return;
                   }
                   void runInstallerMutation('installer.install');
                 }}
               >
                 <BoltIcon className="size-3.5" />
-                {st?.installed
-                  ? outdated
-                    ? '同步升级驱动'
-                    : '重新注入'
-                  : st?.replaced
-                    ? '修复驱动'
-                    : '注入驱动'}
+                {tr(driver.action)}
               </HButton>
 
               <HButton
                 variant="danger"
                 size="xs"
                 disabled={
-                  installerBusy ||
+                  installerBusy || pathEdited ||
                   (showRunningBanner && hasRunning) ||
                   !st?.steamvrValid ||
                   (!st?.installed && !st?.hasStockBackup)
@@ -904,14 +867,14 @@ export function FirmwareView({
                 onClick={(e) => {
                   if (hasRunning) {
                     setDriverActionPrompted(true);
-                    toast('请先关闭运行中的 Steam / SteamVR 再卸载驱动');
+                    toast('请先保存游戏进度，退出 Steam 和 SteamVR 后再恢复原厂驱动');
                     return;
                   }
                   setUninstallTriggerEl(e.currentTarget);
                   setConfirmUninstallOpen(true);
                 }}
               >
-                卸载还原原厂
+                {tr('恢复原厂驱动')}
               </HButton>
             </div>
           </div>
@@ -926,7 +889,7 @@ export function FirmwareView({
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-800 dark:text-amber-200/90">
                     <ExclamationTriangleIcon className="size-3.5 text-amber-600 dark:text-amber-300/85" />
-                    检测到运行中的进程
+                    {tr('更改驱动前请退出 Steam 和 SteamVR。强制关闭会让当前 VR 游戏退出，请先保存进度。')}
                   </span>
                   <HButton
                     variant="amber"
@@ -935,8 +898,10 @@ export function FirmwareView({
                     onClick={async () => {
                       setClosingRuntimes(true);
                       try {
-                        await callBridge('runtimes.close');
-                        toast('已关闭 Steam / SteamVR');
+                        const approval = await updateConfirmation.ask('close');
+                        if (!approval?.approvedRuntimes.length) return;
+                        await callBridge('runtimes.close', { approvedRuntimes: approval.approvedRuntimes });
+                        toast('已发送关闭请求，正在检查 Steam 和 SteamVR 是否已退出');
                       } catch (e) {
                         toast(String(e), true);
                       } finally {
@@ -945,7 +910,7 @@ export function FirmwareView({
                       }
                     }}
                   >
-                    {closingRuntimes ? '正在关闭...' : '一键关闭 Steam / SteamVR'}
+                    {tr(closingRuntimes ? '正在关闭...' : '关闭 Steam 和 SteamVR')}
                   </HButton>
                 </div>
                 <div className="font-mono text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
@@ -957,13 +922,13 @@ export function FirmwareView({
             {/* SteamVR Directory Path */}
             <div data-flip-id="driver-path" className="flex shrink-0 items-center gap-2">
               <span className="shrink-0 text-xs font-semibold text-zinc-600 dark:text-zinc-300">
-                SteamVR 目录
+                {tr('SteamVR 目录')}
               </span>
               <HInput
                 mono
                 value={steamvrDraft}
                 onChange={setSteamvrDraft}
-                placeholder="自动检测 SteamVR 路径"
+                placeholder={tr('自动检测 SteamVR 路径')}
                 className="min-w-0 flex-1"
               />
               <HButton
@@ -974,15 +939,16 @@ export function FirmwareView({
                   const nextPath = steamvrDraft.trim();
                   if (!nextPath) return;
                   try {
-                    await callBridge('installer.set_steamvr', { steamvr: nextPath });
-                    await refreshInstallerStatus(nextPath);
+                    const saved = await callBridge<InstallerStatus>('installer.set_steamvr', { steamvr: nextPath });
+                    setSteamvrDraft(saved.steamvrRoot);
+                    await refreshInstallerStatus();
                     toast('SteamVR 目录已更新');
                   } catch (e) {
                     toast(String(e), true);
                   }
                 }}
               >
-                设定
+                {tr('应用')}
               </HButton>
               <HButton
                 variant="secondary"
@@ -994,6 +960,7 @@ export function FirmwareView({
                       'installer.pick_steamvr',
                     );
                     if (!res.cancelled) {
+                      setSteamvrDraft(res.steamvrRoot);
                       await refreshInstallerStatus();
                     }
                   } catch (e) {
@@ -1002,10 +969,15 @@ export function FirmwareView({
                 }}
               >
                 <FolderOpenIcon className="size-3.5 text-zinc-500 dark:text-zinc-300" />
-                浏览
+                {tr('浏览')}
               </HButton>
             </div>
 
+            {pathEdited && (
+              <p className="text-xs text-amber-800 dark:text-amber-300">
+                {tr('路径尚未应用。请点「应用」，或点「浏览」重新选择 SteamVR 文件夹。')}
+              </p>
+            )}
             {installerLogs.length > 0 && (
               <div
                 data-flip-id="driver-logs"
@@ -1028,25 +1000,22 @@ export function FirmwareView({
                 <ArrowDownTrayIcon className="size-4" />
               </div>
               <span className="text-sm font-semibold text-zinc-900 dark:text-white">
-                软件版本与在线更新
+                {tr('XJBHouse 软件更新')}
               </span>
-              <HBadge tone="zinc" className="font-mono">
-                v{cleanVersion}
-              </HBadge>
             </div>
 
             {effectiveOtaInfo?.hasUpdate ? (
               <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/18 px-2.5 py-1 text-xs font-semibold text-amber-800 ring-1 ring-inset ring-amber-500/30 dark:bg-amber-400/16 dark:text-amber-200 dark:ring-amber-300/30">
                 <ExclamationTriangleIcon className="size-3.5 text-amber-600 dark:text-amber-300" />
-                发现新版 {formatVersionTag(effectiveOtaInfo.latestVersion)}
+                {tr('发现新版本')}
               </span>
             ) : effectiveOtaInfo && !effectiveOtaInfo.error ? (
               <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-500/28 dark:bg-emerald-400/15 dark:text-emerald-300 dark:ring-emerald-400/30">
                 <CheckCircleIcon className="size-3.5 text-emerald-600 dark:text-emerald-400" />
-                已是最新版本
+                {tr('已是最新版本')}
               </span>
             ) : (
-              <HBadge tone="zinc">{otaChecking ? '检查中' : '未检查'}</HBadge>
+              <HBadge tone="zinc">{tr(otaChecking ? '检查中' : effectiveOtaInfo?.error ? '检查失败' : '未检查')}</HBadge>
             )}
           </div>
 
@@ -1069,9 +1038,11 @@ export function FirmwareView({
                       v{cleanVersion} → {formatVersionTag(effectiveOtaInfo.latestVersion)}
                     </span>
                   </div>
-                  <span className="inline-flex items-center rounded-full bg-amber-500/18 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-400/18 dark:text-amber-200">
-                    有可用更新
-                  </span>
+                  {hasRunning && (st?.installed || st?.replaced) && (
+                    <span className="text-xs font-semibold text-amber-900 dark:text-amber-100">
+                      {tr('更新驱动会强制关闭 Steam 和 SteamVR，当前 VR 游戏将退出。请先保存进度。')}
+                    </span>
+                  )}
                   {effectiveOtaInfo.assetSize > 0 && (
                     <span className="font-mono text-[11px] tabular-nums text-amber-800/80 dark:text-amber-200/75">
                       {formatBytesMB(effectiveOtaInfo.assetSize)}
@@ -1079,25 +1050,18 @@ export function FirmwareView({
                   )}
                 </>
               ) : (
-                <>
-                  <div
-                    className={`flex items-center gap-1.5 font-mono text-sm font-bold ${
-                      appUpToDate
-                        ? 'text-emerald-800 dark:text-emerald-200'
-                        : 'text-zinc-900 dark:text-white'
-                    }`}
-                  >
-                    {appUpToDate && (
-                      <CheckCircleIcon className="size-4.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                    )}
-                    <span>XJBHouse v{cleanVersion}</span>
-                  </div>
+                <div
+                  className={`flex items-center gap-1.5 font-mono text-sm font-bold ${
+                    appUpToDate
+                      ? 'text-emerald-800 dark:text-emerald-200'
+                      : 'text-zinc-900 dark:text-white'
+                  }`}
+                >
                   {appUpToDate && (
-                    <span className="inline-flex items-center rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300">
-                      最新
-                    </span>
+                    <CheckCircleIcon className="size-4.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
                   )}
-                </>
+                  <span>XJBHouse v{cleanVersion}</span>
+                </div>
               )}
             </div>
 
@@ -1113,18 +1077,18 @@ export function FirmwareView({
                     effectiveOtaInfo?.hasUpdate ? 'text-zinc-500 dark:text-zinc-300' : ''
                   } ${otaChecking ? 'animate-spin' : ''}`}
                 />
-                {otaChecking ? '检查中...' : '检查更新'}
+                {tr(otaChecking ? '检查中...' : '检查更新')}
               </HButton>
 
               {effectiveOtaInfo?.hasUpdate && effectiveOtaInfo.downloadUrl && (
                 <HButton
                   size="xs"
                   variant="primary"
-                  disabled={otaApplying || otaChecking}
+                  disabled={otaApplying || otaChecking || awaitingConfirmation || installerBusy || deviceTypeBusy || closingRuntimes}
                   onClick={() => void handleApplyUpdate()}
                 >
                   <ArrowDownTrayIcon className="size-3.5" />
-                  {otaApplying ? '正在更新...' : '一键更新并重启'}
+                  {tr(otaApplying ? '正在更新...' : '更新并重启')}
                 </HButton>
               )}
 
@@ -1135,7 +1099,7 @@ export function FirmwareView({
                   onClick={() => void handleOpenUrl(effectiveOtaInfo.releasePageUrl)}
                 >
                   <ArrowTopRightOnSquareIcon className="size-3.5 text-zinc-500 dark:text-zinc-300" />
-                  Release
+                  {tr('版本说明')}
                 </HButton>
               )}
             </div>
@@ -1144,13 +1108,13 @@ export function FirmwareView({
           {/* Inline OTA Channel Selector */}
           <div className="flex shrink-0 items-center gap-2">
             <span className="shrink-0 text-xs font-semibold text-zinc-600 dark:text-zinc-300">
-              更新下载通道
+              {tr('下载方式')}
             </span>
             <HSelect<OtaChannelMode>
               value={otaChannel}
               disabled={otaChecking || otaApplying}
               options={[
-                { value: 'auto', label: '自动优选' },
+                { value: 'auto', label: '自动选择' },
                 { value: 'mirror', label: '国内镜像加速' },
                 { value: 'direct', label: 'GitHub 直连' },
               ]}
@@ -1165,7 +1129,7 @@ export function FirmwareView({
                 mono
                 value={customMirror}
                 onChange={handleMirrorChange}
-                placeholder="默认自动优选国内镜像，或填 https://..."
+                placeholder={tr('自定义镜像地址（可选），以 https:// 开头')}
                 className="w-full"
               />
             </div>
@@ -1184,14 +1148,14 @@ export function FirmwareView({
                           : 'text-zinc-700 dark:text-zinc-300'
                     }`}
                   >
-                    {otaProgress.message || '正在处理更新...'}
+                    {tr(otaProgress.message || '正在处理更新...')}
                   </span>
                   <span className="shrink-0 font-mono text-xs tabular-nums text-zinc-500 dark:text-zinc-400">
-                    {otaProgress.downloadedBytes > 0
+                    {tr(otaProgress.downloadedBytes > 0
                       ? otaProgress.totalBytes > 0
                         ? `${formatBytesMB(otaProgress.downloadedBytes)} / ${formatBytesMB(otaProgress.totalBytes)}`
                         : formatBytesMB(otaProgress.downloadedBytes)
-                      : `${otaPct}%`}
+                      : `${otaPct}%`)}
                   </span>
                 </div>
                 <div className="relative h-2 w-full overflow-hidden rounded-[3px] bg-zinc-900/12 dark:bg-white/10">
@@ -1207,30 +1171,30 @@ export function FirmwareView({
 
           <HCollapse open={Boolean(effectiveOtaInfo?.error)} unmountOnExit>
             <div className="shrink-0 rounded-xl bg-rose-500/[0.08] px-3.5 py-2 text-xs text-rose-800 ring-1 ring-inset ring-rose-500/20 dark:bg-rose-400/[0.08] dark:text-rose-300 dark:ring-rose-400/22">
-              检查更新异常：{effectiveOtaInfo?.error}
+              {tr('检查更新失败，')}{tr(effectiveOtaInfo?.error)}
             </div>
           </HCollapse>
         </HCard>
 
         {/* Card 3: Release Changelog */}
-        <HCard className="flex min-h-[240px] flex-1 flex-col gap-2 overflow-hidden p-4">
+        <HCard className="flex h-64 shrink-0 flex-col gap-2 overflow-hidden p-4 lg:min-h-[240px] lg:flex-1">
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-900/[0.08] pb-2 dark:border-white/10">
             <div className="flex items-center gap-2.5">
               <div className="flex size-8 items-center justify-center rounded-xl bg-zinc-900/[0.05] text-zinc-700 ring-1 ring-inset ring-zinc-900/8 dark:bg-white/[0.06] dark:text-zinc-200 dark:ring-white/10">
                 <DocumentTextIcon className="size-4" />
               </div>
               <span className="text-sm font-semibold text-zinc-900 dark:text-white">
-                更新日志
+                {tr('更新日志')}
               </span>
               {changelogSource ? (
                 <span
-                  title={`同步来源：${changelogSource}`}
+                  title={msg('来源：{0}', changelogSource)}
                   className="inline-flex items-center rounded-full bg-sky-500/14 px-2 py-0.5 text-[11px] font-semibold text-sky-700 ring-1 ring-inset ring-sky-500/25 dark:bg-sky-400/14 dark:text-sky-300 dark:ring-sky-400/25"
                 >
-                  在线同步
+                  {tr('来自网络')}
                 </span>
               ) : (
-                <HBadge tone="zinc">{changelogLoading ? '同步中...' : '本地内置'}</HBadge>
+                <HBadge tone="zinc">{tr(changelogLoading ? '同步中...' : '软件自带')}</HBadge>
               )}
             </div>
 
@@ -1246,7 +1210,7 @@ export function FirmwareView({
                     changelogLoading ? 'animate-spin' : ''
                   }`}
                 />
-                {changelogLoading ? '同步中' : '刷新'}
+                {tr(changelogLoading ? '同步中' : '刷新')}
               </HButton>
             </div>
           </div>
@@ -1270,15 +1234,15 @@ export function FirmwareView({
                   onClick={() => setSelectedChangelogTag(entry.normalizedTag)}
                   className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 font-mono text-xs font-semibold transition-colors ${pillClass}`}
                 >
-                  <span>{entry.normalizedTag}</span>
+                  <span>{tr(entry.normalizedTag)}</span>
                   {entry.isNewUpdate && (
                     <span className="rounded bg-amber-500/22 px-1 py-px font-sans text-[10px] font-bold text-amber-800 dark:bg-amber-400/22 dark:text-amber-200">
-                      新版
+                      {tr('新版')}
                     </span>
                   )}
                   {!entry.isNewUpdate && entry.isCurrent && (
                     <span className="rounded bg-emerald-500/20 px-1 py-px font-sans text-[10px] font-bold text-emerald-700 dark:bg-emerald-400/20 dark:text-emerald-200">
-                      当前
+                      {tr('当前')}
                     </span>
                   )}
                 </button>
@@ -1292,15 +1256,15 @@ export function FirmwareView({
               <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-900/[0.07] px-3 py-1.5 dark:border-white/8">
                 <div className="flex min-w-0 items-center gap-2">
                   <span className="truncate text-xs font-bold text-zinc-900 dark:text-white">
-                    {activeChangelog.releaseName}
+                    {tr(activeChangelog.releaseName)}
                   </span>
                   {activeChangelog.isNewUpdate ? (
                     <span className="shrink-0 rounded-full bg-amber-500/18 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-400/18 dark:text-amber-200">
-                      发现新版
+                      {tr('发现新版')}
                     </span>
                   ) : activeChangelog.isCurrent ? (
                     <span className="shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-400/16 dark:text-emerald-300">
-                      当前版本
+                      {tr('当前版本')}
                     </span>
                   ) : null}
                 </div>
@@ -1308,7 +1272,7 @@ export function FirmwareView({
                 <div className="flex shrink-0 items-center gap-2.5">
                   {activeChangelogDate && (
                     <span className="font-mono text-[11px] tabular-nums text-zinc-500 dark:text-zinc-400">
-                      {activeChangelogDate}
+                      {tr(activeChangelogDate)}
                     </span>
                   )}
                   <button
@@ -1391,7 +1355,7 @@ export function FirmwareView({
                   })
                 ) : (
                   <p className="text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
-                    该版本暂无详细更新说明，可点击右上角前往 GitHub 查看完整发行信息。
+                    {tr('此版本暂无详细说明。可在「关于」中点「版本与下载」查看 GitHub 发布记录。')}
                   </p>
                 )}
               </div>
@@ -1402,8 +1366,8 @@ export function FirmwareView({
       </div>
 
       {/* RIGHT COLUMN: About XJBHouse, XJBstudio, GitHub, Open-Source Credits & Multi-Language Switcher */}
-      <HCard className="col-span-12 flex min-h-0 flex-col justify-between gap-4 overflow-y-auto p-5 lg:col-span-6">
-        <div className="space-y-4">
+      <HCard className="flex flex-col justify-between gap-4 p-5 lg:min-h-0 lg:overflow-y-auto">
+        <div lang={aboutLanguage} className="space-y-4">
           {/* Card Header */}
           <div className="flex items-center justify-between gap-2 border-b border-zinc-900/[0.08] pb-2.5 dark:border-white/10">
             <div className="flex items-center gap-2.5">
@@ -1512,25 +1476,16 @@ export function FirmwareView({
         </div>
 
         {/* Bottom Multi-Language Switcher (中 / 英 / 日 / 韩) */}
-        <div className="space-y-2 border-t border-zinc-900/[0.08] pt-3.5 dark:border-white/10">
+        <div lang={aboutLanguage} className="space-y-2 border-t border-zinc-900/[0.08] pt-3.5 dark:border-white/10">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-700 dark:text-zinc-200">
               <GlobeAltIcon className="size-4 text-zinc-500 dark:text-zinc-400" />
-              <span>{aboutCopy.langLabel}</span>
+              <span>{tr('界面语言')}</span>
             </div>
-            {aboutCopy.langHint && (
-              <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                {aboutCopy.langHint}
-              </span>
-            )}
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <HSegmented<UiLocale>
-              value={locale}
-              items={LOCALE_ITEMS}
-              onChange={handleLocaleChange}
-            />
+            <LanguagePicker />
             <span className="font-mono text-[11px] text-zinc-400 dark:text-zinc-500">
               © 2026 XJBstudio
             </span>
@@ -1538,12 +1493,13 @@ export function FirmwareView({
         </div>
       </HCard>
 
+      {updateConfirmation.dialog}
       <HConfirmDialog
         open={confirmUninstallOpen}
         triggerEl={uninstallTriggerEl}
-        title="卸载并还原原厂驱动"
-        description="确定要移除 XJBHouse 驱动并恢复备份的 SteamVR 原厂 driver_lighthouse.dll 吗？"
-        confirmLabel="确认卸载"
+        title={tr('恢复 SteamVR 原厂驱动')}
+        description="将卸载 XJB 定位驱动，并从备份恢复 SteamVR 原厂驱动。重启 SteamVR 后生效。此操作不会更改设备固件。"
+        confirmLabel="卸载并恢复"
         danger
         onClose={() => setConfirmUninstallOpen(false)}
         onConfirm={() => void runInstallerMutation('installer.uninstall')}

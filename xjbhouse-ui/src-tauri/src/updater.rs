@@ -31,6 +31,10 @@ const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000;
 
 static OTA_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn update_in_progress() -> bool {
+    OTA_IN_PROGRESS.load(Ordering::Acquire)
+}
+
 struct OtaBusyGuard;
 
 impl OtaBusyGuard {
@@ -1425,596 +1429,23 @@ fn curl_download_with_progress(
 }
 
 #[cfg(target_os = "windows")]
-const APPLY_UPDATE_PS1: &str = r#"param(
-    [int]$ParentPid = 0,
-    [Parameter(Mandatory=$true)][string]$PayloadDir,
-    [Parameter(Mandatory=$true)][string]$TargetDir,
-    [string]$DataDir = "",
-    [string]$StagingDir = ""
-)
+const APPLY_UPDATE_PS1: &str = include_str!("apply-update.ps1");
 
-$ErrorActionPreference = "Stop"
-
-function Normalize-PathKey {
-    param([string]$PathValue)
-    if ([string]::IsNullOrWhiteSpace($PathValue)) { return "" }
-    return [System.IO.Path]::GetFullPath($PathValue).TrimEnd('\', '/').ToLowerInvariant()
-}
-
-$targetKey = Normalize-PathKey $TargetDir
-$dataKey = Normalize-PathKey $DataDir
-
-function Get-LingeringXjbProcesses {
-    $out = @()
-    $procs = Get-Process -Name "xjbhouse" -ErrorAction SilentlyContinue
-    foreach ($p in $procs) {
-        if ($p.Id -eq $PID) { continue }
-        $pKey = ""
-        try {
-            if ($p.Path) {
-                $pKey = Normalize-PathKey (Split-Path -Path $p.Path -Parent)
-            }
-        } catch {}
-        if ([string]::IsNullOrWhiteSpace($pKey)) { continue }
-        $matchTarget = (-not [string]::IsNullOrWhiteSpace($targetKey)) -and ($pKey -eq $targetKey -or $pKey.StartsWith("$targetKey\"))
-        $matchData = (-not [string]::IsNullOrWhiteSpace($dataKey)) -and ($pKey -eq $dataKey -or $pKey.StartsWith("$dataKey\"))
-        if ($matchTarget -or $matchData) {
-            $out += $p
-        }
-    }
-    return $out
-}
-
-$script:OldSuffixSeq = 0
-function Get-OldSuffixStamp {
-    $script:OldSuffixSeq++
-    if ([Environment].GetProperty("TickCount64")) {
-        return "$([Environment]::TickCount64)$($script:OldSuffixSeq)"
-    }
-    return "$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())$($script:OldSuffixSeq)"
-}
-
-function Clear-ReadOnlyAttribute {
-    param([string]$FilePath)
-    if (Test-Path -LiteralPath $FilePath) {
-        $existingItem = Get-Item -LiteralPath $FilePath -Force -ErrorAction SilentlyContinue
-        if ($existingItem -and ($existingItem.Attributes -band [System.IO.FileAttributes]::ReadOnly)) {
-            $existingItem.Attributes = $existingItem.Attributes -bxor [System.IO.FileAttributes]::ReadOnly
-        }
-    }
-}
-
-function Test-IsReparsePoint {
-    param([System.IO.FileSystemInfo]$Item)
-    if ($null -eq $Item) { return $true }
-    return (($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
-}
-
-function Test-StaleOldArtifactName {
-    param(
-        [string]$Name,
-        [string]$Scope = ""
-    )
-    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
-    $m = [regex]::Match($Name, '^(?<base>.+)\.old-(?<digits>[0-9]+)$', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-    if (-not $m.Success) { return $false }
-    $base = $m.Groups['base'].Value.ToLowerInvariant()
-    $knownExact = @(
-        "xjbhouse.exe", "xjbhouse_bridge.dll", "driver_lighthouse.dll", "lighthouse.dll",
-        "openhouse-basestations.exe", "lhtool.exe", "lhcapture.exe", "lhsession.exe",
-        "cosign.exe", "sigstore-trusted-root.json", "version.txt", "build.json", "build.txt",
-        "license.txt", "openhouse-overlay.exe", "openhouse-overlay.vrmanifest",
-        "doorman-dongle-manager.exe", "openhouse-installer.exe", "update-checker.exe", "openhouse-check.exe"
-    )
-    if ($knownExact -contains $base) { return $true }
-    if ($base.StartsWith("xjbhouse") -or $base.StartsWith("openhouse") -or
-        $base.StartsWith("driver_lighthouse") -or $base.StartsWith("lighthouse") -or
-        $base.StartsWith("doorman-") -or $base.StartsWith("lhbs-") -or $base.StartsWith("liblh")) {
-        return $true
-    }
-    if ($Scope -eq "lh-libs" -and ($base.EndsWith(".dll") -or $base.EndsWith(".so"))) {
-        return $true
-    }
-    if ($Scope -eq "firmwares" -and ($base.EndsWith(".bin") -or $base.EndsWith(".uf2") -or $base.EndsWith(".zip") -or $base.EndsWith(".fw") -or $base.EndsWith(".hex") -or $base.EndsWith(".json"))) {
-        return $true
-    }
-    return $false
-}
-
-function Remove-StaleOldArtifactsInSubdir {
-    param(
-        [string]$DirPath,
-        [string]$Scope,
-        [int]$Depth = 1
-    )
-    if ($Depth -gt 4 -or [string]::IsNullOrWhiteSpace($DirPath) -or -not (Test-Path -LiteralPath $DirPath)) { return }
-    $dirInfo = Get-Item -LiteralPath $DirPath -Force -ErrorAction SilentlyContinue
-    if ($null -eq $dirInfo -or (Test-IsReparsePoint $dirInfo)) { return }
-    foreach ($entry in @(Get-ChildItem -LiteralPath $DirPath -Force -ErrorAction SilentlyContinue)) {
-        if (Test-IsReparsePoint $entry) { continue }
-        if ($entry.PSIsContainer) {
-            Remove-StaleOldArtifactsInSubdir -DirPath $entry.FullName -Scope $Scope -Depth ($Depth + 1)
-        } elseif (Test-StaleOldArtifactName -Name $entry.Name -Scope $Scope) {
-            Remove-Item -LiteralPath $entry.FullName -Force -ErrorAction SilentlyContinue
-        }
-    }
-}
-
-function Remove-StaleOldArtifacts {
-    param([string]$RootDir)
-    if ([string]::IsNullOrWhiteSpace($RootDir) -or -not (Test-Path -LiteralPath $RootDir)) { return }
-    $knownSubdirs = @("lh-libs", "firmwares", "apps")
-    foreach ($entry in @(Get-ChildItem -LiteralPath $RootDir -Force -ErrorAction SilentlyContinue)) {
-        if (Test-IsReparsePoint $entry) { continue }
-        if ($entry.PSIsContainer) {
-            $lower = $entry.Name.ToLowerInvariant()
-            if ($knownSubdirs -contains $lower) {
-                Remove-StaleOldArtifactsInSubdir -DirPath $entry.FullName -Scope $lower -Depth 1
-            }
-        } elseif (Test-StaleOldArtifactName -Name $entry.Name -Scope "") {
-            Remove-Item -LiteralPath $entry.FullName -Force -ErrorAction SilentlyContinue
-        }
-    }
-}
-
-function Copy-FileWithFallback {
-    param(
-        [Parameter(Mandatory=$true)][string]$SrcFile,
-        [Parameter(Mandatory=$true)][string]$DstFile,
-        [System.Collections.ArrayList]$Records = $null
-    )
-    $parent = Split-Path -Path $DstFile -Parent
-    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
-        New-Item -ItemType Directory -Path $parent -Force | Out-Null
-    }
-
-    if ($null -ne $Records) {
-        if (Test-Path -LiteralPath $DstFile) {
-            $oldPath = "$DstFile.old-$(Get-OldSuffixStamp)"
-            $movedToOld = $false
-            for ($attempt = 0; $attempt -lt 8; $attempt++) {
-                try {
-                    Clear-ReadOnlyAttribute $DstFile
-                    Move-Item -LiteralPath $DstFile -Destination $oldPath -Force -ErrorAction Stop
-                    $movedToOld = $true
-                    break
-                } catch {
-                    Start-Sleep -Milliseconds 350
-                }
-            }
-            if (-not $movedToOld) {
-                throw "无法替换被占用的文件: $DstFile"
-            }
-            $copied = $false
-            for ($attempt = 0; $attempt -lt 4; $attempt++) {
-                try {
-                    Copy-Item -LiteralPath $SrcFile -Destination $DstFile -Force -ErrorAction Stop
-                    $copied = $true
-                    break
-                } catch {
-                    Start-Sleep -Milliseconds 250
-                }
-            }
-            if (-not $copied) {
-                try {
-                    if (Test-Path -LiteralPath $DstFile) {
-                        Remove-Item -LiteralPath $DstFile -Force -ErrorAction SilentlyContinue
-                    }
-                    if (Test-Path -LiteralPath $oldPath) {
-                        Move-Item -LiteralPath $oldPath -Destination $DstFile -Force -ErrorAction SilentlyContinue
-                    }
-                } catch {}
-                throw "复制更新文件失败: $DstFile"
-            }
-            [void]$Records.Add(@{ Dst = $DstFile; Backup = $oldPath; Existed = $true })
-            return
-        } else {
-            $copied = $false
-            for ($attempt = 0; $attempt -lt 8; $attempt++) {
-                try {
-                    Copy-Item -LiteralPath $SrcFile -Destination $DstFile -Force -ErrorAction Stop
-                    $copied = $true
-                    break
-                } catch {
-                    Start-Sleep -Milliseconds 350
-                }
-            }
-            if (-not $copied) {
-                if (Test-Path -LiteralPath $DstFile) {
-                    Remove-Item -LiteralPath $DstFile -Force -ErrorAction SilentlyContinue
-                }
-                throw "写入新更新文件失败: $DstFile"
-            }
-            [void]$Records.Add(@{ Dst = $DstFile; Backup = $null; Existed = $false })
-            return
-        }
-    }
-
-    $copied = $false
-    for ($attempt = 0; $attempt -lt 8; $attempt++) {
-        try {
-            Clear-ReadOnlyAttribute $DstFile
-            Copy-Item -LiteralPath $SrcFile -Destination $DstFile -Force -ErrorAction Stop
-            $copied = $true
-            break
-        } catch {
-            Start-Sleep -Milliseconds 350
-        }
-    }
-    if (-not $copied -and (Test-Path -LiteralPath $DstFile)) {
-        $oldPath = "$DstFile.old-$(Get-OldSuffixStamp)"
-        $movedToOld = $false
-        try {
-            Clear-ReadOnlyAttribute $DstFile
-            Move-Item -LiteralPath $DstFile -Destination $oldPath -Force -ErrorAction Stop
-            $movedToOld = $true
-            Copy-Item -LiteralPath $SrcFile -Destination $DstFile -Force -ErrorAction Stop
-            $copied = $true
-        } catch {
-            if ($movedToOld -and (Test-Path -LiteralPath $oldPath)) {
-                try {
-                    if (Test-Path -LiteralPath $DstFile) {
-                        Remove-Item -LiteralPath $DstFile -Force -ErrorAction SilentlyContinue
-                    }
-                    Move-Item -LiteralPath $oldPath -Destination $DstFile -Force -ErrorAction SilentlyContinue
-                } catch {}
-            }
-        }
-    }
-    if (-not $copied) {
-        throw "Failed to copy $SrcFile to $DstFile"
-    }
-}
-
-function Copy-PayloadTree {
-    param(
-        [Parameter(Mandatory=$true)][string]$Src,
-        [Parameter(Mandatory=$true)][string]$Dst,
-        [System.Collections.ArrayList]$Records = $null
-    )
-    if (-not (Test-Path -LiteralPath $Dst)) {
-        New-Item -ItemType Directory -Path $Dst -Force | Out-Null
-    }
-    try {
-        Remove-StaleOldArtifacts -RootDir $Dst
-    } catch {}
-    $srcRoot = [System.IO.Path]::GetFullPath($Src).TrimEnd('\', '/')
-    $items = @(Get-ChildItem -LiteralPath $srcRoot -Recurse -Force)
-    foreach ($item in $items) {
-        if (-not $item.PSIsContainer) { continue }
-        $rel = $item.FullName.Substring($srcRoot.Length).TrimStart('\', '/')
-        if ([string]::IsNullOrWhiteSpace($rel)) { continue }
-        $destPath = Join-Path $Dst $rel
-        if (-not (Test-Path -LiteralPath $destPath)) {
-            New-Item -ItemType Directory -Path $destPath -Force | Out-Null
-        }
-    }
-    $stampNames = @("VERSION.txt", "BUILD.json", "BUILD.txt")
-    $fileItems = @($items | Where-Object { -not $_.PSIsContainer })
-    $regularFiles = @()
-    $stampFiles = @()
-    foreach ($item in $fileItems) {
-        $rel = $item.FullName.Substring($srcRoot.Length).TrimStart('\', '/')
-        if ([string]::IsNullOrWhiteSpace($rel)) { continue }
-        if ($stampNames -contains $rel) {
-            $stampFiles += $item
-        } else {
-            $regularFiles += $item
-        }
-    }
-    foreach ($item in ($regularFiles + $stampFiles)) {
-        $rel = $item.FullName.Substring($srcRoot.Length).TrimStart('\', '/')
-        if ([string]::IsNullOrWhiteSpace($rel)) { continue }
-        $destPath = Join-Path $Dst $rel
-        Copy-FileWithFallback -SrcFile $item.FullName -DstFile $destPath -Records $Records
-    }
-}
-
-function Write-OtaLastError {
-    param([string]$Message)
-    if ([string]::IsNullOrWhiteSpace($DataDir)) { return }
-    try {
-        if (-not (Test-Path -LiteralPath $DataDir)) {
-            New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
-        }
-        $errFile = Join-Path $DataDir "ota-last-error.txt"
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText($errFile, $Message, $utf8NoBom)
-    } catch {}
-}
-
-$legacyFiles = @(
-    "openhouse-overlay.exe",
-    "openhouse-overlay.vrmanifest",
-    "doorman-dongle-manager.exe",
-    "openhouse-installer.exe",
-    "update-checker.exe",
-    "openhouse-check.exe"
-)
-
-function Remove-LegacyBinariesInDir {
-    param([string]$DirPath)
-    if ([string]::IsNullOrWhiteSpace($DirPath) -or -not (Test-Path -LiteralPath $DirPath)) { return }
-    foreach ($lf in $legacyFiles) {
-        $cand = Join-Path $DirPath $lf
-        if (Test-Path -LiteralPath $cand) {
-            Remove-Item -LiteralPath $cand -Force -ErrorAction SilentlyContinue
-        }
-    }
-}
-
-$updateFailed = $false
-$maintenance = $null
-$replacedRecords = New-Object System.Collections.ArrayList
-
-try {
-    try {
-        $ev = [System.Threading.EventWaitHandle]::OpenExisting("Local\XJBHouseVrOverlayStop")
-        if ($ev) {
-            $null = $ev.Set()
-            $ev.Dispose()
-        }
-    } catch {}
-
-    if ($ParentPid -gt 0) {
-        $deadline = (Get-Date).AddSeconds(15)
-        while ((Get-Date) -lt $deadline) {
-            $proc = Get-Process -Id $ParentPid -ErrorAction SilentlyContinue
-            if (-not $proc) { break }
-            Start-Sleep -Milliseconds 200
-        }
-        if (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue) { throw "应用仍在退出，已停止更新" }
-    }
-
-    $overlayWaitDeadline = (Get-Date).AddMilliseconds(1500)
-    while ((Get-Date) -lt $overlayWaitDeadline) {
-        $lingering = @(Get-LingeringXjbProcesses)
-        if ($lingering.Count -eq 0) { break }
-        Start-Sleep -Milliseconds 150
-    }
-    if (@(Get-LingeringXjbProcesses).Count -gt 0) { throw "仍有活动进程，已停止替换文件" }
-
-    if (-not [string]::IsNullOrWhiteSpace($DataDir)) {
-        if (-not (Test-Path -LiteralPath $DataDir)) {
-            New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
-        }
-        $maintenance = [IO.File]::Open((Join-Path $DataDir "maintenance.lock"), 'OpenOrCreate', 'ReadWrite', 'None')
-    }
-
-    Copy-PayloadTree -Src $PayloadDir -Dst $TargetDir -Records $replacedRecords
-
-    foreach ($rec in $replacedRecords) {
-        if ($rec.Backup -and (Test-Path -LiteralPath $rec.Backup)) {
-            Remove-Item -LiteralPath $rec.Backup -Force -ErrorAction SilentlyContinue
-        }
-    }
-    $replacedRecords.Clear()
-
-    if (-not [string]::IsNullOrWhiteSpace($dataKey) -and (Test-Path -LiteralPath $DataDir)) {
-        if ($dataKey -ne $targetKey) {
-            try {
-                Copy-PayloadTree -Src $PayloadDir -Dst $DataDir
-            } catch {
-                # Best-effort sync of LOCALAPPDATA copy; never block relaunching main app
-            }
-        }
-        try {
-            $bsHelperSrc = Join-Path $PayloadDir "apps\openhouse-basestations.exe"
-            if (-not (Test-Path -LiteralPath $bsHelperSrc)) {
-                $bsHelperSrc = Join-Path $PayloadDir "openhouse-basestations.exe"
-            }
-            if (Test-Path -LiteralPath $bsHelperSrc) {
-                Copy-FileWithFallback -SrcFile $bsHelperSrc -DstFile (Join-Path $DataDir "openhouse-basestations.exe")
-            }
-        } catch {}
-        try {
-            $savedPkg = Join-Path $DataDir "package"
-            if (Test-Path -LiteralPath $savedPkg) {
-                Copy-PayloadTree -Src $PayloadDir -Dst $savedPkg
-            }
-        } catch {}
-    }
-
-    try {
-        Remove-LegacyBinariesInDir $TargetDir
-        Remove-LegacyBinariesInDir (Join-Path $TargetDir "apps")
-        if (-not [string]::IsNullOrWhiteSpace($DataDir)) {
-            Remove-LegacyBinariesInDir $DataDir
-            Remove-LegacyBinariesInDir (Join-Path $DataDir "package")
-        }
-        if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-            $legacyOh = Join-Path $env:LOCALAPPDATA "openhouse"
-            if (Test-Path -LiteralPath $legacyOh) {
-                Remove-LegacyBinariesInDir $legacyOh
-                $legacyOhPkg = Join-Path $legacyOh "package"
-                if (Test-Path -LiteralPath $legacyOhPkg) {
-                    Remove-LegacyBinariesInDir $legacyOhPkg
-                    Remove-Item -LiteralPath $legacyOhPkg -Recurse -Force -ErrorAction SilentlyContinue
-                }
-            }
-        }
-    } catch {}
-
-    # Best-effort silent SteamVR driver sync when Steam & SteamVR hosts are closed and path is writable without UAC
-    try {
-        $payloadDriver = Join-Path $PayloadDir "driver_lighthouse.dll"
-        $steamRuntimeBusy = [bool](Get-Process -Name @(
-            "steam",
-            "steamwebhelper",
-            "vrserver",
-            "vrmonitor",
-            "vrcompositor",
-            "vrdashboard",
-            "vrwebhelper",
-            "vrstartup",
-            "vrservice"
-        ) -ErrorAction SilentlyContinue)
-        if ((Test-Path -LiteralPath $payloadDriver) -and -not $steamRuntimeBusy) {
-            $steamvrCandidates = @()
-            if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
-                $instJsonPath = Join-Path $env:APPDATA "lh\installer.json"
-                if (Test-Path -LiteralPath $instJsonPath) {
-                    try {
-                        $instObj = Get-Content -LiteralPath $instJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
-                        if ($instObj -and -not [string]::IsNullOrWhiteSpace($instObj.steamvr)) {
-                            $steamvrCandidates += [string]$instObj.steamvr
-                        }
-                    } catch {}
-                }
-            }
-            if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-                $vrpathFile = Join-Path $env:LOCALAPPDATA "openvr\openvrpaths.vrpath"
-                if (Test-Path -LiteralPath $vrpathFile) {
-                    try {
-                        $vpObj = Get-Content -LiteralPath $vrpathFile -Raw -Encoding UTF8 | ConvertFrom-Json
-                        if ($vpObj -and $vpObj.runtime) {
-                            foreach ($rt in @($vpObj.runtime)) {
-                                if (-not [string]::IsNullOrWhiteSpace([string]$rt)) {
-                                    $steamvrCandidates += [string]$rt
-                                }
-                            }
-                        }
-                    } catch {}
-                }
-            }
-            foreach ($svr in $steamvrCandidates) {
-                $win64Dir = Join-Path $svr "drivers\lighthouse\bin\win64"
-                $drvDll = Join-Path $win64Dir "driver_lighthouse.dll"
-                $drvStock = "$drvDll.stock"
-                if ((Test-Path -LiteralPath $drvDll) -and (Test-Path -LiteralPath $drvStock)) {
-                    $bytes = [System.IO.File]::ReadAllBytes($drvDll)
-                    $latin1 = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
-                    if ($latin1.Contains("liblh session started")) {
-                        foreach ($oldItem in @(Get-ChildItem -LiteralPath $win64Dir -File -Force -ErrorAction SilentlyContinue)) {
-                            if (-not (Test-IsReparsePoint $oldItem) -and (Test-StaleOldArtifactName -Name $oldItem.Name -Scope "")) {
-                                Remove-Item -LiteralPath $oldItem.FullName -Force -ErrorAction SilentlyContinue
-                            }
-                        }
-                        Copy-Item -LiteralPath $payloadDriver -Destination $drvDll -Force -ErrorAction Stop
-                        # Remove any stray lighthouse.dll left in SteamVR's driver bin/win64 by earlier OTA scripts
-                        # (lighthouse.dll is the desktop/helper BLE library and belongs only next to xjbhouse.exe / %LOCALAPPDATA%\xjbhouse).
-                        $strayBle = Join-Path $win64Dir "lighthouse.dll"
-                        if (Test-Path -LiteralPath $strayBle) {
-                            Remove-Item -LiteralPath $strayBle -Force -ErrorAction SilentlyContinue
-                        }
-                    }
-                    break
-                }
-            }
-        }
-    } catch {}
-
-    try {
-        if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
-            $programsDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
-            $xjbMenu = Join-Path $programsDir "XJBHouse"
-            $legacyMenu = Join-Path $programsDir "openhouse"
-            $hadMenu = (Test-Path -LiteralPath $xjbMenu) -or (Test-Path -LiteralPath $legacyMenu)
-            if (Test-Path -LiteralPath $legacyMenu) {
-                Remove-Item -LiteralPath $legacyMenu -Recurse -Force -ErrorAction SilentlyContinue
-            }
-            $rootStudioLnk = Join-Path $programsDir "XJBHouse Studio.lnk"
-            if (Test-Path -LiteralPath $rootStudioLnk) {
-                Remove-Item -LiteralPath $rootStudioLnk -Force -ErrorAction SilentlyContinue
-            }
-            if ($hadMenu) {
-                if (-not (Test-Path -LiteralPath $xjbMenu)) {
-                    New-Item -ItemType Directory -Path $xjbMenu -Force | Out-Null
-                }
-                $staleLnk = Join-Path $xjbMenu "XJBHouse Studio.lnk"
-                if (Test-Path -LiteralPath $staleLnk) {
-                    Remove-Item -LiteralPath $staleLnk -Force -ErrorAction SilentlyContinue
-                }
-                $dataExe = if (-not [string]::IsNullOrWhiteSpace($DataDir)) { Join-Path $DataDir "xjbhouse.exe" } else { "" }
-                $lnkTarget = if (-not [string]::IsNullOrWhiteSpace($dataExe) -and (Test-Path -LiteralPath $dataExe)) {
-                    $dataExe
-                } else {
-                    Join-Path $TargetDir "xjbhouse.exe"
-                }
-                if (Test-Path -LiteralPath $lnkTarget) {
-                    $wsh = New-Object -ComObject WScript.Shell
-                    $sc = $wsh.CreateShortcut((Join-Path $xjbMenu "XJBHouse.lnk"))
-                    $sc.TargetPath = $lnkTarget
-                    $sc.WorkingDirectory = Split-Path -Path $lnkTarget -Parent
-                    $sc.Description = "XJBHouse: SteamVR Lighthouse tracking, 3D room, Doorman RF & firmware tools"
-                    $sc.IconLocation = "$lnkTarget,0"
-                    $sc.Save()
-                }
-            }
-        }
-    } catch {}
-
-    if (-not [string]::IsNullOrWhiteSpace($DataDir)) {
-        $prevErr = Join-Path $DataDir "ota-last-error.txt"
-        if (Test-Path -LiteralPath $prevErr) {
-            Remove-Item -LiteralPath $prevErr -Force -ErrorAction SilentlyContinue
-        }
-    }
-} catch {
-    $updateFailed = $true
-    $errMsg = if ($_.Exception -and -not [string]::IsNullOrWhiteSpace($_.Exception.Message)) {
-        $_.Exception.Message
-    } else {
-        "桌面端更新过程中发生未知错误，已自动回滚至旧版本"
-    }
-    for ($i = $replacedRecords.Count - 1; $i -ge 0; $i--) {
-        $rec = $replacedRecords[$i]
-        for ($rb = 0; $rb -lt 4; $rb++) {
-            try {
-                if (Test-Path -LiteralPath $rec.Dst) {
-                    Clear-ReadOnlyAttribute $rec.Dst
-                    Remove-Item -LiteralPath $rec.Dst -Force -ErrorAction Stop
-                }
-                if ($rec.Existed -and $rec.Backup -and (Test-Path -LiteralPath $rec.Backup)) {
-                    Move-Item -LiteralPath $rec.Backup -Destination $rec.Dst -Force -ErrorAction Stop
-                }
-                break
-            } catch {
-                Start-Sleep -Milliseconds 200
-            }
-        }
-    }
-    Write-OtaLastError -Message $errMsg
-} finally {
-    if ($null -ne $maintenance) {
-        try { $maintenance.Dispose() } catch {}
-        $maintenance = $null
-    }
-    if (-not [string]::IsNullOrWhiteSpace($StagingDir) -and (Test-Path -LiteralPath $StagingDir)) {
-        try {
-            Start-Sleep -Milliseconds 200
-            Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction SilentlyContinue
-        } catch {}
-    }
-    $parentExited = ($ParentPid -le 0) -or -not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)
-    $exePath = Join-Path $TargetDir "xjbhouse.exe"
-    if ($parentExited -and (Test-Path -LiteralPath $exePath)) {
-        try {
-            if ($updateFailed) {
-                Start-Process -FilePath $exePath -WorkingDirectory $TargetDir | Out-Null
-            } else {
-                Start-Process -FilePath $exePath -ArgumentList "--open-tab","firmware","--post-ota" -WorkingDirectory $TargetDir | Out-Null
-            }
-        } catch {}
-    }
-}
-"#;
+#[path = "update_consent.rs"]
+mod update_consent;
+pub use update_consent::UpdateConfirmation;
 
 pub fn download_and_apply_update(
     app: AppHandle,
     download_url: &str,
     channel: &str,
     custom_mirror: &str,
+    confirmation: &UpdateConfirmation,
 ) -> Result<(), String> {
-    if let Some(st) = app.try_state::<crate::AppState>() {
-        if st.is_flashing_active() {
-            return Err("当前正在执行硬件刷写或驱动操作，请等待完成后再更新软件".to_string());
-        }
-    }
     let validated_url = validate_download_url(download_url)?;
     let _guard = OtaBusyGuard::acquire()?;
 
-    let result = download_and_apply_inner(&app, &validated_url, channel, custom_mirror);
+    let result = download_and_apply_inner(&app, &validated_url, channel, custom_mirror, confirmation);
     if let Err(ref err) = result {
         emit_progress(&app, "error", 0.0, 0, 0, err.clone());
     }
@@ -2167,6 +1598,7 @@ fn download_and_apply_inner(
     validated_url: &str,
     channel: &str,
     custom_mirror: &str,
+    confirmation: &UpdateConfirmation,
 ) -> Result<(), String> {
     emit_progress(app, "checking", 2.0, 0, 0, "正在准备本地更新暂存目录...");
 
@@ -2177,6 +1609,9 @@ fn download_and_apply_inner(
         if is_newer_version(&current, &installed) { current = installed; }
     }
     let tag = update_tag(validated_url, &current)?;
+    #[cfg(target_os = "windows")]
+    let _installation = crate::elevated::install_guard()?;
+    confirmation.recheck(app, tag)?;
     fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
     #[cfg(target_os = "windows")]
     let maintenance = lock_update_dir(&data_dir)?;
@@ -2299,6 +1734,7 @@ fn download_and_apply_inner(
         fs::write(&script_path, script_bytes)
             .map_err(|e| format!("无法写入更新应用脚本: {}", e))?;
 
+        let driver = confirmation.prepare(app, tag, &payload_root)?;
         // Cleanly stop any running external `xjbhouse.exe --overlay` so %LOCALAPPDATA%\xjbhouse is unlocked.
         let _ = crate::vr_overlay::set_external_overlay_enabled(false);
 
@@ -2328,14 +1764,13 @@ fn download_and_apply_inner(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(flags);
+            if let Some(ref driver) = driver {
+                driver.add_arguments(&mut cmd);
+            }
             cmd.spawn()
         };
 
-        if let Some(st) = app.try_state::<crate::AppState>() {
-            if st.is_flashing_active() {
-                return Err("检测到当前正在执行硬件刷写或驱动操作，已中止自动重启替换，请稍后重试".to_string());
-            }
-        }
+        confirmation.recheck(app, tag)?;
 
         spawn_script(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
             .or_else(|_| spawn_script(CREATE_NO_WINDOW))
@@ -3530,7 +2965,9 @@ mod tests {
     fn apply_update_ps1_parses_cleanly_in_windows_powershell() {
         assert!(APPLY_UPDATE_PS1.contains("--post-ota"));
         assert!(APPLY_UPDATE_PS1.contains("Local\\XJBHouseVrOverlayStop"));
-        assert!(APPLY_UPDATE_PS1.contains("liblh session started"));
+        assert!(APPLY_UPDATE_PS1.contains("Assert-ImageHash $DriverTarget $PayloadHash"));
+        assert!(APPLY_UPDATE_PS1.contains("firmware_flash.lock"));
+        assert!(!APPLY_UPDATE_PS1.contains("Stop-Process"));
         assert!(APPLY_UPDATE_PS1.contains("XJBHouse Studio.lnk"));
         assert!(APPLY_UPDATE_PS1.contains("Copy-FileWithFallback"));
         assert!(APPLY_UPDATE_PS1.contains("openhouse-basestations.exe"));
@@ -3796,7 +3233,7 @@ mod tests {
         let start_idx = finally_body.find("Start-Process").unwrap();
         assert!(dispose_idx < start_idx);
 
-        // Live end-to-end rollback execution on a locked file (omitting xjbhouse.exe so Start-Process does not spawn)
+        // Isolated end-to-end rollback on a locked file. No executable to relaunch.
         let root = std::env::temp_dir().join(format!("xjb-ps1-rollback-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let staging = root.join("staging");
@@ -3822,7 +3259,9 @@ mod tests {
 
         let script_path = staging.join("apply-update.ps1");
         let mut bytes = vec![0xEF, 0xBB, 0xBF];
-        bytes.extend_from_slice(APPLY_UPDATE_PS1.as_bytes());
+        bytes.extend_from_slice(APPLY_UPDATE_PS1.replace(
+            "$processes = @(Get-Process -ErrorAction Stop)",
+            "$processes = @([pscustomobject]@{ProcessName = 'idle'})").as_bytes());
         fs::write(&script_path, bytes).unwrap();
 
         let locked_handle = fs::OpenOptions::new()
@@ -3849,6 +3288,7 @@ mod tests {
             .arg(&data)
             .arg("-StagingDir")
             .arg(&staging)
+            .env("APPDATA", &root).env("LOCALAPPDATA", &root)
             .output()
             .expect("run apply-update.ps1 rollback test");
 
@@ -3872,9 +3312,101 @@ mod tests {
 
         // StagingDir cleaned up and maintenance.lock released in finally
         assert!(!staging.exists(), "StagingDir should be cleaned in finally");
-        let _reacquire = lock_update_dir(&data).expect("maintenance.lock must be disposed in finally");
+        drop(lock_update_dir(&data).expect("maintenance.lock must be disposed in finally"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn driver_update_commits_all_copies_or_rolls_back() {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Dummy bytes only. Neither real process enumeration nor an app launch is needed.
+        let current = "6e0175b6be9ed056acbe9797608718e5b756cdeaa438648379013b28768c9894";
+        let payload = "9ec9c5d84e9b40fc135777beee42d0505eaa38799966a78c4768d2dd14d307a8";
+        let stock = "6896191a14f6c66534bac457f50996b9330cd702cb6dbaae4c08d1d213e93d98";
+        for case in ["success", "stock", "lateSteam", "watchman", "flash", "locked", "changed",
+                     "readback", "installer", "maintenance", "copy", "no_process_list"] {
+            let root = std::env::temp_dir().join(format!("xjb driver OTA 临时-{}-{case}", std::process::id()));
+            let _cleanup = StagingCleanup(Some(root.clone()));
+            let target = root.join("desktop");
+            let data = root.join("data");
+            let package = data.join("package");
+            let live = root.join("SteamVR");
+            let driver = live.join("driver_lighthouse.dll");
+            let staging = root.join("staging");
+            let source = staging.join("source");
+            let old = if case == "stock" { "official" } else { "old-driver" };
+            for dir in [&target, &data, &package, &live, &source] {
+                fs::create_dir_all(dir).unwrap();
+                fs::write(dir.join("driver_lighthouse.dll"), old).unwrap();
+                fs::write(dir.join("VERSION.txt"), "1").unwrap();
+            }
+            fs::write(live.join("driver_lighthouse.dll.stock"), "official").unwrap();
+            fs::write(source.join("driver_lighthouse.dll"), "new-driver").unwrap();
+            fs::write(source.join("VERSION.txt"), "2").unwrap();
+            let lock_path = match case {
+                "flash" => Some(data.join("firmware_flash.lock")),
+                "locked" => Some(driver.clone()),
+                "installer" => Some(live.join(".xjbhouse-install.lock")),
+                "maintenance" => Some(data.join("maintenance.lock")) ,
+                _ => None,
+            };
+            let lock = lock_path.map(|p| fs::OpenOptions::new().read(true).write(true)
+                .create(true).truncate(false).share_mode(0).open(p).unwrap());
+            let mock = match case {
+                "lateSteam" => r#"if ((Get-Content -LiteralPath (Join-Path $TargetDir "VERSION.txt")) -eq "2") { "vrserver" } else { "idle" }"#,
+                "watchman" => r#""lighthouse_watchman_update""#,
+                _ => r#""idle""#,
+            };
+            let mut script = APPLY_UPDATE_PS1.replace(
+                "$processes = @(Get-Process -ErrorAction Stop)",
+                &format!("$processes = @([pscustomobject]@{{ProcessName = $({mock})}})"));
+            if case == "copy" {
+                script = script.replace("Copy-Item -LiteralPath $SrcFile -Destination $DstFile",
+                    r#"if ($DstFile -eq (Join-Path $DataDir 'VERSION.txt')) {throw 'copy failed'}
+                    Copy-Item -LiteralPath $SrcFile -Destination $DstFile"#);
+            }
+            if case == "no_process_list" {
+                script = script.replace("$processes = @([pscustomobject]@{ProcessName = $(\"idle\")})", "$processes = @()");
+            }
+            if case == "readback" {
+                script = script.replace("Assert-ImageHash $DriverTarget $PayloadHash",
+                                        "Assert-ImageHash $DriverTarget $CurrentHash");
+            }
+            let script_path = staging.join("apply.ps1");
+            fs::write(&script_path, format!("\u{feff}{script}")).unwrap();
+            let out = new_hidden_command(&powershell_executable())
+                .env("APPDATA", &root).env("LOCALAPPDATA", &root)
+                .args(["-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File"])
+                .arg(&script_path).arg("-PayloadDir").arg(&source)
+                .arg("-TargetDir").arg(&target).arg("-DataDir").arg(&data)
+                .arg("-StagingDir").arg(&staging).arg("-DriverTarget").arg(&driver)
+                .args(["-CurrentHash", if case == "stock" {stock} else {current},
+                       "-StockHash", if case == "changed" {current} else {stock}, "-PayloadHash", payload])
+                .output().unwrap();
+            drop(lock);
+            assert!(out.status.success(), "{case}: {}", String::from_utf8_lossy(&out.stderr));
+            let success = matches!(case, "success" | "stock");
+            let err = take_ota_rollback_error_in(&data);
+            assert_eq!(err.is_none(), success, "{case}: {err:?}");
+            assert!(!err.as_deref().unwrap_or("").contains("回滚未完成"), "{case}: {err:?}");
+            if case == "lateSteam" { assert!(err.as_ref().unwrap().contains("vrserver")); }
+            if case == "watchman" { assert!(err.as_ref().unwrap().contains("lighthouse_watchman_update")); }
+            for dir in [&target, &data, &package, &live] {
+                assert_eq!(fs::read_to_string(dir.join("driver_lighthouse.dll")).unwrap(),
+                           if success { "new-driver" } else { old }, "{case}: {dir:?}");
+                if dir != &live {
+                    assert_eq!(fs::read_to_string(dir.join("VERSION.txt")).unwrap(),
+                               if success {"2"} else {"1"}, "{case}: {dir:?}");
+                }
+            }
+            assert_eq!(fs::read(live.join("driver_lighthouse.dll.stock")).unwrap(), b"official");
+            assert!(!staging.exists());
+            assert_eq!(live.join(".xjbhouse-install.lock").exists(), case == "installer");
+            assert!(!data.join(".xjbhouse-install.lock").exists());
+            assert!(lock_update_dir(&data).is_ok());
+        }
     }
 
     #[test]

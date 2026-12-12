@@ -151,6 +151,9 @@ XJB_BRIDGE_API int xjb_vr_overlay_start(const char* key, const char* name, int w
 #ifdef XJB_HAVE_OPENVR
     std::lock_guard lock(g_vrMutex);
     if (g_vrActive) return 1;
+    // The overlay may be launched as a separate process while the desktop is flashing.
+    lh::platform::TrackingUsbLease startup;
+    if (!startup.TryAcquire()) return 0;
     vr::EVRInitError err = vr::VRInitError_None;
     vr::VR_Init(&err, vr::VRApplication_Overlay);
     if (err != vr::VRInitError_None) return 0;
@@ -360,12 +363,17 @@ XJB_BRIDGE_API char* xjb_bridge_call(const char* methodRaw, const char* paramsRa
       if (!params.is_object()) return Err("命令参数必须是 JSON 对象");
     }
 
+    if (method == "bridge.capabilities") return Ok({{"flashInterlock", 1}});
     if (g_job.Running() && method.rfind("dongles.", 0) == 0 && method != "dongles.snapshot") {
       return Err("硬件任务正在使用接收器，请等待任务结束");
     }
     // ---- Job Polling ----
     if (method == "job.status") {
-      return Ok(g_job.Snapshot());
+      const auto cursor = [&](const char* key) -> uint64_t {
+        auto it = params.find(key);
+        return it != params.end() && it->is_number_unsigned() ? it->get<uint64_t>() : 0;
+      };
+      return Ok(g_job.Snapshot(cursor("jobId"), cursor("logOffset")));
     }
     if (method == "job.reset") {
       g_job.Reset();

@@ -119,6 +119,7 @@ class TelemetryServer {
  private:
   struct PendingState {
     uint64_t seq = 0;
+    uint64_t nextClient = 0;  // viewers joining after publication wait for a fresh pose
     double time = 0;
     SessionSnapshot snapshot;
     std::vector<DeviceUpdate> updates;
@@ -146,6 +147,7 @@ class TelemetryServer {
   static constexpr std::size_t kMaxCommand = 64 << 10;  // bytes: longer lines drop the client
   static constexpr std::size_t kMaxPending = 256;        // commands not taken yet
   void Main();
+  void UpdateClientCount();  // under mutex_, after either read or write disconnects
   void Broadcast(const std::string& line);  // under mutex_
 
   std::mutex mutex_;

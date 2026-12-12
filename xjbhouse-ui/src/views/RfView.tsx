@@ -1,3 +1,5 @@
+import { tr, msg, useLocale } from '../i18n';
+import { ControlHelp } from '../components/ControlHelp';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowPathIcon,
@@ -9,6 +11,7 @@ import {
   TrashIcon,
   XMarkIcon,
 } from '@heroicons/react/20/solid';
+import { useUpdateConfirmation } from '../components/useUpdateConfirmation';
 import { callBridge, formatBridgeError } from '../backend';
 import {
   HBadge,
@@ -86,6 +89,7 @@ export function RfView({
   toast: (msg: string, err?: boolean) => void;
   onOpenDongleFirmware?: () => void;
 }) {
+  useLocale();
   const canvasWrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const trendWrapRef = useRef<HTMLDivElement | null>(null);
@@ -540,21 +544,24 @@ export function RfView({
     ? homeUnsaved || tuningUiDirty || tuningRamUnsaved
     : Boolean(dongle && isLegacyFw && (legacyDirtyMap[dongle.serial] || tuningUiDirty));
 
-  const RF_ONLINE_LOCK_MSG = 'SteamVR 追踪运行中已锁定此操作，避免打断游戏内追踪；请先关闭 SteamVR 后再调参';
+  const RF_ONLINE_LOCK_MSG = '为避免中断追踪，请先退出 SteamVR 再更改信道设置。';
+  const closeConfirmation = useUpdateConfirmation();
   const [closingSteamvr, setClosingSteamvr] = useState(false);
 
   const handleCloseSteamvrForRf = async () => {
     if (closingSteamvr) return;
     setClosingSteamvr(true);
     try {
-      await callBridge('runtimes.close', {});
+      const approval = await closeConfirmation.ask('close');
+      if (!approval?.approvedRuntimes.length) return;
+      await callBridge('runtimes.close', { approvedRuntimes: approval.approvedRuntimes });
       await new Promise((resolve) => setTimeout(resolve, 350));
       const st = await callBridge<InstallerStatus>('installer.status', {});
       const still = st?.runningRuntimes ?? [];
       if (still.length > 0) {
         toast(`部分进程未能自动关闭 (${still.join(', ')})，请手动退出 Steam 与 SteamVR`, true);
       } else {
-        toast('已关闭 Steam / SteamVR，现在可以安全调参并固化至接收器');
+        toast('Steam 和 SteamVR 已退出，可以调整信道设置。');
         await refreshDongles();
       }
     } catch (e) {
@@ -604,7 +611,7 @@ export function RfView({
       markLegacyDirty(dongle.serial, false);
       setSyncedKey('');
       await refreshDongles();
-      toast(supportsHardwareFlash ? '已永久固化至接收器固件' : '已保存至本机');
+      toast(supportsHardwareFlash ? '信道设置已保存到接收器' : '已保存至本机');
     } catch (e) {
       toast(String(e), true);
     } finally {
@@ -632,7 +639,7 @@ export function RfView({
       }
       setSyncedKey('');
       await refreshDongles();
-      toast('已还原至已保存配置');
+      toast('已恢复上次保存的信道设置');
     } catch (e) {
       toast(String(e), true);
     } finally {
@@ -693,10 +700,11 @@ export function RfView({
   return (
     <div className="flex h-full flex-col gap-3.5">
       <div className="shrink-0">
+      {closeConfirmation.dialog}
       {/* Top Toolbar */}
       <HCard className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 p-3">
         <div className="flex items-center gap-2.5">
-          <span className="text-xs font-bold text-zinc-700 dark:text-zinc-200">目标接收器</span>
+          <span className="text-xs font-bold text-zinc-700 dark:text-zinc-200">{tr('目标接收器')}</span>
           <HSelect
             value={dongle?.serial ?? ''}
             options={selectOptions}
@@ -705,12 +713,12 @@ export function RfView({
               setSyncedKey('');
               onSelectSerial(v);
             }}
-            placeholder="未接入 Doorman（原装接收器不支持频谱调参）"
+            placeholder={tr('未检测到 Doorman，原装接收器不支持调整信道')}
             className="w-80"
           />
           <HButton variant="secondary" size="sm" onClick={() => void refreshDongles()}>
             <ArrowPathIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
-            刷新
+            {tr('刷新')}
           </HButton>
         </div>
 
@@ -736,7 +744,7 @@ export function RfView({
             }}
           >
             <BoltIcon className="size-3.5" />
-            单次扫描
+            {tr('单次扫描')}
           </HButton>
 
           <HButton
@@ -765,7 +773,7 @@ export function RfView({
             ) : (
               <PlayIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
             )}
-            {dongle?.diag?.active ? '停止扫描' : '连续扫描'}
+            {tr(dongle?.diag?.active ? '停止扫描' : '连续扫描')}
           </HButton>
 
           <HButton
@@ -784,8 +792,8 @@ export function RfView({
                 await refreshDongles();
                 toast(
                   supportsHardwareFlash
-                    ? '已预览低噪掩码，点击「写入固件固化」可永久保存'
-                    : '已应用低噪跳频掩码',
+                    ? '已暂时切换到干扰较少的信道。点「保存到接收器」可在重启后保留。'
+                    : '已暂时切换到干扰较少的信道。点「保存至本机」可在本机保留。',
                 );
               } catch (e) {
                 toast(String(e), true);
@@ -793,7 +801,7 @@ export function RfView({
             }}
           >
             <SparklesIcon className="size-3.5" />
-            自动优选信道
+            {tr('自动优选信道')}
           </HButton>
 
           <HButton
@@ -827,7 +835,7 @@ export function RfView({
             }}
           >
             <TrashIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
-            清空统计
+            {tr('清空统计')}
           </HButton>
 
           <HButton
@@ -848,7 +856,7 @@ export function RfView({
               }
             }}
           >
-            重启接收器
+            {tr('重启接收器')}
           </HButton>
         </div>
       </HCard>
@@ -861,7 +869,7 @@ export function RfView({
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <ExclamationTriangleIcon className="size-4 shrink-0 text-sky-600 dark:text-sky-300" />
             <span>
-              SteamVR 追踪运行中：为避免与驱动抢占接收器控制通道或造成掉帧，已自动锁定射频扫描、信道改写、固件固化与重启；请先关闭 SteamVR 后再调参。
+              {tr('扫描、改信道或重启接收器前，请先退出 SteamVR。右侧按钮会关闭 Steam 和 SteamVR，当前 VR 游戏会退出，请先保存。')}
             </span>
           </div>
           <HButton
@@ -870,7 +878,7 @@ export function RfView({
             disabled={closingSteamvr}
             onClick={() => void handleCloseSteamvrForRf()}
           >
-            {closingSteamvr ? '正在关闭 SteamVR...' : '一键关闭 SteamVR'}
+            {tr(closingSteamvr ? '正在关闭…' : '关闭 Steam 和 SteamVR')}
           </HButton>
         </div>
       </HCollapse>
@@ -887,20 +895,20 @@ export function RfView({
             {supportsHardwareFlash ? (
               <>
                 <span className="font-bold text-amber-950 dark:text-amber-100">
-                  信道配置未固化至固件
+                  {tr('信道设置尚未保存到接收器')}
                 </span>
                 <HBadge tone="amber" className="font-mono tabular-nums">
-                  {homeUnsaved
+                  {tr(homeUnsaved
                     ? `已禁用 ${16 - popcount16(dongle.homeMask)} 路 · 0x${dongle.homeMask
                         .toString(16)
                         .toUpperCase()
                         .padStart(4, '0')}`
-                    : '跳频策略待固化'}
+                    : '跳频设置尚未保存')}
                 </HBadge>
               </>
             ) : (
               <span className="font-bold text-amber-950 dark:text-amber-100">
-                配置未保存 · 升级 XJBHouse 固件可固化进硬件
+                {tr('设置尚未保存。当前接收器只支持保存到本机。')}
               </span>
             )}
           </div>
@@ -912,7 +920,7 @@ export function RfView({
               disabled={driverOnline || committing || reverting}
               onClick={() => void handleRevertFlash()}
             >
-              {reverting ? '还原中...' : '还原'}
+              {tr(reverting ? '还原中...' : '撤销更改')}
             </HButton>
 
             {isLegacyFw ? (
@@ -924,7 +932,7 @@ export function RfView({
                     disabled={committing || reverting}
                     onClick={onOpenDongleFirmware}
                   >
-                    升级接收器固件
+                    {tr('升级接收器固件')}
                   </HButton>
                 )}
                 <HButton
@@ -933,7 +941,7 @@ export function RfView({
                   disabled={driverOnline || committing || reverting}
                   onClick={() => void handleCommitFlash()}
                 >
-                  {committing ? '保存中...' : '保存至本机'}
+                  {tr(committing ? '保存中...' : '保存至本机')}
                 </HButton>
               </>
             ) : (
@@ -943,7 +951,7 @@ export function RfView({
                 disabled={driverOnline || committing || reverting}
                 onClick={() => void handleCommitFlash()}
               >
-                {committing ? '正在固化...' : '写入固件固化'}
+                {tr(committing ? '保存中…' : '保存到接收器')}
               </HButton>
             )}
           </div>
@@ -975,33 +983,33 @@ export function RfView({
                   className="max-w-full font-mono tabular-nums"
                 >
                   <span className="truncate">
-                    {hoveredDisabled ? '✕ 已手动禁用 · ' : ''}
+                    {tr(hoveredDisabled ? '✕ 已手动禁用 · ' : '')}
                     Ch{hoveredInfo.index} · {hoveredInfo.freqMHz}MHz
                     {hoveredInfo.wifiHint ? ` (${hoveredInfo.wifiHint})` : ''}
-                    {hoveredInfo.rfValid
+                    {tr(hoveredInfo.rfValid
                       ? ` · ${gradeLabelCn(hoveredInfo.rfGrade)} · 拥堵 ${hoveredInfo.rfBusyPct}% · 均 ${hoveredInfo.rfAvgDbm} / 峰 ${hoveredInfo.rfPeakDbm} dBm`
-                      : ` · 丢包 ${Number.isFinite(hoveredInfo.lossAvg) ? hoveredInfo.lossAvg.toFixed(1) : '0.0'}%`}
-                    {hoveredInfo.autoDropCount > 0 ? ` · 避让 ${hoveredInfo.autoDropCount}次` : ''}
+                      : ` · 丢包 ${Number.isFinite(hoveredInfo.lossAvg) ? hoveredInfo.lossAvg.toFixed(1) : '--'}%`)}
+                    {tr(hoveredInfo.autoDropCount > 0 ? ` · 避让 ${hoveredInfo.autoDropCount}次` : '')}
                   </span>
                 </HBadge>
               ) : dongle && rfSummary ? (
                 <>
                   <span className="font-semibold text-zinc-900 dark:text-zinc-100">
-                    固件 {fmtFwHex(dongle.firmware)}
+                    {tr('固件')} {fmtFwHex(dongle.firmware)}
                   </span>
                   <span className="text-zinc-500 dark:text-zinc-400">{rfSummary.bankLabel}</span>
                   <span className="font-medium text-zinc-900 dark:text-zinc-100">
-                    当前跳频 {rfSummary.curFreqMHz ? `${rfSummary.curFreqMHz} MHz` : '--'}
+                    {tr('当前跳频')} {rfSummary.curFreqMHz ? `${rfSummary.curFreqMHz} MHz` : '--'}
                   </span>
                   <span className="text-zinc-600 dark:text-zinc-400">
-                    活跃 {rfSummary.activeCount}/{rfSummary.homeCount} 信道
+                    {tr('活跃')} {rfSummary.activeCount}/{rfSummary.homeCount} {tr('信道')}
                   </span>
                   <span className="text-zinc-500 dark:text-zinc-500">
-                    运行 {fmtUptime(dongle.uptimeMs)}
+                    {tr('运行')} {fmtUptime(dongle.uptimeMs)}
                   </span>
                 </>
               ) : (
-                <HBadge tone="zinc">无接收器</HBadge>
+                <HBadge tone="zinc">{tr('无接收器')}</HBadge>
               )}
             </div>
 
@@ -1009,7 +1017,7 @@ export function RfView({
               <div className="flex shrink-0 flex-wrap items-center gap-1.5 text-xs">
                 {hasUnsaved ? (
                   <HBadge tone="amber" dot>
-                    待固化
+                    {tr('未保存')}
                   </HBadge>
                 ) : (
                   supportsHardwareFlash &&
@@ -1020,7 +1028,7 @@ export function RfView({
                     lowerQuartile ||
                     lockManual) && (
                     <HBadge tone="emerald" dot>
-                      已固化 Flash
+                      {tr('已保存到接收器')}
                     </HBadge>
                   )
                 )}
@@ -1028,16 +1036,16 @@ export function RfView({
                   {Number.isFinite(dongle.kBytesPerSec) ? dongle.kBytesPerSec.toFixed(1) : '0.0'} KB/s
                 </HBadge>
                 <HBadge tone={dongle.hopAutoDropNow > 0 || dongle.hopAutoDropTotal > 0 ? 'amber' : 'zinc'}>
-                  避让 {dongle.hopAutoDropNow}/{dongle.hopAutoDropTotal}
+                  {tr('避让')} {dongle.hopAutoDropNow}/{dongle.hopAutoDropTotal}
                 </HBadge>
                 {dongle.scanTotal > 0 && (
                   <HBadge tone="sky" dot>
-                    扫频 {dongle.scanProgress}/{dongle.scanTotal}
+                    {tr('扫频')} {dongle.scanProgress}/{dongle.scanTotal}
                   </HBadge>
                 )}
                 {dongle.diag?.active && (
                   <HBadge tone="emerald" dot>
-                    扫频 {dongle.diag.rfPasses ?? 0} 轮 ·{' '}
+                    {tr('扫频')} {dongle.diag.rfPasses ?? 0} {tr('轮 ·')}{' '}
                     {Number.isFinite(dongle.diag.elapsedSec)
                       ? dongle.diag.elapsedSec.toFixed(0)
                       : '0'}
@@ -1069,7 +1077,7 @@ export function RfView({
               />
               {!dongle && (
                 <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-6 text-center">
-                  <HBadge tone="zinc">仅限 Doorman 接收器</HBadge>
+                  <HBadge tone="zinc">{tr('仅限 Doorman 接收器')}</HBadge>
                 </div>
               )}
             </div>
@@ -1140,7 +1148,7 @@ export function RfView({
                         hopBtnRefs.current[hc.index] = el;
                       }}
                       type="button"
-                      aria-label={`信道 C${hc.index} (${hc.freqMHz} MHz)`}
+                      aria-label={msg('信道 C{0} ({1} MHz)', hc.index, hc.freqMHz)}
                       onPointerEnter={() => setHoveredHop(hc.index)}
                       onFocus={() => setHoveredHop(hc.index)}
                       onKeyDown={(e) => {
@@ -1184,12 +1192,12 @@ export function RfView({
                           <span
                             className={`text-[10.5px] font-semibold leading-none tabular-nums ${busyTone}`}
                           >
-                            {hc.rfValid
+                            {tr(hc.rfValid
                               ? `${hc.rfBusyPct}%`
-                              : `${Number.isFinite(hc.lossAvg) ? hc.lossAvg.toFixed(0) : '0'}%`}
+                              : `${Number.isFinite(hc.lossAvg) ? hc.lossAvg.toFixed(0) : '0'}%`)}
                           </span>
                           <span className="mt-1 text-[9.5px] leading-none tabular-nums text-zinc-500 dark:text-zinc-500">
-                            {hc.rfValid ? `${hc.rfAvgDbm}` : '--'}
+                            {tr(hc.rfValid ? `${hc.rfAvgDbm}` : '--')}
                           </span>
                         </span>
                         {!homeOn && (
@@ -1208,16 +1216,17 @@ export function RfView({
 
         {/* RIGHT: Adaptive Hop Tuning + Frame Timing + Read-Only Link Trend & Blacklist Monitor */}
         <div className="col-span-4 flex min-h-0 flex-col gap-2.5 overflow-y-auto">
-          <HCard className={`shrink-0 space-y-2 p-3.5 transition-opacity ${!dongle ? 'opacity-60' : ''}`}>
+          <HCard className="shrink-0 space-y-2 p-3.5">
             <div className="flex items-center justify-between border-b border-zinc-900/[0.08] pb-1.5 dark:border-white/10">
               <span className="text-sm font-bold text-zinc-900 dark:text-white">
-                自适应跳频策略
+                {tr('自动切换信道')}
               </span>
-              {!dongle && <HBadge tone="zinc">仅 Doorman</HBadge>}
+              {!dongle && <HBadge tone="zinc">{tr('仅 Doorman')}</HBadge>}
             </div>
 
             <HSlider
-              label="单信道丢包淘汰阈值"
+              label="单个信道丢包率差值"
+              help="当某个信道的丢包率比基准高出指定的百分点时，接收器会避开它。例如基准为 5%，设为 8% 时，丢包率超过 13% 才会避开。"
               value={badPct}
               min={2}
               max={25}
@@ -1227,7 +1236,8 @@ export function RfView({
             />
 
             <HSlider
-              label="全局拥塞判定阈值"
+              label="暂停避让的丢包率"
+              help="基准丢包率达到这个值时，接收器会暂停排除信道，避免因遮挡等原因把所有信道都排除。"
               value={everywherePct}
               min={10}
               max={50}
@@ -1236,9 +1246,10 @@ export function RfView({
               onChange={setEverywherePct}
             />
 
-            <div className={`flex items-center justify-between gap-3 ${!dongle ? 'opacity-45' : ''}`}>
-              <span className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">
-                最少保留信道数 (0=自动)
+            <div className="flex items-center justify-between gap-3">
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-700 dark:text-zinc-200">
+                {tr('最少保留信道数')}
+                <ControlHelp label="最少保留信道数" text="填 0 让接收器自动决定，或填 3 到 16 指定要保留的最少信道数。" />
               </span>
               <HInput
                 type="number"
@@ -1252,13 +1263,15 @@ export function RfView({
 
             <div className="space-y-1 border-t border-zinc-900/[0.08] pt-2 dark:border-white/10">
               <HSwitchRow
-                label="下四分位拥塞估算"
+                label="以较好的信道为基准"
+                help="通常用所有信道丢包率的中间值作基准。开启后改用较低的值（第 25 百分位），适合多数信道受干扰时使用。"
                 checked={lowerQuartile}
                 disabled={!dongle || driverOnline || (dongle.firmware > 0 && dongle.firmware < 0x0034)}
                 onChange={setLowerQuartile}
               />
               <HSwitchRow
-                label="锁定手动信道掩码"
+                label="锁定已选信道"
+                help="保留手动选中的信道，暂停自动排除。关闭后，接收器可再次避开丢包较多的信道。"
                 checked={lockManual}
                 disabled={!dongle || driverOnline || (dongle.firmware > 0 && dongle.firmware < 0x0034)}
                 onChange={setLockManual}
@@ -1288,8 +1301,8 @@ export function RfView({
                   if (isLegacyFw) markLegacyDirty(dongle.serial, true);
                   toast(
                     supportsHardwareFlash
-                      ? '已在内存生效，点击上方「写入固件固化」可永久保存'
-                      : '已在内存生效，点击上方「保存至本机」可持久化',
+                      ? '设置已临时生效。点「保存到接收器」可在重启后保留。'
+                      : '设置已临时生效。点「保存至本机」可在本机保留。',
                   );
                   await refreshDongles();
                 } catch (e) {
@@ -1297,21 +1310,21 @@ export function RfView({
                 }
               }}
             >
-              应用跳频策略 (内存)
+              {tr('临时应用设置')}
             </HButton>
 
             {dongle && dongle.firmware > 0 && dongle.firmware < 0x0034 && (
               <div className="glass-well rounded-xl px-2.5 py-1.5 font-mono text-[11px] tabular-nums text-amber-600 dark:text-amber-300">
-                当前固件 {fmtFwHex(dongle.firmware)} 需升级至 0x0034+ 才支持在线调参
+                {tr('当前固件')} {fmtFwHex(dongle.firmware)} {tr('需升级至 0x0034+ 才能调整跳频设置')}
               </div>
             )}
           </HCard>
 
-          <HCard className={`shrink-0 space-y-2 p-3.5 transition-opacity ${!dongle ? 'opacity-60' : ''}`}>
+          <HCard className="shrink-0 space-y-2 p-3.5">
             <div className="flex items-center justify-between border-b border-zinc-900/[0.08] pb-1.5 dark:border-white/10">
-              <span className="text-sm font-bold text-zinc-900 dark:text-white">无线帧时序模式</span>
+              <span className="text-sm font-bold text-zinc-900 dark:text-white">{tr('无线传输模式')}</span>
               <HBadge tone="zinc">
-                {dongle?.haveTiming ? `${dongle.cycleUs}us / ${dongle.slotUs}us` : '仅 Doorman'}
+                {tr(dongle?.haveTiming ? `${dongle.cycleUs}us / ${dongle.slotUs}us` : '仅 Doorman')}
               </HBadge>
             </div>
 
@@ -1349,12 +1362,12 @@ export function RfView({
           >
             <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-900/[0.08] pb-1.5 dark:border-white/10">
               <span className="truncate text-sm font-bold text-zinc-900 dark:text-white">
-                链路趋势与信道拉黑
+                {tr('信号趋势与信道避让')}
               </span>
               <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] font-semibold tabular-nums">
                 <span className="inline-flex items-center gap-1 rounded-md bg-teal-500/12 px-1.5 py-0.5 text-teal-700 dark:bg-teal-400/12 dark:text-teal-300">
                   <span className="size-1.5 rounded-full bg-teal-500 dark:bg-teal-300" />
-                  {linkMetrics.avgRssi !== null ? `${Math.round(linkMetrics.avgRssi)} dBm` : '-- dBm'}
+                  {tr(linkMetrics.avgRssi !== null ? `${Math.round(linkMetrics.avgRssi)} dBm` : '-- dBm')}
                 </span>
                 <span
                   className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 ${
@@ -1385,7 +1398,7 @@ export function RfView({
             >
               <canvas
                 ref={trendCanvasRef}
-                aria-label="平均信号与平均丢包实时曲线"
+                aria-label={tr('平均信号与平均丢包实时曲线')}
                 className="absolute inset-0 block h-full w-full"
               />
             </div>
@@ -1393,7 +1406,7 @@ export function RfView({
             <div className="shrink-0 space-y-1">
               <div className="flex items-center justify-between gap-2 text-[11px]">
                 <span className="font-semibold text-zinc-700 dark:text-zinc-300">
-                  信道拉黑次数
+                  {tr('信道自动避让次数')}
                 </span>
                 <span
                   className={`font-mono text-[10.5px] font-semibold tabular-nums ${
@@ -1402,7 +1415,7 @@ export function RfView({
                       : 'text-zinc-500 dark:text-zinc-400'
                   }`}
                 >
-                  当前 {activeDropNow} · 累计 {totalDisplayDrop} 次
+                  {tr('当前')} {activeDropNow} {tr('· 累计')} {totalDisplayDrop} {tr('次')}
                 </span>
               </div>
 
@@ -1413,7 +1426,7 @@ export function RfView({
                     setHoveredHop(null);
                   }
                 }}
-                aria-label="信道拉黑次数统计"
+                aria-label={tr('信道自动避让次数统计')}
                 className="glass-well grid grid-cols-16 gap-[2px] rounded-xl px-1.5 py-1.5"
               >
                 {channelSlots.map((hc, i) => {
@@ -1445,15 +1458,11 @@ export function RfView({
                       type="button"
                       disabled={!dongle}
                       aria-pressed={!homeOn}
-                      aria-label={`信道 ${i + 1} (C${i}) 拉黑 ${count} 次，点击${homeOn ? '手动拉黑' : '恢复启用'}`}
+                      aria-label={msg('信道 {0} (C{1}) 自动避让 {2} 次，点击{3}', i + 1, i, count, tr(homeOn ? '手动禁用' : '恢复启用'))}
                       onPointerEnter={() => dongle && setHoveredHop(i)}
                       onFocus={() => dongle && setHoveredHop(i)}
                       onClick={() => void toggleHopBit(i)}
-                      title={`信道 ${i + 1} (C${i} · ${hc.freqMHz} MHz)${
-                        !homeOn ? ' · 已手动拉黑' : droppedNow ? ' · 当前自动避让中' : ''
-                      } · 累计拉黑 ${count} 次${hc.autoDropSec ? `（${hc.autoDropSec}s）` : ''} · 点击${
-                        homeOn ? '手动拉黑' : '恢复启用'
-                      }`}
+                      title={msg('信道 {0} (C{1} · {2} MHz){3} · 累计避让 {4} 次{5} · 点击{6}', i + 1, i, hc.freqMHz, tr(!homeOn ? ' · 已手动禁用' : droppedNow ? ' · 当前自动避让中' : ''), count, hc.autoDropSec ? `（${hc.autoDropSec}s）` : '', tr(homeOn ? '手动禁用' : '恢复启用'))}
                       className={`flex cursor-pointer flex-col items-center rounded-[4px] py-0.5 font-mono transition-colors disabled:pointer-events-none ${
                         !homeOn
                           ? isHovered
@@ -1479,7 +1488,7 @@ export function RfView({
                                   : 'text-zinc-400 dark:text-zinc-600'
                         }`}
                       >
-                        {!homeOn ? '✕' : count > 0 ? count : '0'}
+                        {tr(!homeOn ? '✕' : count > 0 ? count : '0')}
                       </span>
                       <div
                         className={`my-1 flex h-[28px] w-[74%] items-end overflow-hidden rounded-[2px] ${

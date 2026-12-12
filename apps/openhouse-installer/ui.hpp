@@ -28,6 +28,7 @@ class Job {
   // devices: it talks to devices, so it waits for a scan in progress. Work that only touches files
   // (install, uninstall, downloads) doesn't: a scan of slow slots held it up for seconds.
   void Start(std::function<bool(Job&)> work, bool devices = true);
+  auto FlashPermit() const { return permit_; }
   bool Running() const { return running_; }
   bool Finished() const { return finished_; }
   bool Ok() const { return ok_; }
@@ -45,6 +46,7 @@ class Job {
  private:
   void Join() { if (thread_.joinable()) thread_.join(); }
   std::thread thread_;
+  std::shared_ptr<const lh::platform::OfflineFlash> permit_;
   std::atomic<bool> running_{false}, finished_{false}, ok_{false};
   mutable std::mutex m_;
   std::vector<std::string> log_;

@@ -28,6 +28,7 @@
 
 struct hid_device_;
 struct hid_device_info;
+namespace lh::platform { class TrackingUsbLease; }
 namespace lh::usb { struct HidEntry; }
 
 namespace lh::usb {
@@ -223,6 +224,8 @@ class UsbTransport {
   // Shared lifetime state for detached Enumerate() open workers so a wedged OS HID open
   // that returns after Stop() / ~UsbTransport() never dereferences freed `UsbTransport*`.
   struct OpenWorkerState {
+    // Detached HID openers may finish after Stop(). They must keep the reader too.
+    std::shared_ptr<lh::platform::TrackingUsbLease> usbLease;
     std::mutex lifecycleMutex;
     std::atomic<bool> stopped{false};
     IInputSink* sink = nullptr;

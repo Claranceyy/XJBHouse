@@ -75,6 +75,30 @@ function createEmptySlot(slot: number): BridgeDongleSlot {
   };
 }
 
+// The driver compares against its own build. The app may carry a different image.
+// FamilyOf in src/common/radio_image.hpp identifies the radio by the high byte.
+function newerRadioPackage(current: number, target: number): boolean {
+  return current > 0 && current < target && (current >>> 24) === (target >>> 24);
+}
+
+export function slotNeedsRadioUpdate(slot: BridgeDongleSlot): boolean {
+  const current = slot.radio || slot.storedRadio || 0;
+  return slot.used && current > 0 && Boolean(slot.radioUpdate || slot.radioIncompatible) &&
+    (!slot.radioPackaged || newerRadioPackage(current, slot.radioPackaged));
+}
+
+function mergeRadio(slot: BridgeDongleSlot, rx: TelemetryReceiver) {
+  // An absent observation must not discard the bridge's last known version.
+  // The driver itself can report a remembered value while a device is offline.
+  if (!rx.radio || rx.radio < 0 || !Number.isInteger(rx.radio)) return;
+  const sameVersion = rx.radio === (slot.radio || slot.storedRadio);
+  const radioIncompatible = rx.radioIncompatible ?? (sameVersion && Boolean(slot.radioIncompatible));
+  const radioUpdate = slot.radioPackaged
+    ? newerRadioPackage(rx.radio, slot.radioPackaged)
+    : (rx.radioOld ?? (sameVersion && Boolean(slot.radioUpdate)));
+  return { radio: rx.radio, radioUpdate, radioIncompatible };
+}
+
 /**
  * Hydrates passive bridge `BridgeDongle` snapshots with live 20 Hz SteamVR driver telemetry
  * (`liveState.receivers` + `liveState.dongles` + `liveState.devices`).
@@ -133,27 +157,35 @@ export function mergeDonglesWithTelemetry(
     );
 
     const mergedSlots: BridgeDongleSlot[] = [];
+    let hasActiveRate = false;
     for (let i = 0; i < slotCount; i += 1) {
-      const baseSlot = existingBySlot.get(i) ?? createEmptySlot(i);
+      const previous = existingBySlot.get(i);
       const rx = matchingRxBySlot.get(i);
       if (!rx) {
-        mergedSlots.push(baseSlot);
+        mergedSlots.push(previous ?? createEmptySlot(i));
+        continue;
+      }
+      if (rx.paired === false) {
+        mergedSlots.push(createEmptySlot(i));
         continue;
       }
 
       const rxConnectedSerial =
         typeof rx.connected === 'string' ? rx.connected.trim() : '';
+      // Never transfer the prior device's pair ID, firmware, or nickname to a new occupant.
+      const changed = rxConnectedSerial && previous?.serial &&
+        rxConnectedSerial.toUpperCase() !== previous.serial.trim().toUpperCase();
+      const baseSlot = previous && !changed ? previous : createEmptySlot(i);
       const matchedDev = rxConnectedSerial
         ? (devicesBySerial.get(rxConnectedSerial) ?? null)
         : baseSlot.serial
           ? (devicesBySerial.get(baseSlot.serial) ?? null)
           : null;
       const serial = rxConnectedSerial || baseSlot.serial;
-      const active =
-        Boolean(rx.linked) ||
-        Boolean(rxConnectedSerial) ||
-        Boolean(matchedDev?.connected);
+      const active = rx.linked ?? (Boolean(rxConnectedSerial) || rx.connected === true || Boolean(matchedDev?.connected));
+      if (active && Number.isFinite(rx.kBytesPerSec)) hasActiveRate = true;
       const devBat =
+        active &&
         typeof matchedDev?.battery === 'number' &&
         Number.isFinite(matchedDev.battery) &&
         matchedDev.battery >= 0 &&
@@ -187,13 +219,6 @@ export function mergeDonglesWithTelemetry(
           : active
             ? baseSlot.rssiDevice
             : 0;
-      const radio =
-        typeof rx.radio === 'number' && rx.radio > 0 ? rx.radio : baseSlot.radio;
-      const radioIncompatible =
-        Boolean(rx.radioIncompatible) || Boolean(baseSlot.radioIncompatible);
-      const radioUpdate =
-        Boolean(rx.radioOld) || radioIncompatible || Boolean(baseSlot.radioUpdate);
-
       mergedSlots.push({
         ...baseSlot,
         used,
@@ -235,9 +260,7 @@ export function mergeDonglesWithTelemetry(
             : td
               ? 0
               : (baseSlot.relaySharePct ?? 0),
-        radio,
-        radioUpdate,
-        radioIncompatible,
+        ...mergeRadio(baseSlot, rx),
         battery,
         charging,
       });
@@ -358,7 +381,14 @@ export function mergeDonglesWithTelemetry(
           const repById = new Map(td.repeaters.map((rep) => [rep.id, rep] as const));
           const mergedSats = [0, 1].map((id) => {
             const rep = repById.get(id);
-            const prev = existingSatById.get(id);
+            const existing = existingSatById.get(id);
+            const changed = existing && (
+              (rep?.serial && existing.autoSerial && rep.serial.trim() !== existing.autoSerial) ||
+              (rep?.hardwareId && existing.autoHardwareId && rep.hardwareId !== existing.autoHardwareId) ||
+              (rep?.board != null && rep.board >= 0 && existing.autoBoard != null &&
+                existing.autoBoard >= 0 && rep.board !== existing.autoBoard)
+            );
+            const prev = changed ? undefined : existing;
             const enabled = ((nextSatMask >> id) & 1) !== 0;
             const wireless = Boolean(rep?.wireless) || (((nextAutoMask >> id) & 1) !== 0);
             if (!rep && !enabled) {
@@ -391,17 +421,10 @@ export function mergeDonglesWithTelemetry(
               ? ((rep?.serial ?? '').trim() || prev?.autoSerial || '')
               : '';
             const packagedFw = prev?.packagedFirmware;
-            const updateAvailable =
-              wireless && autoSerial
-                ? prev?.updateAvailable !== undefined && prev.autoSerial === autoSerial
-                  ? prev.updateAvailable
-                  : Boolean(
-                      dongle.firmware >= 0x0035 &&
-                        autoFirmware >= 0x0035 &&
-                        ((packagedFw && packagedFw > autoFirmware) ||
-                          dongle.firmware > autoFirmware),
-                    )
-                : false;
+            const updateAvailable = Boolean(
+              wireless && autoSerial && dongle.firmware >= 0x0035 && autoFirmware >= 0x0035 &&
+              (packagedFw || dongle.firmware) > autoFirmware,
+            );
             const heardRssi =
               typeof rep?.heardRssi === 'number' && rep.heardRssi < 0
                 ? rep.heardRssi
@@ -467,8 +490,8 @@ export function mergeDonglesWithTelemetry(
       paired: matchingRxBySlot.size > 0 ? pairedCount : dongle.paired,
       joined: matchingRxBySlot.size > 0 ? joinedCount : dongle.joined,
       pairing: nextPairing,
-      kBytesPerSec:
-        matchingRxBySlot.size > 0 && totalKbps > 0 ? totalKbps : dongle.kBytesPerSec,
+      kBytesPerSec: hasActiveRate || (matchingRxBySlot.size > 0 && joinedCount === 0)
+        ? totalKbps : dongle.kBytesPerSec,
       haveRole: nextHaveRole,
       role: nextRole,
       storedRole: nextStoredRole,

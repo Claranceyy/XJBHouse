@@ -1,6 +1,9 @@
+import { syncDesktopLocale, useLocale, tr } from './i18n';
+import { guidePreference, rememberGuideExit, shouldOfferGuide, type GuideExit } from './lib/onboarding';
 import { buildDriverNoticeItem, useDriverMaintenance } from './driverMaintenance';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { FloatingDelayGroup } from '@floating-ui/react';
 import {
   AdjustmentsHorizontalIcon,
   BookOpenIcon,
@@ -22,6 +25,7 @@ import {
   closeMainWindow,
   getAppInfo,
   getTelemetrySnapshot,
+  hardwareJobs,
   isMainWindowMaximized,
   minimizeMainWindow,
   notifyUser,
@@ -89,10 +93,6 @@ import {
   type TelemetryLog,
   type TelemetryState,
 } from './types';
-import { BasesView } from './views/BasesView';
-import { DevicesView } from './views/DevicesView';
-import { FaceView } from './views/FaceView';
-import { FirmwareView } from './views/FirmwareView';
 import {
   buildDevicesActionFromRoute,
   isDevicesFirmwareRoute,
@@ -101,11 +101,16 @@ import {
   type FwSubTab,
   type FirmwareRoute,
 } from './firmwareRoute';
-import { HmdCalibView } from './views/HmdCalibView';
-import { LogsView } from './views/LogsView';
-import { RfView } from './views/RfView';
 import { RoomView } from './views/RoomView';
-import { VrOverlayView } from './views/VrOverlayView';
+
+const BasesView = React.lazy(() => import('./views/BasesView').then(m => ({ default: m.BasesView })));
+const DevicesView = React.lazy(() => import('./views/DevicesView').then(m => ({ default: m.DevicesView })));
+const FaceView = React.lazy(() => import('./views/FaceView').then(m => ({ default: m.FaceView })));
+const FirmwareView = React.lazy(() => import('./views/FirmwareView').then(m => ({ default: m.FirmwareView })));
+const HmdCalibView = React.lazy(() => import('./views/HmdCalibView').then(m => ({ default: m.HmdCalibView })));
+const LogsView = React.lazy(() => import('./views/LogsView').then(m => ({ default: m.LogsView })));
+const RfView = React.lazy(() => import('./views/RfView').then(m => ({ default: m.RfView })));
+const VrOverlayView = React.lazy(() => import('./views/VrOverlayView').then(m => ({ default: m.VrOverlayView })));
 
 const MemoRfView = React.memo(RfView);
 const MemoFirmwareView = React.memo(FirmwareView);
@@ -124,7 +129,6 @@ interface ToastItem {
 
 const MAX_ACTIVE_TOASTS = 4;
 const MAX_RENDERED_TOASTS = 5;
-const ONBOARDING_KEY = 'xjb-onboarding-v1';
 const FLASH_CLOSE_BLOCKED_MSG = '正在刷写固件，请等待刷写完成后再关闭窗口';
 const FLASH_NAV_BLOCKED_MSG = '正在刷写固件，请等待刷写完成后再切换页面';
 const GUIDE_STEP_SET = new Set<GuideStepId>([
@@ -243,6 +247,7 @@ function hasDiscreteTelemetryChange(prev: TelemetryState | null, next: Telemetry
 }
 
 export function App() {
+  const locale = useLocale();
   const isUrlOverlayMode = useMemo(
     () =>
       typeof window !== 'undefined' &&
@@ -446,6 +451,7 @@ export function App() {
   }, [isDark, themeMode]);
 
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const bridgeLoadedRef = useRef<boolean | null>(null);
   const isOverlayMode = isUrlOverlayMode || Boolean(appInfo?.launch?.overlay_mode);
   const isOverlayModeRef = useRef(isOverlayMode);
   isOverlayModeRef.current = isOverlayMode;
@@ -528,8 +534,6 @@ export function App() {
   });
   const flashVerifyPendingRef = useRef(false);
   const flashVerifySeqRef = useRef(0);
-  const backendFlashPollTimerRef = useRef<number | null>(null);
-  const backendFlashPollFailCountRef = useRef(0);
   const appDisposedRef = useRef(false);
   const toastFnRef = useRef<(msg: string, err?: boolean) => void>(() => {});
   const pushLocalLogFnRef = useRef<(level: string, text: string) => void>(() => {});
@@ -555,107 +559,54 @@ export function App() {
     }
   }, []);
 
-  const stopBackendFlashPolling = useCallback(() => {
-    if (backendFlashPollTimerRef.current !== null) {
-      window.clearTimeout(backendFlashPollTimerRef.current);
-      backendFlashPollTimerRef.current = null;
-    }
-    backendFlashPollFailCountRef.current = 0;
-  }, []);
-
-  const startBackendFlashPolling = useCallback(
-    (initialJob: JobStatus) => {
-      flashSourcesRef.current.backend = true;
-      flashVerifyPendingRef.current = false;
-      setBgFlashJob(initialJob);
-      syncGlobalFlashing();
-      if (backendFlashPollTimerRef.current !== null) return;
-
-      const tick = async () => {
-        backendFlashPollTimerRef.current = null;
-        if (appDisposedRef.current) return;
-        try {
-          const next = await callBridge<JobStatus>('job.status');
-          if (appDisposedRef.current) return;
-          backendFlashPollFailCountRef.current = 0;
-          if (next?.running) {
-            setBgFlashJob(next);
-            backendFlashPollTimerRef.current = window.setTimeout(() => {
-              void tick();
-            }, 400);
-            return;
-          }
-          flashSourcesRef.current.backend = false;
-          setBgFlashJob(null);
-          syncGlobalFlashing();
-          if (next?.finished) {
-            if (next.ok) {
-              const msg = next.statusText || '后台固件刷写已完成';
-              toastFnRef.current(msg, false);
-              pushLocalLogFnRef.current('info', msg);
-            } else if (next.error) {
-              const msg = `后台固件刷写失败：${next.error}`;
-              toastFnRef.current(msg, true);
-              pushLocalLogFnRef.current('error', msg);
-            }
-          }
-          if (activeTabRef.current === 'devices' || activeTabRef.current === 'rf') {
-            void refreshDonglesFnRef.current();
-          }
-        } catch (err) {
-          if (appDisposedRef.current) return;
-          backendFlashPollFailCountRef.current += 1;
-          if (backendFlashPollFailCountRef.current >= 5) {
-            flashSourcesRef.current.backend = false;
-            setBgFlashJob(null);
-            syncGlobalFlashing();
-            pushLocalLogFnRef.current('error', `后台刷写状态查询中断：${String(err)}`);
-            return;
-          }
-          backendFlashPollTimerRef.current = window.setTimeout(() => {
-            void tick();
-          }, 600);
-        }
-      };
-
-      backendFlashPollTimerRef.current = window.setTimeout(() => {
-        void tick();
-      }, 400);
-    },
-    [syncGlobalFlashing],
-  );
-
   const verifyBackendFlashStatus = useCallback(
     async (holdGuardDuringCheck: boolean) => {
+      if (appDisposedRef.current) return;
+      if (bridgeLoadedRef.current === false && !hardwareJobs.busy) {
+        // No native bridge was loaded in this process, so a rejected scan cannot have started a job.
+        syncGlobalFlashing();
+        return;
+      }
       const seq = ++flashVerifySeqRef.current;
+      let refreshAfterJob = false;
+      const current = () => !appDisposedRef.current && seq === flashVerifySeqRef.current;
       if (holdGuardDuringCheck) {
         flashVerifyPendingRef.current = true;
         syncGlobalFlashing();
       }
       try {
-        const st = await callBridge<JobStatus>('job.status');
-        if (appDisposedRef.current || seq !== flashVerifySeqRef.current) return;
-        flashVerifyPendingRef.current = false;
-        const s = flashSourcesRef.current;
-        const anyUiActive = s.modal || s.guide || s.firmware || s.deviceType;
-        if (st?.running && !anyUiActive) {
-          startBackendFlashPolling(st);
-          return;
+        const finished = await hardwareJobs.observe((progress) => {
+          if (!current()) return;
+          const s = flashSourcesRef.current;
+          if (s.modal || s.guide || s.firmware || s.deviceType) return;
+          s.backend = true;
+          flashVerifyPendingRef.current = false;
+          setBgFlashJob(progress);
+          syncGlobalFlashing();
+        });
+        if (!current() || !finished) return;
+        const message = finished.ok
+          ? finished.statusText || '后台固件刷写已完成'
+          : finished.error || finished.statusText || '后台固件刷写失败';
+        toastFnRef.current(message, !finished.ok);
+        pushLocalLogFnRef.current(finished.ok ? 'info' : 'error', message);
+        refreshAfterJob = activeTabRef.current === 'devices' || activeTabRef.current === 'rf';
+      } catch (err) {
+        if (!current()) return;
+        const message = err instanceof Error ? err.message : String(err);
+        pushLocalLogFnRef.current('error', message);
+        toastFnRef.current(message, true);
+      } finally {
+        if (current()) {
+          flashVerifyPendingRef.current = false;
+          flashSourcesRef.current.backend = false;
+          setBgFlashJob(null);
+          syncGlobalFlashing();
+          if (refreshAfterJob) void refreshDonglesFnRef.current();
         }
-        stopBackendFlashPolling();
-        flashSourcesRef.current.backend = false;
-        setBgFlashJob(null);
-        syncGlobalFlashing();
-      } catch {
-        if (appDisposedRef.current || seq !== flashVerifySeqRef.current) return;
-        flashVerifyPendingRef.current = false;
-        stopBackendFlashPolling();
-        flashSourcesRef.current.backend = false;
-        setBgFlashJob(null);
-        syncGlobalFlashing();
       }
     },
-    [startBackendFlashPolling, stopBackendFlashPolling, syncGlobalFlashing],
+    [syncGlobalFlashing],
   );
 
   const setFlashSource = useCallback(
@@ -668,8 +619,6 @@ export function App() {
       const isAnyUiActive = cur.modal || cur.guide || cur.firmware || cur.deviceType;
 
       if (active) {
-        flashVerifySeqRef.current += 1;
-        flashVerifyPendingRef.current = false;
         syncGlobalFlashing();
         return;
       }
@@ -722,10 +671,14 @@ export function App() {
     appDisposedRef.current = false;
     return () => {
       appDisposedRef.current = true;
-      stopBackendFlashPolling();
-      void setFlashGuard(false);
+      flashVerifySeqRef.current += 1;
+      const release = () => {
+        if (appDisposedRef.current && !hardwareJobs.busy) void setFlashGuard(false);
+      };
+      if (hardwareJobs.busy) void hardwareJobs.observe(() => {}).then(release, release);
+      else release();
     };
-  }, [stopBackendFlashPolling]);
+  }, []);
 
   useEffect(() => {
     if (!isFlashing) return;
@@ -775,6 +728,8 @@ export function App() {
   const lastHeaderClickRef = useRef({ time: 0, x: 0, y: 0 });
 
   const [guideOpen, setGuideOpen] = useState(false);
+  const [firstRunGuide, setFirstRunGuide] = useState(false);
+  const guideOfferedRef = useRef(false);
   const guideOpenRef = useRef(false);
   guideOpenRef.current = guideOpen;
   const [guideTriggerEl, setGuideTriggerEl] = useState<HTMLElement | null>(null);
@@ -930,10 +885,10 @@ export function App() {
     [],
   );
 
-  const driver = useDriverMaintenance(appInfo?.version, telemetryConnected, toast, pushLocalLog);
+  const driver = useDriverMaintenance(appInfo?.version, toast, pushLocalLog);
   const {
     installerStatus, refreshInstallerStatus, refreshInstallerStatusVoid, steamvrRunning, setSteamvrRunning,
-    postOtaHandledRef, checkDriverAfterStartup, isDriverReplaced, isDriverOutdated,
+    checkDriverAfterStartup, isDriverReplaced, isDriverOutdated,
     replacedBannerDismissed, outdatedBannerDismissed, setReplacedBannerDismissed, setOutdatedBannerDismissed,
     cleanAppVersion,
   } = driver;
@@ -1113,6 +1068,8 @@ export function App() {
       toast(FLASH_NAV_BLOCKED_MSG, true);
       return;
     }
+    guideOfferedRef.current = true;
+    setFirstRunGuide(false);
     setGuideRoute(route);
     setGuideTriggerEl(triggerEl ?? null);
     setGuideInitialStep(step);
@@ -1121,15 +1078,15 @@ export function App() {
   }, [toast]);
 
   const handleCloseGuide = useCallback(
-    (reason: 'completed' | 'dismissed') => {
+    (reason: GuideExit) => {
       if (flashSourcesRef.current.guide) {
         toast('正在刷写固件，请等待刷写完成后再关闭向导', true);
         return;
       }
-      try {
-        localStorage.setItem(ONBOARDING_KEY, reason);
-      } catch {
-        // ignore
+      if (!rememberGuideExit(reason)) {
+        toast('无法保存向导偏好，仍可通过右上角「向导」手动打开', true);
+      } else if (reason === 'remind') {
+        toast('下次正常启动 XJBHouse 时将自动打开配置向导');
       }
       guideOpenRef.current = false;
       setGuideOpen(false);
@@ -1247,19 +1204,33 @@ export function App() {
       try {
         const info = await getAppInfo();
         if (disposed) return;
-        postOtaHandledRef.current = Boolean(info.launch.post_ota);
+        bridgeLoadedRef.current = info.bridge_loaded;
         setAppInfo(info);
         setVrOverlayVisible(info.vr_overlay_visible);
 
         const rollbackErr = info.launch.ota_rollback_error?.trim();
         if (rollbackErr && !info.launch.overlay_mode && !isUrlOverlayMode) {
           const brief = rollbackErr.length > 120 ? `${rollbackErr.slice(0, 120)}…` : rollbackErr;
-          toast(`上次桌面端更新因文件占用或异常已安全回滚至旧版本：${brief}`, true, 8000);
-          pushLocalLog('error', `上次桌面端更新失败，已安全回滚至旧版本：${rollbackErr}`);
+          toast(`上次更新未完成，${brief}`, true, 8000);
+          pushLocalLog('error', `上次更新未完成，${rollbackErr}`);
         }
 
-        if (!info.launch.overlay_mode && !isUrlOverlayMode && info.bridge_loaded) {
-          void verifyBackendFlashStatus(false);
+        if (!info.launch.overlay_mode && !isUrlOverlayMode) {
+          void syncDesktopLocale().catch(console.warn);
+          // Only check for an existing hardware job. Driver discovery and telemetry
+          // can fail or stall independently and are not evidence of a completed guide.
+          const jobCheck = info.bridge_loaded ? verifyBackendFlashStatus(false) : Promise.resolve();
+          const urlTab = new URLSearchParams(window.location.search).get('tab');
+          if (shouldOfferGuide(info.launch, urlTab, guidePreference())) {
+            void jobCheck.then(() => {
+              if (disposed || guideOfferedRef.current || hudWindowModeRef.current !== 'normal' ||
+                  activeTabRef.current !== 'room' || flashModalOpenRef.current ||
+                  isFlashingRef.current || hardwareJobs.busy) return;
+              openGuide(undefined, 'hello');
+              setFirstRunGuide(true);
+            });
+          }
+          void checkDriverAfterStartup(info);
         }
 
         const cliThemeRaw = info.launch.initial_theme?.toLowerCase();
@@ -1395,10 +1366,10 @@ export function App() {
                 typeof ev?.avgLoss === 'number' && Number.isFinite(ev.avgLoss)
                   ? ev.avgLoss.toFixed(0)
                   : '20+';
-              toast(`接收器 ${id} 检测到近场射频干扰（丢包 ${loss}%），建议远离路由器或 USB 3.0 口`, true);
+              toast(`接收器 ${id} 丢包 ${loss}%，可能有无线干扰。请将接收器移远，避开路由器和 USB 3.0 接口`, true);
               pushLocalLog(
                 'warn',
-                `Doorman 接收器 ${id} 检测到近场 2.4GHz 干扰（近场强信号下平均丢包 ${loss}%），建议移离路由器、USB 3.0 接口或无线音箱`,
+                `Doorman 接收器 ${id} 可能受到 2.4 GHz 干扰（信号强时平均丢包 ${loss}%），建议移离路由器、USB 3.0 接口或无线音箱`,
               );
             },
           ),
@@ -1598,9 +1569,6 @@ export function App() {
           void refreshDongles();
         }
 
-        const st = await checkDriverAfterStartup(info);
-        if (disposed) return;
-
         const deepLink = (info.launch.deep_link_url || '').toLowerCase();
         const targetDevice = info.launch.target_device || undefined;
         const page = (info.launch.initial_page || info.launch.open_tab || '').toLowerCase();
@@ -1616,14 +1584,7 @@ export function App() {
           await switchTab('devices');
         } else if (page === 'guide' || page.startsWith('guide:')) {
           const rawStep = page.split(':')[1] as GuideStepId | undefined;
-          if (rawStep && GUIDE_STEP_SET.has(rawStep)) {
-            setGuideInitialStep(rawStep);
-          } else {
-            setGuideInitialStep('hello');
-          }
-          setGuideTriggerEl(null);
-          guideOpenRef.current = true;
-          setGuideOpen(true);
+          openGuide(undefined, rawStep && GUIDE_STEP_SET.has(rawStep) ? rawStep : 'hello');
         } else if (page === 'installer' || page === 'firmware' || page.startsWith('firmware:')) {
           const fw = parseFirmwareRoute(page);
           if (fw && isDevicesFirmwareRoute(fw)) {
@@ -1666,27 +1627,6 @@ export function App() {
           await switchTab('devices');
         } else if (page === 'bases' || page === 'logs') {
           await switchTab(page);
-        } else if (!info.launch.overlay_mode && !page) {
-          let onboardingSaved: string | null = null;
-          try {
-            onboardingSaved = localStorage.getItem(ONBOARDING_KEY);
-          } catch {
-            // ignore
-          }
-          if (!onboardingSaved) {
-            if (st?.installed) {
-              try {
-                localStorage.setItem(ONBOARDING_KEY, 'completed');
-              } catch {
-                // ignore
-              }
-            } else if (st !== null && !st.replaced) {
-              setGuideTriggerEl(null);
-              setGuideInitialStep('hello');
-              guideOpenRef.current = true;
-              setGuideOpen(true);
-            }
-          }
         }
       } catch (err) {
         console.error('[XJBHouse App startup]', err);
@@ -1817,7 +1757,7 @@ export function App() {
         }
       });
     };
-  }, [isUrlOverlayMode, refreshDongles, refreshInstallerStatus, checkDriverAfterStartup, switchTab, toast, pushLocalLog, queueDevicesAction, verifyBackendFlashStatus, resyncMainCompositor]);
+  }, [isUrlOverlayMode, refreshDongles, refreshInstallerStatus, checkDriverAfterStartup, openGuide, switchTab, toast, pushLocalLog, queueDevicesAction, verifyBackendFlashStatus, resyncMainCompositor]);
 
   // Unified alert toast, log & native desktop/VR notification whenever a new OTA version is discovered
   useEffect(() => {
@@ -1829,12 +1769,12 @@ export function App() {
     if (notifiedOtaVerRef.current === latest) return;
     notifiedOtaVerRef.current = latest;
     setUpdateBannerDismissed(false);
-    toast(`发现 XJBHouse 新版本 ${latest}，可前往「驱动固件」一键更新`);
-    pushLocalLog('info', `发现 XJBHouse 新版本 ${latest}（可前往「驱动固件」一键更新）`);
+    toast(`发现 XJBHouse 新版本 ${latest}，可前往「驱动」页查看更新`);
+    pushLocalLog('info', `发现 XJBHouse 新版本 ${latest}（可前往「驱动」页查看更新）`);
     void notifyUser({
-      title: `发现新版本 ${latest}`,
-      body: '点击打开 XJBHouse「驱动固件」页一键在线更新。',
-      vrText: `XJBHouse 发现新版本 ${latest}，可在桌面端或 VR 面板「驱动固件」页一键更新`,
+      title: tr(`发现新版本 ${latest}`),
+      body: tr('点击打开「驱动」页查看更新。确认更新后，XJBHouse 会重启。'),
+      vrText: tr(`XJBHouse 发现新版本 ${latest}，请在电脑端「驱动」页查看更新`),
       persistent: false,
       dedupeKey: `ota:${latest}`,
       targetTab: 'firmware',
@@ -1961,7 +1901,7 @@ export function App() {
     };
     viewAnim.onfinish = clearViewAnim;
     viewAnim.oncancel = clearViewAnim;
-  }, [activeTab, hudWindowMode]);
+  }, [activeTab, hudWindowMode, locale]);
 
   // Item #7: Top-right 3-state theme switcher shared sliding pill
   useLayoutEffect(() => {
@@ -2360,15 +2300,17 @@ export function App() {
 
   if (isOverlayMode) {
     return (
-      <MemoVrOverlayView
-        telemetryConnected={telemetryConnected}
-        initialVisible={vrOverlayVisible}
-        isUrlPreview={isUrlOverlayMode}
-        accentRgb={activeHmdTheme.rgb}
-        appVersion={cleanAppVersion}
-        liveStateRef={latestLiveStateRef}
-        subscribeTelemetry={subscribeTelemetry}
-      />
+      <React.Suspense fallback={<div role="status">{tr('正在加载 VR 面板…')}</div>}>
+        <MemoVrOverlayView
+          telemetryConnected={telemetryConnected}
+          initialVisible={vrOverlayVisible}
+          isUrlPreview={isUrlOverlayMode}
+          accentRgb={activeHmdTheme.rgb}
+          appVersion={cleanAppVersion}
+          liveStateRef={latestLiveStateRef}
+          subscribeTelemetry={subscribeTelemetry}
+        />
+      </React.Suspense>
     );
   }
 
@@ -2387,7 +2329,7 @@ export function App() {
     );
   }
 
-  return (
+  const desktopUi = (
     <div
       className={`glass-scene relative flex h-screen w-screen flex-col overflow-hidden text-zinc-900 dark:text-zinc-100 ${
         windowMaximized ? '' : 'ring-1 ring-inset ring-zinc-900/12 dark:ring-white/[0.08]'
@@ -2449,13 +2391,13 @@ export function App() {
 
       {/* Screen-reader polite announcement for tab changes */}
       <div className="sr-only" aria-live="polite" aria-atomic="true">
-        {tabAnnouncement}
+        {tr(tabAnnouncement)}
       </div>
 
       {/* Frameless Top Command Bar (Custom Drag Titlebar) */}
       <header
         onMouseDown={handleHeaderMouseDown}
-        className="relative z-20 grid shrink-0 grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2 px-6 pt-3 select-none xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] xl:gap-3"
+        className="relative z-20 grid shrink-0 grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2 px-3 pt-3 select-none min-[1120px]:px-6 min-[1440px]:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] min-[1440px]:gap-3"
       >
         {/* Left: Optional Dismissed Status Badges (only shown after user collapses notices) */}
         <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap">
@@ -2470,7 +2412,7 @@ export function App() {
             if (isDriverReplaced && replacedBannerDismissed) {
               pills.push({
                 key: 'driver-replaced',
-                label: '驱动被覆盖',
+                label: '驱动需修复',
                 tone: 'amber',
                 restore: () => setReplacedBannerDismissed(false),
               });
@@ -2478,7 +2420,7 @@ export function App() {
             if (isDriverOutdated && outdatedBannerDismissed) {
               pills.push({
                 key: 'driver-outdated',
-                label: '驱动待升级',
+                label: '驱动需更新',
                 tone: 'amber',
                 restore: () => setOutdatedBannerDismissed(false),
               });
@@ -2521,7 +2463,7 @@ export function App() {
               const p = pills[0];
               return (
                 <HBadge key={p.key} tone={p.tone} dot onClick={p.restore}>
-                  {p.label}
+                  {tr(p.label)}
                 </HBadge>
               );
             }
@@ -2538,18 +2480,18 @@ export function App() {
                   for (const p of pills) p.restore();
                 }}
               >
-                {pills.length} 项提醒
+                {pills.length} {tr('项提醒')}
               </HBadge>
             );
           })()}
         </div>
 
         {/* Center: Airy Spectral Command Navigation */}
-        <nav aria-label="主功能导航" className="shrink-0 rounded-xl p-0.5">
+        <nav aria-label={tr('主功能导航')} className="shrink-0 rounded-xl p-0.5">
           <div
             ref={navListRef}
             role="tablist"
-            aria-label="主功能视图"
+            aria-label={tr('主功能视图')}
             className="relative flex items-center gap-1"
           >
             <div
@@ -2574,14 +2516,14 @@ export function App() {
                   tabIndex={selected ? 0 : -1}
                   onClick={() => void switchTab(item.id)}
                   onKeyDown={(e) => handleNavKeyDown(e, idx)}
-                  className={`group relative z-1 flex shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs whitespace-nowrap transition-colors duration-150 xl:gap-1.5 xl:px-3 ${
+                  className={`group relative z-1 flex shrink-0 cursor-pointer items-center gap-1 rounded-lg px-1.5 py-1.5 text-xs whitespace-nowrap transition-colors duration-150 min-[1120px]:px-2.5 xl:gap-1.5 xl:px-3 ${
                     selected
                       ? 'xjb-nav-tab-selected'
                       : 'text-zinc-600 hover:bg-zinc-900/[0.05] hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/[0.06] dark:hover:text-white'
                   }`}
                 >
                   <Icon
-                    className={`size-3.5 ${
+                    className={`hidden size-3.5 min-[1050px]:block ${
                       selected
                         ? 'xjb-nav-icon-selected'
                         : 'text-zinc-400 group-hover:text-zinc-700 dark:text-zinc-500 dark:group-hover:text-zinc-300'
@@ -2592,12 +2534,12 @@ export function App() {
                       className="col-start-1 row-start-1 invisible font-semibold"
                       aria-hidden="true"
                     >
-                      {item.label}
+                      {tr(item.label)}
                     </span>
                     <span
                       className={`col-start-1 row-start-1 ${selected ? 'font-semibold' : 'font-medium'}`}
                     >
-                      {item.label}
+                      {tr(item.label)}
                     </span>
                   </span>
                   {item.beta && (
@@ -2622,7 +2564,7 @@ export function App() {
           <div
             ref={themeGroupRef}
             role="radiogroup"
-            aria-label="外观主题"
+            aria-label={tr('外观主题')}
             className="glass-well relative flex items-center rounded-lg p-0.5"
           >
             <div
@@ -2642,9 +2584,9 @@ export function App() {
                   type="button"
                   role="radio"
                   aria-checked={on}
-                  aria-label={opt.title}
+                  aria-label={tr(opt.title)}
                   tabIndex={on ? 0 : -1}
-                  title={opt.title}
+                  title={tr(opt.title)}
                   onClick={() => {
                     cliThemeOverrideRef.current = false;
                     cliThemeSnapPendingRef.current = false;
@@ -2666,11 +2608,11 @@ export function App() {
           <HButton
             variant="secondary"
             size="xs"
-            title="打开首次使用与硬件配置向导"
+            title={tr('打开首次使用与硬件配置向导')}
             onClick={(e) => openGuide(e.currentTarget)}
           >
             <BookOpenIcon className="size-3.5" />
-            向导
+            {tr('向导')}
           </HButton>
 
           <div
@@ -2681,8 +2623,8 @@ export function App() {
           <div className="flex items-center gap-0.5" data-no-drag>
             <button
               type="button"
-              aria-label="最小化"
-              title="最小化"
+              aria-label={tr('最小化')}
+              title={tr('最小化')}
               onClick={() => void minimizeMainWindow()}
               className="flex size-7 cursor-pointer items-center justify-center rounded-lg text-zinc-500 transition-colors duration-150 hover:bg-zinc-900/[0.07] hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/[0.09] dark:hover:text-white"
             >
@@ -2698,8 +2640,8 @@ export function App() {
 
             <button
               type="button"
-              aria-label={windowMaximized ? '向下还原' : '最大化'}
-              title={windowMaximized ? '向下还原' : '最大化'}
+              aria-label={tr(windowMaximized ? '向下还原' : '最大化')}
+              title={tr(windowMaximized ? '向下还原' : '最大化')}
               onClick={() => void toggleMaximizeMainWindow().then(setWindowMaximized)}
               className="flex size-7 cursor-pointer items-center justify-center rounded-lg text-zinc-500 transition-colors duration-150 hover:bg-zinc-900/[0.07] hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/[0.09] dark:hover:text-white"
             >
@@ -2738,8 +2680,8 @@ export function App() {
 
             <button
               type="button"
-              aria-label="关闭窗口"
-              title={isFlashing ? FLASH_CLOSE_BLOCKED_MSG : '关闭'}
+              aria-label={tr('关闭窗口')}
+              title={tr(isFlashing ? FLASH_CLOSE_BLOCKED_MSG : '关闭')}
               onClick={() => {
                 if (isFlashingRef.current) {
                   toast(FLASH_CLOSE_BLOCKED_MSG, true);
@@ -2783,7 +2725,7 @@ export function App() {
                 </span>
                 <button
                   type="button"
-                  title="切换 Mini 小人窗口（适合 OBS 窗口捕获）"
+                  title={tr('切换 Mini 小人窗口（适合 OBS 窗口捕获）')}
                   onClick={() => changeHudWindowMode('mini')}
                   className="xjb-btn-glow inline-flex cursor-pointer items-center gap-1 rounded-md border border-zinc-900/10 bg-white/70 px-2 py-0.5 text-[10.5px] font-semibold text-zinc-700 transition-colors duration-150 hover:text-zinc-950 dark:border-white/12 dark:bg-white/[0.06] dark:text-zinc-300 dark:hover:border-white/25 dark:hover:text-white"
                 >
@@ -2797,7 +2739,7 @@ export function App() {
           <div className="flex items-center justify-center gap-8 xl:gap-12">
             <div className="flex shrink-0 flex-col gap-1">
               <span className="text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400">
-                SteamVR 状态
+                {tr('SteamVR 状态')}
               </span>
               <div className="flex items-center gap-1.5 whitespace-nowrap">
                 <span
@@ -2807,14 +2749,14 @@ export function App() {
                   └
                 </span>
                 <span className="font-mono text-[15px] font-bold text-zinc-900 dark:text-white">
-                  {isSteamvrActive || telemetryConnected ? '运行中' : '未启动'}
+                  {tr(isSteamvrActive ? '运行中' : driver.installerStatusFailed || !installerStatus ? '待确认' : '未启动')}
                 </span>
               </div>
             </div>
 
             <div className="flex shrink-0 flex-col gap-1">
               <span className="text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400">
-                房间几何收敛
+                <span title={tr('基站位置的不确定度低于这个值时，系统会将它标记为已定位。此数值是判断标准，并非实时追踪误差。')}>{tr('基站定位阈值')}</span>
               </span>
               <div className="flex items-center gap-1.5 whitespace-nowrap">
                 <span
@@ -2824,16 +2766,16 @@ export function App() {
                   └
                 </span>
                 <span className="font-mono text-[15px] font-bold tabular-nums text-zinc-900 dark:text-white">
-                  {telemetryConnected && liveState?.room && Number.isFinite(liveState.room.settleSigma)
+                  {tr(telemetryConnected && liveState?.room && Number.isFinite(liveState.room.settleSigma)
                     ? `${(liveState.room.settleSigma * 1000).toFixed(1)} mm`
-                    : '--'}
+                    : '--')}
                 </span>
               </div>
             </div>
 
             <div className="flex shrink-0 flex-col gap-1">
               <span className="text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400">
-                在线基站
+                {tr('在线基站')}
               </span>
               <div className="flex items-center gap-1.5 whitespace-nowrap">
                 <span
@@ -2851,7 +2793,7 @@ export function App() {
 
             <div className="flex shrink-0 flex-col gap-1">
               <span className="text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400">
-                追踪设备
+                {tr('追踪设备')}
               </span>
               <div className="flex items-center gap-1.5 whitespace-nowrap">
                 <span
@@ -2909,9 +2851,9 @@ export function App() {
               id: 'ext-spacecalib',
               tone: 'amber',
               title: externalSpaceCalibNoticeTitle(extSpaceStatus),
-              detail: '可能与内置空间校准争抢位姿导致漂移',
+              detail: '同时使用两套空间校准可能导致位置漂移',
               primaryAction: {
-                label: togglingExtSpace ? '停用中...' : '一键停用',
+                label: togglingExtSpace ? '停用中...' : '停用外部校准',
                 variant: 'amber',
                 disabled: togglingExtSpace,
                 onClick: () => void handleSetExternalSpaceEnabled(false),
@@ -2925,7 +2867,7 @@ export function App() {
               id: 'vrcft-conflict',
               tone: 'amber',
               title: '检测到 VRCFaceTracking 正在同时运行',
-              detail: '争抢 VRChat OSC 9000 端口可能导致表情抽搐，建议关闭 VRCFT 或暂停内置输出',
+              detail: '两个程序同时向 VRChat 发送表情可能导致表情跳动。请关闭 VRCFaceTracking 或暂停内置面捕。',
               primaryAction: {
                 label: pausingFaceConflict ? '暂停中...' : '暂停内置面捕',
                 variant: 'amber',
@@ -2949,7 +2891,7 @@ export function App() {
               id: 'face-port-error',
               tone: 'rose',
               title: `面捕输入端口异常：${facePortError}`,
-              detail: '可在面捕页修改接收端口避免占用冲突',
+              detail: '请到「面捕」页检查接收端口是否被其他程序占用。',
               primaryAction:
                 activeTab !== 'face'
                   ? {
@@ -2974,7 +2916,7 @@ export function App() {
                   : ''
               }`,
               primaryAction: {
-                label: '立即前往更新',
+                label: '查看更新',
                 variant: 'primary',
                 onClick: () => void switchTab('firmware'),
               },
@@ -3000,107 +2942,110 @@ export function App() {
           className="h-full"
         >
           <ErrorBoundary scope="view" resetKey={activeTab} onError={handleViewErrorBoundary}>
-          {activeTab === 'room' && (
-            <RoomView
-              isDark={isDark}
-              accentRgb={activeHmdTheme.rgb}
-              telemetryConnected={telemetryConnected}
-              steamvrRunning={isSteamvrActive}
-              liveState={liveState}
-              liveStateRef={latestLiveStateRef}
-              subscribeTelemetry={subscribeTelemetry}
-              toast={toast}
-            />
-          )}
-          {activeTab === 'calib' && (
-            <HmdCalibView
-              telemetryConnected={telemetryConnected}
-              steamvrRunning={isSteamvrActive}
-              liveState={liveState}
-              dongles={effectiveDongles}
-              toast={toast}
-              externalStatus={extSpaceStatus}
-              togglingExternal={togglingExtSpace}
-              onSetExternalEnabled={handleSetExternalSpaceEnabled}
-              onSavedSpaceEnabledChange={setSavedSpaceEnabled}
-            />
-          )}
-          {activeTab === 'face' && (
-            <FaceView
-              isDark={isDark}
-              accentRgb={activeHmdTheme.rgb}
-              telemetryConnected={telemetryConnected}
-              steamvrRunning={isSteamvrActive}
-              liveState={liveState}
-              liveStateRef={latestLiveStateRef}
-              subscribeTelemetry={subscribeTelemetry}
-              toast={toast}
-            />
-          )}
-          {activeTab === 'rf' && (
-            <MemoRfView
-              isDark={isDark}
-              driverOnline={telemetryConnected}
-              dongles={effectiveDongles}
-              selectedSerial={selectedDongleSerial}
-              onSelectSerial={setSelectedDongleSerial}
-              refreshDongles={refreshDongles}
-              rfRenderer={rfRenderer}
-              toast={toast}
-              onOpenDongleFirmware={handleOpenDongleFirmware}
-            />
-          )}
-          {activeTab === 'devices' && (
-            <DevicesView
-              receiverListReady={dongles !== null}
-              wiredPair={wiredPair}
-              isDark={isDark}
-              dongles={effectiveDongles}
-              selectedSerial={selectedDongleSerial}
-              onSelectSerial={setSelectedDongleSerial}
-              refreshDongles={refreshDongles}
-              telemetryConnected={telemetryConnected}
-              liveState={liveState}
-              rfRenderer={rfRenderer}
-              toast={toast}
-              installerStatus={installerStatus}
-              refreshInstallerStatus={refreshInstallerStatus}
-              steamvrRunning={isSteamvrActive}
-              appVersion={appInfo?.version || '1.3.6.05'}
-              pushLocalLog={pushLocalLog}
-              pushLocalLogsBatch={pushLocalLogsBatch}
-              guideOpen={guideOpen}
-              devicesAction={devicesAction}
-              onDevicesActionHandled={consumeDevicesAction}
-              onFlashModalStateChange={handleFlashModalStateChange}
-            />
-          )}
-          {activeTab === 'bases' && <BasesView liveState={liveState} toast={toast} />}
-          {activeTab === 'firmware' && (
-            <MemoFirmwareView
-              installerStatus={installerStatus}
-              refreshInstallerStatus={refreshInstallerStatusVoid}
-              dongles={effectiveDongles}
-              pushLocalLog={pushLocalLog}
-              pushLocalLogsBatch={pushLocalLogsBatch}
-              toast={toast}
-              route={firmwareRoute}
-              onRouteHandled={consumeFirmwareRoute}
-              otaInfo={otaInfo}
-              onOtaInfoChange={setOtaInfo}
-              appVersion={appInfo?.version || '1.3.6.05'}
-              onOpenGuide={openGuide}
-              onFlashBusyChange={handleFirmwareFlashBusyChange}
-              onDeviceTypeBusyChange={handleDeviceTypeFlashBusyChange}
-            />
-          )}
-          {activeTab === 'logs' && (
-            <MemoLogsView
-              logs={liveLogs}
-              onClearLogs={handleClearLogs}
-              toast={toast}
-            />
-          )}
+            <React.Suspense fallback={<div role="status" className="p-4 text-sm">{tr('正在加载页面…')}</div>}>
+              {activeTab === 'room' && (
+                <RoomView
+                  isDark={isDark}
+                  accentRgb={activeHmdTheme.rgb}
+                  telemetryConnected={telemetryConnected}
+                  steamvrRunning={isSteamvrActive}
+                  liveState={liveState}
+                  liveStateRef={latestLiveStateRef}
+                  subscribeTelemetry={subscribeTelemetry}
+                  toast={toast}
+                />
+              )}
+              {activeTab === 'calib' && (
+                <HmdCalibView
+                  telemetryConnected={telemetryConnected}
+                  steamvrRunning={isSteamvrActive}
+                  liveState={liveState}
+                  dongles={effectiveDongles}
+                  toast={toast}
+                  externalStatus={extSpaceStatus}
+                  togglingExternal={togglingExtSpace}
+                  onSetExternalEnabled={handleSetExternalSpaceEnabled}
+                  onSavedSpaceEnabledChange={setSavedSpaceEnabled}
+                />
+              )}
+              {activeTab === 'face' && (
+                <FaceView
+                  isDark={isDark}
+                  accentRgb={activeHmdTheme.rgb}
+                  telemetryConnected={telemetryConnected}
+                  steamvrRunning={isSteamvrActive}
+                  liveState={liveState}
+                  liveStateRef={latestLiveStateRef}
+                  subscribeTelemetry={subscribeTelemetry}
+                  toast={toast}
+                />
+              )}
+              {activeTab === 'rf' && (
+                <MemoRfView
+                  isDark={isDark}
+                  driverOnline={telemetryConnected}
+                  dongles={effectiveDongles}
+                  selectedSerial={selectedDongleSerial}
+                  onSelectSerial={setSelectedDongleSerial}
+                  refreshDongles={refreshDongles}
+                  rfRenderer={rfRenderer}
+                  toast={toast}
+                  onOpenDongleFirmware={handleOpenDongleFirmware}
+                />
+              )}
+              {activeTab === 'devices' && (
+                <DevicesView
+                  receiverListReady={dongles !== null}
+                  wiredPair={wiredPair}
+                  isDark={isDark}
+                  dongles={effectiveDongles}
+                  selectedSerial={selectedDongleSerial}
+                  onSelectSerial={setSelectedDongleSerial}
+                  refreshDongles={refreshDongles}
+                  telemetryConnected={telemetryConnected}
+                  liveState={liveState}
+                  rfRenderer={rfRenderer}
+                  toast={toast}
+                  installerStatus={installerStatus}
+                  refreshInstallerStatus={driver.refreshFlashStatus}
+                  steamvrRunning={isSteamvrActive}
+                  appVersion={appInfo?.version || '1.3.6.05'}
+                  pushLocalLog={pushLocalLog}
+                  pushLocalLogsBatch={pushLocalLogsBatch}
+                  guideOpen={guideOpen}
+                  devicesAction={devicesAction}
+                  onDevicesActionHandled={consumeDevicesAction}
+                  onFlashModalStateChange={handleFlashModalStateChange}
+                />
+              )}
+              {activeTab === 'bases' && <BasesView liveState={liveState} toast={toast} />}
+              {activeTab === 'firmware' && (
+                <MemoFirmwareView
+                  installerStatus={driver.installerStatusFailed ? null : installerStatus}
+                  statusFailed={driver.installerStatusFailed}
+                  refreshInstallerStatus={refreshInstallerStatusVoid}
+                  dongles={effectiveDongles}
+                  pushLocalLog={pushLocalLog}
+                  pushLocalLogsBatch={pushLocalLogsBatch}
+                  toast={toast}
+                  route={firmwareRoute}
+                  onRouteHandled={consumeFirmwareRoute}
+                  otaInfo={otaInfo}
+                  onOtaInfoChange={setOtaInfo}
+                  appVersion={appInfo?.version || '1.3.6.05'}
+                  onOpenGuide={openGuide}
+                  onFlashBusyChange={handleFirmwareFlashBusyChange}
+                  onDeviceTypeBusyChange={handleDeviceTypeFlashBusyChange}
+                />
+              )}
+              {activeTab === 'logs' && (
+                <MemoLogsView
+                  logs={liveLogs}
+                  onClearLogs={handleClearLogs}
+                  toast={toast}
+                />
+              )}
+            </React.Suspense>
           </ErrorBoundary>
         </div>
       </main>
@@ -3108,12 +3053,16 @@ export function App() {
       {/* Crisp Micro-Pixel Click Sparks */}
       <PixelClickSparks isDark={isDark} />
 
+      {driver.updateDialog}
+
       {/* First-Use & Hardware Setup Guide Modal */}
       <SetupGuideModal
         open={guideOpen}
+        firstRun={firstRunGuide}
+        driverCheckFailed={driver.installerStatusFailed}
         triggerEl={guideTriggerEl}
         installerStatus={installerStatus}
-        refreshInstallerStatus={refreshInstallerStatus}
+        refreshInstallerStatus={driver.refreshFlashStatus}
         steamvrRunning={isSteamvrActive}
         telemetryConnected={telemetryConnected}
         appVersion={appInfo?.version || '1.3.6.05'}
@@ -3143,7 +3092,7 @@ export function App() {
                 data-toast-id={String(t.id)}
                 data-flip-id={t.leaving ? undefined : String(t.id)}
                 role={t.err ? 'alert' : 'status'}
-                title="点击关闭"
+                title={tr('点击关闭')}
                 onClick={() => dismissToast(t.id)}
                 className={`max-w-sm rounded-xl px-4 py-2.5 text-xs font-semibold ring-1 shadow-xl select-none ${
                   t.leaving ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer'
@@ -3153,7 +3102,7 @@ export function App() {
                     : 'glass-popover text-zinc-900 dark:text-white'
                 }`}
               >
-                {t.msg}
+                {tr(t.msg)}
               </div>
             ))}
           </div>,
@@ -3164,4 +3113,6 @@ export function App() {
       <div ref={vrCursorRef} id="vrLaserCursor" className="hidden" />
     </div>
   );
+
+  return <FloatingDelayGroup delay={{ open: 150, close: 90 }}>{desktopUi}</FloatingDelayGroup>;
 }

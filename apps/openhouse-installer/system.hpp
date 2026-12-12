@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+namespace lh::platform { class OfflineFlash; class FirmwareFlashLock; }
+
 namespace openhouse::installer {
 
 namespace fs = std::filesystem;
@@ -31,13 +33,15 @@ std::string LoadSetting(const std::string& key);
 void SaveSetting(const std::string& key, const std::string& value);
 
 // Processes that hold the driver: SteamVR, Steam (Windows), Monado, WiVRn.
-std::vector<std::string> RunningRuntimes();
-bool CloseRuntimes();  // asks them to close, then kills; true when none are left
+// Optional IDs distinguish a restarted runtime from the instance the user approved closing.
+std::vector<std::string> RunningRuntimes(std::vector<std::string>* ids = nullptr);
+bool CloseRuntimes(const lh::platform::FirmwareFlashLock& guard, const std::vector<std::string>* approved = nullptr);  // asks them to close, then kills; true when none are left
 
 // Runs a program, giving each line of its output (stdout and stderr) to `line`. Returns its
 // exit code, -1 if it couldn't start, or 124 if it exceeded `timeoutMs` (<= 0 disables timeout).
+// A firmware child must exit on its own, even if it times out or a log callback throws.
 int RunProcess(const std::vector<std::string>& argv, const std::function<void(const std::string&)>& line,
-               int timeoutMs = 180000);
+               int timeoutMs = 180000, const lh::platform::OfflineFlash* firmware = nullptr);
 bool HaveProgram(const char* name);  // on PATH (Linux)
 
 // A folder picker; "" when cancelled or none is available.

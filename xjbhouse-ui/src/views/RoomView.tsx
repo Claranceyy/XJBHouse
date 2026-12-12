@@ -1,3 +1,4 @@
+import { tr } from '../i18n';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownTrayIcon,
@@ -28,7 +29,8 @@ import {
   STEAMVR_ROOMS_KEY,
   STEAMVR_ROOMS_LABEL,
   TRACKING_DIMENSIONS,
-  TRACKING_SCOPE_NOTICE,
+  TRACKING_EXEMPT_NOTICE,
+  trackingSliderHelp,
   exemptTrackingValue,
   TRACKING_PRESETS,
   clampTrackingPercent,
@@ -92,6 +94,7 @@ function DimensionSliderRow({
     <div onPointerCancel={() => setDraft(null)}>
       <HSlider
         label={spec.label}
+        help={trackingSliderHelp(spec, targetKey !== 'global', disabled, tr)}
         value={displayValue}
         min={0}
         max={100}
@@ -101,7 +104,6 @@ function DimensionSliderRow({
         onChange={setDraft}
         onCommit={(v) => void commit(v)}
       />
-      <p className="mt-1 text-[10.5px] leading-snug text-zinc-500 dark:text-zinc-400">{spec.description}</p>
     </div>
   );
 }
@@ -534,7 +536,7 @@ export function RoomView({
           <div className="glass-panel-header flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
             <div className="flex items-center gap-2.5">
               <span className="text-[13.5px] font-bold text-zinc-900 dark:text-white">
-                三维房间视口
+                {tr('房间视图')}
               </span>
             </div>
 
@@ -543,13 +545,15 @@ export function RoomView({
                 <button
                   type="button"
                   onClick={() => setShowCones((v) => !v)}
+                  aria-pressed={showCones}
+                  title={tr('显示或隐藏基站的覆盖范围')}
                   className={`cursor-pointer rounded-md border px-2.5 py-1 text-xs font-semibold transition-all duration-150 ${
                     showCones
                       ? 'xjb-chip-active'
                       : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
                   }`}
                 >
-                  光域
+                  {tr('覆盖范围')}
                 </button>
               </div>
 
@@ -557,7 +561,7 @@ export function RoomView({
                 variant="secondary"
                 size="sm"
                 disabled={!telemetryConnected}
-                title="挪动基站位置或跨基站追踪跳变时，点击重新解算多基站相对位置"
+                title={tr('移动过基站，或切换基站时位置突然跳动，可重新计算基站之间的相对位置。')}
                 onClick={async () => {
                   try {
                     await sendTelemetryCmd({ cmd: 'resetRoom' }, true);
@@ -568,7 +572,7 @@ export function RoomView({
                 }}
               >
                 <ArrowPathIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
-                重置基站布局
+                {tr('重置基站布局')}
               </HButton>
 
               <HButton
@@ -590,24 +594,25 @@ export function RoomView({
                 ) : (
                   <VideoCameraIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
                 )}
-                {isRecording ? '停止录制' : '录制'}
+                {tr(isRecording ? '停止录制' : '录制追踪')}
               </HButton>
 
               <HButton
                 variant="secondary"
                 size="sm"
                 disabled={!telemetryConnected}
+                title={tr('保存最近几分钟的追踪数据，并生成诊断报告')}
                 onClick={async () => {
                   try {
                     await sendTelemetryCmd({ cmd: 'saveRecent' }, true);
-                    toast('已保存近期追踪回放');
+                    toast('已保存最近的追踪数据，正在生成诊断报告。');
                   } catch (e) {
                     toast(String(e), true);
                   }
                 }}
               >
                 <ArrowDownTrayIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
-                回放
+                {tr('保存近期记录')}
               </HButton>
             </div>
           </div>
@@ -621,13 +626,13 @@ export function RoomView({
         <HCard className="col-span-4 flex flex-col overflow-hidden">
           <div className="glass-panel-header flex shrink-0 items-center justify-between gap-2 px-4 py-2.5">
             <span className="text-[13.5px] font-bold text-zinc-900 dark:text-white">
-              驱动定位参数
+              {tr('追踪设置')}
             </span>
             <div className="glass-well flex items-center gap-1 rounded-lg p-0.5">
               <button
                 type="button"
                 disabled={!canEditSliders || isTargetOutputExempt}
-                title={TRACKING_PRESETS.pureStock.title}
+                title={tr(TRACKING_PRESETS.pureStock.title)}
                 onClick={() => void applyTrackingPreset(TRACKING_PRESETS.pureStock)}
                 className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-semibold transition-all duration-150 disabled:pointer-events-none disabled:opacity-40 ${
                   isPureStockPreset
@@ -635,12 +640,12 @@ export function RoomView({
                     : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
                 }`}
               >
-                {TRACKING_PRESETS.pureStock.label}
+                {tr(TRACKING_PRESETS.pureStock.label)}
               </button>
               <button
                 type="button"
                 disabled={!canEditSliders || isTargetOutputExempt}
-                title={TRACKING_PRESETS.balanced.title}
+                title={tr(TRACKING_PRESETS.balanced.title)}
                 onClick={() => void applyTrackingPreset(TRACKING_PRESETS.balanced)}
                 className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-semibold transition-all duration-150 disabled:pointer-events-none disabled:opacity-40 ${
                   isBalancedPreset
@@ -648,7 +653,7 @@ export function RoomView({
                     : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
                 }`}
               >
-                {TRACKING_PRESETS.balanced.label}
+                {tr(TRACKING_PRESETS.balanced.label)}
               </button>
             </div>
           </div>
@@ -667,9 +672,9 @@ export function RoomView({
                   <HBadge
                     tone="sky"
                     className="shrink-0 px-2 py-1 text-[11px] font-semibold"
-                    title="当前已有追踪设备启用了独立定位参数"
+                    title={tr('当前已有追踪设备启用了独立定位参数')}
                   >
-                    {customDeviceCount} 台独立
+                    {customDeviceCount} {tr('台独立')}
                   </HBadge>
                 ) : null
               ) : resolvedTuning.isCustom ? (
@@ -677,29 +682,29 @@ export function RoomView({
                   variant="secondary"
                   size="xs"
                   disabled={!canEditSliders}
-                  title="清除该设备独立参数，恢复跟随全局默认"
+                  title={tr('删除这台设备的单独设置，以后跟随全局设置')}
                   onClick={() => void handleResetDeviceTuning()}
                   className="shrink-0"
                 >
                   <ArrowUturnLeftIcon className="size-3" />
-                  恢复全局
+                  {tr('恢复全局')}
                 </HButton>
               ) : (
                 <HBadge
                   tone="zinc"
                   className="shrink-0 px-2 py-1 text-[11px]"
-                  title="当前未单独覆盖，拖动下方任一滑块即可为该设备创建独立参数"
+                  title={tr('拖动任意滑块后，这台设备将单独保存全部三项设置。')}
                 >
-                  跟随全局
+                  {tr('跟随全局')}
                 </HBadge>
               )}
             </div>
 
-            <div className="ml-9 rounded-lg bg-zinc-900/[0.035] px-2.5 py-1.5 text-[11px] leading-relaxed text-zinc-600 dark:bg-white/[0.05] dark:text-zinc-300">
-              {isTargetOutputExempt ? '当前设备已豁免前两项，仅可调整追踪异常保护。' : TRACKING_SCOPE_NOTICE}
-            </div>
+            {isTargetOutputExempt && (
+              <p className="ml-9 text-xs text-zinc-600 dark:text-zinc-300">{tr(TRACKING_EXEMPT_NOTICE)}</p>
+            )}
             {telemetryConnected && !driverSupportsIndependentSliders && (
-              <p className="ml-9 text-[11px] text-amber-600 dark:text-amber-300">当前运行的是旧版驱动，更新驱动并重启 SteamVR 后可使用独立滑条。</p>
+              <p className="ml-9 text-[11px] text-amber-600 dark:text-amber-300">{tr('当前运行的是旧版驱动，更新驱动并重启 SteamVR 后可使用独立滑条。')}</p>
             )}
 
             <div className="space-y-3">
@@ -734,6 +739,7 @@ export function RoomView({
                 </span>
                 <HSwitchRow
                   label={STEAMVR_ROOMS_LABEL}
+                  help="仅适用于 PCVR 头显。开启后使用 SteamVR 的房间设置，修改后需重启 SteamVR。"
                   checked={boolVal(STEAMVR_ROOMS_KEY, true)}
                   disabled={!telemetryConnected || !isSteamvrHost}
                   onChange={(v) => void applySetting(STEAMVR_ROOMS_KEY, v)}
@@ -753,6 +759,7 @@ export function RoomView({
                 </span>
                 <HSwitchRow
                   label={MIXED_LIGHT_LABEL}
+                  help="同一房间里同时有两代基站时再开启。可分别设置手柄和追踪器，头显仍只用 2.0 基站。"
                   badge={<HBetaBadge />}
                   accent
                   checked={mixedLightOn}
@@ -768,22 +775,12 @@ export function RoomView({
                 >
                   {fmtGutter(6)}
                 </span>
-                <div
-                  className={`glass-well space-y-1.5 rounded-xl p-3 transition-opacity ${
-                    !telemetryConnected || !mixedLightOn ? 'opacity-45' : ''
-                  }`}
-                >
+                <div className="glass-well space-y-1.5 rounded-xl p-3">
                   {MIXED_LIGHT_SUB_ITEMS.map((sub) => (
                     <HSwitchRow
                       key={sub.key}
-                      label={
-                        <span className="inline-flex items-center gap-2">
-                          <span className="font-mono text-xs text-zinc-400 dark:text-zinc-500">
-                            {sub.branch}
-                          </span>
-                          <span>{sub.label}</span>
-                        </span>
-                      }
+                      label={sub.label}
+                      help={sub.help}
                       checked={boolVal(sub.key, sub.defaultChecked)}
                       disabled={!telemetryConnected || !mixedLightOn}
                       onChange={(v) => void applySetting(sub.key, v)}

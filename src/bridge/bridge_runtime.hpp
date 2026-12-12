@@ -13,7 +13,7 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
-#include "platform/platform.hpp"
+#include "platform/firmware_access.hpp"
 
 namespace xjb::bridge {
 using json = nlohmann::json;
@@ -52,6 +52,7 @@ class BackgroundJob {
     if (running_.load()) return;
     if (thread_.joinable()) thread_.join();
     std::lock_guard lock(mu_);
+    jobId_ = 0;
     finished_ = false;
     ok_ = false;
     progress_ = 0.0f;
@@ -60,22 +61,23 @@ class BackgroundJob {
     logs_.clear();
   }
 
-  static std::unique_ptr<lh::platform::FirmwareFlashLock> ReserveFlash() {
-    auto lock = std::make_unique<lh::platform::FirmwareFlashLock>();
-    if (!lock->TryAcquire()) throw std::runtime_error("接收器正由另一项硬件操作使用，请等待完成后再试");
-    return lock;
+  using Permit = lh::platform::OfflineFlash::Permit;
+  static Permit ReserveFlash(const fs::path& steamvr = {}) {
+    std::string reason;
+    auto permit = lh::platform::OfflineFlash::Reserve(&reason, std::chrono::milliseconds(1500), steamvr);
+    if (!permit) throw std::runtime_error(reason);
+    return permit;
   }
 
+  // Worker thread only. Queued writes retain a copy through the last HID command.
+  Permit FlashPermit() const { return permit_; }
+
   bool Start(std::function<bool(BackgroundJob&)> fn, bool pauseUsb = true, bool requireUsbDropped = false,
-             std::unique_ptr<lh::platform::FirmwareFlashLock> flashLock = {}) {
+             Permit flashLock = {}) {
     std::lock_guard lifecycle(lifecycle_);
     if (running_.load()) return false;
     if (thread_.joinable()) thread_.join();
-    // Canonical lock acquisition order: FirmwareFlashLock FIRST, then FirmwareActivity.
     if (!flashLock) flashLock = ReserveFlash();
-    auto activity = std::make_unique<lh::platform::FirmwareActivity>();
-    if (!activity->Acquire()) throw std::runtime_error("桌面更新占用维护通道，无法开始硬件任务");
-    running_.store(true);
     {
       std::lock_guard lock(mu_);
       step_ = 0; steps_ = 1; stepLabel_.clear();
@@ -85,15 +87,20 @@ class BackgroundJob {
       status_ = "正在初始化硬件通道...";
       error_.clear();
       logs_.clear();
+      jobId_ = ++sequence_;
+      running_.store(true);
     }
     try {
       thread_ = std::thread(
-          [this, fn = std::move(fn), flashHold = std::move(flashLock), hold = std::move(activity), pauseUsb, requireUsbDropped]() mutable {
+          [this, fn = std::move(fn), flashHold = std::move(flashLock), pauseUsb, requireUsbDropped]() mutable {
+            permit_ = std::move(flashHold);
             bool res = false;
             try {
               if (pauseUsb && !PauseAllUsbForJob() && requireUsbDropped) {
                 throw std::runtime_error("接收器后台线程未能及时释放 USB 句柄，已中止写入以避免并发冲突，请稍后重试或重新插拔接收器");
               }
+              if (lh::platform::OfflineRuntimeRunning())
+                throw std::runtime_error("Steam、追踪服务或刷写工具已启动，已中止硬件任务");
               res = fn(*this);
             } catch (const std::exception& e) {
               Fail(e.what());
@@ -101,8 +108,7 @@ class BackgroundJob {
               Fail("硬件任务发生未知异常");
             }
             // Release cross-process locks in reverse acquisition order before advertising completion.
-            hold.reset();
-            flashHold.reset();
+            permit_.reset();
             std::lock_guard lock(mu_);
             ok_ = res;
             if (res && progress_ < 1.0f) progress_ = 1.0f;
@@ -110,7 +116,10 @@ class BackgroundJob {
             running_.store(false);
           });
     } catch (...) {
+      std::lock_guard lock(mu_);
       running_.store(false);
+      finished_ = true;
+      error_ = "无法启动硬件任务线程";
       throw;
     }
     return true;
@@ -143,9 +152,9 @@ class BackgroundJob {
       std::future<std::pair<bool, std::string>>& completion, const std::function<void()>& requestStop,
       std::chrono::milliseconds timeout = std::chrono::minutes(3)) {
     if (completion.wait_for(timeout) == std::future_status::ready) return completion.get();
-    requestStop();
-    // The radio worker borrows this job's flash lock and progress callback until it acknowledges completion.
+    // A failed cancellation request must not let the progress callback outlive the job.
     try {
+      requestStop();
       std::lock_guard lock(mu_);
       status_ = "无线刷写超时，正在等待接收器停止写入，刷机锁仍在占用";
       logs_.push_back(status_);
@@ -168,20 +177,24 @@ class BackgroundJob {
     error_ = err;
   }
 
-  json Snapshot() const {
-    std::lock_guard lock(mu_);
-    return json{
-      {"running", running_.load()},
-      {"finished", finished_},
-      {"ok", ok_},
-      {"progress", progress_},
-      {"statusText", status_},
-      {"error", error_},
-      {"logs", logs_}
-    };
+  json Snapshot(uint64_t knownJob = 0, uint64_t offset = 0) const {
+    std::vector<std::string> lines;
+    json state;
+    {
+      std::lock_guard lock(mu_);
+      if (!jobId_ || jobId_ != knownJob || offset > logs_.size()) offset = 0;
+      lines.assign(logs_.begin() + static_cast<std::ptrdiff_t>(offset), logs_.end());
+      state = {{"jobId", jobId_}, {"logOffset", offset}, {"running", running_.load()},
+               {"finished", finished_}, {"ok", ok_}, {"progress", progress_},
+               {"statusText", status_}, {"error", error_}};
+    }
+    state["logs"] = std::move(lines);
+    return state;
   }
 
  private:
+  Permit permit_;
+  uint64_t sequence_ = 0, jobId_ = 0;
   std::mutex lifecycle_;
   mutable std::mutex mu_;
   std::atomic<bool> running_{false};

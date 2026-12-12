@@ -112,17 +112,19 @@ export function analyzeGeneralSteamLog(
 export const reprojection = (s: PerformanceSnapshot): number | null =>
   s.presents && s.reprojected !== null ? s.reprojected / s.presents * 100 : null;
 
-export function exportGeneralReport(r: GeneralReport, session: SteamSession, kind: LogKind, anonymous = true): string {
-  const out = ['XJBHouse · SteamVR ' + logKindNames[kind] + '报告',
-    '范围（日志本地时钟）：' + formatLogTime(r.start) + ' — ' + formatLogTime(r.end),
-    '版本：' + (session.version ?? '未知'), '时间戳记录 ' + r.entries + ' 条；WARN ' + r.warnings + '；ERROR ' + r.errors + '；其他诊断 ' + r.diagnostics,
-    '注意：日志级别不代表独立故障次数。光学 / 无线丢追分析请使用 vrserver 主日志。',
-    '', '关键记录分类', ...r.categories.map(c => c.category + '：' + c.count),
-    '', '合成器累计快照（不同快照不相加）'];
+export function exportGeneralReport(r: GeneralReport, session: SteamSession, kind: LogKind, anonymous = true,
+  tr: (text: string) => string = text => text,
+): string {
+  const out = ['XJBHouse · SteamVR ' + tr(logKindNames[kind]) + tr('报告'),
+    tr('范围（日志本地时钟）：') + formatLogTime(r.start) + ' — ' + formatLogTime(r.end),
+    tr('版本：') + (session.version ?? tr('未知')), tr('时间戳记录 ') + r.entries + tr(' 条；WARN ') + r.warnings + '；ERROR ' + r.errors + tr('；其他诊断 ') + r.diagnostics,
+    tr('注意：日志级别不代表独立故障次数。光学 / 无线丢追分析请使用 vrserver 主日志。'),
+    '', tr('关键记录分类'), ...r.categories.map(c => tr(c.category) + '：' + c.count),
+    '', tr('合成器累计快照（不同快照不相加）')];
   for (const s of r.snapshots) out.push(formatLogTime(s.time) + ' PID ' + s.pid + (s.application && !anonymous ? ' ' + s.application : '') +
     '；presents ' + (s.presents ?? '—') + '；dropped ' + (s.dropped ?? '—') + '；reprojected ' + num(reprojection(s), 2, '%') +
-    '；目标 FPS ' + num(s.targetFps, 0) + '；应用 CPU/GPU ' + num(s.appCpuMs, 3, 'ms') + '/' + num(s.appGpuMs, 3, 'ms'));
-  if (!anonymous) out.push('', '日志原文（可能包含本机路径或其他私人信息）', ...r.events.map(e => formatLogTime(e.time) + ' [' + e.level + '] ' + e.message));
-  else out.push('', '已隐藏原始消息、应用名称及路径信息。如需原始证据，请在资源管理器定位原始文件。');
+    tr('；目标 FPS ') + num(s.targetFps, 0) + tr('；应用 CPU/GPU ') + num(s.appCpuMs, 3, 'ms') + '/' + num(s.appGpuMs, 3, 'ms'));
+  if (!anonymous) out.push('', tr('日志原文（可能包含本机路径或其他私人信息）'), ...r.events.map(e => formatLogTime(e.time) + ' [' + e.level + '] ' + e.message));
+  else out.push('', tr('已隐藏原始消息、应用名称及路径信息。如需原始证据，请在资源管理器定位原始文件。'));
   return out.join('\r\n');
 }

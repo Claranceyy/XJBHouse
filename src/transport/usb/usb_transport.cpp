@@ -7,7 +7,7 @@
 #include <mutex>
 #include "device_config.hpp"
 #include "haptics.hpp"
-#include "platform/platform.hpp"
+#include "platform/tracking_usb_lease.hpp"
 
 #include <hidapi/hidapi.h>
 
@@ -597,8 +597,9 @@ bool UsbTransport::Start() {
     // Steam's watchdog (this driver, loaded in Steam) may be mid-query on a dongle: two
     // processes' device-info requests at once wedge it, and the next HID read here then
     // hangs until SteamVR aborts the driver. Its poll is short; it then sees vrserver and stops.
-    if (lh::platform::FirmwareFlashLock::IsLocked()) {
-      Log(LogLevel::Warn, "firmware flash lock is held by another process; deferring initial USB open\n");
+    openState_->usbLease = std::make_shared<lh::platform::TrackingUsbLease>();
+    if (!openState_->usbLease->TryAcquire()) {
+      Log(LogLevel::Warn, "USB maintenance in progress; deferring initial USB open\n");
     } else {
       lh::platform::DongleQueryLock lock;
       const auto lockWait = opts_.fastStartup ? std::chrono::milliseconds(400)
@@ -1251,7 +1252,8 @@ void UsbTransport::ProbeMain() {
     RunDeviceChecks();
   };
   while (!stop_) {
-    if (lh::platform::FirmwareFlashLock::IsLocked()) {
+    if (lh::platform::FirmwareFlashLock::IsLocked() || !openState_->usbLease->TryAcquire() ||
+        lh::platform::FirmwareUpdaterRunning()) {
       // Yield new USB enumeration/opening while another process holds the exclusive flash lock.
       for (int k = 0; k < 5 && !stop_; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(100));
       continue;
@@ -1301,7 +1303,9 @@ void UsbTransport::Stop() {
   // Any worker still wedged after timeout holds shared_ptr<OpenWorkerState> (never raw `this`),
   // sees state->stopped == true, closes its newly opened handle, and exits cleanly without UAF.
   if (state) {
-    for (int i = 0; i < 100 && state->openWorkers.load(std::memory_order_acquire) > 0; ++i)
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (state->openWorkers.load(std::memory_order_acquire) > 0 &&
+           std::chrono::steady_clock::now() < deadline)
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     const int remaining = state->openWorkers.load(std::memory_order_acquire);
     if (remaining > 0) Log(LogLevel::Warn, "%d device(s) still not answering at shutdown\n", remaining);
@@ -1341,6 +1345,7 @@ void UsbTransport::Stop() {
     for (const auto& dongle : dongles) dongle->Close();   // no lock held: detaching calls OnDeviceGone
   }
   capture_.Close();
+  openState_.reset();  // outstanding open workers retain their own reference
 }
 
 std::vector<EndpointInfo> UsbTransport::Endpoints() const {

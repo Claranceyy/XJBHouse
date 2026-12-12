@@ -219,6 +219,7 @@ export interface SharedBodyMapPayload {
   version: number;
   slots: Record<string, SharedBodyMapEntry>;
   skin?: SharedTarkovHudSkin;
+  locale?: import('./i18n/translate').UiLocale;
 }
 
 export interface TelemetryDoormanRepeater {
@@ -481,9 +482,11 @@ export interface InstallerStatus {
   buildTime: number;
   hasStockBackup: boolean;
   replaced: boolean;
+  driverRepairRequired?: boolean;
   packageHasDriver: boolean;
   deviceAccessInstalled: boolean;
   runningRuntimes: string[];
+  runtimeIds?: string[];
   dataDir: string;
 }
 
@@ -518,6 +521,19 @@ export function isSemverOlder(installedVer?: string, targetVer?: string): boolea
   return false;
 }
 
+// Reinstalling a replaced driver is a separate, explicit action. Never combine
+// it with a hardware write or force-close Steam while its update is in progress.
+export function flashDriverBlock(st: InstallerStatus | null | undefined): string {
+  if (!st) return '';
+  if (st.installed && st.driverRepairRequired) {
+    return '为防止 SteamVR 与 XJBHouse 同时刷写设备，已阻止本次刷写。请到「驱动」页点「更新驱动」。';
+  }
+  if (st.replaced || st.driverRepairRequired || (!st.installed && st.hasStockBackup)) {
+    return 'XJB 定位驱动已被替换或缺失。请到「驱动」页点「修复驱动」后再刷写。若 SteamVR 正在更新，请先等它更新完。';
+  }
+  return '';
+}
+
 export function isInstalledDriverOutdated(
   st: InstallerStatus | null,
   appVer?: string,
@@ -528,6 +544,10 @@ export function isInstalledDriverOutdated(
 }
 
 export interface JobStatus {
+  /** Absent on legacy bridges. Zero denotes the idle initial state. */
+  jobId?: number;
+  /** First log index in a bridge response, zero for a complete snapshot. */
+  logOffset?: number;
   running: boolean;
   finished: boolean;
   ok: boolean;

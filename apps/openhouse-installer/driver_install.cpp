@@ -4,6 +4,7 @@
 #include "update_trust.hpp"
 #include "lh/udev_rules.h"
 #include "lh/version.hpp"
+#include "platform/flash_interlock_version.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -365,6 +366,24 @@ SteamVR FindSteamVR() {
 
 void RememberSteamVR(const fs::path& root) { SaveSetting("steamvr", Utf8(root)); }
 
+// Do not replace the live DLL here. The updater commits it with the desktop files
+// after exit, under the same directory lock, and checks both hashes again.
+DriverUpdate PrepareDriverUpdate(const fs::path& steamvr, bool replaced) {
+  const Paths p = MakePaths(steamvr);
+  const DriverInstallLock lock(p.directory);
+  if (!fs::is_regular_file(p.backup) || !fs::is_regular_file(p.target))
+    throw std::runtime_error("找不到已安装的驱动或原厂备份，请先在驱动固件页修复");
+  const bool ours = Contents(p.target).find(kOpenhouseDriverMarker) != std::string::npos;
+  if (ours == replaced)
+    throw std::runtime_error("SteamVR 驱动状态已变化，请重新确认更新");
+  const auto current = DriverSha256(p.target);
+  KeepStockDriver(p.target, p.backup, [](const std::string&) {});
+  const auto stock = DriverSha256(p.backup);
+  if (current != DriverSha256(p.target) || (replaced && stock != current))
+    throw std::runtime_error("无法核对当前 SteamVR 驱动或原厂备份，已取消更新");
+  return {p.target, current, stock};
+}
+
 DriverStatus ReadStatus(const fs::path& steamvr) {
   DriverStatus st;
   const Paths p = MakePaths(steamvr);
@@ -391,6 +410,7 @@ DriverStatus ReadStatus(const fs::path& steamvr) {
   st.driverFound = ReadFile(p.target, &text);
   if (!st.driverFound) return st;
   st.openhouse = text.find(kOpenhouseDriverMarker) != std::string::npos;
+  st.flashInterlock = st.openhouse && text.find(LH_FLASH_INTERLOCK_MARKER) != std::string::npos;
   if (const size_t at = text.find(kXjbVersionMarker); at != std::string::npos) {
     const size_t start = at + std::char_traits<char>::length(kXjbVersionMarker);
     const size_t end = text.find(';', start);

@@ -1,3 +1,5 @@
+import { tr } from '../i18n';
+import { ControlHelp } from '../components/ControlHelp';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowPathIcon,
@@ -288,7 +290,7 @@ export function BasesView({
     try {
       if (bleServiceRunning) {
         if (!bleManageOn) {
-          toast('请先开启「启用蓝牙电源管理」以通过驱动蓝牙服务写入信道', true);
+          toast('要更改信道，请先开启「蓝牙电源与信道管理」', true);
           return;
         }
         const planRes = await callBridge<{ moved?: Array<{ serial: string; from: number; to: number }> }>(
@@ -560,25 +562,25 @@ export function BasesView({
             <div className="flex size-8 items-center justify-center rounded-xl bg-zinc-900/[0.06] text-zinc-700 ring-1 ring-inset ring-zinc-900/8 dark:bg-white/[0.07] dark:text-zinc-200 dark:ring-white/10">
               <ViewfinderCircleIcon className="size-4.5" />
             </div>
-            <span className="text-sm font-bold text-zinc-900 dark:text-white">光学基站管理</span>
+            <span className="text-sm font-bold text-zinc-900 dark:text-white">{tr('光学基站管理')}</span>
             <HBadge tone="zinc" className="font-mono tabular-nums">
-              {unifiedBases.length} 台
+              {unifiedBases.length} {tr('台')}
             </HBadge>
 
             {!liveState ? (
-              <HBadge tone="zinc">等待定位驱动连接</HBadge>
+              <HBadge tone="zinc">{tr('等待定位驱动连接')}</HBadge>
             ) : !bleServiceRunning ? (
-              <HBadge tone="amber" title={bleStatus?.error || '蓝牙辅助进程尚未启动'}>
-                蓝牙服务离线
+              <HBadge tone="amber" title={tr(bleStatus?.error || '蓝牙辅助进程尚未启动')}>
+                {tr('蓝牙服务离线')}
               </HBadge>
             ) : bleStatus?.library === false ? (
-              <HBadge tone="rose">缺少蓝牙组件</HBadge>
+              <HBadge tone="rose">{tr('缺少蓝牙组件')}</HBadge>
             ) : !bleStatus?.adapter ? (
-              <HBadge tone="amber">未检测到蓝牙适配器</HBadge>
+              <HBadge tone="amber">{tr('未检测到蓝牙适配器')}</HBadge>
             ) : null}
 
-            {bleStatus?.scanning && <HBadge tone="sky">扫描中...</HBadge>}
-            {bleStatus?.waking && <HBadge tone="amber">正在唤醒基站...</HBadge>}
+            {bleStatus?.scanning && <HBadge tone="sky">{tr('扫描中...')}</HBadge>}
+            {bleStatus?.waking && <HBadge tone="amber">{tr('正在唤醒基站...')}</HBadge>}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
@@ -597,7 +599,7 @@ export function BasesView({
                   <ArrowPathIcon
                     className={`size-3.5 ${bleStatus?.scanning ? 'animate-spin' : ''}`}
                   />
-                  扫描蓝牙
+                  {tr('扫描蓝牙')}
                 </HButton>
                 <HButton
                   variant="soft"
@@ -606,7 +608,7 @@ export function BasesView({
                   onClick={() => void sendPowerAll('on')}
                 >
                   <BoltIcon className="size-3.5" />
-                  唤醒本房间（{roomPowerTargets.length} 台）
+                  {tr('唤醒本房间（')}{roomPowerTargets.length} {tr('台）')}
                 </HButton>
                 <HButton
                   variant="secondary"
@@ -617,7 +619,7 @@ export function BasesView({
                   }
                 >
                   <MoonIcon className="size-3.5" />
-                  {bleStatus?.sleep === 'off' ? '本房间关机' : '本房间待机'}（{roomPowerTargets.length} 台）
+                  {tr(bleStatus?.sleep === 'off' ? '本房间关机' : '本房间待机')}（{roomPowerTargets.length} {tr('台）')}
                 </HButton>
               </>
             )}
@@ -632,14 +634,14 @@ export function BasesView({
                 (bleServiceRunning && !bleManageOn)
               }
               title={
-                bleServiceRunning && !bleManageOn
+                tr(bleServiceRunning && !bleManageOn
                   ? '请先开启「蓝牙电源与信道管理」开关'
-                  : '自动检查并错开同信道 2.0 基站'
+                  : '自动检查并错开同信道 2.0 基站')
               }
               onClick={() => void resolveConflicts()}
             >
               <SparklesIcon className="size-3.5" />
-              {resolving ? '排布中...' : '自动排布冲突信道'}
+              {tr(resolving ? '调整中…' : '自动解决信道冲突')}
             </HButton>
           </div>
         </div>
@@ -648,30 +650,36 @@ export function BasesView({
         <HCollapse open={Boolean(liveState)} innerClassName="pt-3">
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-900/[0.08] pt-2.5 text-xs dark:border-white/10">
             <div className="flex flex-wrap items-center gap-4">
-              <label className="inline-flex items-center gap-2 text-zinc-700 dark:text-zinc-200">
-                <HSwitch
-                  ariaLabel="蓝牙电源与信道管理"
-                  checked={effectiveBleManage}
-                  disabled={bleCmdBusy || !bleServiceRunning}
-                  onChange={(v) => void updateBaseBleSettings({ manage: v })}
-                />
-                <span className="font-semibold">蓝牙电源与信道管理</span>
-              </label>
+              <span className="inline-flex items-center gap-1">
+                <label className="inline-flex items-center gap-2 text-zinc-700 dark:text-zinc-200">
+                  <HSwitch
+                    ariaLabel="蓝牙电源与信道管理"
+                    checked={effectiveBleManage}
+                    disabled={bleCmdBusy || !bleServiceRunning}
+                    onChange={(v) => void updateBaseBleSettings({ manage: v })}
+                  />
+                  <span className="font-semibold">{tr('蓝牙电源与信道管理')}</span>
+                </label>
+                <ControlHelp label="蓝牙电源与信道管理" text="通过蓝牙控制基站电源和信道。关闭后，XJBHouse 不再自动管理基站。" />
+              </span>
 
-              <label className="inline-flex items-center gap-2 text-zinc-700 dark:text-zinc-200">
-                <HSwitch
-                  ariaLabel="随 SteamVR 自动开关机"
-                  checked={effectiveBleAutoPower}
-                  disabled={bleCmdBusy || !effectiveBleManage || !bleServiceRunning}
-                  onChange={(v) => void updateBaseBleSettings({ autoPower: v })}
-                />
-                <span className="font-medium">随 SteamVR 自动开关机</span>
-              </label>
+              <span className="inline-flex items-center gap-1">
+                <label className="inline-flex items-center gap-2 text-zinc-700 dark:text-zinc-200">
+                  <HSwitch
+                    ariaLabel="随 SteamVR 自动开关机"
+                    checked={effectiveBleAutoPower}
+                    disabled={bleCmdBusy || !effectiveBleManage || !bleServiceRunning}
+                    onChange={(v) => void updateBaseBleSettings({ autoPower: v })}
+                  />
+                  <span className="font-medium">{tr('随 SteamVR 自动开关机')}</span>
+                </label>
+                <ControlHelp label="随 SteamVR 自动开关机" text="启动 SteamVR 时唤醒基站，退出时按设置让 2.0 基站待机或关机。" />
+              </span>
             </div>
 
             <div className="flex items-center gap-2">
               <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                退出 SteamVR 时 2.0 基站
+                {tr('退出 SteamVR 时 2.0 基站')}
               </span>
               <HSegmented<'standby' | 'off'>
                 value={effectiveBleSleep}
@@ -689,18 +697,18 @@ export function BasesView({
         <HCollapse open={Boolean(bleStatus?.error)} innerClassName="pt-2.5">
           <div className="flex items-center gap-2 rounded-xl bg-amber-500/[0.10] px-3 py-1.5 text-xs text-amber-900 ring-1 ring-inset ring-amber-500/25 dark:bg-amber-400/[0.09] dark:text-amber-200 dark:ring-amber-300/22">
             <ExclamationTriangleIcon className="size-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
-            <span className="truncate">{bleStatus?.error}</span>
+            <span className="truncate">{tr(bleStatus?.error)}</span>
           </div>
         </HCollapse>
       </HCard>
 
       {unifiedBases.length === 0 ? (
         <HCard className="flex flex-1 items-center justify-center p-10 text-xs font-medium text-zinc-500 dark:text-zinc-400">
-          {liveState
+          {tr(liveState
             ? bleManageOn
-              ? '尚未观测到光学基站或蓝牙基站，请点击右上角「扫描蓝牙」或开启基站电源'
-              : '尚未观测到光学基站（开启上方「蓝牙电源与信道管理」可自动扫描并唤醒休眠基站）'
-            : '未连接定位驱动或尚未观测到光学基站'}
+              ? '未检测到基站，请点击右上角「扫描蓝牙」或开启基站电源'
+              : '还没收到基站的光学信号（开启上方「蓝牙电源与信道管理」可自动扫描并唤醒休眠基站）'
+            : '未连接定位驱动或还没收到基站的光学信号')}
         </HCard>
       ) : (
         <div
@@ -736,7 +744,7 @@ export function BasesView({
                               value={editingDraft}
                               maxLength={18}
                               autoFocus
-                              placeholder="输入备注，如：左前 / 床头"
+                              placeholder={tr('输入备注，如：左前 / 床头')}
                               onChange={(e) => setEditingDraft(e.target.value)}
                               onKeyDown={(e) => {
                                 if (e.key === 'Enter') {
@@ -751,7 +759,7 @@ export function BasesView({
                             />
                             <button
                               type="button"
-                              title="保存备注"
+                              title={tr('保存备注')}
                               onClick={() => commitEditName(item.serial, editingDraft)}
                               className="xjb-btn-primary inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg"
                             >
@@ -759,7 +767,7 @@ export function BasesView({
                             </button>
                             <button
                               type="button"
-                              title="取消"
+                              title={tr('取消')}
                               onClick={cancelEditName}
                               className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-zinc-900/[0.06] text-zinc-600 transition-colors hover:bg-zinc-900/[0.12] hover:text-zinc-900 dark:bg-white/[0.08] dark:text-zinc-300 dark:hover:bg-white/[0.14] dark:hover:text-white"
                             >
@@ -774,7 +782,7 @@ export function BasesView({
                                 onClick={() => commitEditName(item.serial, preset)}
                                 className="cursor-pointer rounded-md bg-zinc-900/[0.05] px-2 py-0.5 text-[11px] font-medium text-zinc-600 transition-colors hover:bg-[var(--xjb-accent)] hover:text-[var(--xjb-accent-fg)] dark:bg-white/[0.07] dark:text-zinc-300"
                               >
-                                {preset}
+                                {tr(preset)}
                               </button>
                             ))}
                             {remark && (
@@ -783,7 +791,7 @@ export function BasesView({
                                 onClick={() => commitEditName(item.serial, '')}
                                 className="cursor-pointer rounded-md px-2 py-0.5 text-[11px] font-medium text-rose-600 transition-colors hover:bg-rose-500/12 dark:text-rose-300"
                               >
-                                清空
+                                {tr('清空')}
                               </button>
                             )}
                           </div>
@@ -796,7 +804,7 @@ export function BasesView({
                             <button
                               type="button"
                               onClick={() => startEditName(item.serial)}
-                              title="点击编辑基站备注"
+                              title={tr('点击编辑基站备注')}
                               className="group inline-flex min-w-0 cursor-pointer items-center gap-1.5 text-left"
                             >
                               <span
@@ -818,9 +826,9 @@ export function BasesView({
                           </div>
                           <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                             <HBadge tone="zinc">
-                              {item.lh2
+                              {tr(item.lh2
                                 ? 'Lighthouse 2.0'
-                                : `Lighthouse 1.0${b?.mode || b?.channel ? ` (${b.mode || b.channel})` : ''}`}
+                                : `Lighthouse 1.0${b?.mode || b?.channel ? ` (${b.mode || b.channel})` : ''}`)}
                             </HBadge>
                           </div>
                         </div>
@@ -833,14 +841,14 @@ export function BasesView({
                           : 'bg-zinc-500/10 text-zinc-400 ring-zinc-500/15 dark:bg-white/[0.04] dark:text-zinc-500 dark:ring-white/[0.08]'
                       }`}
                     >
-                      {b ? `Ch ${b.channel || '?'}` : '休眠'}
+                      {tr(b ? `Ch ${b.channel || '?'}` : '休眠')}
                     </span>
                   </div>
 
                   {b ? (
                     <div className="glass-well grid grid-cols-3 gap-2 rounded-2xl p-3 font-mono text-xs tabular-nums">
                       <div>
-                        <div className="text-[11px] text-zinc-500 dark:text-zinc-400">空间位置</div>
+                        <div className="text-[11px] text-zinc-500 dark:text-zinc-400">{tr('空间位置')}</div>
                         <div
                           className={`mt-0.5 font-semibold ${
                             isOnline
@@ -848,13 +856,13 @@ export function BasesView({
                               : 'text-zinc-400 dark:text-zinc-500'
                           }`}
                         >
-                          {Array.isArray(b.p) && b.p.length >= 3 && b.p.every(Number.isFinite)
+                          {tr(Array.isArray(b.p) && b.p.length >= 3 && b.p.every(Number.isFinite)
                             ? `${b.p[0].toFixed(2)}, ${b.p[1].toFixed(2)}, ${b.p[2].toFixed(2)}`
-                            : '--'}
+                            : '--')}
                         </div>
                       </div>
                       <div>
-                        <div className="text-[11px] text-zinc-500 dark:text-zinc-400">收敛误差</div>
+                        <div className="text-[11px] text-zinc-500 dark:text-zinc-400">{tr('位置不确定度')}</div>
                         <div
                           className={`mt-0.5 font-semibold ${
                             isOnline
@@ -866,7 +874,7 @@ export function BasesView({
                         </div>
                       </div>
                       <div>
-                        <div className="text-[11px] text-zinc-500 dark:text-zinc-400">有效观测</div>
+                        <div className="text-[11px] text-zinc-500 dark:text-zinc-400">{tr('有效观测')}</div>
                         <div
                           className={`mt-0.5 font-semibold ${
                             isOnline
@@ -880,13 +888,13 @@ export function BasesView({
                     </div>
                   ) : (
                     <div className="glass-well rounded-2xl px-3 py-2.5 text-xs text-zinc-500 dark:text-zinc-400">
-                      基站当前处于休眠或未被光学观测到，可通过下方蓝牙按钮直接唤醒。
+                      {tr('基站当前处于休眠或未被光学观测到，可通过下方蓝牙按钮直接唤醒。')}
                     </div>
                   )}
 
                   {st?.error && (
                     <div className="truncate text-[11px] font-medium text-rose-600 dark:text-rose-400">
-                      蓝牙错误：{st.error}
+                      {tr('蓝牙错误：')}{tr(st.error)}
                     </div>
                   )}
 
@@ -896,7 +904,7 @@ export function BasesView({
                       <HCollapse open={canPowerBle} innerClassName="pb-2">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="mr-1 text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
-                            蓝牙电源
+                            {tr('蓝牙电源')}
                           </span>
                           <HButton
                             variant="soft"
@@ -911,7 +919,7 @@ export function BasesView({
                             }
                           >
                             <BoltIcon className="size-3" />
-                            开机
+                            {tr('开机')}
                           </HButton>
                           <HButton
                             variant="secondary"
@@ -926,7 +934,7 @@ export function BasesView({
                             }
                           >
                             <MoonIcon className="size-3" />
-                            待机
+                            {tr('待机')}
                           </HButton>
                           <HButton
                             variant="secondary"
@@ -941,7 +949,7 @@ export function BasesView({
                             }
                           >
                             <PowerIcon className="size-3" />
-                            关机
+                            {tr('关机')}
                           </HButton>
                         </div>
                       </HCollapse>
@@ -985,11 +993,11 @@ export function BasesView({
                             }
                           }}
                         >
-                          {isBusy ? '写入中...' : '蓝牙写入信道'}
+                          {tr(isBusy ? '写入中...' : '蓝牙写入信道')}
                         </HButton>
                         {bleServiceRunning && !bleManageOn && (
                           <span className="ml-auto text-[11px] font-medium text-zinc-400 dark:text-zinc-500">
-                            需开启上方蓝牙管理
+                            {tr('请先开启「蓝牙电源与信道管理」')}
                           </span>
                         )}
                       </div>
@@ -998,7 +1006,7 @@ export function BasesView({
                     <HCollapse open={canPowerBle}>
                       <div className="flex flex-wrap items-center gap-1.5 border-t border-zinc-900/[0.08] pt-3 dark:border-white/10">
                         <span className="mr-1 text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
-                          蓝牙电源
+                          {tr('蓝牙电源')}
                         </span>
                         <HButton
                           variant="soft"
@@ -1013,7 +1021,7 @@ export function BasesView({
                           }
                         >
                           <BoltIcon className="size-3" />
-                          开机
+                          {tr('开机')}
                         </HButton>
                         <HButton
                           variant="secondary"
@@ -1028,7 +1036,7 @@ export function BasesView({
                           }
                         >
                           <PowerIcon className="size-3" />
-                          关机
+                          {tr('关机')}
                         </HButton>
                       </div>
                     </HCollapse>

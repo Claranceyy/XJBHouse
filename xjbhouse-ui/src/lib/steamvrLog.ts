@@ -154,7 +154,7 @@ const rolesZh: Record<string, string> = {
   LeftAnkle: '左踝', RightAnkle: '右踝', LeftHand: '左手', RightHand: '右手',
   Camera: '相机', Keyboard: '键盘', Handed: '手部', Head: '头部', Disabled: '禁用',
 };
-export function deviceLabel(d: DeviceSummary): string {
+export function deviceLabel(d: Pick<DeviceSummary, 'serial' | 'model' | 'role'>): string {
   if (!d.serial.startsWith('LHR-')) return '未关联 ' + (d.serial.split(' / ').pop() ?? 'Slot');
   if (d.model === 'Knuckles Left') return '左手柄';
   if (d.model === 'Knuckles Right') return '右手柄';
@@ -186,8 +186,57 @@ function clusterEvents(events: LogEvent[]): Cluster[] {
   return groups;
 }
 
+type TrackingRow =
+  | { type: 'shutdown'; time: number }
+  | { type: 'message'; time: number; payload: string; raw: string }
+  | { type: 'light'; time: number; serial: string; window: LightWindow }
+  | { type: 'link'; time: number; seconds: number; windows: LinkWindow[] }
+  | { type: 'channels'; time: number; seconds: number; dongle: string; samples: [string, string][] };
+
+// Decode the high-volume periodic records once. Leave all transitions in their
+// original order, including pre-range pairs, standby, loss and recovery markers.
+export function indexSteamLog(text: string): TrackingRow[] {
+  const rows: TrackingRow[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const time = parseLogTime(line);
+    if (time === null) continue;
+    if (line.includes(' - VR server shutting down') || line.includes(' - VR compositor shutting down')) {
+      rows.push({ type: 'shutdown', time });
+      continue;
+    }
+    const payload = driverPayload(line);
+    if (!payload) continue;
+    const device = /^(LHR-[\da-f]+):\s*(.*)$/i.exec(payload);
+    const light = device && /^light diagnostics \(([\d.]+) s\): (\d+) frames, (\d+) used, (\d+) too late for the filter \(up to ([\d.]+) ms behind it\), (\d+) not used otherwise, (\d+) tracking resets; light behind the IMU median ([\d.]+) ms, p95 ([\d.]+) ms, max ([\d.]+) ms; (\d+) IMU samples; processing ([\d.]+) ms per pass, max ([\d.]+) ms/.exec(device[2]);
+    if (light) {
+      const [seconds, frames, used, late, lateMax, other, resets, medianMs, p95Ms, maxMs, imu, processingMs, processingMaxMs] = light.slice(1).map(Number);
+      rows.push({ type: 'light', time, serial: device[1].toUpperCase(),
+        window: { time, seconds, frames, used, late, lateMax, other, resets, medianMs, p95Ms, maxMs, imu, processingMs, processingMaxMs } });
+      continue;
+    }
+    const link = /^Doorman Dongle (\S+) link \((\d+(?:\.\d+)?) s\):\s*(.*)/.exec(payload);
+    if (link) {
+      const dongle = link[1], seconds = +link[2], windows: LinkWindow[] = [];
+      for (const m of link[3].matchAll(/slot (\d+): loss ([\d.]+)%, ([\d.]+) kB\/s, drops ([\d.]+)\/s, rssi (-?\d+)\/(-?\d+) dBm/g)) {
+        windows.push({ time, seconds, dongle, slot: +m[1], loss: +m[2], kbps: +m[3], drops: +m[4], rssiDongle: +m[5], rssiDevice: +m[6] });
+      }
+      rows.push({ type: 'link', time, seconds, windows });
+      continue;
+    }
+    const channels = /^Doorman Dongle (\S+) channels \(([\d.]+) s\):.*?avg loss%:\s*(.*)/.exec(payload);
+    if (channels) {
+      const samples: [string, string][] = [];
+      for (const m of channels[3].matchAll(/(\d+)=(off|[\d.]+)/g)) samples.push([m[1], m[2]]);
+      rows.push({ type: 'channels', time, seconds: +channels[2], dongle: channels[1], samples });
+      continue;
+    }
+    rows.push({ type: 'message', time, payload, raw: line });
+  }
+  return rows;
+}
+
 export function analyzeSteamLog(
-  text: string, session: SteamSession, roles: Record<string, string> = {},
+  text: string | readonly TrackingRow[], session: SteamSession, roles: Record<string, string> = {},
   filterStart = session.start, filterEnd = session.end,
 ): SteamReport {
   const start = Math.max(wallNumber(session.start), wallNumber(filterStart));
@@ -231,12 +280,50 @@ export function analyzeSteamLog(
   };
   // Avoid counting repeated identical driver messages (e.g. a mirrored/truncated line).
   const seen = new Set<string>();
-  for (const line of text.split(/\r?\n/)) {
-    const t = parseLogTime(line);
-    if (t === null || t > end) continue;
-    if (line.includes(' - VR server shutting down') || line.includes(' - VR compositor shutting down')) { shutdown = true; continue; }
-    const payload = driverPayload(line);
-    if (!payload) continue;
+  const rows = typeof text === 'string' ? indexSteamLog(text) : text;
+  for (const row of rows) {
+    const t = row.time;
+    if (t > end) continue;
+    if (row.type === 'shutdown') { shutdown = true; continue; }
+    if (row.type === 'light') {
+      if (shutdown || !wholeWindow(t, row.window.seconds)) continue;
+      get(row.serial).lights.push(row.window);
+      lightWindows++; recognizedLines++;
+      continue;
+    }
+    if (row.type === 'link') {
+      if (shutdown || !wholeWindow(t, row.seconds)) continue;
+      linkWindows++; recognizedLines++;
+      for (const window of row.windows) {
+        const key = window.dongle + ' / Slot ' + window.slot, assigned = slots.get(key);
+        // A window belongs to a serial only if the same pairing covered all of it.
+        const stable = assigned && assigned.since <= t - row.seconds * 1000;
+        if (!stable) unassignedLinkWindows++;
+        const d = get(stable ? assigned.serial : key);
+        addUnique(d.slots, key);
+        d.links.push(window);
+      }
+      continue;
+    }
+    if (row.type === 'channels') {
+      if (shutdown || !wholeWindow(t, row.seconds)) continue;
+      recognizedLines++;
+      for (const [frequency, value] of row.samples) {
+        const key = row.dongle + ':' + frequency;
+        let channel = channelMap.get(key);
+        if (!channel) { channel = { dongle: row.dongle, frequency: +frequency, windows: 0, off: 0, samples: 0, meanLoss: null, worstLoss: null, lossSum: 0 }; channelMap.set(key, channel); }
+        channel.windows++;
+        if (value === 'off') channel.off++;
+        else {
+          const loss = +value;
+          channel.samples++; channel.lossSum += loss;
+          channel.meanLoss = channel.lossSum / channel.samples;
+          channel.worstLoss = Math.max(channel.worstLoss ?? 0, loss);
+        }
+      }
+      continue;
+    }
+    const { payload, raw: line } = row;
     if (payload === 'SteamVR entering standby' || payload.startsWith('shutdown took ')) {
       shutdown = true;
       // Do not count intentional poweroff, or bridge recovery intervals across standby.
@@ -303,41 +390,6 @@ export function analyzeSteamLog(
       if (inRange(t)) recognizedLines++;
       continue;
     }
-    if ((match = /^Doorman Dongle (\S+) link \((\d+(?:\.\d+)?) s\):\s*(.*)/.exec(payload))) {
-      const [, dongle, span, tail] = match;
-      const seconds = +span;
-      if (!wholeWindow(t, seconds)) continue;
-      linkWindows++; recognizedLines++;
-      for (const m of tail.matchAll(/slot (\d+): loss ([\d.]+)%, ([\d.]+) kB\/s, drops ([\d.]+)\/s, rssi (-?\d+)\/(-?\d+) dBm/g)) {
-        const slot = +m[1], key = dongle + ' / Slot ' + slot, assigned = slots.get(key);
-        // Only attribute a window if its entire interval was associated with this serial.
-        // The beginning of a capture/connection may be missing, so keep ambiguous stats under Slot.
-        const stable = assigned && assigned.since <= t - seconds * 1000;
-        const serial = stable ? assigned.serial : key;
-        if (!stable) unassignedLinkWindows++;
-        const d = get(serial); addUnique(d.slots, key);
-        d.links.push({ time: t, seconds, dongle, slot, loss: +m[2], kbps: +m[3], drops: +m[4], rssiDongle: +m[5], rssiDevice: +m[6] });
-      }
-      continue;
-    }
-    if ((match = /^Doorman Dongle (\S+) channels \(([\d.]+) s\):.*?avg loss%:\s*(.*)/.exec(payload))) {
-      if (!wholeWindow(t, +match[2])) continue;
-      recognizedLines++;
-      for (const m of match[3].matchAll(/(\d+)=(off|[\d.]+)/g)) {
-        const key = match[1] + ':' + m[1];
-        let channel = channelMap.get(key);
-        if (!channel) { channel = { dongle: match[1], frequency: +m[1], windows: 0, off: 0, samples: 0, meanLoss: null, worstLoss: null, lossSum: 0 }; channelMap.set(key, channel); }
-        channel.windows++;
-        if (m[2] === 'off') channel.off++;
-        else {
-          const loss = +m[2];
-          channel.samples++; channel.lossSum += loss;
-          channel.meanLoss = channel.lossSum / channel.samples;
-          channel.worstLoss = Math.max(channel.worstLoss ?? 0, loss);
-        }
-      }
-      continue;
-    }
     if ((match = /^(LHB-[\da-f]+) seen by (LHR-[\da-f]+)/i.exec(payload))) {
       if (inRange(t)) {
         addUnique(getBase(match[1].toUpperCase()).seenBy, match[2].toUpperCase());
@@ -352,14 +404,6 @@ export function analyzeSteamLog(
     const device = /^(LHR-[\da-f]+):\s*(.*)$/i.exec(payload);
     if (!device) continue;
     const serial = device[1].toUpperCase(), detail = device[2];
-    if ((match = /^light diagnostics \(([\d.]+) s\): (\d+) frames, (\d+) used, (\d+) too late for the filter \(up to ([\d.]+) ms behind it\), (\d+) not used otherwise, (\d+) tracking resets; light behind the IMU median ([\d.]+) ms, p95 ([\d.]+) ms, max ([\d.]+) ms; (\d+) IMU samples; processing ([\d.]+) ms per pass, max ([\d.]+) ms/.exec(detail))) {
-      const [seconds, frames, used, late, lateMax, other, resets, medianMs, p95Ms, maxMs, imu, processingMs, processingMaxMs] = match.slice(1).map(Number);
-      if (!wholeWindow(t, seconds)) continue;
-      const d = get(serial);
-      d.lights.push({ time: t, seconds, frames, used, late, lateMax, other, resets, medianMs, p95Ms, maxMs, imu, processingMs, processingMaxMs });
-      lightWindows++; recognizedLines++;
-      continue;
-    }
     const unique = t + '|' + payload;
     if (seen.has(unique)) continue;
     if ((match = /^coasting diagnostics \((\d+) ms\): (\d+) intervals, total (\d+) ms, max (\d+) ms, ended tracking (\d+), lost (\d+)$/i.exec(detail))) {
@@ -505,30 +549,33 @@ export function eventRecoveryLabel(e: LogEvent): string {
     : e.recoveredAt !== null ? '已恢复' : '未观测恢复';
   return e.recovery !== null ? num(e.recovery, 3, ' s') : e.stateLost || e.kind === 'disconnect' ? '未观测恢复' : '—';
 }
-export function exportSteamReport(report: SteamReport, session: SteamSession, anonymous = true): string {
-  const aliases = new Map(report.devices.map((d, i) => [d.serial, '设备 ' + (i+1)]));
+type ExportableReport = Omit<SteamReport, 'devices'> & { devices: Omit<DeviceSummary, 'lights' | 'links'>[] };
+export function exportSteamReport(report: ExportableReport, session: SteamSession, anonymous = true,
+  tr: (text: string) => string = text => text,
+): string {
+  const aliases = new Map(report.devices.map((d, i) => [d.serial, tr('设备 ') + (i+1)]));
   const protect = (text: string) => {
     if (!anonymous) return text;
-    let safe = text.replace(/LHR-[\da-f]+/gi, s => aliases.get(s.toUpperCase()) ?? 'LHR-已隐藏').replace(/\bLHB-[\da-f]+\b/gi, 'LHB-已隐藏').replace(/\bOHDG-[\da-f]+\b/gi, 'OHDG-已隐藏');
+    let safe = text.replace(/LHR-[\da-f]+/gi, s => aliases.get(s.toUpperCase()) ?? tr('LHR-已隐藏')).replace(/\bLHB-[\da-f]+\b/gi, tr('LHB-已隐藏')).replace(/\bOHDG-[\da-f]+\b/gi, tr('OHDG-已隐藏'));
     // Lighthouse warnings sometimes contain bare base IDs after "base" or before ": correction".
-    safe = safe.replace(/\b[\da-f]{8}(?=:\s*(?:\d+ well-lit|correction))/gi, '基站ID已隐藏');
+    safe = safe.replace(/\b[\da-f]{8}(?=:\s*(?:\d+ well-lit|correction))/gi, tr('基站ID已隐藏'));
     return safe;
   };
-  const out = [session.driver ? 'XJBHouse · 驱动日志分析报告' : 'XJBHouse · SteamVR 日志分析报告', '范围（日志本地时间）：' + formatLogTime(report.start) + ' — ' + formatLogTime(report.end),
-    (session.driver ? 'XJBHouse 驱动版本：' : 'SteamVR 版本：') + (session.version ?? '未知'), '说明：日志不证明物理故障原因；空值表示未提供；非待机 / 退出阶段断开不一定是无线干扰。',
-    '角色来自当前配置而非历史快照。周期统计按完整窗口计算。',
-    '', '追踪重置 ' + report.resets + '，追踪 Lost ' + report.lost + '，通信断开 ' + report.counts.disconnect + '，数据中断 ' + report.counts.signal + '，记录的续追区间 ' + report.counts.coast + '，基站警告 ' + report.counts.base,
-    '', ...report.suggestions, '', '设备统计'];
+  const out = [session.driver ? tr('XJBHouse · 驱动日志分析报告') : tr('XJBHouse · SteamVR 日志分析报告'), tr('范围（日志本地时间）：') + formatLogTime(report.start) + ' — ' + formatLogTime(report.end),
+    (session.driver ? tr('XJBHouse 驱动版本：') : tr('SteamVR 版本：')) + (session.version ?? tr('未知')), tr('说明：日志不证明物理故障原因；空值表示未提供；非待机 / 退出阶段断开不一定是无线干扰。'),
+    tr('角色来自当前配置而非历史快照。周期统计按完整窗口计算。'),
+    '', tr('追踪重置 ') + report.resets + tr('，追踪 Lost ') + report.lost + tr('，通信断开 ') + report.counts.disconnect + tr('，数据中断 ') + report.counts.signal + tr('，记录的续追区间 ') + report.counts.coast + tr('，基站警告 ') + report.counts.base,
+    '', ...report.suggestions.map(text => tr(text)), '', tr('设备统计')];
   for (const d of report.devices) {
-    out.push(protect(deviceLabel(d) + ' [' + d.serial + '] ' + d.slots.join(', ')));
-    out.push('  光学异常/越界/IMU/其他：' + [d.counts.optical,d.counts.position,d.counts.imu,d.counts.tracking].join('/') + '；断开 ' + d.counts.disconnect + '；数据中断 ' + d.counts.signal + '；记录的续追区间 ' + d.counts.coast + '；未观测恢复 ' + d.unresolved);
-    out.push('  光学有效 ' + d.lightUsed + '/' + d.lightFrames + ' (' + num(d.utilization,1,'%') + ')；IMU ' + num(d.imuHz,1,' Hz') + '；轮询丢包均值/峰值 ' + num(d.meanLoss,1,'%') + '/' + num(d.peakLoss,1,'%'));
+    out.push(protect(tr(deviceLabel(d)) + ' [' + d.serial + '] ' + d.slots.join(', ')));
+    out.push(tr('  光学异常/越界/IMU/其他：') + [d.counts.optical,d.counts.position,d.counts.imu,d.counts.tracking].join('/') + tr('；断开 ') + d.counts.disconnect + tr('；数据中断 ') + d.counts.signal + tr('；记录的续追区间 ') + d.counts.coast + tr('；未观测恢复 ') + d.unresolved);
+    out.push(tr('  光学有效 ') + d.lightUsed + '/' + d.lightFrames + ' (' + num(d.utilization,1,'%') + ')；IMU ' + num(d.imuHz,1,' Hz') + tr('；轮询丢包均值/峰值 ') + num(d.meanLoss,1,'%') + '/' + num(d.peakLoss,1,'%'));
   }
-  out.push('', '基站相关警告');
-  for (const [i,b] of report.bases.entries()) out.push((anonymous ? '基站 ' + (i+1) : b.id) + '：' + b.warnings + ' 条；设备 ' + protect(b.warnedDevices.join(', ')));
-  out.push('', '无线频道统计');
-  for (const c of report.channels) out.push(protect(c.dongle) + ' ' + c.frequency + ' MHz：均值 ' + num(c.meanLoss,1,'%') + '；峰值 ' + num(c.worstLoss,1,'%') + '；off ' + c.off + '/' + c.windows);
-  out.push('', '事件（' + report.events.length + ' 条）');
-  for (const e of report.events) out.push(formatLogTime(e.time) + ' ' + protect(e.serial) + ' ' + eventNames[e.kind] + '；' + protect(e.detail) + '；' + eventRecoveryLabel(e) + '；' + eventEvidence(e));
+  out.push('', tr('基站相关警告'));
+  for (const [i,b] of report.bases.entries()) out.push((anonymous ? tr('基站 ') + (i+1) : b.id) + '：' + b.warnings + tr(' 条；设备 ') + protect(b.warnedDevices.join(', ')));
+  out.push('', tr('无线频道统计'));
+  for (const c of report.channels) out.push(protect(c.dongle) + ' ' + c.frequency + tr(' MHz：均值 ') + num(c.meanLoss,1,'%') + tr('；峰值 ') + num(c.worstLoss,1,'%') + '；off ' + c.off + '/' + c.windows);
+  out.push('', tr('事件（') + report.events.length + tr(' 条）'));
+  for (const e of report.events) out.push(formatLogTime(e.time) + ' ' + protect(e.serial) + ' ' + tr(eventNames[e.kind]) + '；' + protect(tr(e.detail)) + '；' + tr(eventRecoveryLabel(e)) + '；' + tr(eventEvidence(e)));
   return out.join('\r\n');
 }

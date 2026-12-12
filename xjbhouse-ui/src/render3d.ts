@@ -1,3 +1,4 @@
+import { tr } from './i18n';
 import type { TelemetryHmd, TelemetryState } from './types';
 
 export interface RoomRenderOptions {
@@ -620,7 +621,7 @@ export class HolographicRoomRenderer {
     // 5. Model label floated cleanly above visor crown (collision-aware)
     const labelAnchor = this.project([pos[0], pos[1] + hh + 0.035, pos[2]], cam);
     if (labelAnchor) {
-      const title = hmd.model || hmd.serial || '头显';
+      const title = hmd.model || hmd.serial || tr('头显');
       const dotR = 3.2 * dpr;
       const prefixW = dotR * 2 + 4 * dpr;
       const totalW = prefixW + ctx.measureText(title).width;
@@ -728,7 +729,7 @@ export class HolographicRoomRenderer {
     this.drawLine3([0, floorY, 0], [0, floorY, 0.42], cam);
 
     if (!liveState) {
-      return '未连接';
+      return tr('未连接');
     }
 
     const paletteRgb: RGB[] = dark
@@ -988,11 +989,11 @@ export class HolographicRoomRenderer {
         const extTitle =
           ed.role === 'controller'
             ? ed.hand === 'left'
-              ? '左手柄'
+              ? tr('左手柄')
               : ed.hand === 'right'
-                ? '右手柄'
-                : ed.model || '串流手柄'
-            : ed.model || '外部追踪器';
+                ? tr('右手柄')
+                : ed.model || tr('串流手柄')
+            : ed.model || tr('外部追踪器');
         const extW = ctx.measureText(extTitle).width;
         const rawY = p.sy + 13 * dpr;
         const placed = placeLabel(p.sx + 10 * dpr, rawY, extW, 1);

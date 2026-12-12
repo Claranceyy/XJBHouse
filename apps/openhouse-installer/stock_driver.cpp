@@ -1,5 +1,6 @@
 #include "stock_driver.hpp"
 #include "common/sha256.hpp"
+#include "platform/flash_interlock_version.hpp"
 
 #include <cstdint>
 #include <stdexcept>
@@ -115,14 +116,18 @@ std::string ReadImage(const fs::path& path) {
   return bytes;
 }
 
-std::string Fingerprint(const std::string& bytes) {
+std::string ImageSha256(const std::string& bytes) {
   static constexpr char digits[] = "0123456789abcdef";
-  std::string value = std::to_string(bytes.size()) + " ";
+  std::string value;
   for (uint8_t b : lh::Sha256({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()})) {
     value += digits[b >> 4];
     value += digits[b & 15];
   }
   return value;
+}
+
+std::string Fingerprint(const std::string& bytes) {
+  return std::to_string(bytes.size()) + " " + ImageSha256(bytes);
 }
 
 fs::path Receipt(const fs::path& backup) { return fs::path(backup) += ".sha256"; }
@@ -155,11 +160,20 @@ void KeepDriverPermissions(const fs::path& source, const fs::path& backup) {
 
 }  // namespace
 
-void CheckPackagedDriver(const fs::path& source) {
+std::string CheckPackagedDriver(const fs::path& source, const std::string& version) {
   if (!fs::is_regular_file(source)) throw std::runtime_error("The package's lighthouse driver is missing. Extract the whole package and retry.");
   auto image = ReadImage(source);
   if (image.find(kOpenhouseDriverMarker) == image.npos || !CompleteDriverImage(image))
     throw std::runtime_error("The packaged XJBHouse lighthouse driver is incomplete. Extract the whole official package and retry.");
+  if (version.empty()) return {};  // Ordinary installer, including legacy packages.
+  if (image.find("xjbhouse-version:" + version + ";") == image.npos ||
+      image.find(LH_FLASH_INTERLOCK_MARKER) == image.npos)
+    throw std::runtime_error("更新包内的定位驱动版本或刷机互斥协议不匹配，已中止更新");
+  return ImageSha256(image);
+}
+
+std::string DriverSha256(const fs::path& path) {
+  return ImageSha256(ReadImage(path));
 }
 
 void KeepStockDriver(const fs::path& target, const fs::path& backup, const InstallLog& log) {

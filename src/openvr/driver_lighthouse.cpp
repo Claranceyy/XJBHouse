@@ -149,6 +149,8 @@ bool StartUpdaterApp(const std::vector<std::string>& args) {
 #include "room_publisher.hpp"
 #include "face_tracking_engine.hpp"
 #include "space_calibrator.hpp"
+#include "calibration_settings.hpp"
+#include "snapshot_schedule.hpp"
 #include "telemetry_server.hpp"
 #include "base_station_service.hpp"
 #include "tracker_names.hpp"
@@ -156,6 +158,7 @@ bool StartUpdaterApp(const std::vector<std::string>& args) {
 #include "lh/build_time.h"
 #include "lh/telemetry.hpp"
 #include "lh/version.hpp"
+#include "platform/flash_interlock_version.hpp"
 #include "lh/bug_report.hpp"
 #include "host_frame.hpp"
 #include "haptic_routing.hpp"
@@ -1672,15 +1675,15 @@ class Provider : public IServerTrackedDeviceProvider {
     const bool steamvrHost = HostName().rfind("vrserver", 0) == 0;
     steamvrHost_ = steamvrHost;
     spaceCalib_ = {};
-    lastSpaceCalibSettingsJson_ = nlohmann::json{};
-    nextCalibSaveRetry_ = 0;
+    calibrationSettings_.Reset(lh::platform::FsPath(SettingsPath()));
     lastFaceTrackingSettingsJson_ = nlohmann::json{};
     nlohmann::json initSettings = ReadSettings();
     if (steamvrHost) MigrateSteamVRSettings(initSettings);  // older versions' SteamVR settings page
     if (initSettings.contains("spaceCalibration") && initSettings["spaceCalibration"].is_object()) {
-      lastSpaceCalibSettingsJson_ = initSettings["spaceCalibration"];
+      const auto& calibration = initSettings["spaceCalibration"];
+      calibrationSettings_.Observe(calibration);
       try {
-        spaceCalib_.LoadFromJson(lastSpaceCalibSettingsJson_);
+        spaceCalib_.LoadFromJson(calibration);
       } catch (const std::exception& e) {
         spaceCalib_ = {};
         Log(lh::LogLevel::Error, std::string("spaceCalibration: failed to load settings, using defaults: ") + e.what());
@@ -2053,9 +2056,8 @@ class Provider : public IServerTrackedDeviceProvider {
         secondBuzzSerial_.clear();
         secondBuzzAt_ = -1e300;
         spaceCalib_ = {};
-        lastSpaceCalibSettingsJson_ = nlohmann::json{};
+        calibrationSettings_ = {};
         lastCalibExemptSerials_.clear();
-        nextCalibSaveRetry_ = 0;
         lastFaceTrackingSettingsJson_ = nlohmann::json{};
         loggedHaptic_.clear();
         loggedUnrouted_ = false;
@@ -2331,7 +2333,7 @@ class Provider : public IServerTrackedDeviceProvider {
 
         // Base stations, configs and the room only change slowly.
         const bool wasEmpty = devices_.empty();
-        if (now - lastSnapshot_ > 0.25 || wasEmpty) {
+        if (lh::openvr::SnapshotDue(now, lastSnapshot_, wasEmpty, updates, snapshot_)) {
           lastSnapshot_ = now;
           snapshot_ = session_->Snapshot();
           spaceCalib_.SetRoomId(snapshot_.roomId);
@@ -2380,7 +2382,8 @@ class Provider : public IServerTrackedDeviceProvider {
           std::map<std::string, std::string> dongles;  // device -> its receiver
           std::set<std::string> old;                   // devices whose radio or Doorman Dongle has an update
           std::string autoUpdating;
-          for (const auto& r : session_->Receivers()) {
+          const auto receivers = session_->Receivers();
+          for (const auto& r : receivers) {
             if (!r.connected.empty()) {
               dongles[r.connected] = r.serial;
               if (r.firmwareOld || r.radioOld) old.insert(r.connected);
@@ -2400,7 +2403,7 @@ class Provider : public IServerTrackedDeviceProvider {
           for (const auto& d : session_->DoormanDongles()) {
             if (d.role != 0) continue;
             int mainFw = 0;
-            for (const auto& r : session_->Receivers())
+            for (const auto& r : receivers)
               if (r.serial.rfind(d.serial, 0) == 0 && r.firmware) mainFw = r.firmware;
             for (const auto& rep : d.repeaters) {
               if (rep.serial.empty() || !rep.firmware || rep.firmware >= int(DONGLE_FW_VERSION) || rep.firmware < 0x0035 ||
@@ -2434,6 +2437,8 @@ class Provider : public IServerTrackedDeviceProvider {
             AssignWandHands(updates);
           }
         }
+        // Queue automatic writes only after submitting all fresh poses.
+        if (!devices_.empty()) TickCalibrationSave(now);
         HandleCommands();
         if (now - lastTuning_ >= 1.0) {  // settings.json edits apply while playing
           lastTuning_ = now;
@@ -2463,6 +2468,15 @@ class Provider : public IServerTrackedDeviceProvider {
         logLoopException("main loop unknown exception");
       }
       lastUpdateSeq = session_->WaitForUpdates(lastUpdateSeq, std::chrono::microseconds(500));
+    }
+    // Both Cleanup and failed initialization join Main before tearing down the driver.
+    // Finish the in-flight write and any newer coalesced change outside the pose loop.
+    try {
+      calibrationSettings_.Stop(spaceCalib_);
+    } catch (const std::exception& e) {
+      logLoopException(std::string("final calibration save failed: ") + e.what());
+    } catch (...) {
+      logLoopException("final calibration save failed");
     }
   }
 
@@ -3470,9 +3484,9 @@ class Provider : public IServerTrackedDeviceProvider {
     // 外部桥接或离线设置对 settings.json["spaceCalibration"] 的修改热同步（保留内存中已学支架与平滑矩阵）
     if (!first) {
       if (const auto scIt = f.find("spaceCalibration"); scIt != f.end() && scIt->is_object()) {
-        if (*scIt != lastSpaceCalibSettingsJson_) {
+        if (calibrationSettings_.Changed(*scIt)) {
           spaceCalib_.SyncExternalConfig(*scIt);
-          lastSpaceCalibSettingsJson_ = *scIt;
+          calibrationSettings_.Observe(*scIt);
           forceBaseRefresh_ = true;
         }
       }
@@ -3634,9 +3648,8 @@ class Provider : public IServerTrackedDeviceProvider {
   double lastEffectiveScale_ = 1.0;
   uint64_t baseUniverse_ = 0;
   bool forceBaseRefresh_ = false;
-  nlohmann::json lastSpaceCalibSettingsJson_;
+  lh::openvr::CalibrationSettings calibrationSettings_;
   std::vector<std::string> lastCalibExemptSerials_;
-  double nextCalibSaveRetry_ = 0;
   lh::face::FaceTrackingEngine faceTracking_;
   SteamVrPicoEyeInjector picoEyeInjector_;
   nlohmann::json lastFaceTrackingSettingsJson_;
@@ -4007,18 +4020,21 @@ class Provider : public IServerTrackedDeviceProvider {
     return false;
   }
 
-  bool SaveSpaceCalibSettings(const lh::openvr::SpaceCalibrator& calibration) {
-    const nlohmann::json calibJson = calibration.ToJson();
-    if (!UpdateSettings([&](nlohmann::json& s) {
-          s["spaceCalibration"] = calibJson;
-          return true;
-        })) return false;
-    lastSpaceCalibSettingsJson_ = calibJson;
-    nextCalibSaveRetry_ = 0;
+  void CalibrationSaved() {
     lastContStepAt_ = -1e300;
     lastCalibHostSeq_ = 0;
     forceBaseRefresh_ = true;
-    return true;
+  }
+
+  void TickCalibrationSave(double now) {
+    try {
+      if (calibrationSettings_.Tick(now, spaceCalib_)) CalibrationSaved();
+    } catch (const lh::openvr::CalibrationSettings::Conflict& e) {
+      lastTuning_ = -1e300;  // reload the external edit before considering another save
+      Log(lh::LogLevel::Warn, e.what());
+    } catch (const std::exception& e) {
+      Log(lh::LogLevel::Error, std::string("saving space calibration failed: ") + e.what());
+    }
   }
 
   void StepSpaceCalibrationAndTransforms(double now, double steadyNow, const HostDevicesSnapshot& hostSnap) {
@@ -4123,10 +4139,6 @@ class Provider : public IServerTrackedDeviceProvider {
     if (!secondBuzzSerial_.empty() && now >= secondBuzzAt_) {
       session_->Haptic(secondBuzzSerial_, 240.0, 1.0, 0.12);
       secondBuzzSerial_.clear();
-    }
-
-    if (steadyNow >= nextCalibSaveRetry_ && (spaceCalib_.TakeDirty() || nextCalibSaveRetry_ > 0)) {
-      if (!SaveSpaceCalibSettings(spaceCalib_)) nextCalibSaveRetry_ = steadyNow + 5.0;
     }
 
     if (session_) {
@@ -4332,7 +4344,18 @@ class Provider : public IServerTrackedDeviceProvider {
     // rejected command or failed disk write must leave the live calibration intact.
     auto candidate = spaceCalib_;
     if (!ApplySpaceCalibAction(candidate, action, j, error)) return false;
-    if (!SaveSpaceCalibSettings(candidate)) {
+    try {
+      // A manual command acknowledges an actual commit and cannot be overtaken
+      // by a delayed automatic write. Never install the candidate on failure.
+      calibrationSettings_.Save(candidate);
+      CalibrationSaved();
+    } catch (const lh::openvr::CalibrationSettings::Conflict& e) {
+      lastTuning_ = -1e300;
+      Log(lh::LogLevel::Warn, e.what());
+      *error = "空间校准设置已在其他进程中更改，请刷新后重试";
+      return false;
+    } catch (const std::exception& e) {
+      Log(lh::LogLevel::Error, std::string("saving space calibration failed: ") + e.what());
       *error = "无法保存空间校准设置，已保留原配置";
       return false;
     }
@@ -4476,6 +4499,9 @@ Provider g_provider;
 #else
 #define LH_DRIVER_EXPORT __attribute__((visibility("default")))
 #endif
+// Read from the installed image before granting a desktop firmware permit.
+extern "C" LH_DRIVER_EXPORT const char xjbhouse_flash_interlock[] = LH_FLASH_INTERLOCK_MARKER;
+
 // The installed version, found by xjbhouse and legacy openhouse-installer in the file.
 // Exported, so the linker keeps it.
 extern "C" LH_DRIVER_EXPORT const char xjbhouse_version[] = "xjbhouse-version:" LH_VERSION_STRING ";";

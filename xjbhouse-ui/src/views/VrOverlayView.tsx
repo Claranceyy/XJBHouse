@@ -14,6 +14,7 @@ import {
   writeCalibSoundPref,
   type CalibSpeed,
 } from '../calibration';
+import { syncOverlayLocale, tr, msg, useLocale } from '../i18n';
 import { BodyBindingsWriter, loadSharedBodyMap } from '../bodyMap';
 import {
   DEFAULT_FACE_CONFIG,
@@ -31,7 +32,7 @@ import {
 } from '../faceTracking';
 import {
   TRACKING_DIMENSIONS,
-  TRACKING_SCOPE_NOTICE,
+  TRACKING_EXEMPT_NOTICE,
   exemptTrackingValue,
   TRACKING_PRESETS,
   clearDeviceTrackingTuning,
@@ -332,7 +333,7 @@ function VrParamSliderRow({
       data-vr-action="true"
       data-vr-slider="true"
       role="slider"
-      aria-label={label}
+      aria-label={tr(label)}
       aria-valuemin={min}
       aria-valuemax={max}
       aria-valuenow={value}
@@ -370,7 +371,7 @@ function VrParamSliderRow({
   return (
     <div className="glass-well flex shrink-0 flex-col gap-0.5 rounded-xl px-2.5 py-1">
       <div className="flex items-center justify-between gap-2 leading-none">
-        <span className="truncate text-xs leading-none font-bold text-zinc-100">{label}</span>
+        <span className="truncate text-xs leading-none font-bold text-zinc-100">{tr(label)}</span>
         <span className="xjb-val-pill shrink-0 rounded px-1.5 py-0.5 font-mono text-[10.5px] leading-none font-bold tabular-nums">
           {formattedValue}
         </span>
@@ -378,7 +379,7 @@ function VrParamSliderRow({
       <div className="flex items-center gap-1.5">
         <button
           type="button"
-          aria-label={`减小 ${label}`}
+          aria-label={msg('减小 {0}', tr(label))}
           disabled={disabled || value <= min}
           onClick={() => onStep(-step)}
           className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md bg-white/[0.06] font-mono text-sm leading-none font-bold text-zinc-100 transition-colors hover:bg-white/[0.13] disabled:pointer-events-none disabled:opacity-30"
@@ -388,7 +389,7 @@ function VrParamSliderRow({
         {trackNode}
         <button
           type="button"
-          aria-label={`增大 ${label}`}
+          aria-label={msg('增大 {0}', tr(label))}
           disabled={disabled || value >= max}
           onClick={() => onStep(step)}
           className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md bg-white/[0.06] font-mono text-sm leading-none font-bold text-zinc-100 transition-colors hover:bg-white/[0.13] disabled:pointer-events-none disabled:opacity-30"
@@ -567,7 +568,7 @@ function VrShapeRangeRow({
       }`}
     >
       <div className="flex items-center justify-between gap-2 leading-none">
-        <span className="truncate text-xs leading-none font-bold text-zinc-100">{item.label}</span>
+        <span className="truncate text-xs leading-none font-bold text-zinc-100">{tr(item.label)}</span>
         <div className="flex shrink-0 items-center gap-1">
           <span
             className={`rounded px-1.5 py-0.5 font-mono text-[10.5px] leading-none font-bold tabular-nums ${
@@ -580,7 +581,7 @@ function VrShapeRangeRow({
             <button
               type="button"
               disabled={disabled}
-              aria-label={`重置 ${item.label} 限幅`}
+              aria-label={msg('重置 {0} 范围', tr(item.label))}
               onClick={onReset}
               className="flex size-4 cursor-pointer items-center justify-center rounded bg-white/[0.08] text-zinc-200 transition-colors hover:bg-white/[0.16] disabled:pointer-events-none"
             >
@@ -618,7 +619,7 @@ function VrShapeRangeRow({
           role="slider"
           data-vr-action="true"
           data-vr-slider="true"
-          aria-label={`${item.label} 下限`}
+          aria-label={msg('{0} 下限', tr(item.label))}
           aria-valuemin={Math.round(item.lo * 100)}
           aria-valuemax={Math.round(maxVal * 100)}
           aria-valuenow={Math.round(minVal * 100)}
@@ -637,7 +638,7 @@ function VrShapeRangeRow({
           role="slider"
           data-vr-action="true"
           data-vr-slider="true"
-          aria-label={`${item.label} 上限`}
+          aria-label={msg('{0} 上限', tr(item.label))}
           aria-valuemin={Math.round(minVal * 100)}
           aria-valuemax={Math.round(item.hi * 100)}
           aria-valuenow={Math.round(maxVal * 100)}
@@ -696,6 +697,7 @@ export function VrOverlayView({
   liveStateRef: React.RefObject<TelemetryState | null>;
   subscribeTelemetry: (cb: () => void) => () => void;
 }) {
+  useLocale();
   const [overlayVisible, setOverlayVisible] = useState<boolean>(isUrlPreview || initialVisible);
   const effectiveVisible = isUrlPreview || overlayVisible;
   const effectiveVisibleRef = useRef(effectiveVisible);
@@ -808,6 +810,7 @@ export function VrOverlayView({
         const map = await loadSharedBodyMap();
         if (!mountedRef.current || bodyWritingRef.current) return;
         setSharedBodyMap(map);
+        syncOverlayLocale(map?.locale);
         bodyWriterRef.current = new BodyBindingsWriter(map?.slots ?? {});
         if (map?.skin === 'tarkov' || map?.skin === 'girl' || map?.skin === 'cat') {
           applyTarkovHudSkinLocal(map.skin);
@@ -1959,7 +1962,7 @@ export function VrOverlayView({
     try {
       await persistCalibration({ enabled: true, continuous: false });
       setCalibMinimized(false);
-      showNotice('已停止连续学习并切换至单次模式');
+      showNotice('已停止连续校准并切换至单次模式');
     } catch (e) {
       showNotice(String(e), true);
     }
@@ -2127,10 +2130,7 @@ export function VrOverlayView({
       {
         value: 'global',
         title: '全局默认',
-        subtitle:
-          vrCustomTuningCount > 0
-            ? `默认参数（另有 ${vrCustomTuningCount} 台设备已设独立参数）`
-            : '作用于全部未单独覆盖的追踪设备',
+        subtitle: vrCustomTuningCount > 0 ? `${vrCustomTuningCount} 台设备使用独立设置` : '',
         isCustom: false,
       },
     ];
@@ -2441,7 +2441,7 @@ export function VrOverlayView({
   const persistSlotsMap = useCallback(
     async (nextSlots: Record<string, SharedBodyMapEntry>) => {
       bodyWritingRef.current = true;
-      setSharedBodyMap((prev) => ({ version: 1, skin: prev?.skin, slots: nextSlots }));
+      setSharedBodyMap((prev) => ({ ...prev, version: 1, slots: nextSlots }));
       try {
         if (!bodyWriterRef.current) {
           const latest = await loadSharedBodyMap().catch(() => null);
@@ -2630,7 +2630,7 @@ export function VrOverlayView({
           ? '保持视野可见'
           : hint.includes('未同步')
             ? '请紧贴固定'
-            : '请多轴转动';
+            : '请换几个方向转动';
       return {
         label: shortLabel,
         cls: 'bg-amber-500/12 text-amber-200 ring-amber-400/35',
@@ -2771,7 +2771,7 @@ export function VrOverlayView({
           <div className="flex items-center justify-center gap-7">
             {/* Base Stations */}
             <div className="flex shrink-0 flex-col gap-0.5">
-              <span className="text-[11px] font-medium text-zinc-400">在线基站</span>
+              <span className="text-[11px] font-medium text-zinc-400">{tr('在线基站')}</span>
               <div className="flex items-center gap-2 whitespace-nowrap">
                 <span aria-hidden="true" className="font-mono text-sm leading-none text-zinc-500">
                   └
@@ -2784,25 +2784,25 @@ export function VrOverlayView({
 
             {/* Calibration State + Quality Badge */}
             <div className="flex shrink-0 flex-col gap-0.5">
-              <span className="text-[11px] font-medium text-zinc-400">空间校准</span>
+              <span className="text-[11px] font-medium text-zinc-400">{tr('空间校准')}</span>
               <div className="flex items-center gap-2 whitespace-nowrap">
                 <span aria-hidden="true" className="font-mono text-sm leading-none text-zinc-500">
                   └
                 </span>
                 {!telemetryConnected ? (
                   <HBadge tone="amber" className="px-2 py-0.5 text-xs font-bold">
-                    等待驱动
+                    {tr('等待驱动')}
                   </HBadge>
                 ) : !spaceEnabled ? (
-                  <span className="font-mono text-[15px] font-bold text-zinc-300">纯净直通</span>
+                  <span className="font-mono text-[15px] font-bold text-zinc-300">{tr('校准已关闭')}</span>
                 ) : isLearningOrSampling ? (
                   <div className="inline-flex items-center gap-2">
                     <span className="text-[14px] font-bold text-white">
-                      {sc?.state === 'learning_mount'
+                      {tr(sc?.state === 'learning_mount'
                         ? '学习偏移'
                         : sc?.state === 'computing'
                           ? '解算中'
-                          : '采样中'}
+                          : '采样中')}
                     </span>
                     <div className="relative h-2 w-20 overflow-hidden rounded-full bg-white/12">
                       <div
@@ -2817,14 +2817,14 @@ export function VrOverlayView({
                   </div>
                 ) : sc?.state === 'frozen_coasting' || sc?.coastingFrozen ? (
                   <HBadge tone="amber" dot className="px-2 py-0.5 text-xs font-bold">
-                    遮挡锁定
+                    {tr('遮挡锁定')}
                   </HBadge>
                 ) : sc?.state === 'aligned' || sc?.active || (isContinuousOn && sc?.mountLearned) ? (
                   <HBadge tone="emerald" dot className="px-2 py-0.5 text-xs font-bold">
-                    空间已对齐
+                    {tr('空间已对齐')}
                   </HBadge>
                 ) : (
-                  <span className="font-mono text-[15px] font-bold text-zinc-300">待校准</span>
+                  <span className="font-mono text-[15px] font-bold text-zinc-300">{tr('待校准')}</span>
                 )}
 
                 {vrQualityBadge && (
@@ -2832,7 +2832,7 @@ export function VrOverlayView({
                     className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-bold ring-1 ring-inset ${vrQualityBadge.cls}`}
                   >
                     <span className={`size-1.5 rounded-full ${vrQualityBadge.dotCls}`} />
-                    <span>{vrQualityBadge.label}</span>
+                    <span>{tr(vrQualityBadge.label)}</span>
                   </span>
                 )}
               </div>
@@ -2840,7 +2840,7 @@ export function VrOverlayView({
 
             {/* Connected Tracking Devices (Matches Main-Page Hero Band Naming) */}
             <div className="flex shrink-0 flex-col gap-0.5">
-              <span className="text-[11px] font-medium text-zinc-400">追踪设备</span>
+              <span className="text-[11px] font-medium text-zinc-400">{tr('追踪设备')}</span>
               <div className="flex items-center gap-2 whitespace-nowrap">
                 <span aria-hidden="true" className="font-mono text-sm leading-none text-zinc-500">
                   └
@@ -2860,7 +2860,7 @@ export function VrOverlayView({
                   hudNotice.err ? 'bg-rose-600 text-white' : 'xjb-accent-pill xjb-accent-fg'
                 }`}
               >
-                {hudNotice.text}
+                {tr(hudNotice.text)}
               </div>
             ) : null}
           </div>
@@ -2885,7 +2885,7 @@ export function VrOverlayView({
           <div className="glass-card flex h-full flex-col items-center justify-center gap-3 rounded-2xl p-8">
             <CpuChipIcon className="size-12 text-[var(--xjb-accent)] opacity-75" />
             <div className="text-xl font-bold text-zinc-100">
-              {!telemetryConnected ? '正在等待 SteamVR 定位驱动连接' : '暂未检测到在线追踪设备'}
+              {tr(!telemetryConnected ? '正在等待 SteamVR 定位驱动连接' : '暂未检测到在线追踪设备')}
             </div>
           </div>
         ) : (
@@ -2893,7 +2893,7 @@ export function VrOverlayView({
             {/* Left Primary Canvas: Neon Aurora Glass Card + Tarkov Body HUD */}
             <section className="glass-card flex min-h-0 flex-col overflow-hidden rounded-2xl p-3.5">
               <div className="mb-2 flex shrink-0 items-center justify-between gap-3 px-1">
-                <span className="text-base font-bold text-white">设备状态</span>
+                <span className="text-base font-bold text-white">{tr('设备状态')}</span>
               </div>
 
               <TarkovBodyHud
@@ -2914,7 +2914,7 @@ export function VrOverlayView({
             <aside className="flex min-h-0 flex-col gap-2 overflow-hidden">
               <div
                 role="tablist"
-                aria-label="VR 功能面板切换"
+                aria-label={tr('VR 功能面板切换')}
                 className="glass-card grid shrink-0 grid-cols-3 gap-1 rounded-2xl p-1"
               >
                 <button
@@ -2929,7 +2929,7 @@ export function VrOverlayView({
                   }`}
                 >
                   <AdjustmentsHorizontalIcon className="size-4 shrink-0" />
-                  <span>空间校准</span>
+                  <span>{tr('空间校准')}</span>
                 </button>
                 <button
                   type="button"
@@ -2943,7 +2943,7 @@ export function VrOverlayView({
                   }`}
                 >
                   <CubeTransparentIcon className="size-4 shrink-0" />
-                  <span>定位参数</span>
+                  <span>{tr('定位参数')}</span>
                 </button>
                 <button
                   type="button"
@@ -2957,7 +2957,7 @@ export function VrOverlayView({
                   }`}
                 >
                   <EyeIcon className="size-4 shrink-0" />
-                  <span>眼追面捕</span>
+                  <span>{tr('眼追面捕')}</span>
                 </button>
               </div>
 
@@ -2967,7 +2967,7 @@ export function VrOverlayView({
               <section className="glass-card flex shrink-0 flex-col gap-2 rounded-2xl p-3">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <span className="text-base font-bold text-white">空间校准</span>
+                    <span className="text-base font-bold text-white">{tr('空间校准')}</span>
                     <span className="rounded bg-amber-400/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-300 ring-1 ring-inset ring-amber-300/30">
                       BETA
                     </span>
@@ -2976,7 +2976,7 @@ export function VrOverlayView({
                     type="button"
                     role="switch"
                     aria-checked={spaceEnabled}
-                    aria-label="内置空间校准开关"
+                    aria-label={tr('内置空间校准开关')}
                     disabled={isCalibLocked}
                     onClick={() => void handleToggleMasterEnabled()}
                     className={`inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full p-0.5 transition-all disabled:pointer-events-none disabled:opacity-45 ${
@@ -2996,7 +2996,7 @@ export function VrOverlayView({
                 {/* HMD-Brand Accented Segmented Mode Switcher (Enlarged for VR) */}
                 <div
                   role="tablist"
-                  aria-label="校准模式"
+                  aria-label={tr('校准模式')}
                   className="glass-well grid grid-cols-2 gap-1.5 rounded-xl p-1"
                 >
                   <button
@@ -3011,7 +3011,7 @@ export function VrOverlayView({
                         : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
                     }`}
                   >
-                    连续校准
+                    {tr('连续校准')}
                   </button>
                   <button
                     type="button"
@@ -3025,7 +3025,7 @@ export function VrOverlayView({
                         : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
                     }`}
                   >
-                    单次校准
+                    {tr('单次校准')}
                   </button>
                 </div>
 
@@ -3037,7 +3037,7 @@ export function VrOverlayView({
                     className="xjb-btn-primary inline-flex min-h-[46px] w-full cursor-pointer items-center justify-center gap-2.5 rounded-xl px-5 text-[15px] font-bold tracking-wide"
                   >
                     <PlayIcon className="size-5 shrink-0" />
-                    <span>开启内置校准</span>
+                    <span>{tr('开启内置校准')}</span>
                   </button>
                 ) : isCalibActiveState && calibMinimized ? (
                   <button
@@ -3047,7 +3047,7 @@ export function VrOverlayView({
                   >
                     <ArrowPathIcon className="size-5 shrink-0 animate-spin" />
                     <span>
-                      展开校准进度 ({sc?.samplesCollected ?? 0}/{sc?.samplesTarget ?? 0})
+                      {tr('展开校准进度 (')}{sc?.samplesCollected ?? 0}/{sc?.samplesTarget ?? 0})
                     </span>
                   </button>
                 ) : (
@@ -3069,15 +3069,15 @@ export function VrOverlayView({
                       <PlayIcon className="size-5 shrink-0" />
                     )}
                     <span>
-                      {vrPrepCountdown > 0
+                      {tr(vrPrepCountdown > 0
                         ? `取消倒计时 (${vrPrepCountdown}s)`
                         : isSampling
                           ? '取消校准'
                           : isContinuousOn
-                            ? '重新学习偏移'
+                            ? '重新测量偏移'
                             : sc?.active
                               ? '重新单次校准'
-                              : '开始单次校准'}
+                              : '开始单次校准')}
                     </span>
                   </button>
                 )}
@@ -3098,16 +3098,16 @@ export function VrOverlayView({
                             : 'bg-sky-500/12 text-sky-100 ring-sky-400/30'
                       }`}
                     >
-                      {isContinuousOn
+                      {tr(isContinuousOn
                         ? sc?.qualityHint || '缓慢左右转头、抬头低头与左右歪头以完成支架学习'
                         : sc?.state === 'error' && sc.lastError
                           ? sc.lastError
                           : vrPrepCountdown > 0
-                            ? `倒计时 ${vrPrepCountdown}s：紧贴固定设备，准备缓慢三轴转动`
+                            ? `倒计时 ${vrPrepCountdown}s：固定好设备，准备向不同方向缓慢转动`
                             : sc?.qualityHint ||
                               (isStaticRefHmd
                                 ? '紧贴头显，缓慢做左右转头、抬头低头与左右歪头'
-                                : '捏牢手柄与追踪器，在胸前小范围缓慢三轴翻腕')}
+                                : '握紧手柄和追踪器，在胸前向不同方向缓慢翻转手腕'))}
                     </div>
                   )}
               </section>
@@ -3117,7 +3117,7 @@ export function VrOverlayView({
                 {/* Sub-panel Switcher: Mode Options vs Manual Fine-Tuning */}
                 <div
                   role="tablist"
-                  aria-label="校准参数视图"
+                  aria-label={tr('校准参数视图')}
                   className="glass-well grid shrink-0 grid-cols-2 gap-1 rounded-xl p-1"
                 >
                   <button
@@ -3131,7 +3131,7 @@ export function VrOverlayView({
                         : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
                     }`}
                   >
-                    {isContinuousOn ? '连续校准选项' : '单次校准选项'}
+                    {tr(isContinuousOn ? '连续校准选项' : '单次校准选项')}
                   </button>
                   <button
                     type="button"
@@ -3145,7 +3145,7 @@ export function VrOverlayView({
                     }`}
                   >
                     <AdjustmentsHorizontalIcon className="size-3.5 shrink-0" />
-                    <span>手动微调</span>
+                    <span>{tr('手动微调')}</span>
                     {hasManualOffset && (
                       <span className="size-1.5 shrink-0 rounded-full bg-amber-400" />
                     )}
@@ -3172,17 +3172,17 @@ export function VrOverlayView({
                           return (
                             <div className="flex flex-col gap-1">
                               <div className="flex items-center justify-between gap-2 px-0.5">
-                                <span className="text-xs font-semibold text-zinc-300">头顶追踪器</span>
+                                <span className="text-xs font-semibold text-zinc-300">{tr('头顶追踪器')}</span>
                                 <span className="font-mono text-[11px] tabular-nums text-zinc-400">
-                                  {lhDeviceOptions.length > 0
+                                  {tr(lhDeviceOptions.length > 0
                                     ? `${idx + 1} / ${lhDeviceOptions.length}`
-                                    : '未检测到'}
+                                    : '未检测到')}
                                 </span>
                               </div>
                               <div className="glass-well flex items-center gap-1.5 rounded-xl p-1">
                                 <button
                                   type="button"
-                                  aria-label="上一个头顶追踪器"
+                                  aria-label={tr('上一个头顶追踪器')}
                                   disabled={!canCycle}
                                   onClick={() => stepDevice(-1)}
                                   className="flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-white/[0.05] text-zinc-200 transition-colors hover:bg-white/[0.11] disabled:pointer-events-none disabled:opacity-30"
@@ -3191,15 +3191,15 @@ export function VrOverlayView({
                                 </button>
                                 <div className="min-w-0 flex-1 px-1 text-center">
                                   <div className="truncate text-[13px] font-bold text-white">
-                                    {current?.title || '暂无可用追踪器'}
+                                    {tr(current?.title || '暂无可用追踪器')}
                                   </div>
                                   <div className="truncate font-mono text-[10.5px] text-zinc-400">
-                                    {current?.subtitle || '请连接基站追踪器'}
+                                    {tr(current?.subtitle || '请连接基站追踪器')}
                                   </div>
                                 </div>
                                 <button
                                   type="button"
-                                  aria-label="下一个头顶追踪器"
+                                  aria-label={tr('下一个头顶追踪器')}
                                   disabled={!canCycle}
                                   onClick={() => stepDevice(1)}
                                   className="flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-white/[0.05] text-zinc-200 transition-colors hover:bg-white/[0.11] disabled:pointer-events-none disabled:opacity-30"
@@ -3222,7 +3222,7 @@ export function VrOverlayView({
                         >
                           <span className="inline-flex items-center gap-2 text-[13px] font-semibold text-zinc-200">
                             <EyeSlashIcon className="size-4 shrink-0 text-[var(--xjb-accent)]" />
-                            <span>游戏中隐藏头追</span>
+                            <span>{tr('游戏中隐藏头追')}</span>
                           </span>
                           <span
                             aria-hidden="true"
@@ -3243,8 +3243,7 @@ export function VrOverlayView({
                         {/* Continuous Mode Option 3: Prep Countdown */}
                         <div className="flex flex-col gap-1">
                           <div className="flex items-center justify-between gap-2 px-0.5">
-                            <span className="text-xs font-semibold text-zinc-300">准备倒计时</span>
-                            <span className="text-[11px] text-zinc-400">学习偏移前预留</span>
+                            <span className="text-xs font-semibold text-zinc-300">{tr('准备倒计时')}</span>
                           </div>
                           <div className="glass-well grid grid-cols-3 gap-1 rounded-xl p-1">
                             {COUNTDOWN_ITEMS.map((item) => {
@@ -3261,7 +3260,7 @@ export function VrOverlayView({
                                       : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
                                   }`}
                                 >
-                                  {item.label}
+                                  {tr(item.label)}
                                 </button>
                               );
                             })}
@@ -3271,9 +3270,9 @@ export function VrOverlayView({
                         {/* Continuous Live Mount & Room Readout */}
                         <div className="grid grid-cols-2 gap-2">
                           <div className="glass-well min-w-0 rounded-xl px-3 py-2">
-                            <div className="text-[11px] font-medium text-zinc-400">支架偏移</div>
+                            <div className="text-[11px] font-medium text-zinc-400">{tr('支架偏移')}</div>
                             <div className="mt-0.5 truncate font-mono text-[13px] font-bold tabular-nums text-zinc-100">
-                              {!spaceEnabled
+                              {tr(!spaceEnabled
                                 ? '已停用'
                                 : sc?.mountLearned
                                   ? sc.liveOffsetMm !== null &&
@@ -3283,11 +3282,11 @@ export function VrOverlayView({
                                     : '已锁定'
                                   : sc?.state === 'learning_mount'
                                     ? '学习中...'
-                                    : '待学习'}
+                                    : '待学习')}
                             </div>
                           </div>
                           <div className="glass-well min-w-0 rounded-xl px-3 py-2">
-                            <div className="text-[11px] font-medium text-zinc-400">房间 ID</div>
+                            <div className="text-[11px] font-medium text-zinc-400">{tr('房间 ID')}</div>
                             <div
                               className="mt-0.5 truncate font-mono text-[13px] font-bold text-zinc-100"
                               title={sc?.roomId || state?.room?.id || '--'}
@@ -3312,10 +3311,10 @@ export function VrOverlayView({
                             <div className="flex flex-col gap-1">
                               <div className="flex items-center justify-between gap-2 px-0.5">
                                 <span className="shrink-0 text-xs font-semibold text-zinc-300">
-                                  参考设备
+                                  {tr('参考设备')}
                                 </span>
                                 <span className="truncate font-mono text-[11px] text-zinc-400">
-                                  {currentRef?.detail || staticRefLabel}
+                                  {tr(currentRef?.detail || staticRefLabel)}
                                 </span>
                               </div>
                               {staticRefOptions.length <= 3 ? (
@@ -3342,7 +3341,7 @@ export function VrOverlayView({
                                             : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
                                         }`}
                                       >
-                                        {opt.shortLabel}
+                                        {tr(opt.shortLabel)}
                                       </button>
                                     );
                                   })}
@@ -3351,7 +3350,7 @@ export function VrOverlayView({
                                 <div className="glass-well flex items-center gap-1.5 rounded-xl p-1">
                                   <button
                                     type="button"
-                                    aria-label="上一个参考设备"
+                                    aria-label={tr('上一个参考设备')}
                                     disabled={!spaceEnabled || isCalibLocked}
                                     onClick={() => {
                                       const next =
@@ -3364,11 +3363,11 @@ export function VrOverlayView({
                                     <ChevronLeftIcon className="size-4" />
                                   </button>
                                   <div className="min-w-0 flex-1 truncate text-center text-xs font-bold text-white">
-                                    {currentRef?.shortLabel || staticRefLabel}
+                                    {tr(currentRef?.shortLabel || staticRefLabel)}
                                   </div>
                                   <button
                                     type="button"
-                                    aria-label="下一个参考设备"
+                                    aria-label={tr('下一个参考设备')}
                                     disabled={!spaceEnabled || isCalibLocked}
                                     onClick={() => {
                                       const next = (refIdx + 1) % staticRefOptions.length;
@@ -3400,17 +3399,17 @@ export function VrOverlayView({
                           return (
                             <div className="flex flex-col gap-1">
                               <div className="flex items-center justify-between gap-2 px-0.5">
-                                <span className="text-xs font-semibold text-zinc-300">目标设备</span>
+                                <span className="text-xs font-semibold text-zinc-300">{tr('目标设备')}</span>
                                 <span className="font-mono text-[11px] tabular-nums text-zinc-400">
-                                  {lhDeviceOptions.length > 0
+                                  {tr(lhDeviceOptions.length > 0
                                     ? `${idx + 1} / ${lhDeviceOptions.length}`
-                                    : '未检测到'}
+                                    : '未检测到')}
                                 </span>
                               </div>
                               <div className="glass-well flex items-center gap-1.5 rounded-xl p-1">
                                 <button
                                   type="button"
-                                  aria-label="上一个目标设备"
+                                  aria-label={tr('上一个目标设备')}
                                   disabled={!canCycle}
                                   onClick={() => stepTarget(-1)}
                                   className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-white/[0.05] text-zinc-200 transition-colors hover:bg-white/[0.11] disabled:pointer-events-none disabled:opacity-30"
@@ -3419,15 +3418,15 @@ export function VrOverlayView({
                                 </button>
                                 <div className="min-w-0 flex-1 px-1 text-center">
                                   <div className="truncate text-[13px] font-bold text-white">
-                                    {current?.title || staticTargetLabel}
+                                    {tr(current?.title || staticTargetLabel)}
                                   </div>
                                   <div className="truncate font-mono text-[10.5px] text-zinc-400">
-                                    {current?.subtitle || '请连接基站追踪器或手柄'}
+                                    {tr(current?.subtitle || '请连接基站追踪器或手柄')}
                                   </div>
                                 </div>
                                 <button
                                   type="button"
-                                  aria-label="下一个目标设备"
+                                  aria-label={tr('下一个目标设备')}
                                   disabled={!canCycle}
                                   onClick={() => stepTarget(1)}
                                   className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-white/[0.05] text-zinc-200 transition-colors hover:bg-white/[0.11] disabled:pointer-events-none disabled:opacity-30"
@@ -3442,9 +3441,9 @@ export function VrOverlayView({
                         {/* Static Mode Option 3: Sampling Speed */}
                         <div className="flex flex-col gap-1">
                           <div className="flex items-center justify-between gap-2 px-0.5">
-                            <span className="text-xs font-semibold text-zinc-300">采样档位</span>
+                            <span className="text-xs font-semibold text-zinc-300">{tr('采样档位')}</span>
                             <span className="font-mono text-[11px] text-zinc-400">
-                              {SPEED_ITEMS.find((s) => s.value === effectiveSpeed)?.hint || '约 8~12 秒'}
+                              {tr(SPEED_ITEMS.find((s) => s.value === effectiveSpeed)?.hint || '约 8~12 秒')}
                             </span>
                           </div>
                           <div className="glass-well grid grid-cols-3 gap-1 rounded-xl p-1">
@@ -3462,7 +3461,7 @@ export function VrOverlayView({
                                       : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
                                   }`}
                                 >
-                                  {item.label}
+                                  {tr(item.label)}
                                 </button>
                               );
                             })}
@@ -3472,8 +3471,7 @@ export function VrOverlayView({
                         {/* Static Mode Option 4: Prep Countdown */}
                         <div className="flex flex-col gap-1">
                           <div className="flex items-center justify-between gap-2 px-0.5">
-                            <span className="text-xs font-semibold text-zinc-300">准备倒计时</span>
-                            <span className="text-[11px] text-zinc-400">采样前预留</span>
+                            <span className="text-xs font-semibold text-zinc-300">{tr('准备倒计时')}</span>
                           </div>
                           <div className="glass-well grid grid-cols-3 gap-1 rounded-xl p-1">
                             {COUNTDOWN_ITEMS.map((item) => {
@@ -3490,7 +3488,7 @@ export function VrOverlayView({
                                       : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
                                   }`}
                                 >
-                                  {item.label}
+                                  {tr(item.label)}
                                 </button>
                               );
                             })}
@@ -3510,7 +3508,7 @@ export function VrOverlayView({
                         className="glass-well flex min-h-[40px] cursor-pointer items-center justify-between gap-1.5 rounded-xl px-2.5 text-left transition-colors hover:border-white/20 disabled:pointer-events-none disabled:opacity-45"
                       >
                         <span className="truncate text-xs font-semibold text-zinc-200">
-                          自动应用
+                          {tr('自动应用')}
                         </span>
                         <span
                           aria-hidden="true"
@@ -3537,7 +3535,7 @@ export function VrOverlayView({
                         className="glass-well flex min-h-[40px] cursor-pointer items-center justify-between gap-1.5 rounded-xl px-2.5 text-left transition-colors hover:border-white/20 disabled:pointer-events-none disabled:opacity-45"
                       >
                         <span className="truncate text-xs font-semibold text-zinc-200">
-                          校准提示音
+                          {tr('校准提示音')}
                         </span>
                         <span
                           aria-hidden="true"
@@ -3570,7 +3568,7 @@ export function VrOverlayView({
                               : 'text-zinc-400 hover:text-zinc-200'
                           }`}
                         >
-                          精细步进
+                          {tr('精细步进')}
                         </button>
                         <button
                           type="button"
@@ -3581,7 +3579,7 @@ export function VrOverlayView({
                               : 'text-zinc-400 hover:text-zinc-200'
                           }`}
                         >
-                          快速步进
+                          {tr('快速步进')}
                         </button>
                       </div>
 
@@ -3592,7 +3590,7 @@ export function VrOverlayView({
                         className="glass-well inline-flex min-h-[30px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-bold text-zinc-200 transition-colors hover:bg-white/[0.08] disabled:pointer-events-none disabled:opacity-40"
                       >
                         <ArrowPathIcon className="size-3.5 text-zinc-400" />
-                        <span>重置微调</span>
+                        <span>{tr('重置微调')}</span>
                       </button>
                     </div>
 
@@ -3611,11 +3609,11 @@ export function VrOverlayView({
                             className="glass-well flex h-[36px] items-center gap-2 rounded-xl px-2.5"
                           >
                             <span className="w-[70px] shrink-0 text-xs font-semibold text-zinc-300">
-                              {axis.label}
+                              {tr(axis.label)}
                             </span>
                             <button
                               type="button"
-                              aria-label={`减小 ${axis.label}`}
+                              aria-label={msg('减小 {0}', tr(axis.label))}
                               disabled={!telemetryConnected || !spaceEnabled || val <= axis.min}
                               onClick={() =>
                                 void handleNudgeManual(
@@ -3635,11 +3633,11 @@ export function VrOverlayView({
                                 changed ? 'text-amber-300' : 'text-zinc-200'
                               }`}
                             >
-                              {formatted}
+                              {tr(formatted)}
                             </span>
                             <button
                               type="button"
-                              aria-label={`增大 ${axis.label}`}
+                              aria-label={msg('增大 {0}', tr(axis.label))}
                               disabled={!telemetryConnected || !spaceEnabled || val >= axis.max}
                               onClick={() =>
                                 void handleNudgeManual(
@@ -3666,7 +3664,7 @@ export function VrOverlayView({
                 /* Independent Top-Level Tab 2: Dedicated Driver Tracking Parameters Card */
                 <section className="glass-card flex shrink-0 flex-col gap-3 rounded-2xl p-3.5">
                   <div className="flex shrink-0 items-center justify-between gap-2">
-                    <span className="text-base font-bold text-white">驱动定位参数</span>
+                    <span className="text-base font-bold text-white">{tr('追踪设置')}</span>
                     <div className="glass-well inline-flex items-center gap-1 rounded-xl p-1">
                       <button
                         type="button"
@@ -3678,7 +3676,7 @@ export function VrOverlayView({
                             : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
                         }`}
                       >
-                        {TRACKING_PRESETS.pureStock.label}
+                        {tr(TRACKING_PRESETS.pureStock.label)}
                       </button>
                       <button
                         type="button"
@@ -3690,7 +3688,7 @@ export function VrOverlayView({
                             : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
                         }`}
                       >
-                        {TRACKING_PRESETS.balanced.label}
+                        {tr(TRACKING_PRESETS.balanced.label)}
                       </button>
                     </div>
                   </div>
@@ -3711,7 +3709,7 @@ export function VrOverlayView({
                     return (
                       <div className="flex flex-col gap-1.5">
                         <div className="flex min-h-[26px] items-center justify-between gap-2 px-0.5">
-                          <span className="text-xs font-semibold text-zinc-300">调参对象</span>
+                          <span className="text-xs font-semibold text-zinc-300">{tr('调参对象')}</span>
                           <div className="flex items-center gap-1.5">
                             {effectiveVrTuningTarget === 'global' ? (
                               vrCustomTuningCount > 0 && (
@@ -3719,7 +3717,7 @@ export function VrOverlayView({
                                   tone="sky"
                                   className="px-2 py-0.5 text-[10.5px] font-bold"
                                 >
-                                  {vrCustomTuningCount} 台独立
+                                  {vrCustomTuningCount} {tr('台独立')}
                                 </HBadge>
                               )
                             ) : resolvedVrTuning.isCustom ? (
@@ -3730,20 +3728,20 @@ export function VrOverlayView({
                                 className="inline-flex min-h-[26px] cursor-pointer items-center gap-1 rounded-lg bg-sky-400/15 px-2.5 text-[11px] font-bold text-sky-200 ring-1 ring-inset ring-sky-400/30 transition-colors hover:bg-sky-400/25 disabled:pointer-events-none disabled:opacity-40"
                               >
                                 <ArrowUturnLeftIcon className="size-3" />
-                                恢复全局
+                                {tr('恢复全局')}
                               </button>
                             ) : (
-                              <span className="text-[11px] text-zinc-400">跟随全局</span>
+                              <span className="text-[11px] text-zinc-400">{tr('跟随全局')}</span>
                             )}
                             <span className="font-mono text-[11px] tabular-nums text-zinc-400">
-                              {`${idx + 1} / ${vrTuningTargets.length}`}
+                              {tr(`${idx + 1} / ${vrTuningTargets.length}`)}
                             </span>
                           </div>
                         </div>
                         <div className="glass-well flex items-center gap-1.5 rounded-xl p-1">
                           <button
                             type="button"
-                            aria-label="上一个调参对象"
+                            aria-label={tr('上一个调参对象')}
                             disabled={!canCycle}
                             onClick={() => stepTuningTarget(-1)}
                             className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-white/[0.05] text-zinc-200 transition-colors hover:bg-white/[0.11] disabled:pointer-events-none disabled:opacity-30"
@@ -3752,15 +3750,17 @@ export function VrOverlayView({
                           </button>
                           <div className="min-w-0 flex-1 px-1 text-center">
                             <div className="truncate text-[13px] font-bold text-white">
-                              {currentTarget?.title || '全局默认'}
+                              {tr(currentTarget?.title || '全局默认')}
                             </div>
-                            <div className="truncate font-mono text-[10.5px] text-zinc-400">
-                              {currentTarget?.subtitle || ''}
-                            </div>
+                            {currentTarget?.subtitle && (
+                              <div className="truncate font-mono text-[10.5px] text-zinc-400">
+                                {tr(currentTarget.subtitle)}
+                              </div>
+                            )}
                           </div>
                           <button
                             type="button"
-                            aria-label="下一个调参对象"
+                            aria-label={tr('下一个调参对象')}
                             disabled={!canCycle}
                             onClick={() => stepTuningTarget(1)}
                             className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-white/[0.05] text-zinc-200 transition-colors hover:bg-white/[0.11] disabled:pointer-events-none disabled:opacity-30"
@@ -3772,11 +3772,11 @@ export function VrOverlayView({
                     );
                   })()}
 
-                  <p className="text-[11px] leading-snug text-zinc-300">
-                    {isVrTargetOutputExempt ? '当前设备已豁免前两项，仅追踪异常保护可调。' : TRACKING_SCOPE_NOTICE}
-                  </p>
+                  {isVrTargetOutputExempt && (
+                    <p className="text-xs text-zinc-300">{tr(TRACKING_EXEMPT_NOTICE)}</p>
+                  )}
                   {telemetryConnected && !driverSupportsIndependentSliders && (
-                    <p className="text-[11px] text-amber-300">请更新驱动并重启 SteamVR 后使用独立滑条。</p>
+                    <p className="text-[11px] text-amber-300">{tr('请更新驱动并重启 SteamVR 后使用独立滑条。')}</p>
                   )}
 
                   <div className="flex shrink-0 flex-col gap-2.5">
@@ -3802,7 +3802,6 @@ export function VrOverlayView({
                             void handleCommitTrackingSlider(spec.key, clamp(val + delta, 0, 100))
                           }
                         />
-                          <p className="mt-0.5 text-[10.5px] leading-snug text-zinc-400">{spec.description}</p>
                         </div>
                       );
                     })}
@@ -3814,18 +3813,18 @@ export function VrOverlayView({
                   <section className="glass-card flex shrink-0 flex-col gap-1.5 rounded-2xl p-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-2">
-                        <span className="text-base font-bold text-white">眼追面捕</span>
+                        <span className="text-base font-bold text-white">{tr('眼追面捕')}</span>
                         <span className="shrink-0 rounded bg-amber-400/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-300 ring-1 ring-inset ring-amber-300/30">
                           BETA
                         </span>
                         {activeFaceConfig.enabled && (
                           activeFaceConfig.paused ? (
                             <HBadge tone="amber" dot className="px-2 py-0.5 text-[11px] font-bold">
-                              已暂停
+                              {tr('已暂停')}
                             </HBadge>
                           ) : liveFt?.offHeadMuted ? (
                             <HBadge tone="amber" dot className="px-2 py-0.5 text-[11px] font-bold">
-                              摘头显闭眼
+                              {tr('摘头显闭眼')}
                             </HBadge>
                           ) : liveFt && liveFt.activeSource && liveFt.activeSource !== 'none' ? (
                             <span className="xjb-val-pill rounded-md px-1.5 py-0.5 font-mono text-[11px] font-bold tabular-nums">
@@ -3833,7 +3832,7 @@ export function VrOverlayView({
                             </span>
                           ) : (
                             <span className="rounded-md bg-white/[0.06] px-1.5 py-0.5 font-mono text-[11px] font-semibold text-zinc-400">
-                              待机监听
+                              {tr('待机监听')}
                             </span>
                           )
                         )}
@@ -3842,7 +3841,7 @@ export function VrOverlayView({
                         type="button"
                         role="switch"
                         aria-checked={activeFaceConfig.enabled}
-                        aria-label="启用内置眼追面捕引擎"
+                        aria-label={tr('启用内置眼追面捕引擎')}
                         onClick={() =>
                           updateVrFaceConfig(
                             { enabled: !activeFaceConfig.enabled },
@@ -3882,12 +3881,12 @@ export function VrOverlayView({
                         {activeFaceConfig.paused ? (
                           <>
                             <PlayIcon className="size-3.5 shrink-0" />
-                            <span>恢复输出</span>
+                            <span>{tr('恢复输出')}</span>
                           </>
                         ) : (
                           <>
                             <PauseIcon className="size-3.5 shrink-0" />
-                            <span>暂停输出</span>
+                            <span>{tr('暂停输出')}</span>
                           </>
                         )}
                       </button>
@@ -3904,14 +3903,14 @@ export function VrOverlayView({
                         className="glass-well inline-flex min-h-[32px] cursor-pointer items-center justify-center gap-1.5 rounded-xl text-xs font-bold text-zinc-100 transition-colors hover:bg-white/[0.08] disabled:pointer-events-none disabled:opacity-40"
                       >
                         <ArrowPathIcon className="size-3.5 shrink-0 text-[var(--xjb-accent)]" />
-                        <span>重扫模型</span>
+                        <span>{tr('重扫模型')}</span>
                       </button>
                     </div>
 
                     <div className="glass-well flex items-center justify-between gap-2 rounded-xl px-2.5 py-1">
                       <div className="flex min-w-0 flex-1 items-center gap-1.5">
                         <span className="truncate text-xs font-bold text-zinc-100">
-                          {liveFt?.avatarName || '未检测到模型'}
+                          {tr(liveFt?.avatarName || '未检测到模型')}
                         </span>
                         {liveFt && liveFt.totalAvatarParams > 0 && (
                           <span className="shrink-0 rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums text-zinc-300">
@@ -3932,7 +3931,7 @@ export function VrOverlayView({
                               : 'text-zinc-400 hover:text-zinc-200'
                           }`}
                         >
-                          全局
+                          {tr('全局')}
                         </button>
                         <button
                           type="button"
@@ -3947,7 +3946,7 @@ export function VrOverlayView({
                               : 'text-zinc-400 hover:text-zinc-200'
                           }`}
                         >
-                          <span>当前模型</span>
+                          <span>{tr('当前模型')}</span>
                           {hasFaceAvatarOverride && (
                             <span className="size-1.5 shrink-0 rounded-full bg-amber-400" />
                           )}
@@ -3959,7 +3958,7 @@ export function VrOverlayView({
                   <section className="glass-card flex shrink-0 flex-col gap-2 overflow-hidden rounded-2xl p-2.5">
                     <div
                       role="tablist"
-                      aria-label="眼追面捕参数视图"
+                      aria-label={tr('眼追面捕参数视图')}
                       className="glass-well grid shrink-0 grid-cols-3 gap-1 rounded-xl p-1"
                     >
                       <button
@@ -3973,7 +3972,7 @@ export function VrOverlayView({
                             : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
                         }`}
                       >
-                        通道开关
+                        {tr('通道开关')}
                       </button>
                       <button
                         type="button"
@@ -3986,7 +3985,7 @@ export function VrOverlayView({
                             : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
                         }`}
                       >
-                        灵敏微调
+                        {tr('灵敏微调')}
                       </button>
                       <button
                         type="button"
@@ -3999,7 +3998,7 @@ export function VrOverlayView({
                             : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
                         }`}
                       >
-                        <span>范围调整</span>
+                        <span>{tr('范围调整')}</span>
                         {totalCustomRangeCount > 0 && (
                           <span className="size-1.5 shrink-0 rounded-full bg-[var(--xjb-accent)]" />
                         )}
@@ -4032,7 +4031,7 @@ export function VrOverlayView({
                                 className="glass-well flex min-h-[36px] cursor-pointer items-center justify-between gap-1.5 rounded-xl px-2.5 text-left transition-colors hover:border-white/20 disabled:pointer-events-none disabled:opacity-45"
                               >
                                 <span className="truncate text-xs font-semibold text-zinc-200">
-                                  {sw.label}
+                                  {tr(sw.label)}
                                 </span>
                                 <span
                                   aria-hidden="true"
@@ -4056,9 +4055,9 @@ export function VrOverlayView({
                         {/* 3. 6 Anatomical Region Toggles (Shared 1:1 with Desktop 03 · 分区表情通道开关) */}
                         <div className="flex shrink-0 flex-col gap-1">
                           <div className="flex items-center justify-between gap-2 px-0.5">
-                            <span className="text-xs font-semibold text-zinc-300">分区表情通道</span>
+                            <span className="text-xs font-semibold text-zinc-300">{tr('分区表情通道')}</span>
                             <span className="font-mono text-[11px] tabular-nums text-zinc-400">
-                              {enabledFaceRegions}/6 开启
+                              {enabledFaceRegions}{tr('/6 开启')}
                             </span>
                           </div>
                           <div className="grid grid-cols-3 gap-1.5">
@@ -4080,7 +4079,7 @@ export function VrOverlayView({
                                       : 'bg-white/[0.03] text-zinc-500 line-through ring-1 ring-inset ring-white/[0.07]'
                                   }`}
                                 >
-                                  <span className="truncate">{item.label}</span>
+                                  <span className="truncate">{tr(item.label)}</span>
                                 </button>
                               );
                             })}
@@ -4092,11 +4091,11 @@ export function VrOverlayView({
                       <div className="flex flex-col gap-1.5">
                         <div className="flex shrink-0 items-center justify-between gap-2">
                           <span className="truncate text-xs font-semibold text-zinc-300">
-                            {faceTuningScope === 'avatar' && currentFaceAvatarId
+                            {tr(faceTuningScope === 'avatar' && currentFaceAvatarId
                               ? hasFaceAvatarOverride
                                 ? '当前模型 · 已定制'
                                 : '当前模型配置'
-                              : '全局默认配置'}
+                              : '全局默认配置')}
                           </span>
                           <div className="flex shrink-0 items-center gap-1.5">
                             {faceTuningScope === 'avatar' && hasFaceAvatarOverride && (
@@ -4115,7 +4114,7 @@ export function VrOverlayView({
                                 }}
                                 className="glass-well min-h-[26px] cursor-pointer rounded-lg px-2 text-[11px] font-bold text-amber-200 transition-colors hover:bg-white/[0.08] disabled:pointer-events-none disabled:opacity-40"
                               >
-                                清除覆盖
+                                {tr('清除覆盖')}
                               </button>
                             )}
                             <button
@@ -4138,7 +4137,7 @@ export function VrOverlayView({
                               className="glass-well inline-flex min-h-[26px] cursor-pointer items-center gap-1 rounded-lg px-2.5 text-[11.5px] font-bold text-zinc-200 transition-colors hover:bg-white/[0.08] disabled:pointer-events-none disabled:opacity-40"
                             >
                               <ArrowPathIcon className="size-3 text-zinc-400" />
-                              <span>恢复默认</span>
+                              <span>{tr('恢复默认')}</span>
                             </button>
                           </div>
                         </div>
@@ -4183,7 +4182,7 @@ export function VrOverlayView({
                         <div className="flex shrink-0 items-center justify-between gap-1.5">
                           <div
                             role="tablist"
-                            aria-label="形态行程分组"
+                            aria-label={tr('表情范围分组')}
                             className="inline-flex items-center gap-1 rounded-lg bg-black/25 p-0.5"
                           >
                             <button
@@ -4197,7 +4196,7 @@ export function VrOverlayView({
                                   : 'text-zinc-400 hover:text-zinc-200'
                               }`}
                             >
-                              <span>眼部行程</span>
+                              <span>{tr('眼部范围')}</span>
                               {eyeCustomRangeCount > 0 && (
                                 <span className="rounded bg-white/15 px-1 font-mono text-[10px] leading-tight">
                                   {eyeCustomRangeCount}
@@ -4215,7 +4214,7 @@ export function VrOverlayView({
                                   : 'text-zinc-400 hover:text-zinc-200'
                               }`}
                             >
-                              <span>面部行程</span>
+                              <span>{tr('面部范围')}</span>
                               {faceCustomRangeCount > 0 && (
                                 <span className="rounded bg-white/15 px-1 font-mono text-[10px] leading-tight">
                                   {faceCustomRangeCount}
@@ -4228,15 +4227,15 @@ export function VrOverlayView({
                             type="button"
                             disabled={!activeFaceConfig.enabled || totalCustomRangeCount === 0}
                             onClick={() =>
-                              commitVrFaceTuning({ shapeRanges: {} }, '已重置全部形态行程限幅')
+                              commitVrFaceTuning({ shapeRanges: {} }, '已重置表情范围')
                             }
                             className="glass-well inline-flex min-h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2.5 text-[11.5px] font-bold text-zinc-200 transition-colors hover:bg-white/[0.08] disabled:pointer-events-none disabled:opacity-40"
                           >
                             <ArrowUturnLeftIcon className="size-3 text-zinc-400" />
                             <span>
-                              {totalCustomRangeCount > 0
-                                ? `重置限幅 (${totalCustomRangeCount})`
-                                : '默认全行程'}
+                              {tr(totalCustomRangeCount > 0
+                                ? `重置范围 (${totalCustomRangeCount})`
+                                : '默认范围')}
                             </span>
                           </button>
                         </div>
@@ -4319,7 +4318,7 @@ export function VrOverlayView({
             <span className="size-2 rounded-full bg-[var(--xjb-accent)]" />
             <span>{activeDrag.label}</span>
             <span className="rounded-md bg-white/10 px-2 py-0.5 text-xs font-semibold text-emerald-300">
-              {hoverBodySlot ? `→ ${TARKOV_SLOT_BY_ID[hoverBodySlot].hudTitle}` : '拖至身体部位'}
+              {tr(hoverBodySlot ? `→ ${TARKOV_SLOT_BY_ID[hoverBodySlot].hudTitle}` : '拖至身体部位')}
             </span>
           </div>
         </div>

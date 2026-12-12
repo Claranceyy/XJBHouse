@@ -1,4 +1,7 @@
+import type { UpdateConfirmation } from './lib/updateConfirmation';
 import { hasTauri } from './runtime';
+import { createJobObserver } from './lib/jobObserver';
+import type { JobStatus } from './types';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -109,6 +112,8 @@ export async function callBridge<T = Record<string, unknown>>(
   return invoke<T>('xjb_bridge_invoke', { method, params });
 }
 
+export const hardwareJobs = createJobObserver(params => callBridge<JobStatus>('job.status', params));
+
 export async function toggleVrOverlay(enable: boolean): Promise<boolean> {
   if (!hasTauri()) return enable;
   return invoke<boolean>('xjb_toggle_vr_overlay', { enable });
@@ -217,6 +222,7 @@ export async function fetchAppChangelog(
 
 export async function downloadAndApplyUpdate(
   downloadUrl: string,
+  confirmation: UpdateConfirmation,
   channel: OtaChannelMode = 'auto',
   customMirror = '',
 ): Promise<void> {
@@ -266,7 +272,7 @@ export async function downloadAndApplyUpdate(
     }
     return;
   }
-  await invoke('xjb_apply_update', { downloadUrl, channel, customMirror });
+  await invoke('xjb_apply_update', { downloadUrl, channel, customMirror, confirmation });
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

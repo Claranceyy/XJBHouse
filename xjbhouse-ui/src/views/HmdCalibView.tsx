@@ -1,3 +1,5 @@
+import { tr } from '../i18n';
+import { ControlHelp } from '../components/ControlHelp';
 import { loadSharedBodyMap } from '../bodyMap';
 import {
   CALIB_SPEED_SPECS,
@@ -107,14 +109,14 @@ function calibQualityBadgeMeta(
   if (!effectiveEnabled || !telemetryConnected || !sc) return null;
   if (sc.state === 'sampling' || sc.state === 'computing' || sc.state === 'learning_mount') {
     if (!sc.needsMultiAxisHint) return null;
-    const hint = sc.qualityHint || '旋转方向偏单一，请补充上下俯仰与翻滚动作';
+    const hint = sc.qualityHint || '转动方向太少，请试试抬头、低头和左右歪头';
     const shortLabel = hint.includes('过快')
       ? '请放慢速度'
       : hint.includes('遮挡') || hint.includes('未就绪')
         ? '保持视野可见'
         : hint.includes('未同步')
           ? '请紧贴固定'
-          : '请多轴转动';
+          : '请换几个方向转动';
     return {
       label: shortLabel,
       tone: 'amber',
@@ -132,13 +134,13 @@ function calibQualityBadgeMeta(
 
   const details: string[] = [];
   if (typeof sc.qualityScore === 'number' && sc.qualityScore > 0) {
-    details.push(`评分 ${sc.qualityScore}`);
+    details.push(tr(`评分 ${sc.qualityScore}`));
   }
   if (typeof sc.axisCoveragePct === 'number' && sc.axisCoveragePct >= 0) {
-    details.push(`多轴覆盖 ${sc.axisCoveragePct}%`);
+    details.push(tr(`多轴覆盖 ${sc.axisCoveragePct}%`));
   }
   if (Number.isFinite(sc.rmsErrorMm) && sc.rmsErrorMm > 0) {
-    details.push(`残差 ${sc.rmsErrorMm.toFixed(2)} mm`);
+    details.push(tr(`残差 ${sc.rmsErrorMm.toFixed(2)} mm`));
   }
   const suffix = details.length > 0 ? `（${details.join(' · ')}）` : '';
 
@@ -147,25 +149,25 @@ function calibQualityBadgeMeta(
       return {
         label: '数据极佳',
         tone: 'emerald',
-        title: `${sc.qualityHint || '校准数据质量极佳，多轴覆盖充分'}${suffix}`,
+        title: `${tr(sc.qualityHint || '校准数据质量极佳，多轴覆盖充分')}${suffix}`,
       };
     case 'good':
       return {
         label: '数据良好',
         tone: 'sky',
-        title: `${sc.qualityHint || '校准数据质量良好，满足日常使用'}${suffix}`,
+        title: `${tr(sc.qualityHint || '校准数据质量良好，满足日常使用')}${suffix}`,
       };
     case 'fair':
       return {
         label: '数据一般',
         tone: 'amber',
-        title: `${sc.qualityHint || '数据质量一般，若大角度转头有晃动建议重校'}${suffix}`,
+        title: `${tr(sc.qualityHint || '数据质量一般，若大角度转头有晃动建议重校')}${suffix}`,
       };
     case 'poor':
       return {
         label: '数据偏弱',
         tone: 'rose',
-        title: `${sc.qualityHint || '数据质量偏弱，建议多方向缓慢转头后重校'}${suffix}`,
+        title: `${tr(sc.qualityHint || '数据质量偏弱，建议多方向缓慢转头后重校')}${suffix}`,
       };
     default:
       return null;
@@ -901,7 +903,7 @@ export function HmdCalibView({
     try {
       await persistSavedConfigPatch({ enabled: true, continuous: false });
       setCalibMinimized(false);
-      toast('已停止连续学习并切换至单次模式');
+      toast('已停止连续校准并切换至单次模式');
     } catch (e) {
       toast(String(e), true);
     }
@@ -1162,13 +1164,13 @@ export function HmdCalibView({
         : spaceCalib?.state === 'learning_mount'
           ? spaceCalib?.needsMultiAxisHint
             ? '请补充转头方向'
-            : '学习支架偏移'
+            : '测量支架偏移'
           : '校准动作要点';
   const motionGuideText =
     prepCountdown > 0
       ? isStaticRefHmd
         ? `请将「${selectedTargetLabel}」紧贴头显固定，倒计时结束后缓慢做左右转头、抬头低头与左右歪头。`
-        : `请单手将「${selectedRefLabel}」与「${selectedTargetLabel}」紧贴捏牢，倒计时结束后在胸前小范围缓慢三轴翻腕。`
+        : `请单手将「${selectedRefLabel}」与「${selectedTargetLabel}」紧贴捏牢，倒计时结束后在胸前慢慢左右转动、上下倾斜并翻转手腕。`
       : isSamplingOrComputing || spaceCalib?.state === 'learning_mount'
         ? spaceCalib?.qualityHint ||
           (spaceCalib?.state === 'learning_mount' || isStaticRefHmd
@@ -1226,13 +1228,13 @@ export function HmdCalibView({
       {/* 第一层：沉浸式头显视觉主场（居中大号头显图 + 顶部型号/手柄电量 + 底部无气泡一排参数） */}
       {!telemetryConnected || !resolvedHmd ? (
         <HCard className="relative flex flex-col items-center justify-center gap-3 overflow-hidden px-5 py-6 text-center">
-          <HmdProductStage hmd={null} alt="未检测到在线头显" online={false} hero />
+          <HmdProductStage hmd={null} alt={tr('未检测到在线头显')} online={false} hero />
           <div className="flex flex-wrap items-center justify-center gap-2">
             <span className="text-base font-bold text-zinc-900 dark:text-white">
-              未检测到在线头显
+              {tr('未检测到在线头显')}
             </span>
             <HBadge tone={steamvrRunning ? 'amber' : 'zinc'} dot={steamvrRunning}>
-              {!telemetryConnected ? '驱动未连接' : steamvrRunning ? '等待头显' : '未启动'}
+              {tr(!telemetryConnected ? '驱动未连接' : steamvrRunning ? '等待头显' : '未启动')}
             </HBadge>
           </div>
         </HCard>
@@ -1260,7 +1262,7 @@ export function HmdCalibView({
                 {resolvedHmd.serial && <span className="font-mono">{resolvedHmd.serial}</span>}
                 {resolvedHmd.serial && <span className="opacity-45">·</span>}
                 <span className="font-medium text-zinc-700 dark:text-zinc-200">
-                  {hmdConnMeta.sourceName}
+                  {tr(hmdConnMeta.sourceName)}
                 </span>
                 {hmdConnMeta.linkLabel && (
                   <>
@@ -1269,7 +1271,7 @@ export function HmdCalibView({
                       {hmdConnMeta.linkKind === 'wireless' && (
                         <WifiIcon className="size-3.5 text-[var(--xjb-accent)]" />
                       )}
-                      {hmdConnMeta.linkLabel}
+                      {tr(hmdConnMeta.linkLabel)}
                     </span>
                   </>
                 )}
@@ -1302,9 +1304,9 @@ export function HmdCalibView({
               return (
                 <div className="flex items-center gap-2 text-xs">
                   <span className={`size-2 shrink-0 rounded-full ${hmdDotCls}`} />
-                  <span className="font-medium text-zinc-500 dark:text-zinc-400">头显</span>
+                  <span className="font-medium text-zinc-500 dark:text-zinc-400">{tr('头显')}</span>
                   <span className="font-mono text-sm font-bold tabular-nums text-zinc-900 dark:text-white">
-                    {hmdBatLabel}
+                    {tr(hmdBatLabel)}
                   </span>
                 </div>
               );
@@ -1331,9 +1333,9 @@ export function HmdCalibView({
                   className="flex items-center gap-2 text-xs"
                 >
                   <span className={`size-2 shrink-0 rounded-full ${dotCls}`} />
-                  <span className="font-medium text-zinc-500 dark:text-zinc-400">{roleTxt}</span>
+                  <span className="font-medium text-zinc-500 dark:text-zinc-400">{tr(roleTxt)}</span>
                   <span className="font-mono text-sm font-bold tabular-nums text-zinc-900 dark:text-white">
-                    {batText}
+                    {tr(batText)}
                   </span>
                 </div>
               );
@@ -1343,68 +1345,68 @@ export function HmdCalibView({
           {/* 底部一排无气泡 5 格通栏头显硬件参数条（仅用极细竖向分隔线区分） */}
           <div className="relative z-[1] grid grid-cols-2 gap-y-3 border-t border-zinc-900/[0.08] pt-3.5 sm:grid-cols-5 sm:gap-y-0 sm:divide-x sm:divide-zinc-900/[0.08] dark:border-white/[0.09] dark:sm:divide-white/[0.09]">
             <div className="min-w-0 sm:px-3 sm:text-center">
-              <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">刷新率</div>
+              <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{tr('刷新率')}</div>
               <div className="mt-0.5 font-mono text-[15px] font-bold tabular-nums text-zinc-900 dark:text-white">
-                {resolvedHmd.refreshHz !== null && Number.isFinite(resolvedHmd.refreshHz)
+                {tr(resolvedHmd.refreshHz !== null && Number.isFinite(resolvedHmd.refreshHz)
                   ? `${
                       Number.isInteger(resolvedHmd.refreshHz)
                         ? resolvedHmd.refreshHz
                         : resolvedHmd.refreshHz.toFixed(1)
                     } Hz`
-                  : '--'}
+                  : '--')}
               </div>
             </div>
 
             <div className="min-w-0 sm:px-3 sm:text-center">
               <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                单眼分辨率
+                {tr('单眼分辨率')}
               </div>
               <div className="mt-0.5 truncate font-mono text-[15px] font-bold tabular-nums text-zinc-900 dark:text-white">
-                {resolvedHmd.renderWidth && resolvedHmd.renderHeight
+                {tr(resolvedHmd.renderWidth && resolvedHmd.renderHeight
                   ? `${resolvedHmd.renderWidth} × ${resolvedHmd.renderHeight}`
                   : resolvedHmd.valid
                     ? '追踪正常'
-                    : resolvedHmd.result || '等待定位'}
+                    : resolvedHmd.result || '等待定位')}
               </div>
             </div>
 
             <div className="min-w-0 sm:px-3 sm:text-center">
               <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                瞳距 IPD
+                {tr('瞳距 IPD')}
               </div>
               <div className="mt-0.5 font-mono text-[15px] font-bold tabular-nums text-zinc-900 dark:text-white">
-                {resolvedHmd.ipdMm !== null && Number.isFinite(resolvedHmd.ipdMm)
+                {tr(resolvedHmd.ipdMm !== null && Number.isFinite(resolvedHmd.ipdMm)
                   ? `${resolvedHmd.ipdMm.toFixed(1)} mm`
-                  : '--'}
+                  : '--')}
               </div>
             </div>
 
             <div className="min-w-0 sm:px-3 sm:text-center">
               <div
                 className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400"
-                title="OpenVR Vsync 至屏幕发光预测延迟（串流头显包含链路预测延迟）"
+                title={tr('OpenVR Vsync 至屏幕发光预测延迟（串流头显包含链路预测延迟）')}
               >
-                {hmdConnMeta.isStreaming ? '串流延迟' : '显示延迟'}
+                {tr(hmdConnMeta.isStreaming ? '串流延迟' : '显示延迟')}
               </div>
               <div className="mt-0.5 font-mono text-[15px] font-bold tabular-nums text-zinc-900 dark:text-white">
-                {typeof resolvedHmd.displayLatencyMs === 'number' &&
+                {tr(typeof resolvedHmd.displayLatencyMs === 'number' &&
                 Number.isFinite(resolvedHmd.displayLatencyMs)
                   ? `${resolvedHmd.displayLatencyMs.toFixed(1)} ms`
-                  : '--'}
+                  : '--')}
               </div>
             </div>
 
             <div className="col-span-2 min-w-0 sm:col-span-1 sm:px-2.5 sm:text-center">
               <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                空间坐标
+                {tr('空间坐标')}
               </div>
               <div className="mt-0.5 truncate font-mono text-[13.5px] font-bold tabular-nums text-zinc-900 dark:text-white">
-                {resolvedHmd.valid &&
+                {tr(resolvedHmd.valid &&
                 Array.isArray(resolvedHmd.p) &&
                 resolvedHmd.p.length >= 3 &&
                 resolvedHmd.p.every(Number.isFinite)
                   ? `[${resolvedHmd.p[0].toFixed(2)}, ${resolvedHmd.p[1].toFixed(2)}, ${resolvedHmd.p[2].toFixed(2)}] m`
-                  : '--'}
+                  : '--')}
               </div>
             </div>
           </div>
@@ -1418,7 +1420,7 @@ export function HmdCalibView({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center gap-2">
-              <span className="text-sm font-bold text-zinc-900 dark:text-white">空间校准</span>
+              <span className="text-sm font-bold text-zinc-900 dark:text-white">{tr('空间校准')}</span>
               <HBetaBadge />
             </div>
 
@@ -1442,8 +1444,8 @@ export function HmdCalibView({
 
           <div className="flex flex-wrap items-center gap-2.5">
             {spaceEnabled && qualityMeta && (
-              <HBadge tone={qualityMeta.tone} dot title={qualityMeta.title}>
-                {qualityMeta.label}
+              <HBadge tone={qualityMeta.tone} dot title={tr(qualityMeta.title)}>
+                {tr(qualityMeta.label)}
               </HBadge>
             )}
             <div
@@ -1452,15 +1454,11 @@ export function HmdCalibView({
                   ? 'border-l border-zinc-900/[0.08] pl-2.5 dark:border-white/10'
                   : ''
               }`}
-              title={
-                spaceEnabled
-                  ? '关闭内置空间校准（保留历史校准数据并切回纯净直通）'
-                  : '开启内置空间校准'
-              }
             >
               <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                {spaceEnabled ? '已开启' : '已关闭'}
+                {tr(spaceEnabled ? '已开启' : '已关闭')}
               </span>
+              <ControlHelp label="内置空间校准" text="将追踪器和头显的空间对齐。关闭后暂停使用校准结果，已保存的数据会保留。" />
               <HSwitch
                 ariaLabel="内置空间校准"
                 checked={spaceEnabled}
@@ -1482,13 +1480,13 @@ export function HmdCalibView({
               <>
                 <div className="space-y-1.5">
                   <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                    头顶追踪器
+                    {tr('头顶追踪器')}
                   </label>
                   <HSelect
                     value={effectiveDeviceSerial}
                     options={deviceOptions}
                     onChange={(v) => void handleChangeDeviceSerial(v)}
-                    placeholder="暂无可用追踪器"
+                    placeholder={tr('暂无可用追踪器')}
                     disabled={!spaceEnabled || modeSwitchLocked}
                   />
                 </div>
@@ -1496,7 +1494,8 @@ export function HmdCalibView({
                 <div className="glass-well flex items-center justify-between gap-3 rounded-xl px-3.5 py-2">
                   <div className="min-w-0 flex-1">
                     <HSwitchRow
-                      label="游戏中隐藏该追踪器"
+                      label="在游戏中隐藏此追踪器"
+                      help="头显上的追踪器仍用于校准，但游戏不会把它当作身体上的追踪器。"
                       checked={hideHeadTracker}
                       disabled={!spaceEnabled}
                       onChange={(v) => void handleToggleHideTracker(v)}
@@ -1508,7 +1507,7 @@ export function HmdCalibView({
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                    参考设备
+                    {tr('参考设备')}
                   </label>
                   <HSelect
                     value={effectiveRefSerial}
@@ -1517,27 +1516,27 @@ export function HmdCalibView({
                       void persistSavedConfigPatch({ refSerial: v })
                         .then(() => setRefSerial(v)).catch((e) => toast(String(e), true));
                     }}
-                    placeholder="暂无参考设备"
+                    placeholder={tr('暂无参考设备')}
                     disabled={!spaceEnabled || modeSwitchLocked}
                   />
                 </div>
 
                 <div className="space-y-1.5">
                   <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                    目标设备
+                    {tr('目标设备')}
                   </label>
                   <HSelect
                     value={effectiveDeviceSerial}
                     options={deviceOptions}
                     onChange={(v) => void handleChangeDeviceSerial(v)}
-                    placeholder="暂无目标设备"
+                    placeholder={tr('暂无目标设备')}
                     disabled={!spaceEnabled || modeSwitchLocked}
                   />
                 </div>
 
                 <div className="space-y-1.5">
                   <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                    采样档位
+                    {tr('采样档位')}
                   </label>
                   <HSelect
                     value={speed}
@@ -1552,7 +1551,7 @@ export function HmdCalibView({
 
                 <div className="space-y-1.5">
                   <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                    准备倒计时
+                    {tr('准备倒计时')}
                   </label>
                   <HSelect
                     value={countdownSec}
@@ -1569,18 +1568,18 @@ export function HmdCalibView({
           <div className="flex flex-col justify-between gap-3 lg:col-span-5 lg:border-l lg:border-zinc-900/[0.08] lg:pl-4 dark:lg:border-white/10">
             <div className="grid grid-cols-2 gap-2.5">
               <div className="glass-well min-w-0 rounded-xl px-3.5 py-2.5">
-                <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">拟合残差</div>
+                <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">{tr('拟合残差')}</div>
                 <div className="mt-0.5 font-mono text-base font-bold tabular-nums text-zinc-900 dark:text-white">
-                  {spaceCalib &&
+                  {tr(spaceCalib &&
                   (spaceCalib.active || spaceCalib.rmsErrorMm > 0) &&
                   Number.isFinite(spaceCalib.rmsErrorMm)
                     ? `${spaceCalib.rmsErrorMm.toFixed(2)} mm`
-                    : '--'}
+                    : '--')}
                 </div>
               </div>
 
               <div className="glass-well min-w-0 rounded-xl px-3.5 py-2.5">
-                <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">房间 ID</div>
+                <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">{tr('房间 ID')}</div>
                 <div
                   className="mt-0.5 truncate font-mono text-base font-bold text-zinc-900 dark:text-white"
                   title={spaceCalib?.roomId || liveState?.room?.id || '--'}
@@ -1600,7 +1599,7 @@ export function HmdCalibView({
                     onClick={() => setCalibMinimized(false)}
                   >
                     <ArrowPathIcon className="size-4 animate-spin" />
-                    展开校准进度 ({samplesCollected}/{samplesTarget})
+                    {tr('展开校准进度 (')}{samplesCollected}/{samplesTarget})
                   </HButton>
                 ) : (
                   <HButton
@@ -1611,14 +1610,14 @@ export function HmdCalibView({
                     onClick={() => void handleResetMount()}
                   >
                     <ArrowPathIcon className="size-4" />
-                    重新学习偏移
+                    {tr('重新测量偏移')}
                   </HButton>
                 )
               ) : prepCountdown > 0 ? (
                 <div className="flex items-center gap-2">
                   <div className="glass-well flex flex-1 items-center justify-between rounded-xl px-3.5 py-2 text-xs">
                     <span className="font-semibold text-amber-800 dark:text-amber-200">
-                      准备开始采样
+                      {tr('准备开始采样')}
                     </span>
                     <span className="font-mono font-bold tabular-nums text-zinc-900 dark:text-white">
                       {prepCountdown}s
@@ -1626,14 +1625,14 @@ export function HmdCalibView({
                   </div>
                   <HButton variant="danger" size="md" onClick={() => void handleCancelStatic()}>
                     <StopIcon className="size-4" />
-                    取消
+                    {tr('取消')}
                   </HButton>
                 </div>
               ) : isSamplingOrComputing ? (
                 <div className="flex items-center gap-2">
                   <div className="glass-well flex min-w-0 flex-1 items-center gap-2.5 rounded-xl px-3 py-2 text-xs">
                     <span className="shrink-0 font-semibold text-zinc-900 dark:text-white">
-                      {isComputing ? '解算中' : '采样中'}
+                      {tr(isComputing ? '计算中' : '采样中')}
                     </span>
                     <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-zinc-900/12 dark:bg-white/10">
                       <div
@@ -1648,7 +1647,7 @@ export function HmdCalibView({
                   </div>
                   <HButton variant="danger" size="md" onClick={() => void handleCancelStatic()}>
                     <StopIcon className="size-4" />
-                    取消
+                    {tr('取消')}
                   </HButton>
                 </div>
               ) : (
@@ -1665,7 +1664,7 @@ export function HmdCalibView({
                   onClick={handleStartStaticClick}
                 >
                   <PlayIcon className="size-4" />
-                  {spaceCalib?.active ? '重新校准' : '开始校准'}
+                  {tr(spaceCalib?.active ? '重新校准' : '开始校准')}
                 </HButton>
               )}
 
@@ -1675,7 +1674,7 @@ export function HmdCalibView({
                   className="flex items-start gap-2 rounded-xl bg-rose-500/[0.08] px-3 py-1.5 text-xs font-medium text-rose-800 ring-1 ring-inset ring-rose-600/20 dark:bg-rose-400/[0.09] dark:text-rose-200 dark:ring-rose-400/25"
                 >
                   <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-rose-600 dark:text-rose-300" />
-                  <span className="leading-relaxed">{spaceCalib?.lastError}</span>
+                  <span className="leading-relaxed">{tr(spaceCalib?.lastError)}</span>
                 </div>
               </HCollapse>
             </div>
@@ -1704,8 +1703,8 @@ export function HmdCalibView({
                 }`}
               />
               <div className="min-w-0 leading-relaxed">
-                <span className="mr-1.5 font-semibold">{motionGuideTitle}：</span>
-                <span>{motionGuideText}</span>
+                <span className="mr-1.5 font-semibold">{tr(motionGuideTitle)}：</span>
+                <span>{tr(motionGuideText)}</span>
               </div>
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-1.5 pl-4 sm:pl-0">
@@ -1714,7 +1713,7 @@ export function HmdCalibView({
                   key={tag}
                   className="rounded-md bg-black/[0.05] px-2 py-0.5 text-[11px] font-medium text-zinc-700 dark:bg-white/[0.08] dark:text-zinc-200"
                 >
-                  {tag}
+                  {tr(tag)}
                 </span>
               ))}
             </div>
@@ -1726,10 +1725,11 @@ export function HmdCalibView({
           <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
             <div className="flex items-center gap-2.5">
               <span className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                自动应用上次校准
+                {tr('自动应用上次校准')}
               </span>
+              <ControlHelp label="自动应用上次校准" text="下次启动时自动使用已保存的校准结果。移动过基站或更换了追踪器后，请重新校准。" />
               <HSwitch
-                ariaLabel="自动应用已保存的校准"
+                ariaLabel="自动应用上次校准"
                 checked={autoApply}
                 disabled={!spaceEnabled}
                 onChange={(v) => void handleSetEnabled(spaceEnabled, v)}
@@ -1738,8 +1738,9 @@ export function HmdCalibView({
 
             <div className="flex items-center gap-2.5">
               <span className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                校准提示音
+                {tr('校准提示音')}
               </span>
+              <ControlHelp label="校准提示音" text="校准时播放声音提示，戴着头显也能听到。关闭后仍可查看画面提示。" />
               <HSwitch
                 ariaLabel="校准提示音"
                 checked={soundEnabled}
@@ -1751,14 +1752,14 @@ export function HmdCalibView({
 
           {extRestorableWhenEnabled && (
             <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
-              <span>已停用外部 SpaceCalibrator</span>
+              <span>{tr('已停用外部 SpaceCalibrator')}</span>
               <HButton
                 variant="ghost"
                 size="xs"
                 disabled={effectiveTogglingExt}
                 onClick={() => void handleSetExternalEnabled(true)}
               >
-                {effectiveTogglingExt ? '恢复中...' : '恢复启用'}
+                {tr(effectiveTogglingExt ? '恢复中...' : '恢复启用')}
               </HButton>
             </div>
           )}
@@ -1779,14 +1780,14 @@ export function HmdCalibView({
             className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left"
           >
             <AdjustmentsHorizontalIcon className="size-4 shrink-0 text-zinc-500 dark:text-zinc-400" />
-            <span className="text-sm font-bold text-zinc-900 dark:text-white">手动空间微调</span>
+            <span className="text-sm font-bold text-zinc-900 dark:text-white">{tr('手动空间微调')}</span>
             {hasManualOffset ? (
               <HBadge tone="amber" dot className="font-mono tabular-nums">
-                {manualSummary}
+                {tr(manualSummary)}
               </HBadge>
             ) : (
               <span className="truncate font-mono text-xs text-zinc-400 dark:text-zinc-500">
-                {manualSummary}
+                {tr(manualSummary)}
               </span>
             )}
           </button>
@@ -1800,7 +1801,7 @@ export function HmdCalibView({
                 onClick={() => void handleResetManual()}
               >
                 <ArrowPathIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
-                重置微调
+                {tr('重置微调')}
               </HButton>
             )}
             <button
@@ -1809,7 +1810,7 @@ export function HmdCalibView({
               onClick={toggleManualExpanded}
               className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-900/[0.05] hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-white/[0.07] dark:hover:text-white"
             >
-              <span>{manualExpanded ? '收起' : '展开'}</span>
+              <span>{tr(manualExpanded ? '收起' : '展开')}</span>
               <ChevronDownIcon
                 className={`size-4 transition-transform duration-200 ${
                   manualExpanded ? 'rotate-180' : ''
@@ -1846,12 +1847,13 @@ export function HmdCalibView({
             <div className="grid grid-cols-1 gap-x-6 gap-y-3 md:grid-cols-2">
               <div className="space-y-2.5">
                 <div className="text-[11px] font-semibold tracking-wide text-zinc-400 dark:text-zinc-500">
-                  位置偏移
+                  {tr('位置偏移')}
                 </div>
                 {SPACE_CALIB_MANUAL_AXES.filter((a) => a.group === 'position').map((axis) => (
                   <HSlider
                     key={axis.key}
                     label={axis.label}
+                    help={axis.help}
                     value={manualDraft[axis.key]}
                     min={axis.min}
                     max={axis.max}
@@ -1873,12 +1875,13 @@ export function HmdCalibView({
 
               <div className="space-y-2.5">
                 <div className="text-[11px] font-semibold tracking-wide text-zinc-400 dark:text-zinc-500">
-                  角度偏转
+                  {tr('角度偏转')}
                 </div>
                 {SPACE_CALIB_MANUAL_AXES.filter((a) => a.group === 'rotation').map((axis) => (
                   <HSlider
                     key={axis.key}
                     label={axis.label}
+                    help={axis.help}
                     value={manualDraft[axis.key]}
                     min={axis.min}
                     max={axis.max}
@@ -1904,6 +1907,7 @@ export function HmdCalibView({
                 <HSlider
                   key={axis.key}
                   label={axis.label}
+                  help={axis.help}
                   value={manualDraft[axis.key]}
                   min={axis.min}
                   max={axis.max}

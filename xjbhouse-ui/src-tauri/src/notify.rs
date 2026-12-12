@@ -1,5 +1,6 @@
-use crate::bridge::NativeBridge;
+use crate::{body_map, bridge::NativeBridge};
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Manager};
 
@@ -41,6 +42,79 @@ fn desktop_notify_disabled_by_env() -> bool {
         .unwrap_or(false)
 }
 
+pub enum Notice<'a> {
+    FromUi(String, String, Option<String>),
+    DriverReplaced,
+    DriverOutdated,
+    Update(&'a str),
+    Interference { short_id: &'a str, avg_loss: f64 },
+}
+
+fn notification_language(path: &Path) -> Option<usize> {
+    let settings = body_map::load(path).ok()??;
+    match settings.get("locale")?.as_str()? {
+        "en" => Some(0),
+        "ja" => Some(1),
+        "ko" => Some(2),
+        _ => None,
+    }
+}
+
+impl Notice<'_> {
+    fn render(self, path: &Path) -> (String, String, Option<String>) {
+        // Only read the shared preference for a native alert that will actually be sent.
+        // A UI notification is already localized and may contain arbitrary user text.
+        let column = match self {
+            Self::FromUi(..) => None,
+            _ => notification_language(path),
+        };
+        let tr = |key: &'static str| {
+            static CATALOG: OnceLock<serde_json::Value> = OnceLock::new();
+            column
+                .and_then(|i| {
+                    CATALOG
+                        .get_or_init(|| {
+                            serde_json::from_str(include_str!("../../src/i18n/native.json"))
+                                .unwrap_or_default()
+                        })
+                        .get(key)?
+                        .get(i)?
+                        .as_str()
+                })
+                .filter(|text| !text.is_empty())
+                .unwrap_or(key)
+        };
+        match self {
+            Self::FromUi(title, body, vr) => (title, body, vr),
+            Self::DriverReplaced => (
+                tr("XJBHouse · 定位驱动需要修复").into(),
+                tr("XJB 定位驱动已被替换。点击打开「驱动」页，修复后再刷写固件。").into(),
+                Some(tr("XJB 定位驱动已被替换，请在电脑端「驱动」页点「修复驱动」").into()),
+            ),
+            Self::DriverOutdated => (
+                tr("XJBHouse · 定位驱动需要更新").into(),
+                tr("XJB 定位驱动需要更新。点击打开「驱动」页，更新后请重启 SteamVR。").into(),
+                Some(tr("请在电脑端「驱动」页点「更新驱动」，再重启 SteamVR").into()),
+            ),
+            Self::Update(version) => (
+                tr("发现新版本 {0}").replace("{0}", version),
+                tr("点击打开「驱动」页查看更新。确认更新后，XJBHouse 会重启。").into(),
+                Some(tr("XJBHouse 发现新版本 {0}，请在电脑端「驱动」页查看更新").replace("{0}", version)),
+            ),
+            Self::Interference { short_id, avg_loss } => {
+                let loss = format!("{avg_loss:.0}");
+                (
+                    tr("Doorman 接收器 {0} 检测到近场射频干扰").replace("{0}", short_id),
+                    tr("近场信号良好但平均丢包达 {0}%，建议远离路由器、USB 3.0 端口及无线音箱，点击查看信道分析。")
+                        .replace("{0}", &loss),
+                    Some(tr("Doorman 接收器 {0} 检测到近场 2.4GHz 干扰（丢包 {1}%），请远离路由器或 USB 3.0 端口")
+                        .replace("{1}", &loss).replace("{0}", short_id)),
+                )
+            }
+        }
+    }
+}
+
 pub fn copy_utf16_trunc(dst: &mut [u16], text: &str) {
     dst.fill(0);
     if dst.len() <= 1 {
@@ -69,9 +143,7 @@ pub fn notify_user(
     bridge: &NativeBridge,
     vr_running: bool,
     suppress_desktop: bool,
-    title: &str,
-    body: &str,
-    vr_text: Option<&str>,
+    notice: Notice<'_>,
     persistent_vr: bool,
     dedupe_key: Option<&str>,
     target_tab: Option<&str>,
@@ -82,20 +154,23 @@ pub fn notify_user(
         }
     }
 
+    let desktop = !suppress_desktop && !desktop_notify_disabled_by_env();
+    if !vr_running && !desktop {
+        return false;
+    }
+    let (title, body, vr_text) = notice.render(&body_map::path());
     let mut dispatched = false;
 
     if vr_running {
         let text = vr_text
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
+            .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("{}：{}", title.trim(), body.trim()));
-        if bridge.vr_notify(&text, persistent_vr) {
+        if bridge.vr_notify(text.trim(), persistent_vr) {
             dispatched = true;
         }
     }
 
-    if !suppress_desktop && !desktop_notify_disabled_by_env() {
+    if desktop {
         let overlay_mode = app
             .and_then(|a| {
                 a.try_state::<crate::AppState>()
@@ -103,8 +178,6 @@ pub fn notify_user(
             })
             .unwrap_or(true);
         let app_clone = app.cloned();
-        let title_s = title.to_string();
-        let body_s = body.to_string();
         let tab_s = target_tab.map(str::to_string);
         if std::thread::Builder::new()
             .name("xjbhouse-notify".to_string())
@@ -112,8 +185,8 @@ pub fn notify_user(
                 show_desktop_notification_sync(
                     app_clone.as_ref(),
                     overlay_mode,
-                    &title_s,
-                    &body_s,
+                    &title,
+                    &body,
                     tab_s.as_deref(),
                 );
             })
@@ -129,8 +202,7 @@ pub fn notify_user(
 /// Synchronous desktop notification helper used by CLI `--check` mode so the process
 /// remains alive while the Windows notification balloon is displayed and clickable.
 pub fn notify_desktop_blocking(
-    title: &str,
-    body: &str,
+    notice: Notice<'_>,
     dedupe_key: Option<&str>,
     target_tab: Option<&str>,
 ) -> bool {
@@ -142,7 +214,8 @@ pub fn notify_desktop_blocking(
     if desktop_notify_disabled_by_env() {
         return false;
     }
-    show_desktop_notification_sync(None, true, title, body, target_tab)
+    let (title, body, _) = notice.render(&body_map::path());
+    show_desktop_notification_sync(None, true, &title, &body, target_tab)
 }
 
 pub const NOTIFY_HOST_CLASS_NAME: &str = "XJBHouseNotifyWnd";
@@ -386,6 +459,56 @@ fn show_desktop_notification_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_alerts_follow_the_shared_language_and_preserve_values() {
+        let path = std::env::temp_dir().join(format!(
+            "xjb-notify-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let render = || {
+            [
+                Notice::DriverReplaced,
+                Notice::DriverOutdated,
+                Notice::Update("1.2.3"),
+                Notice::Interference { short_id: "A1B2", avg_loss: 22.8 },
+            ]
+            .map(|notice| {
+                let (title, body, vr) = notice.render(&path);
+                assert!(title.encode_utf16().count() < 64);
+                assert!(body.encode_utf16().count() < 256);
+                [title, body, vr.unwrap()]
+            })
+        };
+        let chinese = render();
+        assert_eq!(chinese[2][0], "发现新版本 1.2.3");
+        assert_eq!(chinese[3][2], "Doorman 接收器 A1B2 检测到近场 2.4GHz 干扰（丢包 23%），请远离路由器或 USB 3.0 端口");
+        for (lang, marker) in [
+            ("en", "Tracking driver"),
+            ("ja", "ドライバー"),
+            ("ko", "드라이버"),
+        ] {
+            let data = serde_json::json!({"slots": {}, "locale": lang});
+            std::fs::write(&path, data.to_string()).unwrap();
+            let result = render();
+            assert!(result[0][0].contains(marker));
+            for (text, original) in result.iter().flatten().zip(chinese.iter().flatten()) {
+                assert_ne!(text, original, "{lang}: {text}");
+                assert!(!text.contains("{0}") && !text.contains("{1}"));
+            }
+            assert!(result[2][0].contains("1.2.3") && result[2][2].contains("1.2.3"));
+            assert!(result[3][0].contains("A1B2") && result[3][2].contains("A1B2"));
+            assert!(result[3][1].contains("23%") && result[3][2].contains("23%"));
+            let custom = Notice::FromUi("用户输入".into(), "raw {0}".into(), None);
+            assert_eq!(custom.render(&path), ("用户输入".into(), "raw {0}".into(), None));
+        }
+        for invalid in [r#"{"slots":{},"locale":"zh"}"#, r#"{"slots":{},"locale":"other"}"#, "{"] {
+            std::fs::write(&path, invalid).unwrap();
+            assert_eq!(render(), chinese);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn dedupe_blocks_duplicates_and_allows_distinct_or_empty_keys() {

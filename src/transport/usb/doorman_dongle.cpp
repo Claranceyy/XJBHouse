@@ -2643,7 +2643,7 @@ void DoormanDongle::BeginRadioUpdate(int slot, double now) {
   }
   // Canonical lock acquisition order: cross-process exclusive FirmwareFlashLock FIRST, then FirmwareActivity.
   auto flashLock = std::make_shared<lh::platform::FirmwareFlashLock>();
-  if (!flashLock->TryAcquire()) {
+  if (!flashLock->TryAcquire() || lh::platform::FirmwareUpdaterRunning()) {
     job.state = RadioUpdateState::WaitingForDevice;
     job.nextLockTryT = now + 1.0;
     if (!job.lockWaitLogged) {

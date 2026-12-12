@@ -13,7 +13,7 @@
 #include "common/doorman_channel_settings.hpp"
 #include "common/slimevr_flash.hpp"
 #include "drives.hpp"
-#include "platform/platform.hpp"
+#include "platform/firmware_access.hpp"
 #include "radio.hpp"
 #include "receiver_update.hpp"
 #include "system.hpp"
@@ -449,8 +449,8 @@ TEST(FirmwareFlashLockTest, StrictlyExclusiveSameThreadAndCrossThreadUntilReleas
 }
 
 TEST(FirmwareFlashLockTest, StandaloneReceiverUpdateRefusesWhenExternalFlashLockIsHeld) {
-  lh::platform::FirmwareFlashLock externalLock;
-  ASSERT_TRUE(externalLock.TryAcquire());
+  auto externalLock = lh::platform::OfflineFlash::Reserve();
+  ASSERT_TRUE(externalLock);
 
   ReceiverBootloader target;
   std::string err;
@@ -461,12 +461,12 @@ TEST(FirmwareFlashLockTest, StandaloneReceiverUpdateRefusesWhenExternalFlashLock
         enterCalled = true;
         return false;
       },
-      &target, &err, /*callerHoldsFlashLock=*/false);
+      &target, &err);
   EXPECT_FALSE(okBlocked);
   EXPECT_FALSE(enterCalled);
   EXPECT_NE(err.find("并发写入"), std::string::npos);
 
-  // When callerHoldsFlashLock == true (e.g. inside BackgroundJob / Job), it proceeds without self-deadlock.
+  // A real reservation from the caller avoids self-deadlock.
   err.clear();
   const bool okBypassedLock = EnterReceiverBootloader(
       /*nordic=*/true, "nrf52840", "TESTSERIAL", "",
@@ -475,7 +475,7 @@ TEST(FirmwareFlashLockTest, StandaloneReceiverUpdateRefusesWhenExternalFlashLock
         if (e) *e = "simulated-enter-abort";
         return false;
       },
-      &target, &err, /*callerHoldsFlashLock=*/true);
+      &target, &err, externalLock);
   EXPECT_FALSE(okBypassedLock);
   EXPECT_TRUE(enterCalled);
   EXPECT_EQ(err, "simulated-enter-abort");

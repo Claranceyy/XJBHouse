@@ -1,3 +1,4 @@
+import { tr } from '../i18n';
 import React, { useEffect, useMemo, useState } from 'react';
 import { Dialog, DialogBackdrop, DialogPanel, DialogTitle } from '@headlessui/react';
 import {
@@ -7,7 +8,8 @@ import {
 } from '@heroicons/react/20/solid';
 import {
   TRACKING_DIMENSIONS,
-  TRACKING_SCOPE_NOTICE,
+  TRACKING_EXEMPT_NOTICE,
+  trackingSliderHelp,
   exemptTrackingValue,
   TRACKING_PRESETS,
   clampTrackingPercent,
@@ -74,6 +76,7 @@ function ModalSliderRow({
     <div onPointerCancel={() => setDraft(null)}>
       <HSlider
         label={spec.label}
+        help={trackingSliderHelp(spec, true, disabled, tr)}
         value={displayValue}
         min={0}
         max={100}
@@ -83,7 +86,6 @@ function ModalSliderRow({
         onChange={setDraft}
         onCommit={(v) => void commit(v)}
       />
-      <p className="mt-1 text-[10.5px] leading-snug text-zinc-500 dark:text-zinc-400">{spec.description}</p>
     </div>
   );
 }
@@ -213,18 +215,18 @@ export function TrackerTuningModal({
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <DialogTitle className="text-[14.5px] font-bold tracking-tight text-zinc-900 dark:text-white">
-                      独立定位参数
+                      {tr('单台设备追踪设置')}
                     </DialogTitle>
                     {target?.partLabel && (
                       <HBadge tone="emerald" className="px-2 py-0.5 text-[11px] font-bold">
-                        ({target.partLabel})
+                        ({tr(target.partLabel)})
                       </HBadge>
                     )}
                   </div>
                   <div className="mt-0.5 flex items-center gap-1.5 truncate font-mono text-[11.5px] text-zinc-500 dark:text-zinc-400">
                     {target?.badge && (
                       <span className="rounded bg-zinc-900/[0.06] px-1.5 py-0.2 text-[10.5px] dark:bg-white/[0.08]">
-                        {target.badge}
+                        {tr(target.badge)}
                       </span>
                     )}
                     <span className="truncate">{normSerial}</span>
@@ -239,7 +241,7 @@ export function TrackerTuningModal({
 
               <button
                 type="button"
-                aria-label="关闭独立定位参数窗口"
+                aria-label={tr('关闭单台设备追踪设置窗口')}
                 onClick={onClose}
                 className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-zinc-500 transition-colors hover:bg-zinc-900/[0.06] hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-white/[0.08] dark:hover:text-white"
               >
@@ -252,22 +254,22 @@ export function TrackerTuningModal({
                 {resolved.isCustom ? (
                   <>
                     <HBadge tone="sky" dot className="px-2 py-0.5 text-[11px] font-semibold">
-                      独立参数生效
+                      {tr('独立设置')}
                     </HBadge>
                     <HButton
                       variant="secondary"
                       size="xs"
                       disabled={!canEdit}
                       onClick={() => void handleResetToGlobal()}
-                      title="清除该设备独立参数，恢复跟随全局默认"
+                      title={tr('删除这台设备的单独设置，以后跟随全局设置')}
                     >
                       <ArrowUturnLeftIcon className="size-3" />
-                      恢复全局
+                      {tr('恢复全局')}
                     </HButton>
                   </>
                 ) : (
                   <HBadge tone="zinc" className="px-2 py-0.5 text-[11px]">
-                    当前跟随全局默认
+                    {tr('跟随全局')}
                   </HBadge>
                 )}
               </div>
@@ -276,7 +278,7 @@ export function TrackerTuningModal({
                 <button
                   type="button"
                   disabled={!canEdit || isOutputExempt}
-                  title={TRACKING_PRESETS.pureStock.title}
+                  title={tr(TRACKING_PRESETS.pureStock.title)}
                   onClick={() => void handleApplyPreset(TRACKING_PRESETS.pureStock)}
                   className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-semibold transition-all duration-150 disabled:pointer-events-none disabled:opacity-40 ${
                     isPureStock
@@ -284,12 +286,12 @@ export function TrackerTuningModal({
                       : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
                   }`}
                 >
-                  {TRACKING_PRESETS.pureStock.label}
+                  {tr(TRACKING_PRESETS.pureStock.label)}
                 </button>
                 <button
                   type="button"
                   disabled={!canEdit || isOutputExempt}
-                  title={TRACKING_PRESETS.balanced.title}
+                  title={tr(TRACKING_PRESETS.balanced.title)}
                   onClick={() => void handleApplyPreset(TRACKING_PRESETS.balanced)}
                   className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-semibold transition-all duration-150 disabled:pointer-events-none disabled:opacity-40 ${
                     isBalanced
@@ -297,7 +299,7 @@ export function TrackerTuningModal({
                       : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
                   }`}
                 >
-                  {TRACKING_PRESETS.balanced.label}
+                  {tr(TRACKING_PRESETS.balanced.label)}
                 </button>
               </div>
             </div>
@@ -305,11 +307,11 @@ export function TrackerTuningModal({
 
           {/* Sliders Body */}
           <div className="min-h-0 space-y-3.5 overflow-y-auto px-5 py-4">
-            <div className="rounded-xl bg-zinc-900/[0.035] px-3 py-2 text-[11px] leading-relaxed text-zinc-600 dark:bg-white/[0.05] dark:text-zinc-300">
-              {isOutputExempt ? '当前设备已豁免前两项，仅可调整追踪异常保护。' : TRACKING_SCOPE_NOTICE}
-            </div>
+            {isOutputExempt && (
+              <p className="text-xs text-zinc-600 dark:text-zinc-300">{tr(TRACKING_EXEMPT_NOTICE)}</p>
+            )}
             {telemetryConnected && !supportsSliders && (
-              <p className="text-[11px] text-amber-600 dark:text-amber-300">当前驱动版本不支持独立滑条，请更新驱动并重启 SteamVR。</p>
+              <p className="text-[11px] text-amber-600 dark:text-amber-300">{tr('当前驱动版本不支持独立滑条，请更新驱动并重启 SteamVR。')}</p>
             )}
 
             {TRACKING_DIMENSIONS.map((spec, idx) => (
@@ -335,12 +337,9 @@ export function TrackerTuningModal({
           </div>
 
           {/* Footer */}
-          <div className="flex shrink-0 items-center justify-between gap-3 border-t border-zinc-900/[0.08] px-5 py-3 dark:border-white/10">
-            <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
-              拖动任一滑块即刻为该设备保存独立配置
-            </span>
+          <div className="flex shrink-0 justify-end border-t border-zinc-900/[0.08] px-5 py-3 dark:border-white/10">
             <HButton variant="secondary" size="sm" onClick={onClose}>
-              完成
+              {tr('完成')}
             </HButton>
           </div>
         </DialogPanel>

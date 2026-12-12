@@ -1,6 +1,7 @@
 #include "bridge_commands.hpp"
 #include "bridge_runtime.hpp"
 #include "driver_install.hpp"
+#include "stock_driver.hpp"
 #include "lh/version.hpp"
 
 #include <array>
@@ -89,12 +90,20 @@ json BuildInstallerStatusJson(const std::string& customRoot = {}) {
       : openhouse::installer::DriverStatus{};
   std::error_code ec;
   const fs::path dataDir = openhouse::installer::DataDirectory();
-  const bool replaced = !st.openhouse && st.driverFound &&
-                        (st.backup || fs::exists(dataDir / "package", ec) || fs::exists(dataDir / "xjbhouse.vrmanifest", ec));
+  const bool needsRepair = !st.openhouse &&
+      (st.backup || fs::exists(dataDir / "package", ec) || fs::exists(dataDir / "xjbhouse.vrmanifest", ec));
+  const bool replaced = needsRepair && st.driverFound;
   const auto pkgVer = ParseSemver(lh::kVersion);
   const auto instVer = ParseSemver(st.version);
+#ifdef _WIN32
+  const bool unsupported = st.openhouse && !st.flashInterlock;
+#else
+  const bool unsupported = false;
+#endif
   const bool driverOutdated = st.openhouse &&
-      (st.version.empty() || (pkgVer.has_value() && (!instVer.has_value() || *instVer < *pkgVer)));
+      (st.version.empty() || (pkgVer && (!instVer || *instVer < *pkgVer || (unsupported && *instVer == *pkgVer))));
+  std::vector<std::string> runtimeIds;
+  const auto running = openhouse::installer::RunningRuntimes(&runtimeIds);
   return json{
     {"product", lh::kProductDisplayName},
     {"version", lh::kVersion},
@@ -108,9 +117,11 @@ json BuildInstallerStatusJson(const std::string& customRoot = {}) {
     {"buildTime", st.buildTime},
     {"hasStockBackup", st.backup},
     {"replaced", replaced},
+    {"driverRepairRequired", needsRepair || unsupported},
     {"packageHasDriver", openhouse::installer::PackageHasDriver()},
     {"deviceAccessInstalled", openhouse::installer::DeviceAccessInstalled()},
-    {"runningRuntimes", openhouse::installer::RunningRuntimes()},
+    {"runningRuntimes", running},
+    {"runtimeIds", runtimeIds},
     {"dataDir", lh::platform::DataDirectory()}
   };
 }
@@ -151,7 +162,10 @@ char* InstallerCommand(const std::string& method, const json& params) {
   if (method == "runtimes.close") {
     lh::platform::FirmwareFlashLock flashGuard;
     if (const char* busy = AcquireInstallerFlashGuard(&flashGuard)) return Err(busy);
-    const bool closed = openhouse::installer::CloseRuntimes();
+    if (!params.contains("approvedRuntimes") || !params["approvedRuntimes"].is_array())
+      return Err("请先确认要关闭的 Steam 和 SteamVR 进程");
+    const auto approved = params.at("approvedRuntimes").get<std::vector<std::string>>();
+    const bool closed = openhouse::installer::CloseRuntimes(flashGuard, &approved);
     const auto still = openhouse::installer::RunningRuntimes();
     if (!closed || !still.empty()) {
       std::string names;
@@ -165,6 +179,35 @@ char* InstallerCommand(const std::string& method, const json& params) {
   // ---- Installer & SteamVR Folder ----
   if (method == "installer.status") {
     return Ok(BuildInstallerStatusJson(GetJsonString(params, "steamvr")));
+  }
+
+  // Internal OTA handoff. The caller holds maintenance.lock and has already
+  // authenticated the release. Never accept a destination from the webview.
+  if (method == "installer.prepare_update") {
+    namespace oi = openhouse::installer;
+    const auto root = oi::FindSteamVR().root;
+    if (root.empty() || !oi::IsSteamVRFolder(root) || oi::Utf8(root) != GetJsonString(params, "expectedRoot"))
+      return Err("SteamVR 安装目录已变化，请重新确认更新");
+    const auto version = GetJsonString(params, "version");
+    if (version.empty()) return Err("更新包版本缺失");
+    const auto imageHash = oi::CheckPackagedDriver(oi::Path(GetJsonString(params, "payloadDriver")), version);
+    const auto approved = params.at("approvedRuntimes").get<std::vector<std::string>>();
+    lh::platform::FirmwareFlashLock guard;
+    // Never wait for a flash owner while holding the maintenance lock.
+    if (g_job.Running() || !guard.TryAcquire(0) || g_job.Running() || lh::platform::FirmwareUpdaterRunning())
+      return Err("正在刷写或无法确认刷写状态，已取消更新");
+    std::vector<std::string> runtimeIds;
+    const auto running = oi::RunningRuntimes(&runtimeIds);
+    for (const auto& id : runtimeIds) {
+      if (std::find(approved.begin(), approved.end(), id) == approved.end())
+        return Err("检测到新启动的进程，请重新确认更新");
+    }
+    if ((!running.empty() && !oi::CloseRuntimes(guard, &approved)) ||
+        !oi::RunningRuntimes().empty() || lh::platform::OfflineRuntimeRunning() || g_job.Running())
+      return Err("无法确认 Steam、SteamVR 或刷写工具已退出，请手动退出后重试");
+    const auto update = oi::PrepareDriverUpdate(root, GetJsonBool(params, "replaced"));
+    return Ok({{"target", oi::Utf8(update.target)}, {"currentHash", update.currentHash},
+               {"stockHash", update.stockHash}, {"payloadHash", imageHash}});
   }
 
   if (method == "installer.pick_steamvr") {
@@ -203,7 +246,9 @@ char* InstallerCommand(const std::string& method, const json& params) {
     lh::platform::FirmwareFlashLock flashGuard;
     if (const char* busy = AcquireInstallerFlashGuard(&flashGuard)) return Err(busy);
     const auto running = openhouse::installer::RunningRuntimes();
-    if (!running.empty() && !GetJsonBool(params, "force", false)) {
+    if (lh::platform::OfflineRuntimeRunning())
+      return Err("无法确认 Steam、SteamVR 或刷机工具已退出，请先手动退出再操作驱动");
+    if (!running.empty()) {
       std::string names;
       for (const auto& r : running) names += (names.empty() ? "" : ", ") + r;
       return Err("请先关闭正在运行的进程后再安装: " + names);
@@ -223,7 +268,9 @@ char* InstallerCommand(const std::string& method, const json& params) {
     lh::platform::FirmwareFlashLock flashGuard;
     if (const char* busy = AcquireInstallerFlashGuard(&flashGuard)) return Err(busy);
     const auto running = openhouse::installer::RunningRuntimes();
-    if (!running.empty() && !GetJsonBool(params, "force", false)) {
+    if (lh::platform::OfflineRuntimeRunning())
+      return Err("无法确认 Steam、SteamVR 或刷机工具已退出，请先手动退出再操作驱动");
+    if (!running.empty()) {
       std::string names;
       for (const auto& r : running) names += (names.empty() ? "" : ", ") + r;
       return Err("请先关闭正在运行的进程后再卸载: " + names);

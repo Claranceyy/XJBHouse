@@ -1,3 +1,5 @@
+import { tr, msg } from '../i18n';
+import { ControlHelp } from '../components/ControlHelp';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownTrayIcon,
@@ -162,7 +164,7 @@ function FaceAccordion({
         }`}
       >
         <span className="truncate font-mono text-[11px] font-bold uppercase tracking-wider text-zinc-600 dark:text-zinc-300">
-          {title}
+          {tr(title)}
         </span>
         <div className="flex shrink-0 items-center gap-2">
           <span
@@ -172,7 +174,7 @@ function FaceAccordion({
                 : 'bg-zinc-200/75 text-zinc-500 dark:bg-white/[0.07] dark:text-zinc-400'
             }`}
           >
-            {summary}
+            {tr(summary)}
           </span>
           <ChevronDownIcon
             className={`size-4 text-zinc-400 transition-transform duration-200 ${
@@ -183,7 +185,7 @@ function FaceAccordion({
       </button>
       <HCollapse open={open}>
         <div className="border-t border-zinc-200/70 px-3.5 py-3 dark:border-white/[0.06]">
-          {children}
+          {tr(children)}
         </div>
       </HCollapse>
     </div>
@@ -289,9 +291,12 @@ function ShapeRangeRow({
   };
 
   return (
-    <div className={`space-y-1 ${disabled ? 'opacity-40' : ''}`}>
+    <div className="space-y-1">
       <div className="flex items-center justify-between gap-2 text-[12px]">
-        <span className="truncate font-medium text-zinc-700 dark:text-zinc-200">{item.label}</span>
+        <span className="inline-flex min-w-0 items-center gap-1">
+          <span className={`truncate font-medium text-zinc-700 dark:text-zinc-200 ${disabled ? 'opacity-55' : ''}`}>{tr(item.label)}</span>
+          <ControlHelp label={item.label} text="拖动左滑块设下限，右滑块设上限。缩小范围可以限制这个表情的幅度。" />
+        </span>
         <div className="flex shrink-0 items-center gap-1">
           <span
             className={`rounded-md px-1.5 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums ${
@@ -306,8 +311,8 @@ function ShapeRangeRow({
             <button
               type="button"
               disabled={disabled}
-              title={`重置 ${item.label} 限幅`}
-              aria-label={`重置 ${item.label} 限幅`}
+              title={msg('重置 {0} 范围', tr(item.label))}
+              aria-label={msg('重置 {0} 范围', tr(item.label))}
               onClick={onReset}
               className="rounded p-0.5 text-zinc-400 transition-colors hover:bg-zinc-200/80 hover:text-zinc-700 dark:hover:bg-white/[0.08] dark:hover:text-zinc-200"
             >
@@ -324,7 +329,7 @@ function ShapeRangeRow({
         onPointerUp={finishDrag}
         onPointerCancel={finishDrag}
         className={`relative flex h-5 select-none items-center touch-none ${
-          disabled ? 'cursor-not-allowed' : 'cursor-pointer'
+          disabled ? 'cursor-not-allowed opacity-40' : 'cursor-pointer'
         }`}
       >
         {/* Rail */}
@@ -346,7 +351,7 @@ function ShapeRangeRow({
           type="button"
           role="slider"
           disabled={disabled}
-          aria-label={`${item.label} 下限`}
+          aria-label={msg('{0} 下限', tr(item.label))}
           aria-valuemin={Math.round(item.lo * 100)}
           aria-valuemax={Math.round(maxVal * 100)}
           aria-valuenow={Math.round(minVal * 100)}
@@ -366,7 +371,7 @@ function ShapeRangeRow({
           type="button"
           role="slider"
           disabled={disabled}
-          aria-label={`${item.label} 上限`}
+          aria-label={msg('{0} 上限', tr(item.label))}
           aria-valuemin={Math.round(minVal * 100)}
           aria-valuemax={Math.round(item.hi * 100)}
           aria-valuenow={Math.round(maxVal * 100)}
@@ -788,7 +793,7 @@ export function FaceView({
         ) {
           setPicoPendingRestart(false);
           toast(
-            '检测到 PICO Connect 配置已被外部重置回默认协议，如需使用请先退出 PICO Connect 再点击配置',
+            'PICO Connect 已恢复默认协议。如需使用面捕，请先退出 PICO Connect，再重新配置。',
             true,
           );
         }
@@ -1103,7 +1108,7 @@ export function FaceView({
         babblePort: ports[6],
         maxSendHz: hz,
       },
-      '端口与帧率配置已保存并持久化',
+      '已保存端口和帧率设置',
     );
   };
 
@@ -1271,7 +1276,7 @@ export function FaceView({
 
   return (
     <div className="space-y-4">
-      <HConfirmDialog open={decision !== null} title={decision?.title ?? ''} description={decision?.description ?? ''}
+      <HConfirmDialog open={decision !== null} title={tr(decision?.title ?? '')} description={decision?.description ?? ''}
         confirmLabel={decision?.label ?? '确认'} danger
         onClose={() => setDecision(null)} onConfirm={() => { const pending = decision; setDecision(null); pending?.run(); }} />
 
@@ -1285,10 +1290,10 @@ export function FaceView({
               <div className="flex items-center gap-2.5">
                 <EyeIcon className="xjb-accent-label size-4" />
                 <span className="text-[14px] font-bold tracking-tight text-zinc-900 dark:text-zinc-100">
-                  眼追面捕监视器
+                  {tr('眼追面捕监视器')}
                 </span>
                 {liveFt?.offHeadMuted && (
-                  <HBadge tone="amber">摘头显自动闭眼</HBadge>
+                  <HBadge tone="amber">{tr('摘头显自动闭眼')}</HBadge>
                 )}
               </div>
 
@@ -1316,12 +1321,12 @@ export function FaceView({
                   {activeConfig.paused ? (
                     <>
                       <PlayIcon className="size-3.5" />
-                      恢复输出
+                      {tr('恢复输出')}
                     </>
                   ) : (
                     <>
                       <PauseIcon className="size-3.5" />
-                      暂停输出
+                      {tr('暂停输出')}
                     </>
                   )}
                 </HButton>
@@ -1334,7 +1339,7 @@ export function FaceView({
                   }
                 >
                   <ArrowPathIcon className="size-3.5" />
-                  重扫模型
+                  {tr('重扫模型')}
                 </HButton>
               </div>
             </div>
@@ -1348,15 +1353,15 @@ export function FaceView({
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-200/80 bg-zinc-50/70 px-4 py-2.5 text-[12px] text-zinc-600 dark:border-white/[0.07] dark:bg-white/[0.02] dark:text-zinc-400">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-semibold text-zinc-800 dark:text-zinc-200">
-                  {liveFt?.avatarName || '未检测到模型'}
+                  {tr(liveFt?.avatarName || '未检测到模型')}
                 </span>
                 {liveFt && liveFt.totalAvatarParams > 0 && (
                   <>
                     <HBadge tone={liveFt.matchedParams > 0 ? 'accent' : 'amber'}>
-                      参数匹配 {liveFt.matchedParams}/{liveFt.totalAvatarParams}
+                      {tr('参数匹配')} {liveFt.matchedParams}/{liveFt.totalAvatarParams}
                     </HBadge>
                     {liveFt.enabled && liveFt.matchedParams === 0 && (
-                      <HBadge tone="amber">仅原生眼追</HBadge>
+                      <HBadge tone="amber">{tr('仅原生眼追')}</HBadge>
                     )}
                   </>
                 )}
@@ -1364,7 +1369,7 @@ export function FaceView({
               <div className="flex flex-wrap items-center gap-3 font-mono text-[11.5px] tabular-nums">
                 {liveFt && liveFt.enabled && (
                   <span className="text-zinc-500 dark:text-zinc-400">
-                    入 {liveFt.packetsIn} · 发 {liveFt.packetsSent}
+                    {tr('入')} {liveFt.packetsIn} {tr('· 发')} {liveFt.packetsSent}
                   </span>
                 )}
                 <span>
@@ -1373,7 +1378,7 @@ export function FaceView({
                 {liveFt && liveFt.oscQueryHttpPort > 0 && (
                   <span className="text-emerald-600 dark:text-emerald-400">
                     OSCQuery :{liveFt.oscQueryHttpPort}
-                    {(liveFt.oscQueryClients ?? 0) > 0 ? ` · ${liveFt.oscQueryClients} 节点` : ''}
+                    {tr((liveFt.oscQueryClients ?? 0) > 0 ? ` · ${liveFt.oscQueryClients} 节点` : '')}
                   </span>
                 )}
               </div>
@@ -1420,70 +1425,73 @@ export function FaceView({
                     <div className="flex items-center gap-2">
                       <SparklesIcon className="xjb-accent-label size-4" />
                       <span className="text-[13.5px] font-bold text-zinc-900 dark:text-zinc-100">
-                        数据源与端口
+                        {tr('数据源与端口')}
                       </span>
                     </div>
                     {(showOscIn || showPico) && (
                       <div className="flex flex-wrap items-center gap-2">
                         {showOscIn && (
-                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] font-medium text-zinc-600 dark:text-zinc-300">
-                            <HSwitch
-                              ariaLabel="允许局域网接入插件端口"
-                              checked={Boolean(activeConfig.customOscAllowLan)}
-                              disabled={!activeConfig.enabled}
-                              onChange={(v) =>
-                                updateConfigPatch(
-                                  { customOscAllowLan: v },
-                                  v ? '已允许局域网设备接入' : '已限制仅本机接入',
-                                )
-                              }
-                            />
-                            局域网 9025
-                          </label>
+                          <span className="inline-flex items-center gap-1">
+                            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] font-medium text-zinc-600 dark:text-zinc-300">
+                              <HSwitch
+                                ariaLabel="允许局域网接入插件端口"
+                                checked={Boolean(activeConfig.customOscAllowLan)}
+                                disabled={!activeConfig.enabled}
+                                onChange={(v) =>
+                                  updateConfigPatch(
+                                    { customOscAllowLan: v },
+                                    v ? '已允许局域网设备接入' : '已限制仅本机接入',
+                                  )
+                                }
+                              />
+                              {tr('局域网')} {activeConfig.customOscInPort || 9025}
+                            </label>
+                            <ControlHelp label="允许局域网接入插件端口" text="允许同一局域网内的设备向面捕插件端口发送数据。仅在可信网络下开启，关闭后只接收本机数据。" />
+                          </span>
                         )}
                         {showPico && (
                           <div className="flex flex-wrap items-center gap-2">
                             {picoStatus?.parseError ? (
-                              <HBadge tone="rose" dot title={picoStatus.parseError}>
-                                配置异常
+                              <HBadge tone="rose" dot title={tr(picoStatus.parseError)}>
+                                {tr('配置异常')}
                               </HBadge>
                             ) : picoStatus && !picoStatus.installed ? (
                               <HBadge
                                 tone="zinc"
                                 dot
-                                title="未检测到 %APPDATA%\\PICO Connect 目录，请先安装并运行一次 PICO Connect"
+                                title={tr('未检测到 %APPDATA%\\\\PICO Connect 目录，请先安装并运行一次 PICO Connect')}
                               >
-                                未检测到 PICO
+                                {tr('未检测到 PICO')}
                               </HBadge>
                             ) : picoStatus?.configured ? (
                               picoPendingRestart && picoStatus.picoRunning && !isPicoReceiving ? (
                                 <HBadge
                                   tone="amber"
                                   dot
-                                  title="已写入并通过磁盘校验，请重启 PICO Connect 加载新配置（若退出时被覆盖请先关闭 PICO Connect 再点配置）"
+                                  title={tr('已写入并通过磁盘校验，请重启 PICO Connect 加载新配置（若退出时被覆盖请先关闭 PICO Connect 再点配置）')}
                                 >
-                                  已写入 · 待重启生效
+                                  {tr('已写入 · 待重启生效')}
                                 </HBadge>
                               ) : (
                                 <HBadge
                                   tone="emerald"
                                   dot
-                                  title={`${picoStatus.path || 'PICO Connect'}${
+                                  title={`${picoStatus.path || 'PICO Connect'}${tr(
                                     isPicoReceiving
                                       ? '（正在接收 UDP 29765 数据）'
                                       : '（回读校验通过：faceTrackingTransferProtocol=2, faceTrackingMode=1）'
-                                  }`}
+                                  )}`}
                                 >
-                                  {isPicoReceiving ? '兼容协议收包中' : '已配置兼容模式'}
+                                  {tr(isPicoReceiving ? '兼容协议收包中' : '已配置兼容模式')}
                                 </HBadge>
                               )
                             ) : picoStatus ? (
                               <HBadge
                                 tone="zinc"
                                 dot
-                                title="当前为 PICO Connect 原生默认协议，点击右侧按钮一键开启 UDP 29765 兼容模式"
+                                title={tr('当前为 PICO Connect 原生默认协议，点击右侧按钮一键开启 UDP 29765 兼容模式')}
                               >
-                                默认协议
+                                {tr('默认协议')}
                               </HBadge>
                             ) : null}
 
@@ -1492,26 +1500,26 @@ export function FaceView({
                               size="sm"
                               disabled={busy || picoBusy}
                               title={
-                                picoStatus?.configured
+                                tr(picoStatus?.configured
                                   ? '将 PICO Connect 面捕协议还原为默认设置（保留分辨率、码率等其他设置）'
-                                  : '向 PICO Connect 写入面捕兼容协议 (UDP 29765) 并自动回读校验'
+                                  : '向 PICO Connect 写入面捕兼容协议 (UDP 29765) 并自动回读校验')
                               }
                               onClick={handleTogglePicoConnect}
                             >
                               {picoBusy ? (
                                 <>
                                   <ArrowPathIcon className="size-3.5 animate-spin" />
-                                  {picoStatus?.configured ? '恢复校验中…' : '写入校验中…'}
+                                  {tr(picoStatus?.configured ? '恢复校验中…' : '写入校验中…')}
                                 </>
                               ) : picoStatus?.configured ? (
                                 <>
                                   <ArrowUturnLeftIcon className="size-3.5" />
-                                  恢复 PICO 默认
+                                  {tr('恢复 PICO 默认')}
                                 </>
                               ) : (
                                 <>
                                   <CheckCircleIcon className="size-3.5" />
-                                  配置 PICO Connect
+                                  {tr('配置 PICO Connect')}
                                 </>
                               )}
                             </HButton>
@@ -1539,50 +1547,49 @@ export function FaceView({
                   {isPicoSpaceProSelected && (
                     !telemetryConnected ? (
                       <div className="rounded-lg border border-amber-300/80 bg-amber-50/80 px-3 py-2 text-[12px] text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
-                        未检测到 XJBHouse 驱动（常见于未插基站接收器），当前无法获取 PICO 原生注视点或挂载 SteamVR 眼追，仅支持普通 PICO UDP 面捕。
+                        {tr('未连接 XJBHouse 驱动，仅可使用 PICO 普通面捕。使用原生眼追前请检查接收器和驱动。')}
                       </div>
                     ) : (
                       <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-200/80 bg-zinc-50/70 px-3 py-2 text-[11.5px] dark:border-white/[0.07] dark:bg-white/[0.02]">
                         {!activeConfig.enabled ? (
                           <HBadge tone="zinc" dot>
-                            面捕未开启 · 尚未挂钩 PICO SDK
+                            {tr('面捕未开启')}
                           </HBadge>
                         ) : liveFt?.picoNativeEyeStreaming ? (
-                          <HBadge tone="emerald" dot title={liveFt.picoHookDiag || undefined}>
-                            原生 3D 眼追收包中
+                          <HBadge tone="emerald" dot title={tr(liveFt.picoHookDiag || undefined)}>
+                            {tr('原生眼追已连接')}
                           </HBadge>
                         ) : liveFt?.picoNativeEyeHooked ? (
-                          <HBadge tone="accent" dot title={liveFt.picoHookDiag || undefined}>
-                            已挂钩 {liveFt.picoHookModule || 'PICO SDK'} · 等待眼追帧
+                          <HBadge tone="accent" dot title={tr(liveFt.picoHookDiag || liveFt.picoHookModule || undefined)}>
+                            {tr('等待眼追数据')}
                           </HBadge>
                         ) : (
                           <HBadge
                             tone="amber"
                             dot
                             title={
-                              liveFt?.picoHookDiag ||
+                              tr(liveFt?.picoHookDiag ||
                               (liveFt?.picoHookDiag === undefined
-                                ? '驱动未上报 Hook 诊断（SteamVR 可能仍加载旧版驱动，请关闭 SteamVR 后重新注入驱动）'
-                                : '正在尝试挂钩 PICO SDK…')
+                                ? '未收到驱动诊断信息。请先重启 SteamVR，若仍无数据，请到「驱动」页检查 XJB 定位驱动。'
+                                : '正在连接 PICO…'))
                             }
                           >
-                            未挂钩 PICO SDK · 已回退普通 UDP 29765
+                            {tr('原生眼追未连接 · 使用普通面捕')}
                           </HBadge>
                         )}
                         {liveFt?.picoSteamVrEyeInjected && (
                           <HBadge tone="emerald" dot>
-                            SteamVR /eyetracking 直通已挂载
+                            {tr('SteamVR 眼追直通已连接')}
                           </HBadge>
                         )}
                         {activeConfig.enabled &&
                           !liveFt?.picoNativeEyeStreaming &&
                           !liveFt?.picoNativeEyeHooked && (
-                            <span className="w-full break-all font-mono text-[10.5px] text-amber-700/90 dark:text-amber-300/80">
-                              诊断：
-                              {liveFt?.picoHookDiag ||
+                            <span className="w-full break-all text-xs text-amber-700 dark:text-amber-300">
+                              {tr(liveFt?.picoHookDiag ||
                                 (liveFt?.picoHookDiag === undefined
-                                  ? '驱动未上报 Hook 诊断（SteamVR 可能仍加载旧版驱动，请关闭 SteamVR 后重新注入驱动）'
-                                  : '正在尝试挂钩 PICO SDK…')}
+                                  ? '请重启 SteamVR。若仍无数据，请到「驱动」页检查 XJB 定位驱动。'
+                                  : '正在连接 PICO…'))}
                             </span>
                           )}
                       </div>
@@ -1594,7 +1601,7 @@ export function FaceView({
                       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                         <div>
                           <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                            眼追源
+                            {tr('眼追源')}
                           </label>
                           <HSelect
                             value={eye}
@@ -1606,7 +1613,7 @@ export function FaceView({
                         </div>
                         <div>
                           <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                            面捕源
+                            {tr('面捕源')}
                           </label>
                           <HSelect
                             value={face}
@@ -1680,7 +1687,7 @@ export function FaceView({
                       {showOscIn && (
                         <div>
                           <label htmlFor="face-customPortDraft" className="mb-1 block font-mono text-[10.5px] text-zinc-500">
-                            {mode === 'diy' ? 'ETVR / OSC' : '插件端口'}
+                            {tr(mode === 'diy' ? 'ETVR / OSC' : '插件端口')}
                           </label>
                           <HInput
                             id="face-customPortDraft"
@@ -1719,7 +1726,7 @@ export function FaceView({
                       </div>
                       <div>
                         <label htmlFor="face-maxHzDraft" className="mb-1 block font-mono text-[10.5px] text-zinc-500">
-                          上限帧率
+                          {tr('上限帧率')}
                         </label>
                         <div className="flex gap-1.5">
                           <HInput
@@ -1730,7 +1737,7 @@ export function FaceView({
                             className="w-full min-w-0"
                           />
                           <HButton variant="secondary" size="sm" className="shrink-0" onClick={handleApplyPorts}>
-                            应用
+                            {tr('应用')}
                           </HButton>
                         </div>
                       </div>
@@ -1747,7 +1754,7 @@ export function FaceView({
               <div className="flex items-center gap-2">
                 <PuzzlePieceIcon className="xjb-accent-label size-4" />
                 <span className="text-[13.5px] font-bold text-zinc-900 dark:text-zinc-100">
-                  自定义面捕插件与映射规则包
+                  {tr('面捕插件和映射规则')}
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
@@ -1765,7 +1772,7 @@ export function FaceView({
                   onClick={() => fileInputRef.current?.click()}
                 >
                   <ArrowUpTrayIcon className="size-3.5" />
-                  导入插件 JSON
+                  {tr('导入插件 JSON')}
                 </HButton>
                 <HButton
                   variant="secondary"
@@ -1773,11 +1780,11 @@ export function FaceView({
                   onClick={() => setShowQuickRule((v) => !v)}
                 >
                   <PlusIcon className="size-3.5" />
-                  快速映射规则
+                  {tr('快速映射规则')}
                 </HButton>
                 <HButton variant="ghost" size="sm" onClick={handleDownloadTemplate}>
                   <ArrowDownTrayIcon className="size-3.5" />
-                  模板
+                  {tr('模板')}
                 </HButton>
                 <HButton
                   variant="ghost"
@@ -1789,7 +1796,7 @@ export function FaceView({
                   }
                 >
                   <FolderOpenIcon className="size-3.5" />
-                  目录
+                  {tr('目录')}
                 </HButton>
               </div>
             </div>
@@ -1807,7 +1814,7 @@ export function FaceView({
                     onClick={() => void handleInstallPresetPack(preset)}
                   >
                     <PlusIcon className="size-3.5" />
-                    {preset.name}
+                    {tr(preset.name)}
                   </HButton>
                 );
               })}
@@ -1819,18 +1826,18 @@ export function FaceView({
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <div>
                     <label htmlFor="face-quickRuleName" className="mb-1 block text-[11px] font-medium text-zinc-500">
-                      规则包名称
+                      {tr('规则包名称')}
                     </label>
                     <HInput id="face-quickRuleName"
                       value={quickRuleName}
                       onChange={setQuickRuleName}
-                      placeholder="例如：猫耳挑眉联动"
+                      placeholder={tr('例如：猫耳挑眉联动')}
                       className="w-full"
                     />
                   </div>
                   <div>
                     <label className="mb-1 block text-[11px] font-medium text-zinc-500">
-                      源 UE v2 表情参数
+                      {tr('源 UE v2 表情参数')}
                     </label>
                     <HSelect
                       value={quickRuleSource}
@@ -1842,7 +1849,7 @@ export function FaceView({
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
                   <div className="sm:col-span-6">
                     <label htmlFor="face-quickRuleTarget" className="mb-1 block text-[11px] font-medium text-zinc-500">
-                      目标 VRChat OSC 地址
+                      {tr('目标 VRChat OSC 地址')}
                     </label>
                     <HInput id="face-quickRuleTarget"
                       value={quickRuleTarget}
@@ -1853,7 +1860,7 @@ export function FaceView({
                     />
                   </div>
                   <div className="sm:col-span-2">
-                    <label htmlFor="face-quickRuleScale" className="mb-1 block text-[11px] font-medium text-zinc-500">倍率</label>
+                    <label htmlFor="face-quickRuleScale" className="mb-1 block text-[11px] font-medium text-zinc-500">{tr('倍率')}</label>
                     <HInput id="face-quickRuleScale"
                       value={quickRuleScale}
                       onChange={setQuickRuleScale}
@@ -1862,10 +1869,13 @@ export function FaceView({
                     />
                   </div>
                   <div className="flex items-end justify-between gap-2 sm:col-span-4">
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 pb-1.5 text-[12px] whitespace-nowrap text-zinc-600 dark:text-zinc-300">
-                      <HSwitch ariaLabel="布尔输出" checked={quickRuleAsBool} onChange={setQuickRuleAsBool} />
-                      布尔输出
-                    </label>
+                    <span className="inline-flex items-center gap-1">
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] whitespace-nowrap text-zinc-600 dark:text-zinc-300">
+                        <HSwitch ariaLabel="输出开关值" checked={quickRuleAsBool} onChange={setQuickRuleAsBool} />
+                        {tr('输出开关值')}
+                      </label>
+                      <ControlHelp label="输出开关值" text="达到 0.5 时输出开，低于 0.5 时输出关。关闭此选项可输出连续数值。" />
+                    </span>
                     <HButton
                       variant="primary"
                       size="sm"
@@ -1873,7 +1883,7 @@ export function FaceView({
                       disabled={busy}
                       onClick={handleQuickRuleSave}
                     >
-                      保存
+                      {tr('保存')}
                     </HButton>
                   </div>
                 </div>
@@ -1883,7 +1893,7 @@ export function FaceView({
             {/* Plugin list */}
             {pluginsState.plugins.length === 0 ? (
               <div className="rounded-xl border border-dashed border-zinc-300/80 px-4 py-4 text-center text-[12.5px] text-zinc-500 dark:border-white/[0.1] dark:text-zinc-400">
-                暂无自定义插件
+                {tr('暂无自定义插件')}
               </div>
             ) : (
               <div className="space-y-2">
@@ -1895,19 +1905,25 @@ export function FaceView({
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="truncate text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
-                          {p.name}
+                          {p.kind === 'mapping_pack' && (p.id === 'demo-ear-perk' || COMMUNITY_PRESET_PACKS.some(preset => preset.id === p.id)) ? tr(p.name) : p.name}
                         </span>
                         <span className="font-mono text-[11px] text-zinc-400">v{p.version}</span>
                         <HBadge tone={p.kind === 'mapping_pack' ? 'accent' : 'sky'}>
-                          {p.kind === 'mapping_pack'
+                          {tr(p.kind === 'mapping_pack'
                             ? `映射包 · ${p.ruleCount} 规则`
                             : p.running
                               ? `PID ${p.pid ?? ''}`
-                              : '外部插件'}
+                              : '外部插件')}
                         </HBadge>
                       </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
+                      <ControlHelp
+                        label={`启用 ${p.name}`}
+                        text={p.kind === 'mapping_pack'
+                          ? '按这个映射包的规则，将面捕数据转换成模型参数。'
+                          : '启用时会先请你确认运行外部程序。请核对程序路径，并仅使用可信插件。'}
+                      />
                       <HSwitch
                         checked={p.enabled}
                         disabled={busy}
@@ -1923,7 +1939,7 @@ export function FaceView({
                       <button
                         type="button"
                         disabled={busy}
-                        title="移除插件"
+                        title={tr('移除插件')}
                         onClick={() => setDecision({ title: '移除面捕插件', description: p.name, label: '移除', run: () => void handleRemovePlugin(p.id, p.name) })}
                         className="rounded-lg p-1.5 text-zinc-400 transition-colors hover:bg-rose-500/10 hover:text-rose-500"
                       >
@@ -2022,7 +2038,7 @@ export function FaceView({
               <HCard className="p-3.5 space-y-2.5">
                 {/* 01 · Master switches & output strategy */}
                 <FaceAccordion
-                  title="01 · 驱动级开关与输出策略"
+                  title={tr('01 · 眼追和面捕')}
                   summary={s01Summary}
                   summaryAccent={activeConfig.enabled}
                   open={openSections.s01}
@@ -2030,13 +2046,14 @@ export function FaceView({
                 >
                   <div className="space-y-1.5">
                     <HSwitchRow
-                      label="启用内置眼追面捕引擎"
+                      label="启用眼追和面捕"
+                      help="控制 XJBHouse 的内置眼追和面捕。开启后可分别选择要跟踪的部位。"
                       accent
                       checked={activeConfig.enabled}
                       onChange={(v) =>
                         updateConfigPatch(
                           { enabled: v },
-                          v ? '已启用驱动内置眼追面捕引擎' : '已关闭内置眼追面捕引擎',
+                          v ? '已启用眼追和面捕' : '已关闭眼追和面捕',
                         )
                       }
                     />
@@ -2044,12 +2061,14 @@ export function FaceView({
                     <div className="grid grid-cols-2 gap-x-4 border-y border-zinc-200/70 py-1.5 dark:border-white/[0.06]">
                       <HSwitchRow
                         label="眼球追踪"
+                        help="跟踪视线和眨眼。只想使用嘴部等表情时可以关闭。"
                         checked={activeConfig.eyeEnabled}
                         disabled={!activeConfig.enabled}
                         onChange={(v) => updateConfigPatch({ eyeEnabled: v })}
                       />
                       <HSwitchRow
                         label="面部表情"
+                        help="跟踪眉毛、脸颊、嘴巴和舌头。只想使用眼追时可以关闭。"
                         checked={activeConfig.faceEnabled}
                         disabled={!activeConfig.enabled}
                         onChange={(v) => updateConfigPatch({ faceEnabled: v })}
@@ -2057,34 +2076,23 @@ export function FaceView({
                     </div>
 
                     <HSwitchRow
-                      label="摘下头显自动闭眼归零"
+                      label="摘下头显后闭眼"
+                      help="头显进入空闲或待机状态后，让模型闭眼，并将其他表情归零。"
                       checked={activeConfig.autoCloseOnOffHead}
                       disabled={!activeConfig.enabled}
                       onChange={(v) => updateConfigPatch({ autoCloseOnOffHead: v })}
                     />
                     <HSwitchRow
-                      label={
-                        <>
-                          同步 VRChat 原生眼追
-                          <span className="font-normal text-zinc-500 dark:text-zinc-400">
-                            （适用于无面捕模型）
-                          </span>
-                        </>
-                      }
+                      label="同步 VRChat 原生眼追"
+                      help="向 VRChat 发送原生视线和闭眼数据。没有配置面捕的模型也可以用。"
                       checked={activeConfig.sendVrcNativeEye}
                       disabled={!activeConfig.enabled}
                       onChange={(v) => updateConfigPatch({ sendVrcNativeEye: v })}
                     />
                     {isPicoSpaceProSelected && (
                       <HSwitchRow
-                        label={
-                          <>
-                            SteamVR 原生眼追直通
-                            <span className="font-normal text-zinc-500 dark:text-zinc-400">
-                              （ETFR /eyetracking 1:1 直通）
-                            </span>
-                          </>
-                        }
+                        label="SteamVR 眼追直通"
+                        help="将 Pico Space Pro 的原生视线数据直接传给 SteamVR，供支持眼追的应用使用。"
                         checked={activeConfig.picoSteamVrEyeGaze !== false}
                         disabled={!activeConfig.enabled}
                         onChange={(v) =>
@@ -2096,13 +2104,15 @@ export function FaceView({
                       />
                     )}
                     <HSwitchRow
-                      label="UE v2 二进制压缩编码"
+                      label="UE v2 二进制同步"
+                      help="适用于支持 UE v2 二进制参数的模型。额外发送用于同步给其他玩家的表情数据，本地表情照常输出。"
                       checked={activeConfig.binaryEncoding}
                       disabled={!activeConfig.enabled}
                       onChange={(v) => updateConfigPatch({ binaryEncoding: v })}
                     />
                     <HSwitchRow
-                      label="按当前模型记住独立配置"
+                      label="按模型保存设置"
+                      help="为不同模型分别保存表情参数。再次使用同一模型时会加载它的设置。"
                       checked={activeConfig.usePerAvatarConfig}
                       disabled={!activeConfig.enabled}
                       onChange={(v) => updateConfigPatch({ usePerAvatarConfig: v })}
@@ -2112,7 +2122,7 @@ export function FaceView({
 
                 {/* 02 · Sensitivity & 1€ Smoothing */}
                 <FaceAccordion
-                  title="02 · 灵敏度与 1€ 平滑调校"
+                  title={tr('02 · 灵敏度与平滑')}
                   summary={scopeBadgeText}
                   summaryAccent={tuningScope === 'avatar' && hasAvatarOverride}
                   open={openSections.s02}
@@ -2149,7 +2159,7 @@ export function FaceView({
                               )
                             }
                           >
-                            清除覆盖
+                            {tr('清除覆盖')}
                           </HButton>
                         )}
                         <HButton
@@ -2166,7 +2176,7 @@ export function FaceView({
                             )
                           }
                         >
-                          恢复默认
+                          {tr('恢复默认')}
                         </HButton>
                       </div>
                     </div>
@@ -2177,6 +2187,7 @@ export function FaceView({
                         <HSlider
                           key={spec.key}
                           label={spec.label}
+                          help={spec.help}
                           value={Math.round(resolvedTuning[spec.key] * spec.scale)}
                           min={spec.min}
                           max={spec.max}
@@ -2195,7 +2206,7 @@ export function FaceView({
 
                 {/* 03 · 6 Anatomical Region Toggles */}
                 <FaceAccordion
-                  title="03 · 分区表情通道开关"
+                  title={tr('03 · 表情分区')}
                   summary={`${enabledRegionCount}/6 开启`}
                   summaryAccent={enabledRegionCount < 6}
                   open={openSections.s03}
@@ -2218,7 +2229,7 @@ export function FaceView({
                               : 'border-zinc-200/80 bg-zinc-100/60 text-zinc-400 line-through dark:border-white/[0.06] dark:bg-white/[0.02] dark:text-zinc-500'
                           } ${!activeConfig.enabled ? 'cursor-not-allowed opacity-45' : 'cursor-pointer'}`}
                         >
-                          <span className="text-[12px]">{item.label}</span>
+                          <span className="text-[12px]">{tr(item.label)}</span>
                         </button>
                       );
                     })}
@@ -2227,41 +2238,39 @@ export function FaceView({
 
                 {/* 04 · Per-Shape Output Travel Clamp (Min / Max) */}
                 <FaceAccordion
-                  title="04 · 各形态行程范围限幅"
-                  summary={customRangeCount > 0 ? `已限幅 ${customRangeCount} 项` : '默认全行程'}
+                  title={tr('04 · 表情范围')}
+                  summary={customRangeCount > 0 ? `已限制 ${customRangeCount} 项` : '默认范围'}
                   summaryAccent={customRangeCount > 0}
                   open={openSections.s04}
                   onToggle={() => toggleSection('s04')}
                 >
                   <div className="space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                        拖动双滑块限制输出下限 / 上限（作用域：{scopeBadgeText}）
-                      </span>
+                      <HBadge tone="zinc">{tr(scopeBadgeText)}</HBadge>
                       {customRangeCount > 0 && (
                         <HButton
                           variant="ghost"
                           size="sm"
                           disabled={!activeConfig.enabled}
                           onClick={() =>
-                            commitTuningPatch({ shapeRanges: {} }, '已重置全部形态行程限幅')
+                            commitTuningPatch({ shapeRanges: {} }, '已重置表情范围')
                           }
                         >
-                          重置全部限幅
+                          {tr('重置全部范围')}
                         </HButton>
                       )}
                     </div>
 
                     <div className="space-y-2">
                       <span className="block font-mono text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
-                        眼部行程
+                        {tr('眼部范围')}
                       </span>
                       {renderRangeList(eyeRangeItems)}
                     </div>
 
                     <div className="space-y-2 border-t border-zinc-200/70 pt-2.5 dark:border-white/[0.06]">
                       <span className="block font-mono text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
-                        面部表情行程
+                        {tr('面部范围')}
                       </span>
                       {renderRangeList(faceRangeItems)}
                     </div>

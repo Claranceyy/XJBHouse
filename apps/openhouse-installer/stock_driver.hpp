@@ -20,7 +20,9 @@ class DriverInstallLock {
   std::intptr_t handle_;
 };
 
-void CheckPackagedDriver(const fs::path& source);
+// OTA additionally requires an exact build and interlock match and pins the verified image.
+std::string CheckPackagedDriver(const fs::path& source, const std::string& version = {});
+std::string DriverSha256(const fs::path& path);
 void KeepStockDriver(const fs::path& target, const fs::path& backup, const InstallLog& log);
 void RestoreStockDriver(const fs::path& target, const fs::path& backup, const InstallLog& log);
 

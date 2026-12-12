@@ -46,6 +46,7 @@ export interface SpaceCalibManualAxisSpec {
   key: keyof SpaceCalibManual;
   group: 'position' | 'rotation' | 'scale';
   label: string;
+  help: string;
   unit: string;
   min: number;
   max: number;
@@ -59,7 +60,8 @@ export const SPACE_CALIB_MANUAL_AXES: readonly SpaceCalibManualAxisSpec[] = [
   {
     key: 'xCm',
     group: 'position',
-    label: 'X 位移',
+    label: '左右位移',
+    help: '沿 X 轴左右移动整个追踪空间，用来修正左右偏差。',
     unit: ' cm',
     min: -100,
     max: 100,
@@ -71,7 +73,8 @@ export const SPACE_CALIB_MANUAL_AXES: readonly SpaceCalibManualAxisSpec[] = [
   {
     key: 'yCm',
     group: 'position',
-    label: 'Y 位移',
+    label: '高度',
+    help: '沿 Y 轴上下移动整个追踪空间，用来修正地面高度差。',
     unit: ' cm',
     min: -100,
     max: 100,
@@ -83,7 +86,8 @@ export const SPACE_CALIB_MANUAL_AXES: readonly SpaceCalibManualAxisSpec[] = [
   {
     key: 'zCm',
     group: 'position',
-    label: 'Z 位移',
+    label: '前后位移',
+    help: '沿 Z 轴前后移动整个追踪空间，用来修正前后偏差。',
     unit: ' cm',
     min: -100,
     max: 100,
@@ -95,7 +99,8 @@ export const SPACE_CALIB_MANUAL_AXES: readonly SpaceCalibManualAxisSpec[] = [
   {
     key: 'yawDeg',
     group: 'rotation',
-    label: 'Yaw 偏航',
+    label: '左右转向',
+    help: '绕竖直轴旋转追踪空间。面朝前方却偏向一侧时微调。',
     unit: '°',
     min: -180,
     max: 180,
@@ -107,7 +112,8 @@ export const SPACE_CALIB_MANUAL_AXES: readonly SpaceCalibManualAxisSpec[] = [
   {
     key: 'pitchDeg',
     group: 'rotation',
-    label: 'Pitch 俯仰',
+    label: '前后倾斜',
+    help: '调整追踪空间的俯仰角。向前走时追踪位置逐渐升高或降低，可微调此项。',
     unit: '°',
     min: -180,
     max: 180,
@@ -119,7 +125,8 @@ export const SPACE_CALIB_MANUAL_AXES: readonly SpaceCalibManualAxisSpec[] = [
   {
     key: 'rollDeg',
     group: 'rotation',
-    label: 'Roll 翻滚',
+    label: '左右倾斜',
+    help: '调整追踪空间的侧倾角。左右两侧地面高度不一致时微调。',
     unit: '°',
     min: -180,
     max: 180,
@@ -132,6 +139,7 @@ export const SPACE_CALIB_MANUAL_AXES: readonly SpaceCalibManualAxisSpec[] = [
     key: 'scalePct',
     group: 'scale',
     label: '空间缩放',
+    help: '调整追踪空间的整体比例。100% 为原始大小，离原点越远，缩放的影响越明显。',
     unit: '%',
     min: 90,
     max: 110,

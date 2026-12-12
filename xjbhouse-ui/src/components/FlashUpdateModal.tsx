@@ -1,3 +1,4 @@
+import { tr } from '../i18n';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Dialog, DialogBackdrop, DialogPanel, DialogTitle } from '@headlessui/react';
 import {
@@ -10,8 +11,20 @@ import {
   WrenchScrewdriverIcon,
   XMarkIcon,
 } from '@heroicons/react/20/solid';
-import { callBridge, formatBridgeError } from '../backend';
+import { callBridge, formatBridgeError, hardwareJobs } from '../backend';
 import {
+  BASE_CONFIRM_REQUIRED,
+  BASE_MODEL_CONFIRM,
+  BASE_MODEL_HELP,
+  DFU_MODEL_HELP,
+  RECEIVER_UPDATE_CHECK,
+  RECEIVER_UPDATE_SCOPE,
+  WIRED_UPDATE_CHECK,
+} from '../lib/firmwareMessages';
+import { JOB_BUSY } from '../lib/jobObserver';
+import { flashAfterUpdateBlock, flashPreflightBlock } from '../lib/flashPreflight';
+import {
+  flashDriverBlock,
   formatVersionTag,
   isInstalledDriverOutdated,
   type BridgeDongle,
@@ -112,8 +125,6 @@ export interface FlashUpdateModalProps {
 type ModalPhase = 'preflight' | 'running' | 'success' | 'error';
 
 const MAX_RENDERED_LOG_LINES = 300;
-const MAX_POLL_CONSECUTIVE_ERRORS = 15;
-const MAX_POLL_CONSECUTIVE_IDLE = 12;
 
 const FALLBACK_UF2_BOARDS: readonly FirmwareBoardInfo[] = [
   {
@@ -251,39 +262,33 @@ function delayMs(ms: number): Promise<void> {
 
 function buildSuccessSummary(
   target: FlashTarget,
-  jobLogs: string[],
   jobStatusText: string,
   actualWiredMode?: 'flash' | 'restore',
 ): string {
   if (target.kind === 'basestation') {
-    const imgLog = jobLogs.find((l) => typeof l === 'string' && /\.bin\b/i.test(l));
-    return imgLog
-      ? `1.0 基站固件写入完成（${(imgLog ?? '').trim()}）。请断开 USB 并重新插拔 12V 电源使新固件生效。`
-      : `${jobStatusText || '1.0 基站固件写入完成'}。请断开 USB 并重新插拔 12V 电源使新固件生效。`;
+    return `${jobStatusText || '1.0 基站操作已结束'}。请断开 USB 并重新插拔 12V 电源。`;
   }
   if (target.kind === 'wired') {
     const devLabel = `${target.device.modelName || '有线设备'} (${target.device.serial})`;
     const isRestore = actualWiredMode ? actualWiredMode === 'restore' : Boolean(target.defaultRestore);
     if (isRestore) {
-      return `${devLabel} 已恢复 SteamVR 原厂无线电固件。请拔掉 USB 数据线后再连接原厂接收器使用。`;
+      return `${devLabel} 恢复原厂固件的任务已结束。请拔掉 USB 数据线，再用原装接收器检查设备能否连接。`;
     }
-    const wandHint = isModalViveWand10(target.device)
-      ? '（1.0 手柄刷写后请拔线并按电源键开机）'
-      : '';
-    return `${devLabel} 已刷入 Doorman 无线电固件。请先拔掉 USB 数据线并确保设备开机，再点击开启 30s 无线配对${wandHint}。`;
+    return `${devLabel} 的 USB 刷写任务已结束。${WIRED_UPDATE_CHECK}`;
+  }
+  if (target.kind === 'dongle') {
+    return `接收器 ${target.dongle.serial} · ${jobStatusText || '任务结束，请检查版本'}`;
   }
   if (jobStatusText) return jobStatusText;
   switch (target.kind) {
     case 'otaBatch':
       return '批量升级已结束，请查看逐台设备的结果。';
-    case 'dongle':
-      return `${target.dongle.boardName} (${target.dongle.serial}) 固件刷写完成，正在后台刷新设备状态。`;
     case 'repeater':
-      return `中继槽 #${target.satId} (${target.sat.autoSerial || '无线中继器'}) 无线升级完成，设备重启后将自动重连。`;
+      return `中继槽 #${target.satId} (${target.sat.autoSerial || '无线中继器'}) 升级任务已结束，请确认设备重启后是否重新连接。`;
     case 'slotRadio':
-      return `槽位 S${target.slot.slot} (${target.slot.serial || target.slot.pairId}) 无线电升级完成。`;
+      return `槽位 S${target.slot.slot} (${target.slot.serial || target.slot.pairId}) 无线升级任务已结束，请在设备重新开机后核对版本。`;
     case 'wiredBootloader':
-      return '设备已退出 Bootloader 模式。';
+      return '设备已退出刷机模式。';
     case 'slimevr':
       return 'SlimeVR 接收器已转为 Doorman 接收器。';
     case 'uf2':
@@ -326,9 +331,6 @@ export function FlashUpdateModal({
   const [selectedBoardId, setSelectedBoardId] = useState<number>(1);
   const [bsConfirm, setBsConfirm] = useState(false);
   const [dfuBoardConfirm, setDfuBoardConfirm] = useState(false);
-
-  // Runtime polling state
-  const [pollingJob, setPollingJob] = useState(false);
 
   const mountedRef = useRef(true);
   const logContainerRef = useRef<HTMLDivElement | null>(null);
@@ -439,7 +441,6 @@ export function FlashUpdateModal({
     if (!target) {
       prevTargetKeyRef.current = '';
       startInFlightRef.current = false;
-      setPollingJob(false);
       onBusyChangeRef.current?.(false);
       return;
     }
@@ -454,7 +455,6 @@ export function FlashUpdateModal({
     setLogs([]);
     setErrorText('');
     setSuccessSummary('');
-    setPollingJob(false);
     setUpdateRadios(true);
     setWiredMode(target.kind === 'wired' && target.defaultRestore ? 'restore' : 'flash');
     setSelectedBoardId(resolveDefaultBoardId(target));
@@ -563,14 +563,13 @@ export function FlashUpdateModal({
   }, []);
 
   const finishJobSuccess = useCallback(
-    (currentTarget: FlashTarget, jobLogs: string[], jobStatusText: string) => {
+    (currentTarget: FlashTarget, jobStatusText: string) => {
       startInFlightRef.current = false;
       onBusyChangeRef.current?.(false);
       const restoreUsed =
         currentTarget.kind === 'wired' ? wiredModeRef.current === 'restore' : undefined;
       const summary = buildSuccessSummary(
         currentTarget,
-        jobLogs,
         jobStatusText,
         currentTarget.kind === 'wired' ? wiredModeRef.current : undefined,
       );
@@ -580,7 +579,7 @@ export function FlashUpdateModal({
       setSuccessSummary(summary);
       setProgress(1);
       setPhase('success');
-      toastRef.current(summary);
+      toastRef.current(currentTarget.kind === 'wired' ? 'USB 操作已结束，请检查设备连接。' : summary);
       // Await post-job cleanup (e.g. `dongles.forget` auto-unbind after wired restore) BEFORE
       // running background refreshes so `firmware.scan_usb` try_write never races with it.
       void (async () => {
@@ -612,99 +611,6 @@ export function FlashUpdateModal({
     [refreshBadgesInBackground],
   );
 
-  // Poll bridge `job.status` every 300ms while a backend job is active.
-  // Depends ONLY on [open, pollingJob] so parent re-renders NEVER cancel or reset polling!
-  useEffect(() => {
-    if (!open || !pollingJob) return;
-    let cancelled = false;
-    let timerId: number | null = null;
-    const runId = activeRunIdRef.current;
-    let consecutiveErrors = 0;
-    let consecutiveIdle = 0;
-
-    const pollOnce = () => {
-      if (cancelled) return;
-      timerId = window.setTimeout(async () => {
-        timerId = null;
-        if (cancelled) return;
-        try {
-          const next = await callBridge<JobStatus>('job.status');
-          if (cancelled || !mountedRef.current || activeRunIdRef.current !== runId) return;
-
-          if (!next || typeof next !== 'object') {
-            consecutiveErrors += 1;
-            if (consecutiveErrors >= MAX_POLL_CONSECUTIVE_ERRORS) {
-              setPollingJob(false);
-              finishJobError(
-                targetRef.current,
-                '无法读取刷写任务状态（返回数据无效），请检查设备连接与诊断日志后重试',
-              );
-              return;
-            }
-            pollOnce();
-            return;
-          }
-
-          consecutiveErrors = 0;
-          setProgress(
-            Math.max(0.1, Math.min(1, Number.isFinite(next.progress) ? next.progress : 0.1)),
-          );
-          if (next.statusText) setStageText(next.statusText);
-          if (Array.isArray(next.logs)) {
-            setLogs([...preflightLogsRef.current, ...next.logs]);
-          }
-
-          if (!next.running && next.finished) {
-            setPollingJob(false);
-            const jobLogs = Array.isArray(next.logs) ? next.logs : [];
-            appendLocalLogs(next.ok ? 'info' : 'error', jobLogs);
-
-            const curTarget = targetRef.current;
-            if (next.ok && curTarget) {
-              finishJobSuccess(curTarget, jobLogs, next.statusText ?? '');
-            } else {
-              const errMsg = next.error || next.statusText || '刷写任务失败，请查看下方详细日志';
-              finishJobError(curTarget, errMsg);
-            }
-            return;
-          }
-
-          if (!next.running && !next.finished) {
-            consecutiveIdle += 1;
-            if (consecutiveIdle >= MAX_POLL_CONSECUTIVE_IDLE) {
-              setPollingJob(false);
-              finishJobError(
-                targetRef.current,
-                '刷写任务状态异常：后台任务未在运行且未返回完成结果，请检查设备连接后重试',
-              );
-              return;
-            }
-          } else {
-            consecutiveIdle = 0;
-          }
-        } catch (err) {
-          if (cancelled || !mountedRef.current || activeRunIdRef.current !== runId) return;
-          consecutiveErrors += 1;
-          if (consecutiveErrors >= MAX_POLL_CONSECUTIVE_ERRORS) {
-            setPollingJob(false);
-            finishJobError(
-              targetRef.current,
-              `轮询刷写进度连续失败：${formatBridgeError(err)}`,
-            );
-            return;
-          }
-        }
-        pollOnce();
-      }, 300);
-    };
-
-    pollOnce();
-    return () => {
-      cancelled = true;
-      if (timerId !== null) window.clearTimeout(timerId);
-    };
-  }, [open, pollingJob]);
-
   const forceCloseSteamvrBeforeFlash = async (
     runId: number,
   ): Promise<{ ok: boolean; steamvrRoot: string; installerStatus: InstallerStatus | null }> => {
@@ -717,10 +623,7 @@ export function FlashUpdateModal({
     setStageText('正在检查 Steam / SteamVR 运行状态...');
     setProgress(0.04);
 
-    let liveSt = await fetchLiveInstallerStatus();
-    if (!liveSt) {
-      liveSt = effectiveStatusRef.current;
-    }
+    const liveSt = await fetchLiveInstallerStatus();
     if (!mountedRef.current || activeRunIdRef.current !== runId) {
       return {
         ok: false,
@@ -729,7 +632,22 @@ export function FlashUpdateModal({
       };
     }
 
-    const activeRuntimes = liveSt?.runningRuntimes ?? [];
+    if (!Array.isArray(liveSt?.runningRuntimes)) {
+      finishJobError(null, '无法确认 Steam 和 SteamVR 的运行状态，已中止刷写。', false);
+      return { ok: false, steamvrRoot: effectiveSteamvrRootRef.current, installerStatus: liveSt };
+    }
+    const approved = effectiveStatus?.runtimeIds ?? effectiveStatus?.runningRuntimes ?? [];
+    const block = flashPreflightBlock(effectiveStatus, liveSt, approved);
+    if (block) {
+      finishJobError(null, block, false);
+      return { ok: false, steamvrRoot: liveSt.steamvrRoot, installerStatus: liveSt };
+    }
+    if (isInstalledDriverOutdated(liveSt, effectiveAppVersion) &&
+        (!canAutoSyncDriver || liveSt.steamvrRoot !== effectiveSteamvrRoot)) {
+      finishJobError(null, '定位驱动状态已变化，请重新确认驱动更新和刷写。', false);
+      return { ok: false, steamvrRoot: liveSt.steamvrRoot, installerStatus: liveSt };
+    }
+    const activeRuntimes = liveSt.runningRuntimes;
     const needsClose = activeRuntimes.length > 0 || telemetryConnected || steamvrRunning;
 
     if (needsClose) {
@@ -739,7 +657,9 @@ export function FlashUpdateModal({
       pushPreLog(`[前置检查] 检测到 Steam / SteamVR 正在运行 (${procSummary})，正在强制结束...`);
 
       try {
-        await callBridge('runtimes.close');
+        await callBridge('runtimes.close', {
+          approvedRuntimes: liveSt.runtimeIds ?? liveSt.runningRuntimes,
+        });
       } catch (e) {
         if (!mountedRef.current || activeRunIdRef.current !== runId) {
           return {
@@ -778,7 +698,11 @@ export function FlashUpdateModal({
         };
       }
 
-      const remaining = stAfter?.runningRuntimes ?? [];
+      if (!Array.isArray(stAfter?.runningRuntimes)) {
+        finishJobError(null, '无法确认 Steam 和 SteamVR 已退出，已中止刷写。', false);
+        return { ok: false, steamvrRoot: liveSt.steamvrRoot, installerStatus: stAfter };
+      }
+      const remaining = stAfter.runningRuntimes;
       if (remaining.length > 0) {
         const errMsg = `以下进程未能强制结束：${remaining.join('、')}。请手动完全退出 Steam / SteamVR（或以管理员身份运行 XJBHouse）后重试。`;
         preflightLogsRef.current = [...preflightLogsRef.current, `[前置检查] ${errMsg}`];
@@ -791,6 +715,11 @@ export function FlashUpdateModal({
         };
       }
 
+      const changed = flashPreflightBlock(liveSt, stAfter);
+      if (changed) {
+        finishJobError(null, changed, false);
+        return { ok: false, steamvrRoot: liveSt.steamvrRoot, installerStatus: stAfter };
+      }
       pushPreLog('[前置检查] Steam / SteamVR 已强制结束');
       return {
         ok: true,
@@ -819,21 +748,27 @@ export function FlashUpdateModal({
 
     const st = liveSt ?? effectiveStatusRef.current;
     const baseRoot = st?.steamvrRoot || fallbackSteamvrRoot || effectiveSteamvrRootRef.current;
-    // Never block flashing when SteamVR is not installed or XJBHouse driver has never been injected
-    if (!st || (!st.installed && !st.replaced)) {
+    const block = flashDriverBlock(st);
+    if (block) {
+      finishJobError(null, block, false);
+      return { ok: false, steamvrRoot: baseRoot };
+    }
+    if (!st?.installed) {
       return { ok: true, steamvrRoot: baseRoot };
     }
 
     const curAppVer = effectiveAppVersionRef.current || st.version || '1.3.6.05';
-    const replaced = Boolean(st.replaced);
-    const outdated = !replaced && isInstalledDriverOutdated(st, curAppVer);
-    if (!replaced && !outdated) {
+    if (!isInstalledDriverOutdated(st, curAppVer)) {
       return { ok: true, steamvrRoot: baseRoot };
+    }
+    if (!canAutoSyncDriver || baseRoot !== effectiveSteamvrRoot) {
+      finishJobError(null, '定位驱动状态已变化，请重新确认驱动更新和刷写。', false);
+      return { ok: false, steamvrRoot: baseRoot };
     }
 
     if (!st.steamvrValid || !st.steamvrRoot?.trim()) {
       const errMsg =
-        '检测到 SteamVR 定位驱动需要同步更新，但未找到有效的 SteamVR 安装目录。已中止设备固件刷写，请先修复 SteamVR 目录后重试。';
+        '找不到 SteamVR，已停止刷写。请到「驱动」页点「浏览」选择 SteamVR 文件夹后重试。';
       preflightLogsRef.current = [...preflightLogsRef.current, `[前置检查] ${errMsg}`];
       setLogs([...preflightLogsRef.current]);
       finishJobError(null, errMsg, false);
@@ -842,7 +777,7 @@ export function FlashUpdateModal({
 
     if (!st.packageHasDriver) {
       const errMsg =
-        '检测到 SteamVR 定位驱动为旧版或已被覆盖，但当前安装包未包含驱动文件，无法自动同步更新。已中止设备固件刷写。';
+        '安装包中缺少新版 XJB 定位驱动，已停止刷写。请完整解压 XJBHouse 安装包后再试。';
       preflightLogsRef.current = [...preflightLogsRef.current, `[前置检查] ${errMsg}`];
       setLogs([...preflightLogsRef.current]);
       finishJobError(null, errMsg, false);
@@ -851,13 +786,11 @@ export function FlashUpdateModal({
 
     const targetVerTag = formatVersionTag(curAppVer);
     const fromTag = st.installedVersion?.trim() ? formatVersionTag(st.installedVersion) : '旧版';
-    const reasonText = replaced
-      ? `驱动已被覆盖 → ${targetVerTag}`
-      : `${fromTag} → ${targetVerTag}`;
+    const reasonText = `${fromTag} → ${targetVerTag}`;
 
-    setStageText('正在同步更新 SteamVR 定位驱动...');
+    setStageText('正在更新 XJB 定位驱动…');
     setProgress(0.09);
-    pushPreLog(`[前置检查] 检测到 SteamVR 定位驱动需更新（${reasonText}），正在同步更新 SteamVR 定位驱动...`);
+    pushPreLog(`[前置检查] 检测到 SteamVR 定位驱动需更新（${reasonText}），正在更新 XJB 定位驱动…`);
 
     try {
       const res = await callBridge<{ logs?: string[]; status?: InstallerStatus }>(
@@ -877,36 +810,26 @@ export function FlashUpdateModal({
         appendLocalLogs('info', installLogs);
       }
 
-      const after = (await fetchLiveInstallerStatus()) ?? res?.status ?? null;
+      const after = await fetchLiveInstallerStatus();
       if (!mountedRef.current || activeRunIdRef.current !== runId) {
         return { ok: false, steamvrRoot: st.steamvrRoot };
       }
 
-      if (
-        after &&
-        (after.replaced || !after.installed || isInstalledDriverOutdated(after, curAppVer))
-      ) {
-        const currentDesc = after.replaced
-          ? '仍被覆盖'
-          : !after.installed
-            ? '未安装'
-            : after.installedVersion?.trim()
-              ? formatVersionTag(after.installedVersion)
-              : '旧版';
-        const verifyErr = `SteamVR 定位驱动同步更新后校验未通过（当前：${currentDesc}，期望：${targetVerTag}）。已中止设备固件刷写，请手动更新驱动后重试。`;
+      const verifyErr = flashAfterUpdateBlock(st, after, curAppVer);
+      if (verifyErr) {
         preflightLogsRef.current = [...preflightLogsRef.current, `[前置检查] ${verifyErr}`];
         setLogs([...preflightLogsRef.current]);
         finishJobError(null, verifyErr, false);
-        return { ok: false, steamvrRoot: after.steamvrRoot || st.steamvrRoot };
+        return { ok: false, steamvrRoot: st.steamvrRoot };
       }
 
       pushPreLog(`[前置检查] SteamVR 定位驱动已更新至 ${targetVerTag}`);
-      return { ok: true, steamvrRoot: after?.steamvrRoot || st.steamvrRoot };
+      return { ok: true, steamvrRoot: st.steamvrRoot };
     } catch (e) {
       if (!mountedRef.current || activeRunIdRef.current !== runId) {
         return { ok: false, steamvrRoot: st.steamvrRoot };
       }
-      const errMsg = `同步更新 SteamVR 定位驱动失败：${formatBridgeError(e)}。已中止设备固件刷写，请确认管理员授权或手动更新驱动后重试。`;
+      const errMsg = `更新 XJB 定位驱动失败，已停止刷写。请到「驱动」页更新驱动后重试。${formatBridgeError(e)}`;
       preflightLogsRef.current = [...preflightLogsRef.current, `[前置检查] ${errMsg}`];
       setLogs([...preflightLogsRef.current]);
       finishJobError(null, errMsg, false);
@@ -928,32 +851,22 @@ export function FlashUpdateModal({
     setLogs([...preflightLogsRef.current]);
 
     try {
-      const snap = await callBridge<JobStatus>(method, params);
+      const showJob = (next: JobStatus) => {
+        if (!mountedRef.current || activeRunIdRef.current !== runId) return;
+        setProgress(Math.max(0.1, Math.min(1, next.progress)));
+        setStageText(next.statusText || initialStatus);
+        setLogs([...preflightLogsRef.current, ...next.logs]);
+      };
+      const snap = await hardwareJobs.run(() => callBridge<JobStatus>(method, params), showJob);
       if (!mountedRef.current || activeRunIdRef.current !== runId) return;
-      if (!snap || typeof snap !== 'object') {
-        finishJobError(targetRef.current, '刷写任务启动失败：后台未返回有效状态');
-        return;
+      showJob(snap);
+      appendLocalLogs(snap.ok ? 'info' : 'error', snap.logs);
+      const curTarget = targetRef.current;
+      if (snap.ok && curTarget) {
+        finishJobSuccess(curTarget, snap.statusText);
+      } else {
+        finishJobError(curTarget, snap.error || snap.statusText || '刷写任务失败，请查看下方详细日志');
       }
-      setProgress(
-        Math.max(0.1, Math.min(1, Number.isFinite(snap.progress) ? snap.progress : 0.1)),
-      );
-      if (snap.statusText) setStageText(snap.statusText);
-      if (Array.isArray(snap.logs) && snap.logs.length > 0) {
-        setLogs([...preflightLogsRef.current, ...snap.logs]);
-      }
-      if (!snap.running && snap.finished) {
-        const jobLogs = Array.isArray(snap.logs) ? snap.logs : [];
-        appendLocalLogs(snap.ok ? 'info' : 'error', jobLogs);
-        const curTarget = targetRef.current;
-        if (snap.ok && curTarget) {
-          finishJobSuccess(curTarget, jobLogs, snap.statusText ?? '');
-        } else {
-          const errMsg = snap.error || snap.statusText || '刷写任务未能启动';
-          finishJobError(curTarget, errMsg, false);
-        }
-        return;
-      }
-      setPollingJob(true);
     } catch (e) {
       if (!mountedRef.current || activeRunIdRef.current !== runId) return;
       const msg = formatBridgeError(e);
@@ -964,6 +877,10 @@ export function FlashUpdateModal({
 
   const handleStartFlash = async (basestationRestore?: boolean) => {
     if (startInFlightRef.current || !target || !canClose) return;
+    if (hardwareJobs.busy) {
+      toastRef.current(JOB_BUSY, true);
+      return;
+    }
     startInFlightRef.current = true;
     onBusyChangeRef.current?.(true);
     const runId = activeRunIdRef.current + 1;
@@ -996,7 +913,7 @@ export function FlashUpdateModal({
     switch (target.kind) {
       case 'otaBatch':
         await startBridgeJobAfterPreflight(runId, 'firmware.flash_ota_batch',
-          { targets: target.items.map(otaCommandTarget) }, '正在核对升级顺序和设备绑定...');
+          { steamvr, targets: target.items.map(otaCommandTarget) }, '正在核对升级顺序和设备绑定...');
         return;
       case 'dongle': {
         await startBridgeJobAfterPreflight(
@@ -1017,6 +934,7 @@ export function FlashUpdateModal({
           runId,
           'dongles.update_repeater_ota',
           {
+            steamvr,
             serial: target.dongle.serial,
             satId: target.satId,
           },
@@ -1030,12 +948,13 @@ export function FlashUpdateModal({
           runId,
           'dongles.update_radio',
           {
+            steamvr,
             serial: target.dongle.serial,
             slot: target.slot.slot,
             pairId: target.slot.pairId,
             deviceSerial: target.slot.serial,
           },
-          `正在通过接收器 ${target.dongle.serial} 升级槽位 S${target.slot.slot} 无线电...`,
+          `正在通过接收器 ${target.dongle.serial} 升级槽位 S${target.slot.slot} 无线固件…`,
         );
         return;
       }
@@ -1050,8 +969,8 @@ export function FlashUpdateModal({
             steamvr,
           },
           restore
-            ? `正在恢复 ${target.device.serial} 的 SteamVR 原厂无线电固件...`
-            : `正在向 ${target.device.serial} 刷入 Doorman 无线电固件...`,
+            ? `正在恢复 ${target.device.serial} 的 SteamVR 原厂无线固件...`
+            : `正在向 ${target.device.serial} 刷入 Doorman 无线固件...`,
         );
         return;
       }
@@ -1062,7 +981,7 @@ export function FlashUpdateModal({
           {
             ...(steamvr ? { steamvr } : {}),
           },
-          '正在执行 Watchman v3 退出 Bootloader 指令 (-Rw3)...',
+          '正在让 Watchman v3 退出刷机模式…',
         );
         return;
       }
@@ -1071,6 +990,7 @@ export function FlashUpdateModal({
           runId,
           'firmware.flash_dongle_uf2',
           {
+            steamvr,
             board: selectedBoardId,
             driveMount: target.drive.mount,
           },
@@ -1083,6 +1003,7 @@ export function FlashUpdateModal({
           runId,
           'firmware.flash_dongle_dfu',
           {
+            steamvr,
             board: selectedBoardId,
             port: target.device.port,
           },
@@ -1095,6 +1016,7 @@ export function FlashUpdateModal({
           runId,
           'firmware.flash_slimevr',
           {
+            steamvr,
             port: target.receiver.port,
           },
           `正在将 SlimeVR 接收器 (${target.receiver.port}) 转为 Doorman 固件...`,
@@ -1164,17 +1086,13 @@ export function FlashUpdateModal({
 
   const runningRuntimes = effectiveStatus?.runningRuntimes ?? [];
   const steamvrActive = runningRuntimes.length > 0 || telemetryConnected || steamvrRunning;
-  const driverReplaced = Boolean(effectiveStatus?.replaced);
+  const driverBlock = flashDriverBlock(effectiveStatus);
   const driverOutdated = Boolean(
     effectiveStatus &&
       !effectiveStatus.replaced &&
       isInstalledDriverOutdated(effectiveStatus, effectiveAppVersion),
   );
-  const needsDriverSync = Boolean(
-    effectiveStatus &&
-      (effectiveStatus.installed || effectiveStatus.replaced) &&
-      (driverReplaced || driverOutdated),
-  );
+  const needsDriverSync = !driverBlock && driverOutdated;
   const canAutoSyncDriver = Boolean(
     needsDriverSync &&
       effectiveStatus?.steamvrValid &&
@@ -1208,7 +1126,7 @@ export function FlashUpdateModal({
 
     switch (target.kind) {
       case 'otaBatch':
-        return { title: '一键 OTA 刷机', subtitle: target.items.length ? `本次升级 · ${target.items.length} 台设备` : '暂无可升级设备',
+        return { title: '批量升级固件', subtitle: target.items.length ? `本次升级 · ${target.items.length} 台设备` : '暂无可升级设备',
           badgeText: '顺序升级', badgeTone: 'amber' as const, stripClass };
       case 'dongle':
         return {
@@ -1220,9 +1138,9 @@ export function FlashUpdateModal({
         };
       case 'repeater':
         return {
-          title: `无线中继器 OTA 升级 · 中继槽 #${target.satId}`,
+          title: `中继器无线升级 · 中继槽 #${target.satId}`,
           subtitle: `${target.sat.autoSerial || '无线中继器'}${target.sat.autoBoardName ? ` · ${target.sat.autoBoardName}` : ''}`,
-          badgeText: '无线 OTA',
+          badgeText: '无线升级',
           badgeTone: 'amber' as const,
           stripClass,
         };
@@ -1231,7 +1149,7 @@ export function FlashUpdateModal({
           target.receiver?.radioIncompatible || target.slot.radioIncompatible,
         );
         return {
-          title: `槽位 S${target.slot.slot} 无线电空中升级`,
+          title: `槽位 S${target.slot.slot} 无线固件升级`,
           subtitle: `${target.slot.model || 'Lighthouse 设备'} · ${target.slot.serial || target.slot.pairId}`,
           badgeText: incompatible ? '需更新' : '可更新',
           badgeTone: (incompatible ? 'rose' : 'amber') as 'rose' | 'amber',
@@ -1243,10 +1161,10 @@ export function FlashUpdateModal({
         const isRestore = wiredMode === 'restore';
         return {
           title: isRestore
-            ? '恢复 SteamVR 原厂无线电固件'
+            ? '恢复 SteamVR 原厂无线固件'
             : target.device.radioNeedsUpdate
-              ? '升级 Doorman 无线电固件'
-              : '刷入 Doorman 无线电固件',
+              ? '升级 Doorman 无线固件'
+              : '刷入 Doorman 无线固件',
           subtitle: `${target.device.modelName || '追踪器 / 手柄'} · ${target.device.serial}`,
           badgeText: isRestore ? '恢复原厂' : 'USB 有线',
           badgeTone: (isRestore ? 'amber' : 'sky') as 'amber' | 'sky',
@@ -1260,7 +1178,7 @@ export function FlashUpdateModal({
       }
       case 'wiredBootloader':
         return {
-          title: 'Watchman v3 Bootloader 修复',
+          title: '让 Watchman v3 退出刷机模式',
           subtitle: `${target.device.modelName || 'Watchman v3 设备'} · ${target.device.serial}`,
           badgeText: '需修复',
           badgeTone: 'rose' as const,
@@ -1268,7 +1186,7 @@ export function FlashUpdateModal({
         };
       case 'uf2':
         return {
-          title: 'UF2 刷机盘 · 首刷 Doorman 固件',
+          title: '通过 UF2 磁盘刷写 Doorman 固件',
           subtitle: `${target.drive.name} (${target.drive.mount}) · ${target.drive.model || target.drive.board || 'UF2 设备'}`,
           badgeText: 'UF2 刷机盘',
           badgeTone: 'sky' as const,
@@ -1276,7 +1194,7 @@ export function FlashUpdateModal({
         };
       case 'dfu':
         return {
-          title: 'Nordic DFU 串口 · 首刷 Doorman 固件',
+          title: '通过 DFU 串口刷写 Doorman 固件',
           subtitle: `${target.device.port}${target.device.serial ? ` · ${target.device.serial}` : ''}`,
           badgeText: 'Nordic DFU',
           badgeTone: 'indigo' as const,
@@ -1284,7 +1202,7 @@ export function FlashUpdateModal({
         };
       case 'slimevr':
         return {
-          title: 'SlimeVR 接收器一键转为 Doorman',
+          title: '将 SlimeVR 接收器转为 Doorman',
           subtitle: `${target.receiver.boardDisplay || target.receiver.board} · ${target.receiver.port}`,
           badgeText: target.receiver.soc || 'SlimeVR',
           badgeTone: 'sky' as const,
@@ -1332,7 +1250,7 @@ export function FlashUpdateModal({
       const tgt = target.slot.radioPackaged || 0;
       return {
         current: fmtRadioHex(cur),
-        next: tgt ? fmtRadioHex(tgt) : '内置新版 Doorman 无线电',
+        next: tgt ? fmtRadioHex(tgt) : '随附的 Doorman 无线固件',
       };
     }
     if (target.kind === 'wired' && target.device.radioVersion) {
@@ -1350,10 +1268,10 @@ export function FlashUpdateModal({
             : `未知版本 (${rv})`,
         next:
           wiredMode === 'restore'
-            ? 'SteamVR 原厂无线电'
+            ? 'SteamVR 原厂无线固件'
             : pkg
               ? `Doorman ${fmtRadioHex(pkg)}`
-              : 'Doorman 无线电',
+              : 'Doorman 无线固件',
       };
     }
     return null;
@@ -1367,6 +1285,7 @@ export function FlashUpdateModal({
   const emptyBatch = target?.kind === 'otaBatch' && !target.items.length;
   const startDisabledReason = useMemo(() => {
     if (!target) return '无目标设备';
+    if (driverBlock) return driverBlock;
     if (target.kind === 'otaBatch' && !target.items.length) return '没有待升级的在线设备';
     if (target.kind === 'otaBatch' && target.items.some(item =>
         item.kind === 'repeater' && !/^[0-9A-F]{16}$/.test(item.deviceSerial))) {
@@ -1376,42 +1295,42 @@ export function FlashUpdateModal({
       return target.dongle.update.blocked;
     }
     if (target.kind === 'slotRadio' && !target.slot.active) {
-      return '目标槽位当前离线，请先开启追踪器/手柄电源';
+      return '设备已离线，请先打开追踪器或手柄电源';
     }
     if (target.kind === 'wired') {
-      if (steamvrRootMissing) return '未检测到有效的 SteamVR 安装目录';
+      if (steamvrRootMissing) return '找不到 SteamVR，请到「驱动」页点「浏览」选择 SteamVR 文件夹';
       if (wiredMode === 'flash' && !target.device.hasOurImage) {
-        return '当前版本不含该型号的 Doorman 无线电固件';
+        return '当前版本不含该型号的 Doorman 无线固件';
       }
       if (wiredMode === 'restore' && !target.device.hasStockImage) {
-        return '未在 SteamVR 目录找到该型号的原厂无线电固件';
+        return '未在 SteamVR 目录找到该型号的原厂无线固件';
       }
     }
     if (target.kind === 'wiredBootloader') {
-      if (steamvrRootMissing) return '未检测到有效的 SteamVR 安装目录';
+      if (steamvrRootMissing) return '找不到 SteamVR，请到「驱动」页点「浏览」选择 SteamVR 文件夹';
       if (target.bootloaderCount > 1) {
-        return '检测到多台 Bootloader 设备，请仅保留一台连接后重试';
+        return '多台设备处于刷机模式。请仅连接要操作的设备，再重试。';
       }
     }
     if ((target.kind === 'uf2' || target.kind === 'dfu') && !selectedBoardInfo) {
-      return '请先选择匹配的接收器板型';
+      return '请先选择与接收器相符的型号';
     }
     if (target.kind === 'dfu' && !dfuBoardConfirm) {
-      return 'Nordic DFU 无法自动区分硬件板型，请核对并勾选上方板型确认开关';
+      return '核对接收器型号后，请打开确认开关。';
     }
     if (target.kind === 'slimevr' && !target.receiver.supported) {
       return target.receiver.unsupportedReason || '该 SlimeVR 接收器暂不支持一键转换';
     }
     if (target.kind === 'basestation') {
       if (!bsConfirm) {
-        return '请先开启上方「确认当前接入的是平前面板 1.0 基站」防呆开关以解锁刷写按钮';
+        return BASE_CONFIRM_REQUIRED;
       }
       if (!target.hasLhbsImage && !target.hasStockBaseImage) {
-        return '未找到可用的 1.0 基站固件镜像文件';
+        return '未找到可用的 1.0 基站固件文件';
       }
     }
     return '';
-  }, [target, steamvrRootMissing, wiredMode, selectedBoardInfo, dfuBoardConfirm, bsConfirm]);
+  }, [target, driverBlock, steamvrRootMissing, wiredMode, selectedBoardInfo, dfuBoardConfirm, bsConfirm]);
 
   const primaryActionLabel = useMemo(() => {
     if (!target) return '开始刷写';
@@ -1419,19 +1338,19 @@ export function FlashUpdateModal({
       target.kind === 'otaBatch' ? `开始升级 ${target.items.length} 台设备` : target.kind === 'dongle'
         ? '开始升级接收器'
         : target.kind === 'repeater'
-          ? '开始无线 OTA 升级'
+          ? '开始无线升级'
           : target.kind === 'slotRadio'
-            ? '开始无线电升级'
+            ? '开始无线升级'
             : target.kind === 'wired'
               ? wiredMode === 'restore'
                 ? '恢复原厂固件'
-                : '刷入无线电'
+                : '刷入 Doorman 固件'
               : target.kind === 'wiredBootloader'
-                ? '退出 Bootloader'
+                ? '退出刷机模式'
                 : target.kind === 'uf2'
                   ? '写入 UF2 固件'
                   : target.kind === 'dfu'
-                    ? '串口 DFU 刷入'
+                    ? '通过 DFU 刷写'
                     : '转为 Doorman';
     const shortVerb =
       target.kind === 'otaBatch' ? `升级 ${target.items.length} 台设备` : target.kind === 'dongle'
@@ -1439,26 +1358,26 @@ export function FlashUpdateModal({
         : target.kind === 'repeater'
           ? '无线升级'
           : target.kind === 'slotRadio'
-            ? '升级无线电'
+            ? '无线升级'
             : target.kind === 'wired'
               ? wiredMode === 'restore'
                 ? '恢复原厂'
-                : '刷入无线电'
+                : '刷入 Doorman 固件'
               : target.kind === 'wiredBootloader'
-                ? '退出 BL'
+                ? '退出刷机模式'
                 : target.kind === 'uf2'
                   ? '写 UF2'
                   : target.kind === 'dfu'
-                    ? 'DFU 刷入'
+                    ? 'DFU 刷写'
                     : '转为 Doorman';
     if (steamvrActive && canAutoSyncDriver) {
-      return `结束 VR、更新驱动并${shortVerb}`;
+      return `关闭 Steam 和 SteamVR、更新驱动并${shortVerb}`;
     }
     if (steamvrActive) {
-      return `强制结束 SteamVR 并${baseVerb}`;
+      return `强制关闭 Steam 和 SteamVR 并${shortVerb}`;
     }
     if (canAutoSyncDriver) {
-      return `同步驱动并${shortVerb}`;
+      return `更新驱动并${shortVerb}`;
     }
     return baseVerb;
   }, [target, wiredMode, steamvrActive, canAutoSyncDriver]);
@@ -1511,11 +1430,11 @@ export function FlashUpdateModal({
 
               <div className="min-w-0">
                 <DialogTitle className="text-[15px] font-bold tracking-tight text-zinc-900 dark:text-white">
-                  {headerMeta.title}
+                  {tr(headerMeta.title)}
                 </DialogTitle>
                 {headerMeta.subtitle && (
                   <p className="mt-0.5 truncate font-mono text-xs text-zinc-500 dark:text-zinc-400">
-                    {headerMeta.subtitle}
+                    {tr(headerMeta.subtitle)}
                   </p>
                 )}
               </div>
@@ -1523,8 +1442,8 @@ export function FlashUpdateModal({
 
             <button
               type="button"
-              aria-label="关闭弹窗"
-              title={canClose ? '关闭' : '刷写进行中，禁止关闭'}
+              aria-label={tr('关闭弹窗')}
+              title={tr(canClose ? '关闭' : '刷写进行中，禁止关闭')}
               disabled={!canClose}
               onClick={() => {
                 if (canClose) onClose();
@@ -1544,7 +1463,7 @@ export function FlashUpdateModal({
                   <div className="glass-well flex items-center justify-between gap-3 rounded-xl px-4 py-3">
                     <div className="min-w-0">
                       <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                        当前固件版本
+                        {tr('当前固件版本')}
                       </div>
                       <div className="mt-0.5 font-mono text-sm font-bold text-zinc-800 dark:text-zinc-200">
                         {versionSummary.current}
@@ -1555,7 +1474,7 @@ export function FlashUpdateModal({
                     </span>
                     <div className="min-w-0 text-right">
                       <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                        目标固件版本
+                        {tr('目标固件版本')}
                       </div>
                       <div className="mt-0.5 font-mono text-sm font-bold text-emerald-700 dark:text-emerald-300">
                         {versionSummary.next}
@@ -1573,7 +1492,7 @@ export function FlashUpdateModal({
                     <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-amber-700 dark:text-amber-300" />
                     <div className="min-w-0 space-y-1.5">
                       <div className="font-bold text-amber-950 dark:text-amber-100">
-                        开始刷写前将自动结束 Steam / SteamVR
+                        {tr('开始刷写前将强制关闭 Steam 和 SteamVR，当前 VR 游戏将退出，请先保存进度。')}
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
                         {(runningRuntimes.length > 0 ? runningRuntimes : ['SteamVR']).map((proc) => (
@@ -1598,21 +1517,13 @@ export function FlashUpdateModal({
                     <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-amber-700 dark:text-amber-300" />
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-1.5 font-bold text-amber-950 dark:text-amber-100">
-                        <span>
-                          {driverReplaced
-                            ? '驱动同步提示：开始刷写前将自动修复 SteamVR 定位驱动'
-                            : '驱动同步提示：开始刷写前将自动同步更新 SteamVR 定位驱动'}
-                        </span>
+                        <span>{tr('刷写前将更新 XJB 定位驱动')}</span>
                         <span className="rounded-md bg-amber-600/15 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-amber-950 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-300/15 dark:text-amber-100 dark:ring-amber-300/25">
-                          {driverReplaced
-                            ? `已被覆盖 → ${targetDriverVerTag}`
-                            : `${installedDriverVerTag || '旧版'} → ${targetDriverVerTag}`}
+                          {tr(installedDriverVerTag || '旧版')} → {tr(targetDriverVerTag)}
                         </span>
                       </div>
                       <p className="text-[11.5px] text-amber-900/90 dark:text-amber-200/90">
-                        {installedDriverVerTag
-                          ? `检测到 SteamVR 内定位驱动为旧版（${installedDriverVerTag} → ${targetDriverVerTag}）或已被覆盖。旧版驱动可能仍在后台触发自动 OTA 或与新固件不兼容；开始刷写后将先强制关闭 SteamVR 并自动同步更新驱动，再继续刷写设备固件。`
-                          : `检测到 SteamVR 内定位驱动为旧版（待更新至 ${targetDriverVerTag}）或已被覆盖。旧版驱动可能仍在后台触发自动 OTA 或与新固件不兼容；开始刷写后将先强制关闭 SteamVR 并自动同步更新驱动，再继续刷写设备固件。`}
+                        {tr('更新驱动后，确认没有其他程序占用设备才会开始刷写。')}
                       </p>
                     </div>
                   </div>
@@ -1626,12 +1537,12 @@ export function FlashUpdateModal({
                     <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-rose-600 dark:text-rose-300" />
                     <div className="min-w-0 space-y-1">
                       <div className="font-bold text-rose-950 dark:text-rose-100">
-                        SteamVR 定位驱动为旧版或已被覆盖，但当前环境无法自动同步
+                        {tr('需要先更新 XJB 定位驱动')}
                       </div>
                       <p className="text-[11.5px] text-rose-900/90 dark:text-rose-200/90">
-                        {!effectiveStatus?.packageHasDriver
-                          ? '当前安装包未包含 SteamVR 驱动文件，无法在刷写前自动同步更新驱动。'
-                          : '未检测到有效的 SteamVR 安装目录，无法在刷写前自动同步更新驱动。'}
+                        {tr(!effectiveStatus?.packageHasDriver
+                          ? '安装包缺少 XJB 定位驱动。请完整解压 XJBHouse 安装包后再试。'
+                          : '找不到 SteamVR，请到「驱动」页点「浏览」选择 SteamVR 文件夹。')}
                       </p>
                     </div>
                   </div>
@@ -1643,33 +1554,34 @@ export function FlashUpdateModal({
                 {target.kind === 'dongle' && (
                   <div className="glass-well space-y-2.5 rounded-xl p-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="text-zinc-500 dark:text-zinc-400">引导方式 / 分区</span>
+                      <span className="text-zinc-500 dark:text-zinc-400">{tr('刷机方式 / 固件分区')}</span>
                       <span className="font-mono font-semibold text-zinc-800 dark:text-zinc-100">
-                        {(target.dongle.bootloader ?? '').toUpperCase() || '--'} · Bank {target.dongle.bank}
+                        {tr((target.dongle.bootloader ?? '').toUpperCase() || '--')} · Bank {target.dongle.bank}
                       </span>
                     </div>
                     <HSwitchRow
-                      label="同时无线升级已配对槽位无线电"
+                      label="同时更新已配对的追踪器和手柄"
+                      help="开启后会先检查在线的配对设备，跳过离线或无需更新的设备。关闭后只更新接收器。"
                       checked={updateRadios}
                       onChange={setUpdateRadios}
                       disabled={Boolean(target.dongle.update?.blocked)}
                     />
-                    <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-                      若某个离线槽位无线电升级未完成，系统会记录警告并继续完成接收器本体升级。
-                    </p>
+                    {updateRadios && (
+                      <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">{tr(RECEIVER_UPDATE_SCOPE)}</p>
+                    )}
                   </div>
                 )}
 
                 {target.kind === 'repeater' && (
                   <div className="glass-well space-y-1.5 rounded-xl p-3.5 text-xs text-zinc-600 dark:text-zinc-300">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-zinc-500 dark:text-zinc-400">中继链路主接收器</span>
+                      <span className="text-zinc-500 dark:text-zinc-400">{tr('主接收器')}</span>
                       <span className="font-mono font-semibold text-zinc-900 dark:text-white">
                         {target.dongle.serial} · Sat #{target.satId}
                       </span>
                     </div>
                     <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-                      将通过主接收器无线推送双分区固件到中继器，进度与日志会实时回报，切勿在传输途中拔掉主接收器或中继器电源。
+                      {tr('主接收器将通过无线连接更新中继器。请勿拔出主接收器或断开中继器电源。')}
                     </p>
                   </div>
                 )}
@@ -1677,7 +1589,7 @@ export function FlashUpdateModal({
                 {target.kind === 'slotRadio' && (
                   <div className="glass-well rounded-xl p-3.5 text-xs">
                     <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-                      结束 SteamVR 后由桌面端直接通过 Doorman 接收器向槽位 S{target.slot.slot} 推送无线电固件，全程提供实时进度与完整日志。请保持追踪器 / 手柄处于开机在线状态。
+                      {tr('将通过 Doorman 接收器更新 S')}{target.slot.slot} {tr('上的设备。请保持追踪器或手柄开机并在线。')}
                     </p>
                   </div>
                 )}
@@ -1685,7 +1597,7 @@ export function FlashUpdateModal({
                 {target.kind === 'wired' && (
                   <div className="glass-well space-y-3 rounded-xl p-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="text-zinc-500 dark:text-zinc-400">无线电架构</span>
+                      <span className="text-zinc-500 dark:text-zinc-400">{tr('无线芯片')}</span>
                       <span className="font-mono font-semibold text-zinc-800 dark:text-zinc-100">
                         PID {fmtPidHex(target.device.pid)} · {fmtWiredRadioSpec(target.device)}
                       </span>
@@ -1694,12 +1606,12 @@ export function FlashUpdateModal({
                     {!target.lockMode ? (
                       <div className="space-y-1.5">
                         <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">
-                          选择刷写操作
+                          {tr('选择刷写操作')}
                         </div>
                         <HSegmented<'flash' | 'restore'>
                           value={wiredMode}
                           items={[
-                            { id: 'flash', label: '刷入 Doorman 无线电' },
+                            { id: 'flash', label: '刷入 Doorman 固件' },
                             { id: 'restore', label: '恢复 SteamVR 原厂固件' },
                           ]}
                           onChange={setWiredMode}
@@ -1707,14 +1619,14 @@ export function FlashUpdateModal({
                       </div>
                     ) : (
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                        <span className="text-zinc-500 dark:text-zinc-400">目标操作</span>
+                        <span className="text-zinc-500 dark:text-zinc-400">{tr('目标操作')}</span>
                         <div className="flex items-center gap-2">
                           <span className="font-semibold text-zinc-900 dark:text-white">
-                            {wiredMode === 'restore'
-                              ? '刷回本地 SteamVR 原厂无线电固件'
+                            {tr(wiredMode === 'restore'
+                              ? '刷回本地 SteamVR 原厂无线固件'
                               : target.device.radioNeedsUpdate
-                                ? '升级至最新 Doorman 无线电固件'
-                                : '刷入 Doorman 无线电固件'}
+                                ? '升级至软件随附的 Doorman 无线固件'
+                                : '刷入 Doorman 无线固件')}
                           </span>
                           {Boolean(target.device.isDoormanRadio) &&
                             !target.device.radioNeedsUpdate &&
@@ -1726,26 +1638,31 @@ export function FlashUpdateModal({
                                 }
                                 className="cursor-pointer text-[11px] font-medium text-sky-600 underline-offset-2 hover:underline dark:text-sky-400"
                               >
-                                {wiredMode === 'restore' ? '改为重刷 Doorman' : '改回恢复原厂'}
+                                {tr(wiredMode === 'restore' ? '改为重刷 Doorman' : '改回恢复原厂')}
                               </button>
                             )}
                         </div>
                       </div>
                     )}
 
+                    <p className="text-xs leading-relaxed text-zinc-700 dark:text-zinc-300">
+                      {tr(wiredMode === 'restore'
+                        ? '恢复原厂固件后，请改用原装接收器。软件会尝试取消这台设备的 Doorman 配对，并移除对应的身体部位绑定。'
+                        : '该固件用于连接 Doorman 接收器。使用原装接收器时，无需刷写。')}
+                    </p>
                     {isModalViveWand10(target.device) ? (
                       <div className="flex items-center gap-2 rounded-lg bg-amber-500/[0.10] px-3 py-2 text-[11px] text-amber-950 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-400/[0.09] dark:text-amber-100 dark:ring-amber-300/20">
                         <ExclamationTriangleIcon className="size-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
                         <span>
-                          {isModalWandBootloader(target.device)
-                            ? '手柄处于 Bootloader (0x2011)，请仅保留此 1 支手柄连线后刷入。'
-                            : '1.0 手柄请一次仅连 1 支，期间会自动重启重连一次，切勿拔线。'}
+                          {tr(isModalWandBootloader(target.device)
+                            ? '手柄处于刷机模式 (0x2011)，请仅保留此 1 支手柄连线后刷入。'
+                            : '1.0 手柄请一次仅连 1 支，期间会自动重启重连一次，切勿拔线。')}
                         </span>
                       </div>
                     ) : target.device.family === 'tracker10' ? (
                       <div className="flex items-center gap-2 rounded-lg bg-amber-500/[0.10] px-3 py-2 text-[11px] text-amber-950 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-400/[0.09] dark:text-amber-100 dark:ring-amber-300/20">
                         <ExclamationTriangleIcon className="size-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
-                        <span>1.0 追踪器请一次仅连 1 台，刷写期间切勿拔线。</span>
+                        <span>{tr('1.0 追踪器请一次仅连 1 台，刷写期间切勿拔线。')}</span>
                       </div>
                     ) : null}
                   </div>
@@ -1757,10 +1674,10 @@ export function FlashUpdateModal({
                       <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-rose-600 dark:text-rose-300" />
                       <div className="space-y-1">
                         <div className="font-semibold">
-                          检测到 Watchman v3 设备停留在 Bootloader 模式 (28de:2301)
+                          {tr('Watchman v3 仍在刷机模式（Bootloader，28de:2301）')}
                         </div>
                         <p className="text-[11px] opacity-90">
-                          点击下方按钮尝试退出 Bootloader 恢复应用模式。若仍无法退出，请拔掉 USB 线并长按电源键约 15 秒强制重启；若因旧版 0x2C 无线电导致有线刷写被拒，重启后请配对至 Doorman 接收器走无线 OTA 修复。
+                          {tr('点下方按钮尝试退出刷机模式。若操作结束后仍无法退出，请拔下 USB 线，长按电源键约 15 秒重启。若旧版无线固件 0x2C 拒绝有线刷写，可在重启后与 Doorman 接收器配对，再尝试无线升级。')}
                         </p>
                       </div>
                     </div>
@@ -1772,12 +1689,12 @@ export function FlashUpdateModal({
                     <div className="glass-well space-y-2.5 rounded-xl p-3.5">
                       <div className="flex items-center justify-between gap-2 text-xs">
                         <span className="font-semibold text-zinc-800 dark:text-zinc-100">
-                          确认接收器硬件板型
+                          {tr('核对接收器型号')}
                         </span>
                         {target.kind === 'uf2' && (
                           <HBadge tone={target.drive.softDevice ? 'sky' : 'zinc'}>
-                            {target.drive.softDeviceText ||
-                              (target.drive.softDevice ? '含 SoftDevice' : '无 SoftDevice')}
+                            {tr(target.drive.softDeviceText ||
+                              (target.drive.softDevice ? '含 SoftDevice' : '无 SoftDevice'))}
                           </HBadge>
                         )}
                       </div>
@@ -1796,7 +1713,8 @@ export function FlashUpdateModal({
                       />
                       <HCollapse open={target.kind === 'dfu'} innerClassName="pt-1">
                         <HSwitchRow
-                          label={`确认当前接入的硬件确为「${selectedBoardInfo?.display ?? '所选板型'}」（DFU 模式无法自动识别具体 PCB）`}
+                          label={`DFU 无法自动识别型号，我已核对是「${selectedBoardInfo?.display ?? '所选板型'}」`}
+                          help={DFU_MODEL_HELP}
                           accent
                           checked={dfuBoardConfirm}
                           onChange={setDfuBoardConfirm}
@@ -1813,24 +1731,24 @@ export function FlashUpdateModal({
                 {target.kind === 'slimevr' && (
                   <div className="glass-well space-y-2 rounded-xl p-3.5 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-zinc-500 dark:text-zinc-400">识别板型</span>
+                      <span className="text-zinc-500 dark:text-zinc-400">{tr('接收器型号')}</span>
                       <span className="font-mono font-semibold text-zinc-900 dark:text-white">
                         {target.receiver.boardDisplay || target.receiver.board} ({target.receiver.soc || 'nRF52'})
                       </span>
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-zinc-500 dark:text-zinc-400">串口 / 序列号</span>
+                      <span className="text-zinc-500 dark:text-zinc-400">{tr('串口 / 序列号')}</span>
                       <span className="font-mono text-zinc-700 dark:text-zinc-300">
                         {target.receiver.port} · {target.receiver.serial || target.receiver.location || '--'}
                       </span>
                     </div>
                     {!target.receiver.supported && target.receiver.unsupportedReason ? (
                       <div className="rounded-lg bg-amber-500/10 px-3 py-2 text-[11px] font-medium text-amber-900 dark:text-amber-200">
-                        {target.receiver.unsupportedReason}
+                        {tr(target.receiver.unsupportedReason)}
                       </div>
                     ) : (
                       <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-                        将自动触发该 SlimeVR 接收器进入刷机模式，并写入对应的 Doorman 接收器固件。
+                        {tr('将自动触发该 SlimeVR 接收器进入刷机模式，并写入对应的 Doorman 接收器固件。')}
                       </p>
                     )}
                   </div>
@@ -1841,14 +1759,15 @@ export function FlashUpdateModal({
                     <BaseStationCrpGuide />
                     <div className="glass-well space-y-2.5 rounded-xl p-3.5">
                       <HSwitchRow
-                        label="确认当前接入的是平前面板 1.0 基站（严禁 2.0 曲面基站）"
+                        label={BASE_MODEL_CONFIRM}
+                        help={BASE_MODEL_HELP}
                         accent
                         checked={bsConfirm}
                         onChange={setBsConfirm}
                       />
                       {bsConfirm && !target.hasStockBaseImage && target.hasLhbsImage && (
                         <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-                          提示：未在本地 SteamVR 目录找到原厂 1.0 基站固件，「还原原厂 1.0 固件」暂不可用，仍可直接点击刷入内置四基站固件。
+                          {tr('未找到原厂 1.0 固件，暂时无法还原。仍可刷入内置四基站固件。')}
                         </p>
                       )}
                     </div>
@@ -1858,7 +1777,7 @@ export function FlashUpdateModal({
                 {/* Disabled Reason Hint */}
                 <HCollapse open={!emptyBatch && Boolean(startDisabledReason)}>
                   <div className="rounded-xl bg-zinc-900/[0.045] px-3.5 py-2.5 text-xs font-medium text-zinc-700 ring-1 ring-inset ring-zinc-900/[0.08] dark:bg-white/[0.045] dark:text-zinc-300 dark:ring-white/10">
-                    {startDisabledReason}
+                    {tr(startDisabledReason)}
                   </div>
                 </HCollapse>
               </>
@@ -1871,7 +1790,7 @@ export function FlashUpdateModal({
                   <div className="flex items-center justify-between gap-2 text-xs">
                     <span className="flex min-w-0 items-center gap-2 font-semibold text-zinc-900 dark:text-white">
                       <ArrowPathIcon className="size-4 shrink-0 animate-spin text-sky-600 dark:text-sky-400" />
-                      <span className="truncate">{stageText || '正在刷写固件...'}</span>
+                      <span className="truncate">{tr(stageText || '正在刷写固件...')}</span>
                     </span>
                     <span className="shrink-0 font-mono text-xs font-bold tabular-nums text-zinc-700 dark:text-zinc-200">
                       {pct}%
@@ -1887,18 +1806,18 @@ export function FlashUpdateModal({
                   </div>
 
                   <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                    刷写期间请勿拔出设备、关闭电源或关闭窗口。
+                    {tr('刷写期间请勿拔线、断电、关闭窗口或启动 SteamVR。')}
                   </div>
                 </div>
 
                 {/* Live Log Console */}
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
-                    <span>实时刷写日志</span>
+                    <span>{tr('实时刷写日志')}</span>
                     <span className="font-mono tabular-nums">
-                      {logsTruncated
+                      {tr(logsTruncated
                         ? `仅显示最新 ${MAX_RENDERED_LOG_LINES} 条日志（共 ${logs.length} 条）`
-                        : `${logs.length} 行`}
+                        : `${logs.length} 行`)}
                     </span>
                   </div>
                   <div
@@ -1906,7 +1825,7 @@ export function FlashUpdateModal({
                     className="h-44 overflow-y-auto rounded-xl bg-zinc-950/[0.045] p-3 font-mono text-[11.5px] leading-relaxed text-zinc-700 ring-1 ring-inset ring-zinc-900/[0.09] dark:bg-black/45 dark:text-zinc-300 dark:ring-white/10"
                   >
                     {displayedLogs.length === 0 ? (
-                      <div className="text-zinc-400 dark:text-zinc-500">等待输出...</div>
+                      <div className="text-zinc-400 dark:text-zinc-500">{tr('等待输出...')}</div>
                     ) : (
                       displayedLogs.map((line, idx) => (
                         <div key={idx} className="break-all">
@@ -1926,10 +1845,11 @@ export function FlashUpdateModal({
                   <CheckCircleIcon className="mt-0.5 size-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
                   <div className="min-w-0 space-y-1">
                     <div className="text-sm font-bold text-emerald-950 dark:text-emerald-100">
-                      刷写完成
+                      {tr(target?.kind === 'otaBatch' ? '批量任务已结束' : target?.kind === 'wiredBootloader' ? '已退出刷机模式' : '操作结果')}
                     </div>
                     <p className="text-xs leading-relaxed text-emerald-900/90 dark:text-emerald-200/90">
-                      {successSummary || '固件已写入完成，设备状态正在刷新。'}
+                      {tr(successSummary || '任务已结束，请核对设备状态和固件版本。')}
+                      {target?.kind === 'dongle' && updateRadios && <span className="mt-1 block">{tr(RECEIVER_UPDATE_CHECK)}</span>}
                     </p>
                   </div>
                 </div>
@@ -1937,11 +1857,11 @@ export function FlashUpdateModal({
                 {logs.length > 0 && (
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
-                      <span>完整刷写日志（已同步写入诊断日志）</span>
+                      <span>{tr('本次操作日志')}</span>
                       <span className="font-mono tabular-nums">
-                        {logsTruncated
+                        {tr(logsTruncated
                           ? `仅显示最新 ${MAX_RENDERED_LOG_LINES} 条日志（共 ${logs.length} 条）`
-                          : `${logs.length} 行`}
+                          : `${logs.length} 行`)}
                       </span>
                     </div>
                     <div
@@ -1969,10 +1889,10 @@ export function FlashUpdateModal({
                   <ShieldExclamationIcon className="mt-0.5 size-5 shrink-0 text-rose-600 dark:text-rose-400" />
                   <div className="min-w-0 space-y-1">
                     <div className="text-sm font-bold text-rose-950 dark:text-rose-100">
-                      刷写未完成
+                      {tr('刷写未完成')}
                     </div>
                     <p className="break-words text-xs leading-relaxed text-rose-900/90 dark:text-rose-200/90">
-                      {errorText || '刷写过程中发生错误，请查看下方详细日志。'}
+                      {tr(errorText || '刷写过程中发生错误，请查看下方详细日志。')}
                     </p>
                   </div>
                 </div>
@@ -1982,27 +1902,27 @@ export function FlashUpdateModal({
                     <div className="flex items-start gap-2.5 rounded-xl bg-amber-500/[0.10] px-3.5 py-2.5 text-xs leading-relaxed text-amber-950 ring-1 ring-inset ring-amber-600/25 dark:bg-amber-400/[0.09] dark:text-amber-200 dark:ring-amber-300/25">
                       <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-300" />
                       <div>
-                        <span className="font-semibold">1.0 有线刷写排查建议：</span>
-                        请确认电脑当前仅连接了 1 台同型号 1.0 手柄/追踪器，并使用带数据传输的 Micro-USB 线直插主板 USB 口。若 1.0 仙女棒首次切入 Bootloader 时因系统安装驱动较慢导致超时，保持连线直接点击下方「重试」即可继续完成刷入。
+                        <span className="font-semibold">{tr('1.0 有线刷写排查建议：')}</span>
+                        {tr('同型号的 1.0 设备只连接 1 台，请使用支持数据传输的 Micro-USB 线。若首次进入刷机模式时等待 USB 驱动安装超时，请保持连接，等安装完成后点「重试」。')}
                       </div>
                     </div>
                   ) : (
                     <div className="flex items-start gap-2.5 rounded-xl bg-amber-500/[0.10] px-3.5 py-2.5 text-xs leading-relaxed text-amber-950 ring-1 ring-inset ring-amber-600/25 dark:bg-amber-400/[0.09] dark:text-amber-200 dark:ring-amber-300/25">
                       <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-300" />
                       <div>
-                        <span className="font-semibold">建议改用无线 OTA 刷写：</span>
-                        若设备当前运行旧版 <span className="font-mono font-semibold">0x2C</span> 无线电，USB 有线刷写会因暂存校验被拒而停留在 Bootloader。请先执行「退出 Bootloader」或长按电源重启设备，然后连接至 Doorman 接收器，在设备页槽位点击「可更新」走无线 OTA 升级至新版无线电。
+                        <span className="font-semibold">{tr('可尝试无线升级。')}</span>
+                        {tr('若设备当前运行旧版')} <span className="font-mono font-semibold">0x2C</span> {tr('无线固件，有线刷写可能会失败。请先退出刷机模式或重启设备，再连接 Doorman 接收器，在「设备」页找到该设备，点「可更新」或「需更新」。')}
                       </div>
                     </div>
                   ))}
 
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
-                    <span>完整错误日志（已同步写入诊断日志）</span>
+                    <span>{tr('本次错误日志')}</span>
                     <span className="font-mono tabular-nums">
-                      {logsTruncated
+                      {tr(logsTruncated
                         ? `仅显示最新 ${MAX_RENDERED_LOG_LINES} 条日志（共 ${logs.length} 条）`
-                        : `${logs.length} 行`}
+                        : `${logs.length} 行`)}
                     </span>
                   </div>
                   <div
@@ -2010,7 +1930,7 @@ export function FlashUpdateModal({
                     className="max-h-48 overflow-y-auto rounded-xl bg-zinc-950/[0.045] p-3 font-mono text-[11.5px] leading-relaxed text-zinc-700 ring-1 ring-inset ring-zinc-900/[0.09] dark:bg-black/45 dark:text-zinc-300 dark:ring-white/10"
                   >
                     {displayedLogs.length === 0 ? (
-                      <div className="text-zinc-400 dark:text-zinc-500">无额外输出日志</div>
+                      <div className="text-zinc-400 dark:text-zinc-500">{tr('无额外输出日志')}</div>
                     ) : (
                       displayedLogs.map((line, idx) => (
                         <div key={idx} className="break-all">
@@ -2030,7 +1950,7 @@ export function FlashUpdateModal({
               {phase === 'preflight' && target && (
                 <>
                   <HButton variant="secondary" size="sm" onClick={onClose}>
-                    {emptyBatch ? '关闭' : '取消'}
+                    {tr(emptyBatch ? '关闭' : '取消')}
                   </HButton>
 
                   {emptyBatch ? null : target.kind === 'basestation' ? (
@@ -2038,31 +1958,31 @@ export function FlashUpdateModal({
                       <HButton
                         variant="amber"
                         size="sm"
-                        disabled={!bsConfirm || !target.hasStockBaseImage}
+                        disabled={Boolean(driverBlock) || !bsConfirm || !target.hasStockBaseImage}
                         onClick={() => void handleStartFlash(true)}
                       >
-                        {steamvrActive && canAutoSyncDriver
-                          ? '关闭 VR、更新驱动并还原原厂'
+                        {tr(steamvrActive && canAutoSyncDriver
+                          ? '关闭 Steam 和 SteamVR、更新驱动并还原原厂'
                           : steamvrActive
-                            ? '结束 SteamVR 并还原原厂'
+                            ? '关闭 Steam 和 SteamVR 并还原原厂'
                             : canAutoSyncDriver
-                              ? '同步驱动并还原原厂'
-                              : '还原原厂 1.0 固件'}
+                              ? '更新驱动并还原原厂'
+                              : '还原原厂 1.0 固件')}
                       </HButton>
                       <HButton
                         variant="primary"
                         size="sm"
-                        disabled={!bsConfirm || !target.hasLhbsImage}
+                        disabled={Boolean(driverBlock) || !bsConfirm || !target.hasLhbsImage}
                         onClick={() => void handleStartFlash(false)}
                       >
                         <BoltIcon className="size-3.5" />
-                        {steamvrActive && canAutoSyncDriver
-                          ? '关闭 VR、更新驱动并刷四基站'
+                        {tr(steamvrActive && canAutoSyncDriver
+                          ? '关闭 Steam 和 SteamVR、更新驱动并刷入四基站固件'
                           : steamvrActive
-                            ? '结束 SteamVR 并刷四基站'
+                            ? '关闭 Steam 和 SteamVR 并刷入四基站固件'
                             : canAutoSyncDriver
-                              ? '同步驱动并刷四基站'
-                              : '刷入四基站固件'}
+                              ? '更新驱动并刷入四基站固件'
+                              : '刷入四基站固件')}
                       </HButton>
                     </>
                   ) : (
@@ -2077,7 +1997,7 @@ export function FlashUpdateModal({
                       onClick={() => void handleStartFlash()}
                     >
                       <BoltIcon className="size-3.5" />
-                      {primaryActionLabel}
+                      {tr(primaryActionLabel)}
                     </HButton>
                   )}
                 </>
@@ -2085,24 +2005,24 @@ export function FlashUpdateModal({
 
               {phase === 'running' && (
                 <HButton variant="secondary" size="sm" disabled>
-                  刷写进行中...
+                  {tr('刷写进行中...')}
                 </HButton>
               )}
 
               {phase === 'success' && (
                 <HButton variant="primary" size="sm" onClick={onClose}>
-                  完成
+                  {tr('完成')}
                 </HButton>
               )}
 
               {phase === 'error' && (
                 <>
                   <HButton variant="secondary" size="sm" onClick={onClose}>
-                    关闭
+                    {tr('关闭')}
                   </HButton>
                   <HButton variant="primary" size="sm" onClick={handleRetry}>
                     <ArrowPathIcon className="size-3.5" />
-                    重试
+                    {tr('重试')}
                   </HButton>
                 </>
               )}

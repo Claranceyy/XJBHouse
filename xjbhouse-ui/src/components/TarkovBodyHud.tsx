@@ -1,3 +1,4 @@
+import { tr, msg, useLocale } from '../i18n';
 import React from 'react';
 import { loadSharedHudSkin, saveSharedHudSkin } from '../bodyMap';
 import { CAT_HUD_ANCHORS, CAT_LIMB_PATHS } from './TarkovCatSkin';
@@ -537,6 +538,7 @@ export const TarkovBodyHud = React.memo(function TarkovBodyHud({
   className?: string;
   svgClassName?: string;
 }) {
+  useLocale();
   const uid = React.useId().replace(/:/g, '');
   const bgId = `eft-bg-${uid}`;
   const grainId = `eft-grain-${uid}`;
@@ -590,7 +592,7 @@ export const TarkovBodyHud = React.memo(function TarkovBodyHud({
           className={svgClassName || 'h-full w-full'}
           role="img"
           aria-label={
-            isGirl ? '美少女透明底状态小人' : isCat ? '走路小猫透明底状态剪影' : '塔科夫透明底状态小人'
+            tr(isGirl ? '美少女透明底状态小人' : isCat ? '走路小猫透明底状态剪影' : '塔科夫透明底状态小人')
           }
         >
           {TARKOV_BODY_SLOTS.map((meta) => {
@@ -649,7 +651,7 @@ export const TarkovBodyHud = React.memo(function TarkovBodyHud({
         viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
         className={svgClassName}
         role="img"
-        aria-label="塔科夫战术躯体电量状态面板"
+        aria-label={tr('塔科夫战术躯体电量状态面板')}
       >
         <defs>
           <radialGradient id={bgId} cx="50%" cy="48%" r="52%">
@@ -864,7 +866,6 @@ export const TarkovBodyHud = React.memo(function TarkovBodyHud({
           const fpsVal = hasFps ? Math.round(st!.fps!) : null;
 
           const isLongTitle = box.title.length >= 4;
-          const badgeOffsetX = isLongTitle ? 57 : box.title.length >= 3 ? 44 : box.title.length === 2 ? 30 : 20;
 
           // 非 Doorman 在线设备的底部遥测降级展示（光学点亮站数 / 刷新率 / 串流 / 离线）
           const fallbackLeft = (() => {
@@ -905,10 +906,6 @@ export const TarkovBodyHud = React.memo(function TarkovBodyHud({
 
           const selectedAccent = vrClean ? '#f4f4f5' : '#22d3ee';
           const vrTitleFontSize = isLongTitle ? 11 : 12;
-          const vrTitleEndX =
-            box.x +
-            8 +
-            (isLongTitle ? box.title.length * 11 : box.title.length === 2 ? 27 : 15);
 
           return (
             <g
@@ -981,18 +978,9 @@ export const TarkovBodyHud = React.memo(function TarkovBodyHud({
                     }
                     pointerEvents="none"
                   >
-                    {box.title}
+                    {tr(box.title)}
+                    {optDot && <tspan dx="4" fill={optDot} fontSize="8">●</tspan>}
                   </text>
-
-                  {optDot && (
-                    <circle
-                      cx={vrTitleEndX + 6}
-                      cy={box.y + 13.8}
-                      r="2.7"
-                      fill={optDot}
-                      pointerEvents="none"
-                    />
-                  )}
 
                   <text
                     x={box.x + BOX_W - 8}
@@ -1004,7 +992,7 @@ export const TarkovBodyHud = React.memo(function TarkovBodyHud({
                     fill={pal.textAccent}
                     pointerEvents="none"
                   >
-                    {hpRightLabel}
+                    {tr(hpRightLabel)}
                   </text>
 
                   {/* VR 精简模式第 2 行：加粗分段电量条（隐藏 7.6px 射频小字） */}
@@ -1054,38 +1042,20 @@ export const TarkovBodyHud = React.memo(function TarkovBodyHud({
                 fill={isDark ? '#f4f4f5' : '#18181b'}
                 pointerEvents="none"
               >
-                {box.title}
+                {tr(box.title)}
+                {st?.bound && st.badgeText && (
+                  <tspan
+                    dx="4"
+                    fontSize="8.2"
+                    fontFamily="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+                    fontWeight="600"
+                    fill={isDark ? 'rgba(212,212,216,0.74)' : 'rgba(82,82,91,0.84)'}
+                  >
+                    {tr(st.badgeText)}
+                  </tspan>
+                )}
+                {optDot && <tspan dx="3" fill={optDot} fontSize="7">●</tspan>}
               </text>
-
-              {st?.bound && st.badgeText && (
-                <text
-                  x={box.x + badgeOffsetX}
-                  y={box.y + 12}
-                  fontSize="8.2"
-                  fontFamily="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
-                  fontWeight="600"
-                  fill={isDark ? 'rgba(212,212,216,0.74)' : 'rgba(82,82,91,0.84)'}
-                  pointerEvents="none"
-                >
-                  {st.badgeText}
-                </text>
-              )}
-
-              {optDot && (
-                <circle
-                  cx={
-                    box.x +
-                    badgeOffsetX +
-                    (st?.badgeText
-                      ? st.badgeText.length * (/[\u4e00-\u9fff]/.test(st.badgeText) ? 8.6 : 5.3) + 5
-                      : 4)
-                  }
-                  cy={box.y + 9.2}
-                  r="2.1"
-                  fill={optDot}
-                  pointerEvents="none"
-                />
-              )}
 
               <text
                 x={box.x + BOX_W - (showUnbind ? 17 : 6)}
@@ -1097,7 +1067,7 @@ export const TarkovBodyHud = React.memo(function TarkovBodyHud({
                 fill={pal.textAccent}
                 pointerEvents="none"
               >
-                {hpRightLabel}
+                {tr(hpRightLabel)}
               </text>
 
               {/* 已绑定追踪器槽位（仅桌面端）：右上角一键取下小按钮 */}
@@ -1106,7 +1076,7 @@ export const TarkovBodyHud = React.memo(function TarkovBodyHud({
                   role="button"
                   tabIndex={0}
                   data-vr-action="true"
-                  aria-label={`取下${box.title}绑定的设备`}
+                  aria-label={msg('取下{0}绑定的设备', tr(box.title))}
                   onPointerDown={(e) => {
                     e.stopPropagation();
                   }}
@@ -1193,7 +1163,7 @@ export const TarkovBodyHud = React.memo(function TarkovBodyHud({
                     }
                     pointerEvents="none"
                   >
-                    {lossVal !== null ? `丢包 ${lossVal.toFixed(1)}%` : '丢包 --'}
+                    {tr(lossVal !== null ? `丢包 ${lossVal.toFixed(1)}%` : '丢包 --')}
                   </text>
                   <text
                     x={box.x + 76}
@@ -1211,7 +1181,7 @@ export const TarkovBodyHud = React.memo(function TarkovBodyHud({
                     }
                     pointerEvents="none"
                   >
-                    {rssiVal !== null ? `${rssiVal} dBm` : '-- dBm'}
+                    {tr(rssiVal !== null ? `${rssiVal} dBm` : '-- dBm')}
                   </text>
                   <text
                     x={box.x + BOX_W - 6}
@@ -1231,7 +1201,7 @@ export const TarkovBodyHud = React.memo(function TarkovBodyHud({
                     }
                     pointerEvents="none"
                   >
-                    {fpsVal !== null ? `${fpsVal} fps` : '-- fps'}
+                    {tr(fpsVal !== null ? `${fpsVal} fps` : '-- fps')}
                   </text>
                 </>
               ) : (
@@ -1246,7 +1216,7 @@ export const TarkovBodyHud = React.memo(function TarkovBodyHud({
                       fill={fallbackLeftColor}
                       pointerEvents="none"
                     >
-                      {fallbackLeft}
+                      {tr(fallbackLeft)}
                     </text>
                   )}
                   {fallbackRight && (
@@ -1260,7 +1230,7 @@ export const TarkovBodyHud = React.memo(function TarkovBodyHud({
                       fill={isDark ? '#d4d4d8' : '#3f3f46'}
                       pointerEvents="none"
                     >
-                      {fallbackRight}
+                      {tr(fallbackRight)}
                     </text>
                   )}
                 </>
@@ -1279,7 +1249,7 @@ export const TarkovBodyHud = React.memo(function TarkovBodyHud({
             data-vr-action="true"
             data-skin-toggle="true"
             data-active-skin={activeSkin}
-            aria-label={nextSkinLabel}
+            aria-label={tr(nextSkinLabel)}
             onClick={(e) => {
               e.stopPropagation();
               handleToggleSkin();
@@ -1293,7 +1263,7 @@ export const TarkovBodyHud = React.memo(function TarkovBodyHud({
             }}
             className="group cursor-pointer outline-none"
           >
-            <title>{nextSkinLabel}</title>
+            <title>{tr(nextSkinLabel)}</title>
             <rect
               x="396"
               y="370"

@@ -34,6 +34,8 @@
 #include <cstdlib>
 #endif
 
+#include "platform/platform.hpp"
+
 namespace openhouse::installer {
 namespace {
 
@@ -408,6 +410,7 @@ bool WriteBaseStation(const Drive& d, const std::string& image, std::string* err
   ScopedSuppressCriticalErrors errorModeGuard;
   const auto invalid = CheckBaseStationImage(image);
   if (!invalid.empty()) { *error = invalid; return false; }
+  if (!lh::platform::CanStartOfflineWrite(error)) return false;
   const size_t padded = (image.size() + 511) / 512 * 512;
   constexpr size_t kChunk = 4096;
 #ifdef _WIN32
@@ -491,6 +494,7 @@ bool WriteUf2ToMount(const Uf2Drive& d, const std::vector<uint8_t>& data, std::s
     if (error) *error = "missing UF2 drive mount path";
     return false;
   }
+  if (!lh::platform::CanStartOfflineWrite(error)) return false;
   const auto path = d.mount / "FIRMWARE.UF2";
 #ifdef _WIN32
   HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_FLAG_WRITE_THROUGH, nullptr);

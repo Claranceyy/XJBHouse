@@ -28,8 +28,15 @@ struct DriverStatus {
   std::string version;         // openhouse's version in it ("" for one older than the marker)
   long long buildTime = 0;     // when that driver was built (Unix seconds), 0 for one older than the marker
   bool backup = false;         // SteamVR's own driver is kept next to it
+  bool flashInterlock = false; // supports the current desktop USB interlock
 };
 DriverStatus ReadStatus(const fs::path& steamvr);
+
+struct DriverUpdate {
+  fs::path target;
+  std::string currentHash, stockHash;
+};
+DriverUpdate PrepareDriverUpdate(const fs::path& steamvr, bool replaced);
 
 // Linux: how the update check runs under Monado / WiVRn (they don't start SteamVR's apps).
 enum class MonadoCheck {

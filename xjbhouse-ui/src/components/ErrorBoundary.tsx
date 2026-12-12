@@ -1,3 +1,4 @@
+import { tr } from '../i18n';
 import React from 'react';
 import { appendDiagnosticMessages } from '../backend';
 import { ArrowPathIcon, ExclamationTriangleIcon } from '@heroicons/react/20/solid';
@@ -76,22 +77,22 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
             </div>
             <div className="min-w-0 space-y-1">
               <h2 className="text-base font-bold tracking-tight text-zinc-950 dark:text-white">
-                {title}
+                {tr(title)}
               </h2>
               <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
-                前端组件在处理实时状态时遇到了未预期错误。底层定位驱动与设备配置不受影响，可点击下方按钮尝试恢复界面。
+                {tr('前端组件在处理实时状态时遇到了未预期错误。底层定位驱动与设备配置不受影响，可点击下方按钮尝试恢复界面。')}
               </p>
             </div>
           </div>
 
           <div className="rounded-xl bg-rose-500/[0.08] px-3.5 py-2.5 font-mono text-xs break-words text-rose-900 ring-1 ring-inset ring-rose-500/20 dark:bg-rose-400/[0.08] dark:text-rose-200 dark:ring-rose-400/20">
-            {message}
+            {tr(message)}
           </div>
 
           {details && (
             <details className="rounded-xl border border-zinc-900/10 bg-zinc-950/[0.03] px-3.5 py-2.5 text-xs dark:border-white/10 dark:bg-black/30">
               <summary className="cursor-pointer font-medium text-zinc-600 select-none hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200">
-                查看错误详情
+                {tr('查看错误详情')}
               </summary>
               <pre className="mt-2 max-h-44 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-zinc-700 dark:text-zinc-300">
                 {details}
@@ -106,7 +107,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
                 onClick={() => window.location.reload()}
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-zinc-900/12 bg-white px-3.5 py-2 text-xs font-semibold text-zinc-700 transition-colors hover:bg-zinc-100 dark:border-white/12 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
               >
-                重新加载窗口
+                {tr('重新加载窗口')}
               </button>
             )}
             <button
@@ -115,7 +116,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-zinc-900 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-zinc-800 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
             >
               <ArrowPathIcon className="size-3.5" />
-              重试恢复界面
+              {tr('重试恢复界面')}
             </button>
           </div>
         </div>

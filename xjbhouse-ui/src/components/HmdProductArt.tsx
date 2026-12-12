@@ -1,3 +1,4 @@
+import { tr } from '../i18n';
 import React from 'react';
 import type { TelemetryHmd } from '../types';
 
@@ -650,7 +651,7 @@ export function HmdProductStage({
         />
         <img
           src={art.imageUrl}
-          alt={alt}
+          alt={tr(alt)}
           draggable={false}
           className={`relative z-[1] h-[196px] w-auto max-w-[420px] object-contain transition duration-300 sm:h-[218px] ${
             online
@@ -707,7 +708,7 @@ export function HmdProductStage({
       />
       <img
         src={art.imageUrl}
-        alt={alt}
+        alt={tr(alt)}
         draggable={false}
         className={`relative z-[1] w-auto object-contain transition duration-300 ${
           compact ? 'h-[64px] max-w-[108px]' : 'h-[106px] max-w-[208px]'

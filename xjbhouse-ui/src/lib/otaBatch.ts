@@ -1,5 +1,5 @@
 import type { BridgeDongle } from '../types';
-import { dongleSerialMatches } from './mergeDongleTelemetry';
+import { dongleSerialMatches, slotNeedsRadioUpdate } from './mergeDongleTelemetry.ts';
 
 export type OtaItem = {
   label: string;
@@ -17,12 +17,13 @@ export function collectOtaItems(dongles: BridgeDongle[], wiredPair: readonly str
   for (const d of dongles) {
     if (!d.serial || !d.open || d.pairing) continue;
     for (const s of d.slots) {
-      if (!s.used || !s.active || (!s.pairId && !s.serial) || !(s.radioUpdate || s.radioIncompatible)) continue;
+      if (!s.active || (!s.pairId && !s.serial) || !slotNeedsRadioUpdate(s)) continue;
       trackers.push({ kind: 'tracker', serial: d.serial, slot: s.slot, pairId: s.pairId, deviceSerial: s.serial,
         label: s.nickname || s.serial || s.pairId, current: s.radio || s.storedRadio || 0, next: s.radioPackaged || 0 });
     }
     for (const s of d.relaySats) {
       if (!s.enabled || !s.autoSerial || !s.updateAvailable || s.autoBoard == null || s.autoBoard < 0 ||
+          (s.packagedFirmware && s.autoFirmware >= s.packagedFirmware) ||
           wiredPair.some(id => dongleSerialMatches(id, d.serial) || dongleSerialMatches(id, s.autoSerial)) ||
           dongles.some(other => dongleSerialMatches(other.serial, s.autoSerial))) continue;
       repeaters.push({ kind: 'repeater', serial: d.serial, satId: s.id, deviceSerial: s.autoHardwareId || s.autoSerial,

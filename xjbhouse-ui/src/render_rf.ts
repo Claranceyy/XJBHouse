@@ -1,3 +1,4 @@
+import { msg, tr } from './i18n';
 import type { BridgeDongle } from './types';
 
 const BINS = 81; // 2400..2480 MHz
@@ -226,24 +227,24 @@ export class RfAndTopologyRenderer {
     ctx.fillStyle = sigColor;
     ctx.fillRect(padL, legendY - 1 * dpr, 10 * dpr, 2 * dpr);
     ctx.fillStyle = isDark ? 'rgba(212, 212, 216, 0.82)' : 'rgba(63, 63, 70, 0.88)';
-    ctx.fillText('信号 dBm', padL + 13 * dpr, legendY);
+    ctx.fillText(tr('信号 dBm'), padL + 13 * dpr, legendY);
 
-    const lossLegendX = padL + 66 * dpr;
+    const lossLegendX = padL + 26 * dpr + ctx.measureText(tr('信号 dBm')).width;
     ctx.fillStyle = lossColor;
     ctx.fillRect(lossLegendX, legendY - 1 * dpr, 10 * dpr, 2 * dpr);
     ctx.fillStyle = isDark ? 'rgba(212, 212, 216, 0.82)' : 'rgba(63, 63, 70, 0.88)';
-    ctx.fillText('平均丢包 %', lossLegendX + 13 * dpr, legendY);
+    ctx.fillText(tr('平均丢包 %'), lossLegendX + 13 * dpr, legendY);
 
     ctx.textAlign = 'right';
     ctx.fillStyle = isDark ? 'rgba(161, 161, 170, 0.72)' : 'rgba(113, 113, 122, 0.82)';
-    ctx.fillText(`近 ${MAX_LINK_SAMPLES}s`, padL + plotW, legendY);
+    ctx.fillText(msg('近 {0}s', MAX_LINK_SAMPLES), padL + plotW, legendY);
 
     if (!dongle || (!hasAnySignal && !hasAnyLoss)) {
       ctx.textAlign = 'center';
       ctx.font = `500 ${Math.round(10.5 * dpr)}px Inter, "Segoe UI", sans-serif`;
       ctx.fillStyle = isDark ? 'rgba(161, 161, 170, 0.65)' : 'rgba(113, 113, 122, 0.78)';
       ctx.fillText(
-        dongle ? '等待追踪器在线信号…' : '未连接 Doorman 接收器',
+        dongle ? tr('等待追踪器在线信号…') : tr('未连接 Doorman 接收器'),
         padL + plotW * 0.5,
         padT + plotH * 0.5,
       );
@@ -395,7 +396,7 @@ export class RfAndTopologyRenderer {
       ctx.fillStyle = '#71717a';
       ctx.font = `600 ${Math.round(12.5 * dpr)}px Inter, sans-serif`;
       ctx.textAlign = 'center';
-      ctx.fillText('未检测到 Doorman 接收器', w * 0.5, h * 0.5);
+      ctx.fillText(tr('未检测到 Doorman 接收器'), w * 0.5, h * 0.5);
       ctx.textAlign = 'start';
       return;
     }
@@ -840,7 +841,7 @@ export class RfAndTopologyRenderer {
       ctx.fillStyle = '#71717a';
       ctx.font = `600 ${Math.round(12.5 * dpr)}px Inter, sans-serif`;
       ctx.textAlign = 'center';
-      ctx.fillText('暂无已连接接收器或配对槽位', w * 0.5, h * 0.5);
+      ctx.fillText(tr('暂无已连接接收器或配对槽位'), w * 0.5, h * 0.5);
       ctx.textAlign = 'start';
       return;
     }
@@ -975,10 +976,10 @@ export class RfAndTopologyRenderer {
       const maxLabelW = Math.max(40 * dpr, w - (sx + 10 * dpr) - 6 * dpr);
       const relayTag = viaRep
         ? sl.relaySharePct && sl.relaySharePct >= 0.5
-          ? ` 补${Math.round(sl.relaySharePct)}%`
+          ? msg(' 补{0}%', Math.round(sl.relaySharePct))
           : ` +${Math.round(sl.relayPerSec)}/s`
         : '';
-      const rssiTxt = sl.active && sl.rssi ? ` ${sl.rssi}dBm` : sl.used ? ' 离线' : '';
+      const rssiTxt = sl.active && sl.rssi ? ` ${sl.rssi}dBm` : sl.used ? tr(' 离线') : '';
       const suffix = `${rssiTxt}${relayTag}`;
       const suffixW = ctx.measureText(suffix).width;
       const prefixBase = `S${sl.slot} `;
@@ -1060,7 +1061,7 @@ export class RfAndTopologyRenderer {
       ctx.fillRect(repPos.x - rs * 0.46, repPos.y - rs * 0.46, rs * 0.92, rs * 0.92);
       ctx.fillStyle = isDark ? '#e4e4e7' : '#18181b';
       ctx.font = `700 ${Math.round(10.5 * dpr)}px Inter, sans-serif`;
-      ctx.fillText(backhaulActive ? '无线中继 · 补包' : '无线中继 · 待命', repPos.x, repPos.y + 21 * dpr);
+      ctx.fillText(backhaulActive ? tr('无线中继 · 补包') : tr('无线中继 · 待命'), repPos.x, repPos.y + 21 * dpr);
 
       // Compact bottom-left legend explaining parallel direct + relay recovery data paths
       const ly = h - 9 * dpr;
@@ -1074,9 +1075,9 @@ export class RfAndTopologyRenderer {
       ctx.lineTo(lx + 11 * dpr, ly - 3 * dpr);
       ctx.stroke();
       ctx.fillStyle = isDark ? '#a1a1aa' : '#52525b';
-      ctx.fillText('直连主收', lx + 14 * dpr, ly);
+      ctx.fillText(tr('直连主收'), lx + 14 * dpr, ly);
 
-      const lx2 = lx + 64 * dpr;
+      const lx2 = lx + 26 * dpr + ctx.measureText(tr('直连主收')).width;
       ctx.save();
       ctx.strokeStyle = relayPulse;
       ctx.lineWidth = 2 * dpr;
@@ -1086,7 +1087,7 @@ export class RfAndTopologyRenderer {
       ctx.lineTo(lx2 + 11 * dpr, ly - 3 * dpr);
       ctx.stroke();
       ctx.restore();
-      ctx.fillText('中继补包', lx2 + 14 * dpr, ly);
+      ctx.fillText(tr('中继补包'), lx2 + 14 * dpr, ly);
     }
     ctx.textAlign = 'start';
   }

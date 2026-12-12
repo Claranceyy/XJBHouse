@@ -117,6 +117,8 @@ function startMockFlashJob(
     onFinish?: () => void;
   },
 ): JobStatus {
+  if (st.mockJob?.snapshot.running) throw new Error('已有硬件任务正在运行');
+  const jobId = (st.mockJob?.snapshot.jobId ?? 0) + 1;
   const forceFail = shouldForceMockFlashFail();
   const willOk = forceFail ? false : cfg.ok;
   const errMsg = forceFail
@@ -125,6 +127,8 @@ function startMockFlashJob(
   const first = cfg.steps[0] ?? { progress: 0.15, statusText: '正在准备刷写...' };
   const initialLogs = first.log ? [first.log] : [];
   const snapshot: JobStatus = {
+    jobId,
+    logOffset: 0,
     running: true,
     finished: false,
     ok: false,
@@ -150,13 +154,15 @@ function pollMockFlashJob(st: WebPreviewState): JobStatus {
   const job = st.mockJob;
   if (!job) {
     return {
+      jobId: 0,
+      logOffset: 0,
       running: false,
-      finished: true,
-      ok: true,
-      progress: 1,
-      statusText: '已恢复追踪器原厂 Watchman 固件',
+      finished: false,
+      ok: false,
+      progress: 0,
+      statusText: '',
       error: '',
-      logs: ['VIVE Tracker 3.0 (LHR-9A120001): 原厂固件恢复成功'],
+      logs: [],
     };
   }
   if (!job.snapshot.running) {
@@ -168,6 +174,8 @@ function pollMockFlashJob(st: WebPreviewState): JobStatus {
     const step = job.steps[job.stepIndex];
     const nextLogs = step.log ? [...job.snapshot.logs, step.log] : [...job.snapshot.logs];
     job.snapshot = {
+      jobId: job.snapshot.jobId,
+      logOffset: 0,
       running: true,
       finished: false,
       ok: false,
@@ -184,6 +192,8 @@ function pollMockFlashJob(st: WebPreviewState): JobStatus {
     job.onFinish?.();
   }
   job.snapshot = {
+    jobId: job.snapshot.jobId,
+    logOffset: 0,
     running: false,
     finished: true,
     ok: job.ok,
@@ -582,6 +592,7 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
       st.installer.installedVersion = '1.3.6.05';
       st.installer.driverOutdated = false;
       st.installer.replaced = false;
+      st.installer.driverRepairRequired = false;
       st.installer.hasStockBackup = true;
       const status: InstallerStatus = {
         ...st.installer,
@@ -602,6 +613,8 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
       st.installer.installedVersion = '';
       st.installer.driverOutdated = false;
       st.installer.replaced = false;
+      st.installer.driverRepairRequired = false;
+      st.installer.hasStockBackup = false;
       const status: InstallerStatus = {
         ...st.installer,
         runningRuntimes: [...st.runningRuntimes],
@@ -619,6 +632,10 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
       return { running: [...st.runningRuntimes] } as unknown as T;
 
     case 'runtimes.close': {
+      const approved = params.approvedRuntimes;
+      if (!Array.isArray(approved) || st.runningRuntimes.some(name => !approved.includes(name))) {
+        throw new Error('运行中的进程已变化，请重新确认');
+      }
       const closed = [...st.runningRuntimes];
       st.runningRuntimes = [];
       emitWebEvent('xjb://telemetry-status', { connected: false });
@@ -705,8 +722,15 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
       } as unknown as T;
     }
 
-    case 'job.status':
-      return pollMockFlashJob(st) as unknown as T;
+    case 'job.status': {
+      const snapshot = pollMockFlashJob(st);
+      const offset = params.logOffset;
+      if (params.jobId === snapshot.jobId && typeof offset === 'number' &&
+          Number.isSafeInteger(offset) && offset > 0 && offset <= snapshot.logs.length) {
+        return { ...snapshot, logOffset: offset, logs: snapshot.logs.slice(offset) } as T;
+      }
+      return snapshot as T;
+    }
 
     case 'firmware.flash_dongle_existing': {
       const serial = String(params.serial ?? d.serial);

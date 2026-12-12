@@ -1,7 +1,11 @@
+import { tr } from './i18n';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useUpdateConfirmation } from './components/useUpdateConfirmation';
 import { callBridge, notifyUser } from './backend';
 import type { GlobalNoticeItem } from './components/GlobalNoticeBar';
-import { formatVersionTag, isInstalledDriverOutdated, type AppInfo, type InstallerStatus } from './types';
+import { driverUpdateTitle } from './lib/onboarding';
+import { driverMatches } from './lib/flashPreflight';
+import { isInstalledDriverOutdated, type AppInfo, type InstallerStatus } from './types';
 
 const STEAMVR_PROCS = new Set([
   'vrserver.exe',
@@ -19,32 +23,38 @@ const STEAMVR_PROCS = new Set([
 
 export function useDriverMaintenance(
   appVersion: string | undefined,
-  telemetryConnected: boolean,
   toast: (msg: string, err?: boolean) => void,
   pushLocalLog: (level: string, text: string) => void,
 ) {
   const [steamvrRunning, setSteamvrRunning] = useState(false);
   const [installerStatus, setInstallerStatus] = useState<InstallerStatus | null>(null);
+  const [installerStatusFailed, setInstallerStatusFailed] = useState(false);
   const prevReplacedRef = useRef(false);
   const prevOutdatedRef = useRef(false);
-  const postOtaHandledRef = useRef(false);
+  const updateConfirmation = useUpdateConfirmation();
   const [replacedBannerDismissed, setReplacedBannerDismissed] = useState(false);
   const [outdatedBannerDismissed, setOutdatedBannerDismissed] = useState(false);
   const [repairingDriver, setRepairingDriver] = useState(false);
   const installerPollInFlightRef = useRef<Promise<InstallerStatus | null> | null>(null);
 
   const refreshInstallerStatus = useCallback(
-    async (customPath?: string): Promise<InstallerStatus | null> => {
-      if (!customPath && installerPollInFlightRef.current) {
+    async (customPath?: string, fresh = false): Promise<InstallerStatus | null> => {
+      if (!customPath && !fresh && installerPollInFlightRef.current) {
         return installerPollInFlightRef.current;
       }
       let task: Promise<InstallerStatus | null> | null = null;
       task = (async (): Promise<InstallerStatus | null> => {
+        let timer: number | undefined;
         try {
-          const st = await callBridge<InstallerStatus>(
-            'installer.status',
-            customPath ? { steamvr: customPath } : {},
-          );
+          // Only time out the status read. An install or a hardware command must finish on its own.
+          const st = await Promise.race([
+            callBridge<InstallerStatus>('installer.status', customPath ? { steamvr: customPath } : {}),
+            new Promise<never>((_, reject) => {
+              timer = window.setTimeout(() => reject(new Error('驱动检测超时')), 6000);
+            }),
+          ]);
+          if (!Array.isArray(st?.runningRuntimes)) throw new Error('无法确认运行中的进程');
+          setInstallerStatusFailed(false);
           setInstallerStatus(st);
           const vrActive = (st.runningRuntimes ?? []).some((p) =>
             STEAMVR_PROCS.has(p.toLowerCase()),
@@ -52,8 +62,10 @@ export function useDriverMaintenance(
           setSteamvrRunning(vrActive);
           return st;
         } catch {
+          setInstallerStatusFailed(true);
           return null;
         } finally {
+          window.clearTimeout(timer);
           if (installerPollInFlightRef.current === task) {
             installerPollInFlightRef.current = null;
           }
@@ -67,6 +79,12 @@ export function useDriverMaintenance(
     [],
   );
 
+  // A poll started before shutdown or installation cannot verify its result.
+  const refreshFlashStatus = useCallback(
+    (customPath?: string) => refreshInstallerStatus(customPath, true),
+    [refreshInstallerStatus],
+  );
+
   const refreshInstallerStatusVoid = useCallback(
     async (customPath?: string) => {
       await refreshInstallerStatus(customPath);
@@ -75,42 +93,17 @@ export function useDriverMaintenance(
   );
 
   const checkDriverAfterStartup = useCallback(async (info: AppInfo) => {
-    let st = await refreshInstallerStatus();
-
+    const st = await refreshInstallerStatus();
     if (info.launch.post_ota) {
-      if (st && !st.replaced && isInstalledDriverOutdated(st, info.version)) {
-        if ((st.runningRuntimes?.length ?? 0) === 0) {
-          setRepairingDriver(true);
-          try {
-            await callBridge('installer.install', { steamvr: st.steamvrRoot });
-            st = await refreshInstallerStatus();
-            toast('已完成软件与 SteamVR 驱动自动同步更新');
-            pushLocalLog('info', 'OTA 重启后已自动将 SteamVR 定位驱动同步升级至最新版本');
-          } catch (e) {
-            st = await refreshInstallerStatus();
-            toast(
-              `软件已更新，SteamVR 驱动自动同步未完成（${String(e)}），请点击上方横幅一键升级`,
-              true,
-            );
-            pushLocalLog('warn', `OTA 后自动同步 SteamVR 驱动失败: ${String(e)}`);
-          } finally {
-            setRepairingDriver(false);
-          }
-        } else {
-          setOutdatedBannerDismissed(false);
-          toast('软件已更新！Steam / SteamVR 正在运行，请点击上方横幅一键重启并同步升级驱动');
-          pushLocalLog(
-            'warn',
-            '软件已完成 OTA 更新，Steam / SteamVR 正在运行，请点击上方横幅一键重启并同步升级驱动',
-          );
-        }
-      } else if (st?.installed && !st.replaced) {
-        toast('已完成软件与 SteamVR 驱动自动同步更新');
-        pushLocalLog('info', '已完成软件与 SteamVR 驱动自动同步更新');
-      }
-      window.setTimeout(() => {
-        postOtaHandledRef.current = false;
-      }, 0);
+      // Startup is verification only. Never reinstall a driver or close a game here.
+      const verified = st && driverMatches(st, info.version);
+      const missing = !st || st.replaced || st.driverRepairRequired || st.hasStockBackup;
+      const message = verified ? 'XJBHouse 和 XJB 定位驱动已同步更新'
+        : missing || st.installed ? 'XJBHouse 已重启。请到「驱动」页点「刷新」，确认定位驱动是否已更新。'
+        : 'XJBHouse 已更新';
+      const warn = !verified && Boolean(missing || st?.installed);
+      toast(message, warn);
+      pushLocalLog(warn ? 'warn' : 'info', message);
     }
     return st;
   }, [refreshInstallerStatus, toast, pushLocalLog]);
@@ -127,18 +120,18 @@ export function useDriverMaintenance(
     prevReplacedRef.current = isDriverReplaced;
     if (!prev && isDriverReplaced) {
       setReplacedBannerDismissed(false);
-      toast('检测到 SteamVR 更新覆盖了 XJBHouse 驱动，请点击上方一键修复', true);
+      toast('XJB 定位驱动已被替换，请到「驱动」页点「修复驱动」', true);
       pushLocalLog(
         'warn',
-        '检测到 SteamVR 更新覆盖了 XJBHouse 驱动（driver_lighthouse.dll 已回退为原厂版本）',
+        '检测到 SteamVR 中的 driver_lighthouse.dll 已不再是 XJB 定位驱动',
       );
       void notifyUser({
-        title: 'XJBHouse · 驱动已被覆盖',
-        body: '检测到 SteamVR 更新覆盖了 XJBHouse 驱动，点击前往一键修复。',
-        vrText: 'SteamVR 更新已覆盖 XJBHouse 驱动，请打开 XJBHouse 一键重新注入',
+        title: tr('XJBHouse · 定位驱动需要修复'),
+        body: tr('XJB 定位驱动已被替换。点击打开「驱动」页，修复后再刷写固件。'),
+        vrText: tr('XJB 定位驱动已被替换，请在电脑端「驱动」页点「修复驱动」'),
         persistent: true,
         dedupeKey: 'driver-replaced',
-        targetTab: 'room',
+        targetTab: 'firmware',
       }).catch(() => {});
     } else if (prev && !isDriverReplaced) {
       setReplacedBannerDismissed(false);
@@ -151,24 +144,13 @@ export function useDriverMaintenance(
     prevOutdatedRef.current = isDriverOutdated;
     if (!prev && isDriverOutdated) {
       setOutdatedBannerDismissed(false);
-      if (postOtaHandledRef.current) {
-        postOtaHandledRef.current = false;
-        return;
-      }
-      const fromTag = installerStatus?.installedVersion?.trim()
-        ? formatVersionTag(installerStatus.installedVersion)
-        : '旧版';
-      toast(
-        `检测到 SteamVR 内的定位驱动版本较旧（${fromTag} → v${cleanAppVersion}），请点击上方一键升级`,
-      );
-      pushLocalLog(
-        'warn',
-        `检测到 SteamVR 内的定位驱动版本较旧（${fromTag} → v${cleanAppVersion}），重新注入后新版定位与校准修复方可生效`,
-      );
+      const title = driverUpdateTitle(installerStatus, cleanAppVersion);
+      toast(`${title}。请到「驱动」页点「更新驱动」。`);
+      pushLocalLog('warn', `${title}。更新后请重启 SteamVR。`);
       void notifyUser({
-        title: 'XJBHouse · 驱动待同步升级',
-        body: `检测到 SteamVR 内的定位驱动版本较旧（${fromTag} → v${cleanAppVersion}），点击前往一键同步升级。`,
-        vrText: 'XJBHouse 桌面端已更新，请在桌面端一键同步升级 SteamVR 驱动',
+        title: tr('XJBHouse · 定位驱动需要更新'),
+        body: tr(`${title}。点击打开「驱动」页。`),
+        vrText: tr('请在电脑端「驱动」页点「更新驱动」，再重启 SteamVR'),
         persistent: false,
         dedupeKey: `driver-outdated:${cleanAppVersion}`,
         targetTab: 'firmware',
@@ -178,66 +160,44 @@ export function useDriverMaintenance(
     }
   }, [
     cleanAppVersion,
-    installerStatus?.installedVersion,
+    installerStatus,
     isDriverOutdated,
     pushLocalLog,
     toast,
   ]);
 
-  const handleQuickSyncDriver = useCallback(
-    async (mode: 'repair' | 'upgrade') => {
-      if (repairingDriver || !installerStatus) return;
-      const hadRunning =
-        (installerStatus.runningRuntimes?.length ?? 0) > 0 || telemetryConnected || steamvrRunning;
-      setRepairingDriver(true);
-      try {
-        if (hadRunning) {
-          await callBridge('runtimes.close');
-        }
-        await callBridge('installer.install', { steamvr: installerStatus.steamvrRoot });
-        await refreshInstallerStatus();
-        if (mode === 'upgrade') {
-          toast(
-            hadRunning
-              ? '已同步升级 XJBHouse 驱动，重新启动 SteamVR 即可生效'
-              : '已同步升级 XJBHouse 驱动',
-          );
-          pushLocalLog('info', '已通过一键同步升级注入新版 XJBHouse SteamVR 驱动');
-        } else {
-          toast(
-            hadRunning
-              ? '已重新注入 XJBHouse 驱动，重新启动 SteamVR 即可生效'
-              : '已重新注入 XJBHouse 驱动',
-          );
-          pushLocalLog('info', '已通过一键修复重新注入 XJBHouse SteamVR 驱动');
-        }
-      } catch (e) {
-        const msg = String(e);
-        toast(`${mode === 'upgrade' ? '驱动升级失败' : '驱动修复失败'}: ${msg}`, true);
-        pushLocalLog(
-          'error',
-          `${mode === 'upgrade' ? '驱动一键同步升级失败' : '驱动一键修复失败'}: ${msg}`,
-        );
-        await refreshInstallerStatus();
-      } finally {
-        setRepairingDriver(false);
+  async function handleQuickSyncDriver() {
+    if (repairingDriver || !installerStatus) return;
+    try {
+      const approval = await updateConfirmation.ask('driver', appVersion);
+      if (!approval) return;
+      if (approval.driverRoot !== installerStatus.steamvrRoot || approval.replaced !== installerStatus.replaced) {
+        throw new Error('驱动状态已变化，请重新确认');
       }
-    },
-    [
-      installerStatus,
-      pushLocalLog,
-      refreshInstallerStatus,
-      repairingDriver,
-      steamvrRunning,
-      telemetryConnected,
-      toast,
-    ],
-  );
+      setRepairingDriver(true);
+      if (approval.approvedRuntimes.length) {
+        await callBridge('runtimes.close', { approvedRuntimes: approval.approvedRuntimes });
+      }
+      const result = await callBridge<{ status: InstallerStatus }>('installer.install', {
+        steamvr: approval.driverRoot,
+      });
+      if (!driverMatches(result.status, appVersion) || result.status.steamvrRoot !== approval.driverRoot) {
+        throw new Error('无法确认驱动版本或刷写保护是否生效。请到「驱动」页核对 SteamVR 安装目录，再点「刷新」。');
+      }
+      toast('XJB 定位驱动已更新，重启 SteamVR 后生效');
+      pushLocalLog('info', '已手动同步 XJB 定位驱动');
+    } catch (error) {
+      toast(String(error), true);
+      pushLocalLog('error', '驱动同步失败，' + String(error));
+    } finally {
+      setRepairingDriver(false);
+      await refreshInstallerStatus();
+    }
+  }
 
-  // Fallback silent background OTA check 5s after mount ONLY if Rust startup monitor hasn't reported yet
   return {
-    installerStatus, refreshInstallerStatus, refreshInstallerStatusVoid,
-    steamvrRunning, setSteamvrRunning, postOtaHandledRef, checkDriverAfterStartup,
+    installerStatus, installerStatusFailed, refreshInstallerStatus, refreshInstallerStatusVoid, refreshFlashStatus,
+    steamvrRunning, setSteamvrRunning, checkDriverAfterStartup, updateDialog: updateConfirmation.dialog,
     isDriverReplaced, isDriverOutdated, replacedBannerDismissed, outdatedBannerDismissed,
     setReplacedBannerDismissed, setOutdatedBannerDismissed, cleanAppVersion,
     runningRuntimesCount, repairingDriver, handleQuickSyncDriver,
@@ -268,17 +228,13 @@ export function buildDriverNoticeItem(
     return {
       id: 'driver-replaced',
       tone: 'amber',
-      title: '检测到 SteamVR 更新覆盖了 XJBHouse 驱动',
-      detail: `当前已回退为原厂驱动${runningRuntimesCount > 0 ? ' · Steam/SteamVR 运行中' : ''}`,
+      title: 'XJB 定位驱动已被替换',
+      detail: `修复后才能刷写固件${runningRuntimesCount > 0 ? ' · 将强制关闭 Steam 和 SteamVR，当前 VR 游戏会退出' : ''}`,
       primaryAction: {
-        label: repairingDriver
-          ? '正在修复...'
-          : runningRuntimesCount > 0
-            ? '关闭 SteamVR 并一键修复'
-            : '一键重新注入驱动',
+        label: repairingDriver ? '正在修复…' : '修复驱动…',
         variant: 'amber',
         disabled: repairingDriver || !installerStatus.packageHasDriver,
-        onClick: () => void handleQuickSyncDriver('repair'),
+        onClick: () => void handleQuickSyncDriver(),
       },
       secondaryAction: {
         label: '查看状态',
@@ -290,25 +246,18 @@ export function buildDriverNoticeItem(
   }
 
   if (isDriverOutdated && !outdatedBannerDismissed) {
-    const fromTag = installerStatus.installedVersion?.trim()
-      ? formatVersionTag(installerStatus.installedVersion)
-      : '旧版';
     return {
       id: 'driver-outdated',
       tone: 'amber',
-      title: `检测到 SteamVR 内的定位驱动版本较旧（${fromTag} → v${cleanAppVersion}）`,
-      detail: `桌面端已更新，重新注入后新版定位与校准修复方可生效${
-        runningRuntimesCount > 0 ? ' · Steam/SteamVR 运行中' : ''
+      title: driverUpdateTitle(installerStatus, cleanAppVersion),
+      detail: `更新驱动后请重启 SteamVR${
+        runningRuntimesCount > 0 ? ' · 将强制关闭 Steam 和 SteamVR，当前 VR 游戏会退出' : ''
       }`,
       primaryAction: {
-        label: repairingDriver
-          ? '正在升级...'
-          : runningRuntimesCount > 0
-            ? '关闭 SteamVR 并一键升级'
-            : '一键同步升级驱动',
+        label: repairingDriver ? '正在更新…' : '更新驱动…',
         variant: 'amber',
         disabled: repairingDriver || !installerStatus.packageHasDriver,
-        onClick: () => void handleQuickSyncDriver('upgrade'),
+        onClick: () => void handleQuickSyncDriver(),
       },
       secondaryAction: {
         label: '查看状态',

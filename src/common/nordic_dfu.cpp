@@ -603,6 +603,7 @@ bool Flash(const std::string& portName, const Image& image, const std::function<
   const size_t mtu = size_t(p[0] | p[1] << 8);
   if (mtu < 5) { *error = "DFU MTU too small for a write"; return false; }
   const size_t chunk = (mtu - 1) / 2 - 1;  // room for SLIP escaping and the opcode
+  if (!lh::platform::CanStartOfflineWrite(error)) return false;
   if (!dfu.SendObject(1, InitPacket(image.data), chunk, nullptr, error)) return false;
   return dfu.SendObject(2, image.data, chunk, progress, error);
 }

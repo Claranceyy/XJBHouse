@@ -20,7 +20,7 @@ export function loadSharedBodyMap(): Promise<SharedBodyMapPayload | null> {
   return hasTauri() ? invoke('xjb_load_body_map') : Promise.resolve().then(readPreview);
 }
 
-type BodyMapPatch = { slots?: Changes; skin?: SharedTarkovHudSkin };
+type BodyMapPatch = Pick<SharedBodyMapPayload, 'skin' | 'locale'> & { slots?: Changes };
 
 async function patchMap(payload: BodyMapPatch, expectedSlots: Record<string, string | null>) {
   if (hasTauri()) {
@@ -43,6 +43,7 @@ async function patchMap(payload: BodyMapPatch, expectedSlots: Record<string, str
       }
     }
     if (payload.skin) map.skin = payload.skin;
+    if (payload.locale) map.locale = payload.locale;
     localStorage.setItem(storageKey, JSON.stringify(map));
   };
   if (navigator.locks) await navigator.locks.request(storageKey, update);
@@ -52,6 +53,12 @@ async function patchMap(payload: BodyMapPatch, expectedSlots: Record<string, str
 export async function loadSharedHudSkin(): Promise<SharedTarkovHudSkin | null> {
   const skin = (await loadSharedBodyMap())?.skin;
   return skin === 'cat' || skin === 'girl' || skin === 'tarkov' ? skin : null;
+}
+
+let localeWrite = Promise.resolve();
+export function saveSharedLocale(locale: NonNullable<SharedBodyMapPayload['locale']>): Promise<void> {
+  localeWrite = localeWrite.catch(() => {}).then(() => patchMap({ locale }, {}));
+  return localeWrite;
 }
 
 let skinWrite = Promise.resolve();

@@ -444,7 +444,7 @@ bool RunSlotRadio(BackgroundJob& job, SlotRadioJob& plan, bool upgradeOnly, OtaC
         job.Status(p * 0.95f, "正在写入无线电固件");
         const int milestone = static_cast<int>(p * 100) / 25 * 25;
         if (milestone > lastMilestone) { lastMilestone = milestone; job.Log(plan.label + " · " + std::to_string(milestone) + "%"); }
-      }, [done](bool ok, const std::string& msg) { done->set_value({ok, msg}); }, true, upgradeOnly);
+      }, [done](bool ok, const std::string& msg) { done->set_value({ok, msg}); }, job.FlashPermit(), upgradeOnly);
   const auto [ok, result] = job.WaitForWirelessFlash(future, [&] { plan.dongle->RequestStop(); });
   if (!ok) { job.Fail(result.empty() ? "无线写入失败" : result); return false; }
   std::string detail;
@@ -479,7 +479,7 @@ bool RunBatchRepeater(BackgroundJob& job, const OtaTarget& target, OtaCounts& co
   dongle->RepeaterBankUpdate(target.slot, RepeaterImage,
       [&](float p) { job.Status(p * 0.95f, "正在写入无线中继器"); },
       [done](bool ok, const std::string& msg) { done->set_value({ok, msg}); },
-      true, target.deviceSerial, target.board, version);
+      job.FlashPermit(), target.deviceSerial, target.board, version);
   const auto [ok, msg] = job.WaitForWirelessFlash(future, [&] { dongle->RequestStop(); });
   if (!ok) { job.Fail(msg); return false; }
   if (msg == "current") ++counts.skipped;
@@ -507,9 +507,9 @@ uint16_t PolicyMaskForDongle(const lh::DoormanChannelPolicy& policy, const std::
 }  // namespace
 
 char* StartOtaBatch(const json& params) {
-  auto reservation = BackgroundJob::ReserveFlash();
+  auto reservation = BackgroundJob::ReserveFlash(ResolveSteamVR(params));
   const auto targets = ReadOtaBatch(params.at("targets"), openhouse::dongle::kSlots, openhouse::dongle::kMaxRepeaters);
-  if (lh::platform::VrserverRunning()) return Err("请先关闭追踪服务");
+  if (lh::platform::OfflineRuntimeRunning()) return Err("请先关闭追踪服务");
   for (const auto& t : targets) {
     if (t.kind != OtaKind::Repeater) continue;
     for (const auto& peer : targets) {
@@ -539,7 +539,7 @@ char* StartOtaBatch(const json& params) {
           target.kind == OtaKind::Repeater ? target.receiver + " → " + target.deviceSerial : target.receiver;
       job.BeginStep(i, targets.size(), label);
       if (bridgeClosing.load()) throw std::runtime_error("程序正在关闭");
-      if (lh::platform::VrserverRunning()) throw std::runtime_error("追踪服务已启动");
+      if (lh::platform::OfflineRuntimeRunning()) throw std::runtime_error("追踪服务已启动");
       const size_t oldStaged = counts.staged, oldSkipped = counts.skipped;
       bool ok;
       if (target.kind == OtaKind::Tracker) ok = RunSlotRadio(job, trackers[i], true, counts);
@@ -569,9 +569,10 @@ char* StartOtaBatch(const json& params) {
 char* DongleCommand(const std::string& method, const json& params) {
   // Synchronous control must hold the same cross-process lock as an OTA through the last HID write.
   lh::platform::FirmwareFlashLock controlLock;
-  std::unique_ptr<lh::platform::FirmwareFlashLock> reservation;
-  if (method == "dongles.update_radio" || method == "dongles.update_repeater_ota")
-    reservation = BackgroundJob::ReserveFlash();
+  BackgroundJob::Permit reservation;
+  if (method == "dongles.update_radio" || method == "dongles.update_repeater_ota" ||
+      method == "dongles.enter_bootloader")
+    reservation = BackgroundJob::ReserveFlash(ResolveSteamVR(params));
   else if (method != "dongles.snapshot" && !controlLock.TryAcquire()) return Err("接收器正由另一项硬件操作使用，请稍后重试");
 
   if (method == "dongles.set_wired_pair") {
@@ -975,7 +976,7 @@ char* DongleCommand(const std::string& method, const json& params) {
   }
 
   if (method == "dongles.update_repeater_ota") {
-    if (lh::platform::VrserverRunning()) {
+    if (lh::platform::OfflineRuntimeRunning()) {
       return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行中继器无线升级");
     }
     const std::string serial = params.value("serial", std::string{});
@@ -1005,7 +1006,7 @@ char* DongleCommand(const std::string& method, const json& params) {
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     if (!g_job.Start([dongle, satId, serial](BackgroundJob& job) {
-      if (lh::platform::VrserverRunning()) {
+      if (lh::platform::OfflineRuntimeRunning()) {
         job.Fail("检测到 SteamVR 或本地追踪服务仍在运行，已中止中继器无线升级");
         return false;
       }
@@ -1028,7 +1029,7 @@ char* DongleCommand(const std::string& method, const json& params) {
           [prom](bool ok, const std::string& msg) {
             try { prom->set_value({ok, msg}); } catch (...) {}
           },
-          /*callerHoldsFlashLock=*/true);
+          job.FlashPermit());
       const auto [ok, msg] = job.WaitForWirelessFlash(fut, [&] { dongle->RequestStop(); });
       if (!ok) {
         const std::string errText = msg.empty() ? "无线中继器 OTA 升级失败" : msg;
@@ -1047,7 +1048,7 @@ char* DongleCommand(const std::string& method, const json& params) {
   }
 
   if (method == "dongles.update_radio") {
-    if (lh::platform::VrserverRunning()) {
+    if (lh::platform::OfflineRuntimeRunning()) {
       return Err("检测到 SteamVR 仍在运行，请先关闭 SteamVR 后再进行槽位无线电升级");
     }
     const auto target = ReadTrackerTarget(params, openhouse::dongle::kSlots);
@@ -1073,7 +1074,7 @@ char* DongleCommand(const std::string& method, const json& params) {
     }
     auto plan = PrepareSlotRadio(target);
     if (!g_job.Start([plan = std::move(plan)](BackgroundJob& job) mutable {
-      if (lh::platform::VrserverRunning()) { job.Fail("请先关闭追踪服务"); return false; }
+      if (lh::platform::OfflineRuntimeRunning()) { job.Fail("请先关闭追踪服务"); return false; }
       OtaCounts counts;
       return RunSlotRadio(job, plan, false, counts);
     }, false, false, std::move(reservation))) return Err("当前已有另一个刷写任务正在运行");
@@ -1090,7 +1091,7 @@ char* DongleCommand(const std::string& method, const json& params) {
   }
 
   if (method == "dongles.enter_bootloader") {
-    if (lh::platform::VrserverRunning()) {
+    if (lh::platform::OfflineRuntimeRunning()) {
       return Err("检测到 SteamVR 或本地追踪服务仍在运行，请先关闭后再切换接收器至 Bootloader");
     }
     const std::string serial = params.value("serial", std::string{});

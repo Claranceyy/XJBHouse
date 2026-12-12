@@ -1,3 +1,4 @@
+import { tr } from '../i18n';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Dialog,
@@ -15,6 +16,7 @@ import {
   TabGroup,
   TabList,
 } from '@headlessui/react';
+import { ControlHelp } from './ControlHelp';
 import { CheckIcon, ChevronUpDownIcon } from '@heroicons/react/20/solid';
 import {
   EASE_MORPH,
@@ -237,14 +239,14 @@ export function HBadge({
   return (
     <Comp
       type={onClick ? 'button' : undefined}
-      title={title}
+      title={tr(title)}
       onClick={onClick}
       className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium ring-1 ring-inset transition-colors ${
         BADGE_STYLES[tone]
       } ${onClick ? 'cursor-pointer hover:bg-zinc-900/[0.08] dark:hover:bg-white/[0.09]' : ''} ${className}`}
     >
       {dot && <span className={`size-1.5 rounded-full ${DOT_STYLES[tone]}`} />}
-      {children}
+      {tr(children)}
     </Comp>
   );
 }
@@ -293,12 +295,12 @@ export function HButton({
   return (
     <button
       type="button"
-      title={title}
+      title={tr(title)}
       disabled={disabled}
       onClick={onClick}
       className={`xjb-btn-glow inline-flex items-center justify-center transition-colors duration-150 cursor-pointer active:opacity-85 disabled:opacity-35 disabled:pointer-events-none ${sizeCls} ${BUTTON_VARIANTS[variant]} ${className}`}
     >
-      {children}
+      {tr(children)}
     </button>
   );
 }
@@ -319,7 +321,7 @@ export function HSwitch({
 } & ({ ariaLabel: string } | { labelledBy: string })) {
   return (
     <Switch
-      aria-label={ariaLabel}
+      aria-label={tr(ariaLabel)}
       aria-labelledby={labelledBy}
       checked={checked}
       onChange={onChange}
@@ -336,13 +338,15 @@ export function HSwitch({
 
 export function HSwitchRow({
   label,
+  help,
   badge,
   checked,
   onChange,
   accent = false,
   disabled = false,
 }: {
-  label: React.ReactNode;
+  label: string;
+  help: string;
   badge?: React.ReactNode;
   checked: boolean;
   onChange: (val: boolean) => void;
@@ -351,7 +355,7 @@ export function HSwitchRow({
 }) {
   const labelId = React.useId();
   return (
-    <Field as="div" className={`flex items-center justify-between gap-3 py-1 ${disabled ? 'opacity-45' : ''}`}>
+    <Field as="div" className="flex items-center justify-between gap-3 py-1">
       <span
         className={`inline-flex items-center gap-1.5 text-[13px] ${
           accent
@@ -359,8 +363,9 @@ export function HSwitchRow({
             : 'font-medium text-zinc-700 dark:text-zinc-200'
         }`}
       >
-        <Label id={labelId}>{label}</Label>
-        {badge}
+        <Label id={labelId} className={disabled ? 'opacity-55' : undefined}>{tr(label)}</Label>
+        <ControlHelp label={label} text={help} />
+        {tr(badge)}
       </span>
       <HSwitch labelledBy={labelId} checked={checked} onChange={onChange} disabled={disabled} />
     </Field>
@@ -895,7 +900,7 @@ function HSelectInner<T extends string | number>({
         className="relative w-full cursor-pointer rounded-lg bg-white/75 py-1.5 pr-8 pl-3 text-left text-xs font-medium text-zinc-800 ring-1 ring-inset ring-zinc-900/10 transition hover:bg-white focus:outline-none dark:bg-white/[0.055] dark:text-zinc-100 dark:ring-white/10 dark:hover:bg-white/[0.09] data-open:ring-zinc-900/30 dark:data-open:ring-white/30 data-disabled:opacity-40 data-disabled:cursor-not-allowed"
       >
         <span className="block truncate font-mono">
-          {current ? current.label : placeholder}
+          {tr(current ? current.label : placeholder)}
         </span>
         <span className="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-2">
           <ChevronUpDownIcon className="size-4 text-zinc-400 dark:text-zinc-500" aria-hidden="true" />
@@ -926,11 +931,11 @@ function HSelectInner<T extends string | number>({
                 className="group relative z-1 flex cursor-pointer items-center justify-between gap-2 rounded-lg py-1.5 pr-2.5 pl-7 text-zinc-800 transition-colors duration-100 select-none dark:text-zinc-200 data-focus:xjb-accent-fg"
               >
                 <span className="truncate font-mono font-medium group-data-selected:font-semibold">
-                  {opt.label}
+                  {tr(opt.label)}
                 </span>
                 {opt.sublabel && (
                   <span className="shrink-0 font-mono text-[11px] text-zinc-500 transition-colors duration-100 dark:text-zinc-400 group-data-focus:opacity-80">
-                    {opt.sublabel}
+                    {tr(opt.sublabel)}
                   </span>
                 )}
                 <span className="absolute inset-y-0 left-0 hidden items-center pl-2 text-zinc-900 transition-colors duration-100 dark:xjb-accent-text group-data-selected:flex group-data-focus:text-current">
@@ -970,7 +975,7 @@ export function HSelect<T extends string | number>({
           open={open}
           options={options}
           current={current}
-          placeholder={placeholder}
+          placeholder={tr(placeholder)}
           className={className}
         />
       )}
@@ -982,11 +987,13 @@ export function HSelect<T extends string | number>({
 export function HSegmented<T extends string>({
   value,
   items,
+  ariaLabel,
   onChange,
   disabled = false,
 }: {
   value: T;
   items: Array<{ id: T; label: string }>;
+  ariaLabel?: string;
   onChange: (val: T) => void;
   disabled?: boolean;
 }) {
@@ -994,7 +1001,7 @@ export function HSegmented<T extends string>({
     0,
     items.findIndex((i) => i.id === value),
   );
-  const itemsSig = items.map((it) => `${it.id}:${it.label}`).join('|');
+  const itemsSig = items.map((it) => `${it.id}:${tr(it.label)}`).join('|');
 
   const listRef = useRef<HTMLElement | null>(null);
   const pillRef = useRef<HTMLDivElement | null>(null);
@@ -1087,6 +1094,7 @@ export function HSegmented<T extends string>({
     >
       <TabList
         ref={listRef}
+        aria-label={ariaLabel}
         className={`relative inline-flex flex-wrap gap-0.5 rounded-lg bg-zinc-900/[0.05] p-0.5 ring-1 ring-inset ring-zinc-900/[0.07] dark:bg-white/[0.045] dark:ring-white/8 ${
           disabled ? 'pointer-events-none opacity-40' : ''
         }`}
@@ -1106,7 +1114,7 @@ export function HSegmented<T extends string>({
             }}
             className="relative z-1 cursor-pointer rounded-md px-3 py-1.5 text-xs font-medium text-zinc-600 transition-colors focus:outline-none dark:text-zinc-400 data-hover:text-zinc-950 dark:data-hover:text-white data-selected:font-semibold data-selected:xjb-accent-fg"
           >
-            {it.label}
+            {tr(it.label)}
           </Tab>
         ))}
       </TabList>
@@ -1117,6 +1125,7 @@ export function HSegmented<T extends string>({
 /* ---- Machined Monochrome Precision Slider (Pure GPU scaleX Fill) ---- */
 export function HSlider({
   label,
+  help,
   value,
   min,
   max,
@@ -1127,6 +1136,7 @@ export function HSlider({
   onCommit,
 }: {
   label: string;
+  help: string;
   value: number;
   min: number;
   max: number;
@@ -1145,15 +1155,18 @@ export function HSlider({
   };
 
   return (
-    <div className={`space-y-1.5 ${disabled ? 'opacity-40' : ''}`}>
-      <div className="flex items-center justify-between text-[13px]">
-        <span className="font-medium text-zinc-700 dark:text-zinc-200">{label}</span>
-        <span className="xjb-val-pill rounded-md px-2 py-0.5 font-mono text-[11.5px] font-semibold tabular-nums">
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between gap-2 text-[13px]">
+        <span className="inline-flex items-center gap-1.5 font-medium text-zinc-700 dark:text-zinc-200">
+          <span className={disabled ? 'opacity-55' : undefined}>{tr(label)}</span>
+          <ControlHelp label={label} text={help} />
+        </span>
+        <span className={`xjb-val-pill rounded-md px-2 py-0.5 font-mono text-[11.5px] font-semibold tabular-nums ${disabled ? 'opacity-55' : ''}`}>
           {value}
           {unit}
         </span>
       </div>
-      <div className="relative flex h-5 items-center">
+      <div className={`relative flex h-5 items-center ${disabled ? 'opacity-40' : ''}`}>
         <div className="pointer-events-none absolute inset-x-0 h-[7px] overflow-hidden rounded-[4px] bg-zinc-900/12 dark:bg-white/[0.10]">
           <div
             className="xjb-slider-fill h-full w-full origin-left will-change-transform"
@@ -1163,7 +1176,7 @@ export function HSlider({
         </div>
         <input
           type="range"
-          aria-label={label}
+          aria-label={tr(label)}
           min={min}
           max={max}
           step={step}
@@ -1210,7 +1223,7 @@ export function HInput({
       type={type}
       value={value}
       disabled={disabled}
-      placeholder={placeholder}
+      placeholder={tr(placeholder)}
       onChange={(e) => onChange(e.target.value)}
       className={`rounded-lg bg-white/75 px-3 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400 ring-1 ring-inset ring-zinc-900/10 transition focus:bg-white focus:ring-zinc-900/35 focus:outline-none disabled:cursor-not-allowed disabled:opacity-40 dark:bg-white/[0.05] dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:ring-white/10 dark:focus:bg-white/[0.09] dark:focus:ring-white/30 ${
         mono ? 'font-mono tabular-nums' : ''
@@ -1248,6 +1261,7 @@ export function HConfirmDialog({
   title,
   description,
   confirmLabel,
+  cancelLabel = '取消',
   danger = false,
   onConfirm,
   onClose,
@@ -1255,8 +1269,9 @@ export function HConfirmDialog({
   open: boolean;
   triggerEl?: HTMLElement | null;
   title: string;
-  description: string;
+  description: React.ReactNode;
   confirmLabel: string;
+  cancelLabel?: string;
   danger?: boolean;
   onConfirm: () => void;
   onClose: () => void;
@@ -1617,14 +1632,14 @@ export function HConfirmDialog({
         >
           <div ref={setContentEl}>
             <DialogTitle className="text-base font-semibold text-zinc-900 dark:text-white">
-              {title}
+              {tr(title)}
             </DialogTitle>
             <p className="mt-2 text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
-              {description}
+              {tr(description)}
             </p>
             <div className="mt-5 flex justify-end gap-2">
               <HButton variant="secondary" size="sm" onClick={handleRequestClose}>
-                取消
+                {tr(cancelLabel)}
               </HButton>
               <HButton
                 variant={danger ? 'danger' : 'primary'}
@@ -1636,7 +1651,7 @@ export function HConfirmDialog({
                   onClose();
                 }}
               >
-                {confirmLabel}
+                {tr(confirmLabel)}
               </HButton>
             </div>
           </div>

@@ -236,28 +236,47 @@ inline void SleepFor(std::chrono::microseconds duration) {
 #endif
   std::this_thread::sleep_for(duration);
 }
-inline bool VrserverRunning() {
+// Enumeration errors must not be mistaken for proof that the hardware is free.
+// The running driver may check for a competing updater without rejecting its own VR host.
+inline bool HardwareProcessRunning(bool updaterOnly, bool offline = false) {
 #ifdef _WIN32
   const DWORD selfPid = GetCurrentProcessId();
   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-  if (snapshot == INVALID_HANDLE_VALUE) return false;
+  if (snapshot == INVALID_HANDLE_VALUE) return true;
   PROCESSENTRY32W entry{}; entry.dwSize = sizeof(entry);
+  if (!Process32FirstW(snapshot, &entry)) {
+    CloseHandle(snapshot);
+    return true;
+  }
   bool found = false;
-  if (Process32FirstW(snapshot, &entry)) do {
+  do {
     if (entry.th32ProcessID == selfPid) continue;
+    if (_wcsicmp(entry.szExeFile, L"lighthouse_watchman_update.exe") == 0) {
+      found = true;
+      break;
+    }
+    if (updaterOnly) continue;
+    // Steam can keep a previously loaded Lighthouse watchdog alive even when
+    // vrserver is gone. This check is only for desktop writes, not driver OTA.
+    if (offline && (_wcsicmp(entry.szExeFile, L"steam.exe") == 0 ||
+                    _wcsicmp(entry.szExeFile, L"vrservice.exe") == 0)) {
+      found = true;
+      break;
+    }
     if (_wcsicmp(entry.szExeFile, L"vrserver.exe") == 0 ||
         _wcsicmp(entry.szExeFile, L"vrstartup.exe") == 0 ||
         _wcsicmp(entry.szExeFile, L"vrmonitor.exe") == 0 ||
-        _wcsicmp(entry.szExeFile, L"lighthouse_watchman_update.exe") == 0 ||
         _wcsicmp(entry.szExeFile, L"monado-service.exe") == 0 ||
         _wcsicmp(entry.szExeFile, L"lhsession.exe") == 0) {
       found = true;
       break;
     }
   } while (Process32NextW(snapshot, &entry));
+  const bool incomplete = !found && GetLastError() != ERROR_NO_MORE_FILES;
   CloseHandle(snapshot);
-  return found;
+  return found || incomplete;
 #else
+  (void)offline;
   const int selfPid = int(getpid());
   std::error_code error;
   for (const auto& entry : std::filesystem::directory_iterator("/proc", error)) {
@@ -268,20 +287,33 @@ inline bool VrserverRunning() {
     const auto exe = std::filesystem::read_symlink(entry.path() / "exe", error);
     if (!error) {
       const auto name = exe.filename();
+      if (name == "lighthouse_watchman_update") return true;
+      if (updaterOnly) continue;
       if (name == "vrserver" || name == "vrstartup" || name == "vrmonitor" ||
-          name == "lighthouse_watchman_update" || name == "monado-service" ||
+          name == "monado-service" ||
           name == "wivrn-server" || name == "lhsession") return true;
     }
     error.clear();
   }
-  return false;
+  return bool(error);
 #endif
+}
+inline bool VrserverRunning() { return HardwareProcessRunning(false); }
+inline bool FirmwareUpdaterRunning() { return HardwareProcessRunning(true); }
+inline bool OfflineRuntimeRunning() { return HardwareProcessRunning(false, true); }
+
+// Use at a transaction boundary only. Never interrupt an erase/write already in progress.
+inline bool CanStartOfflineWrite(std::string* error) {
+  if (!OfflineRuntimeRunning()) return true;
+  if (error) *error = "Steam、追踪服务或刷写工具已启动，或无法确认其状态，已中止新的写入";
+  return false;
 }
 // Cross-process, non-reentrant exclusive lock held during any firmware flash / radio OTA.
 // Auto-released by the OS kernel if the holding process exits or crashes.
 // Canonical lock order: acquire FirmwareFlashLock::TryAcquire() BEFORE FirmwareActivity::Acquire().
 class FirmwareFlashLock {
  public:
+  friend class OfflineFlash;
   FirmwareFlashLock() = default;
   FirmwareFlashLock(const FirmwareFlashLock&) = delete;
   FirmwareFlashLock& operator=(const FirmwareFlashLock&) = delete;
@@ -376,6 +408,7 @@ class FirmwareFlashLock {
 // file with share mode zero until the replacement process has finished.
 class FirmwareActivity {
  public:
+  friend class OfflineFlash;
   FirmwareActivity() = default;
   FirmwareActivity(const FirmwareActivity&) = delete;
   FirmwareActivity& operator=(const FirmwareActivity&) = delete;

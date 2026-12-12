@@ -22,6 +22,8 @@
 #include "openvr/host_frame.hpp"
 #include "openvr/haptic_routing.hpp"
 #include "openvr/telemetry_server.hpp"
+#include "openvr/calibration_settings.hpp"
+#include "openvr/snapshot_schedule.hpp"
 #include "openvr/watchdog.hpp"
 #include "openvr/device_abi.hpp"
 #include "openvr/stock_hmd.hpp"
@@ -661,6 +663,148 @@ TEST(Skeleton, ThumbReleasesAndGlidesBetweenButtons) {
   EXPECT_LT((last - tip(hand.Evaluate(stick, false))).norm(), 2e-3f) << "settles on the stick";
 }
 
+class CalibrationSettingsTest : public ::testing::Test {
+ protected:
+  using Json = nlohmann::json;
+  using Settings = lh::openvr::CalibrationSettings;
+  lh::openvr::SpaceCalibrator calibration;
+  Settings settings;
+  std::filesystem::path dir, path;
+
+  void SetUp() override {
+    dir = std::filesystem::temp_directory_path() /
+        ("lh-calib-settings-" + std::to_string(lh::platform::ProcessId()) + "-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
+    path = dir / "settings.json";
+    settings.Reset(path);
+    calibration.SetManual({1.0});
+  }
+
+  void TearDown() override {
+    if (path.empty()) return;
+    settings = {};  // drain a worker even if an assertion failed
+    std::filesystem::remove(path);
+    std::filesystem::remove(dir / "settings.json.lock");
+    std::filesystem::remove(dir);
+  }
+
+  bool WaitForWrite() {
+    using namespace std::chrono_literals;
+    const auto end = std::chrono::steady_clock::now() + 3s;
+    while (!settings.Ready() && std::chrono::steady_clock::now() < end)
+      std::this_thread::sleep_for(1ms);
+    return settings.Ready();
+  }
+};
+
+TEST_F(CalibrationSettingsTest, AutoSaveDoesNotWaitForFileLockAndManualCommandWins) {
+  // The real settings transaction holds the lock until its callback returns.
+  lh::settings::Update(path, [&](Json& root) {
+    EXPECT_FALSE(settings.Tick(1.0, calibration));
+    EXPECT_TRUE(settings.Pending());
+    EXPECT_FALSE(settings.Ready());
+    EXPECT_FALSE(settings.Changed(calibration.ToJson()));
+    root["externalTrackingSetting"] = 7;
+    return true;
+  });
+  auto manual = calibration;
+  manual.SetManual({2.0});
+  settings.Save(manual);
+  EXPECT_FALSE(settings.Pending());
+  EXPECT_FALSE(settings.Changed(manual.ToJson()));
+  const auto disk = lh::settings::Read(path);
+  EXPECT_EQ(disk.at("externalTrackingSetting"), 7);
+  EXPECT_EQ(disk.at("spaceCalibration"), manual.ToJson());
+}
+
+TEST_F(CalibrationSettingsTest, StopDrainsLatestChangeAndReloadIgnoresOwnWrite) {
+  EXPECT_FALSE(settings.Tick(1.0, calibration));
+  ASSERT_TRUE(WaitForWrite());
+  EXPECT_FALSE(settings.Changed(lh::settings::Read(path).at("spaceCalibration")));
+  EXPECT_TRUE(settings.Tick(1.1, calibration));
+  EXPECT_FALSE(settings.Pending());
+  EXPECT_FALSE(settings.Changed(lh::settings::Read(path).at("spaceCalibration")));
+  calibration.SetManual({2.0});
+  settings.Tick(2.0, calibration);
+  calibration.SetManual({3.0});
+  calibration.SetManual({4.0});
+  settings.Stop(calibration);
+  EXPECT_FALSE(settings.Pending());
+  EXPECT_EQ(lh::settings::Read(path).at("spaceCalibration"), calibration.ToJson());
+}
+
+TEST_F(CalibrationSettingsTest, ExternalChangeRejectsStaleAutoSaveAndManualCommand) {
+  const Json external = {{"enabled", false}, {"speed", "slow"}};
+  lh::settings::Update(path, [&](Json& root) {
+    settings.Tick(1.0, calibration);
+    root["spaceCalibration"] = external;
+    return true;
+  });
+  ASSERT_TRUE(WaitForWrite());
+  EXPECT_THROW(settings.Tick(1.1, calibration), Settings::Conflict);
+  EXPECT_FALSE(settings.Pending());
+  EXPECT_TRUE(settings.Changed(external));
+  EXPECT_THROW(settings.Save(calibration), Settings::Conflict);
+  EXPECT_EQ(lh::settings::Read(path).at("spaceCalibration"), external);
+  calibration.SyncExternalConfig(external);
+  settings.Observe(external);
+  settings.Tick(8., calibration);
+  EXPECT_FALSE(settings.Pending());
+  calibration.SetManual({5.0});
+  settings.Save(calibration);
+  EXPECT_EQ(lh::settings::Read(path).at("spaceCalibration"), calibration.ToJson());
+}
+
+TEST_F(CalibrationSettingsTest, FailedWriteRetriesLatestLiveStateButNeverRejectedCandidate) {
+  std::ofstream(path) << "{bad";
+  settings.Tick(1.0, calibration);
+  ASSERT_TRUE(WaitForWrite());
+  EXPECT_THROW(settings.Tick(1.1, calibration), std::runtime_error);
+  EXPECT_FALSE(settings.Pending());
+  auto manual = calibration;
+  manual.SetManual({2.0});
+  EXPECT_THROW(settings.Save(manual), std::runtime_error);
+  std::ofstream(path) << "{}";
+  calibration.SetManual({3.0});
+  settings.Tick(5.9, calibration);
+  EXPECT_FALSE(settings.Pending());
+  settings.Tick(6.0, calibration);
+  ASSERT_TRUE(settings.Pending());
+  settings.Stop(calibration);
+  EXPECT_EQ(lh::settings::Read(path).at("spaceCalibration"), calibration.ToJson());
+}
+
+TEST(DriverSnapshot, LimitsEmptyPollsButDiscoversFirstTrackerImmediately) {
+  using lh::openvr::SnapshotDue;
+  lh::SessionSnapshot previous;
+  std::vector<lh::DeviceUpdate> updates;
+  double last = -1e300;
+  int snapshots = 0;
+  for (int tick = 0; tick < 2000; ++tick) {
+    const double now = tick * 0.0005;
+    if (SnapshotDue(now, last, true, updates, previous)) {
+      last = now;
+      ++snapshots;
+    }
+  }
+  EXPECT_GE(snapshots, 19);
+  EXPECT_LE(snapshots, 20);
+  updates.emplace_back().serial = "first";
+  EXPECT_TRUE(SnapshotDue(1.001, 1., true, updates, previous));
+  auto& first = previous.devices.emplace_back().info;
+  first.serial = updates[0].serial;
+  first.role = updates[0].role;
+  first.connected = updates[0].connected;
+  first.enabled = updates[0].enabled = false;
+  EXPECT_FALSE(SnapshotDue(1.001, 1., true, updates, previous));
+  updates[0].enabled = true;
+  EXPECT_TRUE(SnapshotDue(1.001, 1., true, updates, previous));
+  EXPECT_FALSE(SnapshotDue(1.2, 1., false, updates, previous));
+  EXPECT_TRUE(SnapshotDue(1.251, 1., false, updates, previous));
+  EXPECT_TRUE(SnapshotDue(0., 1., true, updates, previous));  // replay restarted
+}
+
 TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   lh::openvr::TelemetryServer server;
   const int port = 36840 + 100 + int(lh::platform::ProcessId() % 500);
@@ -736,6 +880,81 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   EXPECT_EQ(next[1]["level"], "DEBUG");
   lh::net::Close(s);
   server.Stop();
+}
+
+TEST(Telemetry, DiscardsPendingStateWhenLastViewerDisconnects) {
+  using namespace std::chrono_literals;
+  lh::openvr::TelemetryServer server;
+  const int port = 36840 + 700 + int(lh::platform::ProcessId() % 500);
+  std::string error;
+  ASSERT_TRUE(server.Start(port, "test-host", &error)) << error;
+
+  struct Viewer {
+    lh::net::Socket socket = lh::net::kInvalid;
+    ~Viewer() { lh::net::Close(socket); }
+    std::string buffer;
+    bool Connect(int port) {
+      socket = lh::net::ConnectLoopback(port);
+      if (socket == lh::net::kInvalid) return false;
+      const auto end = std::chrono::steady_clock::now() + 2s;
+      while (std::chrono::steady_clock::now() < end) {
+        const int connected = lh::net::ConnectDone(socket);
+        if (connected != 0) return connected == 1;
+        std::this_thread::sleep_for(1ms);
+      }
+      return false;
+    }
+    nlohmann::json ReadLine() {
+      const auto end = std::chrono::steady_clock::now() + 2s;
+      while (std::chrono::steady_clock::now() < end) {
+        const size_t nl = buffer.find('\n');
+        if (nl != std::string::npos) {
+          auto result = nlohmann::json::parse(buffer.substr(0, nl), nullptr, false);
+          buffer.erase(0, nl + 1);
+          return result;
+        }
+        char chunk[4096];
+        const long n = lh::net::RecvSome(socket, chunk, sizeof chunk);
+        if (n > 0) buffer.append(chunk, size_t(n));
+        else if (n < 0) break;
+        else std::this_thread::sleep_for(1ms);
+      }
+      return nullptr;
+    }
+  };
+  {
+    Viewer first;
+    ASSERT_TRUE(first.Connect(port));
+    ASSERT_EQ(first.ReadLine()["type"], "hello");
+    {
+      Viewer second;
+      ASSERT_TRUE(second.Connect(port));
+      ASSERT_EQ(second.ReadLine()["type"], "hello");
+    }
+    // Dropping just one viewer must not strand or discard another viewer's frame.
+    server.PublishState(0.5, {}, {}, {}, {});
+    auto shared = first.ReadLine();
+    ASSERT_EQ(shared["type"], "state");
+    ASSERT_EQ(shared["t"], 0.5);
+  }
+  // Queue a pose while the server still considers the first viewer connected.
+  server.PublishState(1.0, {}, {}, {}, {});
+  const auto end = std::chrono::steady_clock::now() + 2s;
+  while (server.HasClients() && std::chrono::steady_clock::now() < end)
+    std::this_thread::sleep_for(1ms);
+  ASSERT_FALSE(server.HasClients());
+  server.Log(1.5, lh::LogLevel::Info, "", "between viewers");
+
+  Viewer next;
+  ASSERT_TRUE(next.Connect(port));
+  ASSERT_EQ(next.ReadLine()["type"], "hello");
+  server.PublishState(2.0, {}, {}, {}, {});
+  auto log = next.ReadLine();
+  ASSERT_EQ(log["type"], "log");
+  EXPECT_EQ(log["text"], "between viewers");
+  auto state = next.ReadLine();
+  ASSERT_EQ(state["type"], "state");
+  EXPECT_EQ(state["t"], 2.0);
 }
 
 TEST(LogLevels, ClassifiesAndParses) {

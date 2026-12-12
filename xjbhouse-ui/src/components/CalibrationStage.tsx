@@ -1,3 +1,4 @@
+import { tr } from '../i18n';
 import React, { useEffect, useRef } from 'react';
 import {
   ArrowPathIcon,
@@ -127,7 +128,7 @@ export function CalibrationStage({
                 </span>
               )}
               <HBadge tone="amber" dot className="px-3 py-1 text-xs font-bold">
-                {isCont ? '连续支架学习 · 准备倒计时' : '单次空间校准 · 准备倒计时'}
+                {tr(isCont ? '连续支架学习 · 准备倒计时' : '单次空间校准 · 准备倒计时')}
               </HBadge>
             </div>
           </div>
@@ -137,11 +138,11 @@ export function CalibrationStage({
               isVr ? 'py-2 text-sm' : 'text-xs'
             }`}
           >
-            <span className="text-zinc-500 dark:text-zinc-400">参考</span>
-            <span className="font-bold text-zinc-900 dark:text-white">{staticRefLabel}</span>
+            <span className="text-zinc-500 dark:text-zinc-400">{tr('参考')}</span>
+            <span className="font-bold text-zinc-900 dark:text-white">{tr(staticRefLabel)}</span>
             <span className="text-[var(--xjb-accent)]">↔</span>
-            <span className="text-zinc-500 dark:text-zinc-400">目标</span>
-            <span className="font-bold text-zinc-900 dark:text-white">{staticTargetLabel}</span>
+            <span className="text-zinc-500 dark:text-zinc-400">{tr('目标')}</span>
+            <span className="font-bold text-zinc-900 dark:text-white">{tr(staticTargetLabel)}</span>
           </div>
         </div>
 
@@ -236,7 +237,7 @@ export function CalibrationStage({
                     : 'text-sm text-zinc-600 xl:text-base dark:text-zinc-300'
                 }`}
               >
-                秒后开始采样
+                {tr('秒后开始采样')}
               </span>
             </div>
           </div>
@@ -253,9 +254,9 @@ export function CalibrationStage({
                   : 'text-base text-amber-950 xl:text-lg dark:text-amber-100'
               }`}
             >
-              {isCont || isStaticRefHmd
+              {tr(isCont || isStaticRefHmd
                 ? '保持追踪器与头显相对固定，倒计时结束后缓慢左右转头、抬头低头与歪头'
-                : '将手柄与追踪器紧贴捏牢，倒计时结束后在胸前缓慢三轴翻腕画 8 字'}
+                : '将手柄与追踪器紧贴捏牢，倒计时结束后在胸前缓慢三轴翻腕画 8 字')}
             </div>
           </div>
         </div>
@@ -272,7 +273,7 @@ export function CalibrationStage({
             }`}
           >
             <StopIcon className={isVr ? 'size-6 shrink-0' : 'size-5 shrink-0'} />
-            <span>取消校准倒计时</span>
+            <span>{tr('取消校准倒计时')}</span>
           </button>
         </div>
       </div>
@@ -314,14 +315,14 @@ export function CalibrationStage({
               isVr ? 'text-[40px] text-white' : 'text-3xl text-zinc-950 dark:text-white'
             }`}
           >
-            空间校准完成
+            {tr('空间校准完成')}
           </div>
         </div>
 
         <div className="grid w-full max-w-[740px] grid-cols-3 gap-4">
           <div className="glass-well flex flex-col items-center rounded-2xl px-5 py-4">
             <span className="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
-              拟合残差 RMS
+              {tr('拟合误差（RMS）')}
             </span>
             <span
               className={`mt-2 font-mono font-black tabular-nums text-emerald-600 dark:text-emerald-300 ${
@@ -334,21 +335,21 @@ export function CalibrationStage({
           </div>
           <div className="glass-well flex flex-col items-center rounded-2xl px-5 py-4">
             <span className="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
-              多轴覆盖 · 质量
+              {tr('转动方向与质量')}
             </span>
             <span
               className={`mt-2 font-mono font-black tabular-nums ${
                 isVr ? 'text-[38px] text-white' : 'text-3xl text-zinc-950 dark:text-white'
               }`}
             >
-              {doneBanner.axisCoveragePct >= 0 && Number.isFinite(doneBanner.axisCoveragePct)
+              {tr(doneBanner.axisCoveragePct >= 0 && Number.isFinite(doneBanner.axisCoveragePct)
                 ? `${Math.round(doneBanner.axisCoveragePct)}%`
-                : gradeLabel}
+                : gradeLabel)}
             </span>
           </div>
           <div className="glass-well flex flex-col items-center rounded-2xl px-5 py-4">
             <span className="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
-              本次校准用时
+              {tr('本次校准用时')}
             </span>
             <span
               className={`mt-2 font-mono font-black tabular-nums text-sky-600 dark:text-cyan-300 ${
@@ -370,7 +371,7 @@ export function CalibrationStage({
               : 'min-h-[48px] min-w-[220px] px-7 text-[15px]'
           }`}
         >
-          <span>立即返回面板</span>
+          <span>{tr('立即返回面板')}</span>
         </button>
       </div>
     );
@@ -392,19 +393,19 @@ export function CalibrationStage({
       : 'var(--xjb-accent)';
 
   const stageTitle = isComputing
-    ? '正在解算空间矩阵'
+    ? '正在计算校准结果'
     : isFrozenCoasting
-      ? '短暂遮挡保持中 · 请回到基站视野'
+      ? '采样暂停，请回到基站视野内'
       : isLearning
-        ? '正在连续学习头显支架偏移'
-        : '正在采集多轴校准样本';
+        ? '正在测量追踪器相对头显的位置'
+        : '正在记录不同方向的动作';
 
   const guidanceText = isFrozenCoasting
-    ? '当前追踪器或头显被短暂遮挡，保持姿态回到基站视野后将自动继续采样'
+    ? '请保持设备相对位置不变，移回基站能看到的位置。恢复追踪后将继续采样。'
     : sc?.qualityHint ||
       (isLearning || isStaticRefHmd
-        ? '缓慢做左右转头、抬头低头与左右歪头（覆盖俯仰 + 翻滚 + 偏航三轴）'
-        : '捏牢手柄与追踪器，在胸前小范围缓慢三轴翻腕画 8 字');
+        ? '请缓慢左右转头、抬头低头，再向两侧歪头。'
+        : '请握紧手柄和追踪器，在胸前缓慢翻转手腕，画小「8」字。');
 
   return (
     <div className={containerCls}>
@@ -418,7 +419,7 @@ export function CalibrationStage({
             dot
             className={isVr ? 'px-3.5 py-1 text-sm font-bold' : 'px-3 py-1 text-xs font-bold'}
           >
-            {stageTitle}
+            {tr(stageTitle)}
           </HBadge>
         </div>
 
@@ -427,11 +428,11 @@ export function CalibrationStage({
             isVr ? 'py-2 text-sm' : 'py-1.5 text-xs'
           }`}
         >
-          <span className="text-zinc-500 dark:text-zinc-400">参考</span>
-          <span className="font-bold text-zinc-900 dark:text-white">{staticRefLabel}</span>
+          <span className="text-zinc-500 dark:text-zinc-400">{tr('参考')}</span>
+          <span className="font-bold text-zinc-900 dark:text-white">{tr(staticRefLabel)}</span>
           <span className="text-[var(--xjb-accent)]">↔</span>
-          <span className="text-zinc-500 dark:text-zinc-400">目标</span>
-          <span className="font-bold text-zinc-900 dark:text-white">{staticTargetLabel}</span>
+          <span className="text-zinc-500 dark:text-zinc-400">{tr('目标')}</span>
+          <span className="font-bold text-zinc-900 dark:text-white">{tr(staticTargetLabel)}</span>
         </div>
       </div>
 
@@ -566,13 +567,13 @@ export function CalibrationStage({
                 isVr ? 'px-3.5 py-1.5 text-base font-bold' : 'px-3 py-1 text-sm font-bold'
               }
             >
-              {isComputing
-                ? '解算矩阵'
+              {tr(isComputing
+                ? '计算中'
                 : isFrozenCoasting
                   ? '遮挡暂停'
                   : needsWarning
-                    ? '请补充俯仰/翻滚'
-                    : '采样良好'}
+                    ? (isLearning || isStaticRefHmd ? '请抬头低头、左右歪头' : '请换方向翻转手腕')
+                    : '采样良好')}
             </HBadge>
           </div>
 
@@ -593,7 +594,7 @@ export function CalibrationStage({
                 isVr ? 'text-[22px]' : 'text-base xl:text-lg'
               }`}
             >
-              {guidanceText}
+              {tr(guidanceText)}
             </div>
           </div>
 
@@ -610,7 +611,7 @@ export function CalibrationStage({
                 }`}
               >
                 <ArrowPathIcon className={isVr ? 'size-5 shrink-0' : 'size-4 shrink-0'} />
-                <span>重新采样</span>
+                <span>{tr('重新采样')}</span>
               </button>
               <button
                 type="button"
@@ -621,7 +622,7 @@ export function CalibrationStage({
                     : 'min-h-[48px] text-sm text-zinc-700 hover:bg-zinc-900/[0.06] dark:text-zinc-200 dark:hover:border-white/30'
                 }`}
               >
-                <span>后台学习</span>
+                <span>{tr('在后台继续')}</span>
               </button>
               <button
                 type="button"
@@ -631,7 +632,7 @@ export function CalibrationStage({
                 }`}
               >
                 <StopIcon className={isVr ? 'size-5 shrink-0' : 'size-4 shrink-0'} />
-                <span>停止连续</span>
+                <span>{tr('停止连续校准')}</span>
               </button>
             </div>
           ) : (
@@ -645,7 +646,7 @@ export function CalibrationStage({
               }`}
             >
               <StopIcon className={isVr ? 'size-6 shrink-0' : 'size-5 shrink-0'} />
-              <span>取消本次校准</span>
+              <span>{tr('取消本次校准')}</span>
             </button>
           )}
         </div>

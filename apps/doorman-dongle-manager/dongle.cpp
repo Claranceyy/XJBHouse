@@ -15,7 +15,7 @@
 
 #include "common/dongle_bank.hpp"
 #include "common/hidapi_lock.hpp"
-#include "platform/platform.hpp"
+#include "platform/firmware_access.hpp"
 #include "common/doorman_channel_settings.hpp"
 #include "device_config.hpp"
 #include "doorman_dongle.hpp"
@@ -1176,22 +1176,18 @@ std::vector<uint8_t> Dongle::RepeaterCommand(int satId, const std::vector<uint8_
 }
 
 void Dongle::RepeaterBankUpdate(int satId, std::function<std::vector<uint8_t>(int, bool, int)> image,
-                                std::function<void(float)> progress, Done done, bool callerHoldsFlashLock,
+                                std::function<void(float)> progress, Done done, lh::platform::OfflineFlash::Permit permit,
                                 std::string expectedId, int expectedBoard, uint16_t targetVersion) {
-  Queue([=, this] {
-    // Canonical lock acquisition order: FirmwareFlashLock FIRST, then FirmwareActivity.
-    lh::platform::FirmwareFlashLock flashLock;
-    if (!callerHoldsFlashLock && !flashLock.TryAcquire()) {
-      if (done) done(false, "检测到其他进程或任务（如 SteamVR 后台驱动或其他刷机窗口）正在刷写固件，已拦截并发写入，请等待完成或关闭 SteamVR 后再试");
-      return;
-    }
-    lh::platform::FirmwareActivity activity;
+  Queue([=, this]() mutable {
+    // A queued action owns a real reservation, even if its caller stops polling.
+    std::string reason;
+    if (!permit) permit = lh::platform::OfflineFlash::Reserve(&reason);
     auto finish = [&](bool ok, const std::string& msg) {
-      activity.Release();
-      flashLock.Release();
+      permit.reset();
       if (done) done(ok, msg);
     };
-    if (!activity.Acquire()) return finish(false, "desktop update in progress");
+    if (!permit) return finish(false, reason);
+    if (lh::platform::OfflineRuntimeRunning()) return finish(false, "追踪服务或刷写工具已启动，已中止写入");
     auto fail = [&](const std::string& why) { finish(false, why); };
     // its info: board [3+57], softdevice build [3+6], running bank [3+59]
     auto info = RepeaterCommand(satId, {0x01, 0x80}, 3);
@@ -1232,6 +1228,7 @@ void Dongle::RepeaterBankUpdate(int satId, std::function<std::vector<uint8_t>(in
     for (int b = 0; b < 4; ++b) begin.push_back(uint8_t(crc >> (8 * b)));
     // it erases first, its radio stopped for seconds: it comes back and answers then
     if (!sameRoute()) return fail("中继器归属已变化，已中止写入");
+    if (!lh::platform::CanStartOfflineWrite(&reason)) return fail(reason);
     auto r = RepeaterCommand(satId, begin, 30);
     if (r.size() < 3 || r[2] != 0) return fail("the repeater didn't start the update");
     if (r.size() < 7) return fail("repeater bank begin reply missing target bank address");
@@ -1904,27 +1901,27 @@ void Dongle::Reset(Done done) {
 
 void Dongle::EnterBootloader(Done done) {
   Queue([=, this] {
+    if (lh::platform::OfflineRuntimeRunning()) {
+      if (done) done(false, "追踪服务已启动，已取消切换至 Bootloader");
+      return;
+    }
     const bool ok = Command(kBootloader, nullptr, 0, nullptr);
     if (done) done(ok, ok ? "Dongle in update mode" : "the dongle didn't answer");
   }, done);
 }
 
 void Dongle::BankUpdate(std::vector<uint8_t> image, std::function<void(float)> progress, Done done,
-                        bool callerHoldsFlashLock) {
+                        lh::platform::OfflineFlash::Permit permit) {
   Queue([=, this, image = std::move(image)]() mutable {
-    // Canonical lock acquisition order: FirmwareFlashLock FIRST, then FirmwareActivity.
-    lh::platform::FirmwareFlashLock flashLock;
-    if (!callerHoldsFlashLock && !flashLock.TryAcquire()) {
-      if (done) done(false, "检测到其他进程或任务（如 SteamVR 后台驱动或其他刷机窗口）正在刷写固件，已拦截并发写入，请等待完成或关闭 SteamVR 后再试");
-      return;
-    }
-    lh::platform::FirmwareActivity activity;
+    // A queued action owns a real reservation, even if its caller stops polling.
+    std::string reason;
+    if (!permit) permit = lh::platform::OfflineFlash::Reserve(&reason);
     auto finish = [&](bool ok, const std::string& msg) {
-      activity.Release();
-      flashLock.Release();
+      permit.reset();
       if (done) done(ok, msg);
     };
-    if (!activity.Acquire()) return finish(false, "desktop update in progress");
+    if (!permit) return finish(false, reason);
+    if (lh::platform::OfflineRuntimeRunning()) return finish(false, "追踪服务或刷写工具已启动，已中止写入");
     const lh::doorman_boards::Board* board = nullptr;
     int runningBank = 0;
     {
@@ -1955,6 +1952,7 @@ void Dongle::BankUpdate(std::vector<uint8_t> image, std::function<void(float)> p
     const uint32_t size = uint32_t(image.size());
     std::memcpy(args, &size, 4); std::memcpy(args + 4, &crc, 4);
     Reply r;
+    if (!lh::platform::CanStartOfflineWrite(&reason)) return finish(false, reason);
     if (!Command(lh::dongle_bank::kBegin, args, 8, &r, 15000) || r.status) return finish(false, "the dongle didn't start the update");  // erases first
     const uint32_t targetBank = Rd32(r.data.data());
     if (!ValidateBankImageVectorTable(image, targetBank, board, &vecErr)) {
@@ -1992,22 +1990,18 @@ std::vector<uint8_t> Dongle::AirRequest(int slot, char sub, const std::string& p
 }
 
 void Dongle::UpdateRadio(int slot, std::string pair, std::string image, uint32_t version, std::function<void(float)> progress, Done done,
-                         bool callerHoldsFlashLock, bool upgradeOnly) {
+                         lh::platform::OfflineFlash::Permit permit, bool upgradeOnly) {
   if (slot < 0 || slot >= kSlots || pair.empty() || pair == "0000000000000000") { if (done) done(false, "no identified paired device"); return; }
   Queue([=, this, image = std::move(image)]() mutable {
-    // Canonical lock acquisition order: FirmwareFlashLock FIRST, then FirmwareActivity.
-    lh::platform::FirmwareFlashLock flashLock;
-    if (!callerHoldsFlashLock && !flashLock.TryAcquire()) {
-      if (done) done(false, "检测到其他进程或任务（如 SteamVR 后台驱动或其他刷机窗口）正在刷写固件，已拦截并发写入，请等待完成或关闭 SteamVR 后再试");
-      return;
-    }
-    lh::platform::FirmwareActivity activity;
+    // A queued action owns a real reservation, even if its caller stops polling.
+    std::string reason;
+    if (!permit) permit = lh::platform::OfflineFlash::Reserve(&reason);
     auto finish = [&](bool ok, const std::string& msg) {
-      activity.Release();
-      flashLock.Release();
+      permit.reset();
       if (done) done(ok, msg);
     };
-    if (!activity.Acquire()) return finish(false, "desktop update in progress");
+    if (!permit) return finish(false, reason);
+    if (lh::platform::OfflineRuntimeRunning()) return finish(false, "追踪服务或刷写工具已启动，已中止写入");
     using lh::radio::SlotPresence;
     const auto presence = [&] {
       const uint8_t first = uint8_t(slot / 6 * 6);
@@ -2033,6 +2027,7 @@ void Dongle::UpdateRadio(int slot, std::string pair, std::string image, uint32_t
     if (upgradeOnly && Rd32(current.data() + 2) >= version) return finish(true, "current");
     const std::string sig = lh::radio::Signature(image);
     image.resize((image.size() + 3) & ~size_t(3), '\xFF');
+    if (!lh::platform::CanStartOfflineWrite(&reason)) return finish(false, reason);
     auto r = AirRequest(slot, 'Y', "");
     if (r.size() < 3 || r[2]) return finish(false, "the device didn't answer (is it on?)");
     constexpr size_t kBlock = 48;

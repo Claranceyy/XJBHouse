@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { analyzeSteamLog, splitImportedLog, eventEvidence, exportSteamReport } from '../src/lib/steamvrLog.ts';
+import { SteamLogSession } from '../src/lib/steamvrLogSession.ts';
+import { SteamLogClient } from '../src/lib/steamvrLogClient.ts';
 
 const lines = [
   'Thu Dec 10 2026 23:58:00.000 [Info] - banner',
@@ -27,6 +29,117 @@ const lines = [
   'Fri Dec 11 2026 00:02:11.000 [Info] - no data',
 ];
 const session = splitImportedLog(lines.join('\r\n'))[0];
+
+test('import returns metadata only, selects the original unsorted session and does not reuse local roles', async () => {
+  const file = new File([lines.join('\r\n')], 'vrserver.txt');
+  const client = new SteamLogSession();
+  const listing = await client.run({ type: 'import', file });
+  assert.deepEqual(listing.sessions.map(s => s.pid), [100, 200]);
+  assert.equal(listing.sessions.some(s => 'text' in s), false);
+  const opened = await client.run({ type: 'open', source: { file, index: 0 }, date: '2026-12-11' });
+  assert.equal(opened.report.start, Date.parse('2026-12-11T00:00:00.000Z'));
+  assert.equal(opened.report.rolesAreCurrent, false);
+  assert.equal(opened.report.devices.find(d => d.serial === 'LHR-12345678').model, 'Knuckles Left');
+  assert.equal(opened.report.lightWindows, 0);
+  assert.equal(opened.report.shutdownDisconnects, 1);
+  const next = await new SteamLogSession().run({ type: 'open', source: { file, index: 1 }, date: '' });
+  assert.equal(next.session.pid, 200);
+  assert.equal(next.report.resets, 0);
+});
+
+test('worker index preserves roles, pre-range slot ownership, event evidence and export on repeated filters', async () => {
+  const { text, ...metadata } = session;
+  const roles = { 'LHR-12345678': 'TrackerRole_Waist' };
+  const client = new SteamLogSession();
+  await client.run({ type: 'open', source: { name: 'vrserver.txt', data: { text, session: metadata, roles } }, date: '' });
+  for (const [start, end] of [
+    ['2026-12-10T23:59:38.000', '2026-12-11T00:00:10.000'],
+    [session.start, '2026-12-11T00:00:05.000'],
+    ['2026-12-11T00:00:02.000', session.end],
+    [session.start, session.end],
+  ]) {
+    const { report } = await client.run({ type: 'range', start, end });
+    const reference = analyzeSteamLog(text, metadata, roles, start, end);
+    assert.deepEqual(report.events, reference.events);
+    assert.deepEqual(report.channels, reference.channels);
+    assert.equal(exportSteamReport(report, metadata, false), exportSteamReport(reference, metadata, false));
+    assert.equal(report.devices.find(d => d.serial === 'LHR-12345678').role, 'TrackerRole_Waist');
+    for (const [i, d] of report.devices.entries()) {
+      assert.equal('lights' in d || 'links' in d, false);
+      assert.equal(d.lightCount, reference.devices[i].lights.length);
+      assert.equal(d.linkCount, reference.devices[i].links.length);
+      assert.deepEqual(d.lossTrend, reference.devices[i].links.map(l => l.loss));
+    }
+  }
+  await assert.rejects(client.run({ type: 'range', start: session.end, end: session.start }), /无效/);
+  const recovered = await client.run({ type: 'range', start: session.start, end: session.end });
+  assert.equal(recovered.report.events.find(e => e.kind === 'optical').recovery, 6);
+});
+
+test('compositor range includes pre-range PID mapping but excludes later counters and unrelated warnings', async () => {
+  const text = [
+    'Thu Dec 10 2026 23:59:50.000 [Info] - External connection from C:\\Test\\App.exe 123',
+    'Thu Dec 10 2026 23:59:58.000 [Warning] - earlier warning',
+    'Fri Dec 11 2026 00:00:00.000 [Info] - Cumulative stats for pid: 123',
+    'Fri Dec 11 2026 00:00:00.100 [Info] - Total........ 300 presents. 0 dropped. 77 reprojected',
+    'Fri Dec 11 2026 00:00:00.200 [Info] - Timed out. 9 total',
+  ].join('\n');
+  const { text: _, ...metadata } = splitImportedLog(text)[0];
+  const client = new SteamLogSession();
+  await client.run({ type: 'open', source: { name: 'vrcompositor.txt', data: { text, session: metadata, roles: {} } }, date: '' });
+  const start = '2026-12-11T00:00:00.000', end = '2026-12-11T00:00:00.100';
+  const { general } = await client.run({ type: 'range', start, end });
+  assert.deepEqual(general, analyzeGeneralSteamLog(text, metadata, start, end));
+  assert.equal(general.snapshots[0].application, 'App.exe');
+  assert.equal(general.snapshots[0].timeoutCount, null);
+  assert.equal(general.entries, 2);
+});
+
+test('disposing a pending worker rejects its request and a late reply cannot update the new client', async () => {
+  const original = globalThis.Worker;
+  let lastWorker;
+  globalThis.Worker = class {
+    constructor() { lastWorker = this; }
+    postMessage() {}
+    terminate() { this.stopped = true; }
+  };
+  try {
+    const old = new SteamLogClient();
+    const stale = old.run({ type: 'range', start: session.start, end: session.end });
+    const reply = lastWorker.onmessage;
+    old.dispose();
+    assert.equal(lastWorker.stopped, true);
+    await assert.rejects(stale, /取消/);
+    const fresh = new SteamLogClient();
+    const active = fresh.run({ type: 'range', start: session.start, end: session.end });
+    reply({ data: { result: 'old' } });
+    lastWorker.onmessage({ data: { result: 'new' } });
+    assert.equal(await active, 'new');
+    fresh.dispose();
+  } finally {
+    if (original === undefined) delete globalThis.Worker;
+    else globalThis.Worker = original;
+  }
+});
+
+test('reader still works if webview blocks worker startup', async () => {
+  const original = globalThis.Worker;
+  globalThis.Worker = class { constructor() { throw new Error('workers unavailable'); } };
+  try {
+    const client = new SteamLogClient();
+    const file = new File([lines.join('\n')], 'vrserver.txt');
+    const listing = await client.run({ type: 'import', file });
+    assert.equal(listing.sessions.length, 2);
+    const first = await client.run({ type: 'open', source: { file, index: 0 }, date: '' });
+    assert.equal(first.report.resets, 1);
+    const range = await client.run({ type: 'range', start: '2026-12-11T00:00:02.000', end: session.end });
+    assert.equal(range.report.resets, 0);
+    client.dispose();
+  } finally {
+    if (original === undefined) delete globalThis.Worker;
+    else globalThis.Worker = original;
+  }
+});
 
 test('CRLF, cross-midnight and multiple startup markers create real sessions', () => {
   const ss = splitImportedLog(lines.join('\r\n'));

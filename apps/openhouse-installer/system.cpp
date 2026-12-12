@@ -10,6 +10,7 @@
 #include <cstring>
 #include <cwchar>
 #include <fstream>
+#include <exception>
 #include <iterator>
 #include <mutex>
 #include <set>
@@ -40,6 +41,8 @@
 #include <unistd.h>
 extern char** environ;
 #endif
+
+#include "platform/firmware_access.hpp"
 
 namespace openhouse::installer {
 
@@ -408,22 +411,48 @@ void StopExternalOverlayProcess() {
 #endif
 }
 
-std::vector<std::string> RunningRuntimes() {
+static std::string RuntimeId(unsigned long pid, const std::string& name) {
+  return name + "#" + std::to_string(pid);
+}
+
+std::vector<std::string> RunningRuntimes(std::vector<std::string>* ids) {
   std::vector<std::string> names;
-  for (const auto& [pid, name] : Hosts())
+  if (ids) ids->clear();
+  for (const auto& [pid, name] : Hosts()) {
+    if (ids) ids->push_back(RuntimeId(pid, name));
     if (std::find(names.begin(), names.end(), name) == names.end()) names.push_back(name);
+  }
 #ifdef _WIN32
-  if (!ExternalXjbProcesses().empty()) names.push_back("xjbhouse.exe (--overlay)");
+  const auto overlays = ExternalXjbProcesses();
+  if (!overlays.empty()) names.push_back("xjbhouse.exe (--overlay)");
+  if (ids) {
+    for (DWORD pid : overlays) ids->push_back(RuntimeId(pid, "xjbhouse.exe (--overlay)"));
+  }
 #endif
   return names;
 }
 
-bool CloseRuntimes() {
-  StopExternalOverlayProcess();
+bool CloseRuntimes(const lh::platform::FirmwareFlashLock& guard, const std::vector<std::string>* approved) {
+  if (!guard.Held() || lh::platform::FirmwareUpdaterRunning()) return false;
+  const auto permitted = [approved](unsigned long pid, const std::string& name) {
+    return !approved || std::find(approved->begin(), approved->end(), RuntimeId(pid, name)) != approved->end();
+  };
 #ifdef _WIN32
+  const auto overlays = ExternalXjbProcesses();
+  for (DWORD pid : overlays) {
+    if (!permitted(pid, "xjbhouse.exe (--overlay)")) return false;
+  }
+  if (!overlays.empty()) StopExternalOverlayProcess();
   std::set<DWORD> terminatedPids;
   auto terminatePass = [&](bool* allUnkillable) -> bool {
     const auto hosts = Hosts();
+    const bool busy = lh::platform::FirmwareUpdaterRunning();
+    for (const auto& host : hosts) {
+      if (!permitted(host.first, host.second) || busy) {
+        if (allUnkillable) *allUnkillable = true;
+        return false;
+      }
+    }
     if (hosts.empty()) {
       if (allUnkillable) *allUnkillable = false;
       return true;
@@ -466,6 +495,7 @@ bool CloseRuntimes() {
     }
   }
   for (DWORD pid : ExternalXjbProcesses()) {
+    if (!permitted(pid, "xjbhouse.exe (--overlay)") || lh::platform::FirmwareUpdaterRunning()) return false;
     if (HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid)) {
       TerminateProcess(h, 0);
       CloseHandle(h);
@@ -481,6 +511,12 @@ bool CloseRuntimes() {
   std::set<int> signaledPids;
   auto signalPass = [&](int sig, bool* allDenied) -> bool {
     const auto hosts = Hosts();
+    for (const auto& host : hosts) {
+      if (!permitted(host.first, host.second)) {
+        if (allDenied) *allDenied = true;
+        return false;
+      }
+    }
     if (hosts.empty()) {
       if (allDenied) *allDenied = false;
       return true;
@@ -524,14 +560,23 @@ bool CloseRuntimes() {
 #endif
 }
 
-int RunProcess(const std::vector<std::string>& argv, const std::function<void(const std::string&)>& line, int timeoutMs) {
+int RunProcess(const std::vector<std::string>& argv, const std::function<void(const std::string&)>& onLine,
+               int timeoutMs, const lh::platform::OfflineFlash* firmware) {
   if (argv.empty()) return -1;
+  if (firmware && lh::platform::OfflineRuntimeRunning()) return -1;
+  // Drain and reap the writer even if the UI/log sink has already gone away.
+  std::exception_ptr callbackError;
+  const auto line = [&](const std::string& text) {
+    if (onLine && !callbackError) {
+      try { onLine(text); } catch (...) { callbackError = std::current_exception(); }
+    }
+  };
   std::string pending;
   auto feed = [&](const char* data, size_t n) {
     for (size_t i = 0; i < n; ++i) {
       const char c = data[i];
       if (c == '\n' || c == '\r') {
-        if (!pending.empty() && line) line(pending);
+        if (!pending.empty()) line(pending);
         pending.clear();
       } else {
         pending += c;
@@ -641,10 +686,16 @@ int RunProcess(const std::vector<std::string>& argv, const std::function<void(co
   siex.StartupInfo.hStdError = writeEnd;
   siex.StartupInfo.hStdInput = (nulIn != INVALID_HANDLE_VALUE) ? nulIn : nullptr;
 
-  HANDLE inheritHandles[2]{};
-  DWORD inheritCount = 0;
-  inheritHandles[inheritCount++] = writeEnd;
-  if (nulIn != INVALID_HANDLE_VALUE) inheritHandles[inheritCount++] = nulIn;
+  std::vector<HANDLE> firmwareHandles;
+  if (firmware && !firmware->DuplicateForChild(firmwareHandles)) {
+    CloseHandle(readEnd);
+    CloseHandle(writeEnd);
+    if (nulIn != INVALID_HANDLE_VALUE) CloseHandle(nulIn);
+    return -1;
+  }
+  std::vector<HANDLE> inheritHandles{writeEnd};
+  if (nulIn != INVALID_HANDLE_VALUE) inheritHandles.push_back(nulIn);
+  inheritHandles.insert(inheritHandles.end(), firmwareHandles.begin(), firmwareHandles.end());
 
   SIZE_T attrSize = 0;
   InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
@@ -655,7 +706,7 @@ int RunProcess(const std::vector<std::string>& argv, const std::function<void(co
     siex.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
     if (InitializeProcThreadAttributeList(siex.lpAttributeList, 1, 0, &attrSize)) {
       if (UpdateProcThreadAttribute(siex.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                    inheritHandles, inheritCount * sizeof(HANDLE), nullptr, nullptr)) {
+                                    inheritHandles.data(), inheritHandles.size() * sizeof(HANDLE), nullptr, nullptr)) {
         haveAttrList = true;
       } else {
         DeleteProcThreadAttributeList(siex.lpAttributeList);
@@ -680,9 +731,13 @@ int RunProcess(const std::vector<std::string>& argv, const std::function<void(co
     siex.StartupInfo.cb = sizeof(STARTUPINFOW);
   }
   std::wstring cmdCopy = command;
-  BOOL created = CreateProcessW(appName, cmdCopy.data(), nullptr, nullptr, TRUE, creationFlags, envPtr,
-                                dir.empty() ? nullptr : dir.c_str(), &siex.StartupInfo, &pi);
-  if (!created && haveAttrList) {
+  // A wired writer must inherit only the active leases and its standard streams.
+  // Do not fall back to unrestricted inheritance for a firmware process.
+  const bool allowLaunch = !firmware || (haveAttrList && !lh::platform::OfflineRuntimeRunning());
+  BOOL created = allowLaunch && CreateProcessW(appName, cmdCopy.data(), nullptr, nullptr, TRUE, creationFlags, envPtr,
+                                              dir.empty() ? nullptr : dir.c_str(), &siex.StartupInfo, &pi);
+  if (firmware) for (HANDLE h : firmwareHandles) CloseHandle(h);
+  if (!created && haveAttrList && !firmware) {
     // Fallback without EXTENDED_STARTUPINFO_PRESENT if a security hook rejects handle-list init.
     DeleteProcThreadAttributeList(siex.lpAttributeList);
     siex.lpAttributeList = nullptr;
@@ -739,8 +794,12 @@ int RunProcess(const std::vector<std::string>& argv, const std::function<void(co
       }
       break;
     }
-    if (timeoutMs > 0 && std::chrono::steady_clock::now() >= deadline) {
+    if (!timedOut && timeoutMs > 0 && std::chrono::steady_clock::now() >= deadline) {
       timedOut = true;
+      if (firmware) {
+        line("刷写工具超时，正在等待工具退出，设备锁仍在占用");
+        continue;
+      }
       TerminateProcess(pi.hProcess, 1);
       WaitForSingleObject(pi.hProcess, 2000);
       drainPipe(nullptr);
@@ -750,11 +809,11 @@ int RunProcess(const std::vector<std::string>& argv, const std::function<void(co
   CloseHandle(readEnd);
   DWORD code = 1;
   if (timedOut) {
-    if (!pending.empty() && line) {
+    if (!pending.empty()) {
       line(pending);
       pending.clear();
     }
-    if (line) line("Error: process timed out after " + std::to_string(timeoutMs) + " ms");
+    line("Error: process timed out after " + std::to_string(timeoutMs) + " ms");
     code = 124;
   } else {
     GetExitCodeProcess(pi.hProcess, &code);
@@ -810,11 +869,13 @@ int RunProcess(const std::vector<std::string>& argv, const std::function<void(co
   pid_t waited = 0;
   for (;;) {
     int waitMs = 25;
-    if (timeoutMs > 0) {
+    if (!timedOut && timeoutMs > 0) {
       const auto now = std::chrono::steady_clock::now();
       if (now >= deadline) {
         timedOut = true;
-        break;
+        if (!firmware) break;
+        line("刷写工具超时，正在等待工具退出，设备锁仍在占用");
+        continue;
       }
       const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
       if (rem < waitMs) waitMs = std::max<int>(1, int(rem));
@@ -837,7 +898,7 @@ int RunProcess(const std::vector<std::string>& argv, const std::function<void(co
       break;
     }
   }
-  if (timedOut) {
+  if (timedOut && !firmware) {
     kill(pid, SIGKILL);
     do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
     drainFd(&eof);
@@ -845,17 +906,18 @@ int RunProcess(const std::vector<std::string>& argv, const std::function<void(co
   close(fds[0]);
   int code = -1;
   if (timedOut) {
-    if (!pending.empty() && line) {
+    if (!pending.empty()) {
       line(pending);
       pending.clear();
     }
-    if (line) line("Error: process timed out after " + std::to_string(timeoutMs) + " ms");
+    line("Error: process timed out after " + std::to_string(timeoutMs) + " ms");
     code = 124;
   } else {
     code = waited == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
   }
 #endif
-  if (!pending.empty() && line) line(pending);
+  if (!pending.empty()) line(pending);
+  if (callbackError) std::rethrow_exception(callbackError);
   return int(code);
 }
 

@@ -1,3 +1,4 @@
+import { tr, msg } from '../i18n';
 import React, { useState } from 'react';
 
 export interface UnassignedDeviceItem {
@@ -29,7 +30,7 @@ export function UnassignedDevices({
   const current = Math.min(page, pages - 1);
   return (
     <div className="glass-well mt-2 flex shrink-0 items-center gap-1.5 rounded-xl border-amber-400/25 px-2.5 py-1.5">
-      <span className="shrink-0 text-xs font-bold text-amber-300">未装备 ({items.length})</span>
+      <span className="shrink-0 text-xs font-bold text-amber-300">{tr('未装备 (')}{items.length})</span>
       <div className="flex min-w-0 flex-1 items-center gap-1.5">
         {items.slice(current * pageSize, (current + 1) * pageSize).map((item) => {
           const isDragging = draggingKey === item.key;
@@ -37,7 +38,7 @@ export function UnassignedDevices({
             <button
               key={item.key}
               type="button"
-              title={`${item.label}（按住拖拽至身体槽位）`}
+              title={msg('{0}（按住拖拽至身体槽位）', tr(item.label))}
               aria-pressed={selected === item.key}
               style={{ touchAction: 'none' }}
               onDragStart={(e) => e.preventDefault()}
@@ -58,22 +59,22 @@ export function UnassignedDevices({
                   ⋮⋮
                 </span>
               )}
-              <span className="truncate">{item.label}</span>
+              <span className="truncate">{tr(item.label)}</span>
               <span className="shrink-0 font-mono text-[11px] text-emerald-400">
-                {item.battery !== null ? `${item.battery}%` : '在线'}
+                {tr(item.battery !== null ? `${item.battery}%` : '在线')}
               </span>
             </button>
           );
         })}
       </div>
       {hint && pages <= 1 && (
-        <span className="hidden shrink-0 text-[11px] text-zinc-400 xl:inline">{hint}</span>
+        <span className="hidden shrink-0 text-[11px] text-zinc-400 xl:inline">{tr(hint)}</span>
       )}
       {pages > 1 && (
-        <nav aria-label="未装备设备翻页" className="flex shrink-0 items-center gap-1 text-sm">
+        <nav aria-label={tr('未装备设备翻页')} className="flex shrink-0 items-center gap-1 text-sm">
           <button
             type="button"
-            aria-label="上一页设备"
+            aria-label={tr('上一页设备')}
             disabled={current === 0}
             className="rounded px-2 py-1 disabled:opacity-35"
             onClick={() => setPage(current - 1)}
@@ -85,7 +86,7 @@ export function UnassignedDevices({
           </span>
           <button
             type="button"
-            aria-label="下一页设备"
+            aria-label={tr('下一页设备')}
             disabled={current === pages - 1}
             className="rounded px-2 py-1 disabled:opacity-35"
             onClick={() => setPage(current + 1)}

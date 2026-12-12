@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
@@ -230,6 +231,9 @@ struct UsbTransportTestAccess {
     fake::endPass = {};
   }
   static RawCaptureWriter& Capture(UsbTransport& t) { return t.capture_; }
+  static std::weak_ptr<lh::platform::TrackingUsbLease> ReaderLease(const UsbTransport& t) {
+    return t.openState_->usbLease;
+  }
   static constexpr int kOpenDeadlineMs = UsbTransport::kOpenDeadlineMs;
   // The first endpoint as a Watchman device that negotiates its radio protocol.
   static void WantVersion(UsbTransport& t) { t.open_.front().wantVersion = true; }
@@ -699,7 +703,7 @@ TEST(DoormanHomesPlan, OneTwoThreeAndMoreDongles) {
     for (uint16_t h : lh::usb::DoormanHomes(n)) {
       EXPECT_EQ(all & h, 0);
       all |= h;
-      EXPECT_GE(__builtin_popcount(h), 5);
+      EXPECT_GE(std::popcount(static_cast<unsigned>(h)), 5);
     }
     EXPECT_EQ(all, 0xFFFF);
   }
@@ -1372,6 +1376,18 @@ bool WaitFor(const std::function<bool()>& done) {
 }
 }  // namespace
 
+TEST_F(Doorman, FirmwareReservationDefersDongleOpenUntilReleased) {
+  Plug("A", L"TESTA");
+  lh::platform::FirmwareFlashLock writer;
+  ASSERT_TRUE(writer.TryAcquire());
+  // Re-run discovery and the reader pass through multiple open retry intervals.
+  for (int i = 0; i < 20; ++i) Step();
+  EXPECT_EQ(HandlesOf("A"), 0u);
+  writer.Release();
+  for (int i = 0; i < 12 && !fake::Open("A0"); ++i) Step();
+  EXPECT_NE(fake::Open("A0"), nullptr);
+}
+
 // A dongle that stopped answering but is still listed can take as long as the system likes to
 // open (half a minute was seen). That wait must not hold up the reader thread: the other dongles'
 // data keeps coming, every pass, while it opens.
@@ -1547,14 +1563,18 @@ TEST_F(Doorman, AWedgedWatchmanDongleDoesNotHoldUpStopping) {
     fake::hangFeatures.insert("WHUNG");
   }
   ASSERT_TRUE(transport->Start());
+  const auto lease = Access::ReaderLease(*transport);
   const auto start = std::chrono::steady_clock::now();
   transport->Stop();
   const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
   EXPECT_LT(took, 6.0);
+  // Stop's bounded wait must not revoke access while the detached HID opener is still blocked.
+  EXPECT_FALSE(lease.expired());
   fake::ReleaseFeatures();
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_TRUE(WaitFor([&] { return lease.expired(); }));
   std::lock_guard lock(fake::m);
   EXPECT_EQ(fake::featureHanging, 0);
+  for (const auto& h : fake::handles) EXPECT_TRUE(h->closed);
 }
 
 namespace {
@@ -2230,6 +2250,33 @@ TEST_F(DoormanRadioUpdate, ExternalFirmwareFlashLockBlocksAndQueuesOtaUntilRelea
 
   lh::platform::FirmwareFlashLock afterLock;
   EXPECT_TRUE(afterLock.TryAcquire());
+}
+
+TEST_F(DoormanRadioUpdate, EveryOtaWriteExcludesAnotherWriterAtHid) {
+  radio.version = DML_RADIO_MIN_HTC;
+  Restart(false);
+  Plug("A", L"TESTA");
+  Step();
+  Connect("A", 1, kA1, 0b10);
+  StepUntil([&] { return Slot1().radio != 0; });
+  ASSERT_TRUE(transport->StartRadioUpdate("OHDG-TESTA/1"));
+  std::set<uint8_t> phases;
+  fake::onWrite = [&](fake::Handle& h, const std::vector<uint8_t>& w) {
+    // Check at hid_write itself, including every block, not just when the job is queued.
+    if (w.size() >= 7 && w[1] == 0x21 && w[5] == 0xF0) {
+      const auto cmd = w[6];
+      if (cmd == 'Y' || cmd == 'Z' || cmd == '[' || cmd == 'R') {
+        phases.insert(cmd);
+        lh::platform::FirmwareFlashLock other;
+        EXPECT_FALSE(other.TryAcquire(0)) << "update command " << char(cmd);
+      }
+    }
+    radio(h, w);
+  };
+  StepUntil([&] { return radio.restartAsked; });
+  fake::onWrite = std::ref(radio);
+  EXPECT_TRUE(radio.committed);
+  EXPECT_EQ(phases, (std::set<uint8_t>{'Y', 'Z', '[', 'R'}));
 }
 
 TEST_F(DoormanRadioUpdate, MultiSlotOtaOnSameDongleRunsStrictlySerially) {

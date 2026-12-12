@@ -270,9 +270,9 @@ inline bool ValidateWiredFlashBatchUniqueness(const std::vector<WiredDevice>& li
 std::vector<WiredDevice> FindWiredDevices();
 std::vector<WiredDevice> FindWiredDevicesEx(bool bootloadersOnly, bool probeRadioVersion = true);
 fs::path WatchmanUpdateTool(const fs::path& steamvr);
-bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::path& image, const Progress& progress,
+bool FlashWired(const lh::platform::OfflineFlash& permit, const fs::path& steamvr, const WiredDevice& device, const fs::path& image, const Progress& progress,
                 std::string* error, const std::function<void(const std::string&)>& log = nullptr);
-bool ExitWatchmanBootloader(const fs::path& steamvr, const Progress& progress, std::string* error,
+bool ExitWatchmanBootloader(const lh::platform::OfflineFlash& permit, const fs::path& steamvr, const Progress& progress, std::string* error,
                             const std::function<void(const std::string&)>& log = nullptr);
 
 // ---- wireless ----

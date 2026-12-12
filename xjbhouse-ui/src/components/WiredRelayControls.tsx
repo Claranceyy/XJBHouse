@@ -1,3 +1,5 @@
+import { tr } from '../i18n';
+import { ControlHelp } from './ControlHelp';
 import { useState } from 'react';
 import { callBridge } from '../backend';
 import type { BridgeDongle } from '../types';
@@ -19,10 +21,10 @@ export function WiredRelayControls({ dongles, selected, pair, busy, setBusy, ref
   const peer = candidates.find(d => d.serial === choice) ?? (candidates.length === 1 ? candidates[0] : undefined);
   let reason = '';
   if (!enabled) {
-    if (!selected?.open || !candidates.length) reason = '需要两根 USB 接收器';
+    if (!selected?.open || !candidates.length) reason = '需要两台 USB 接收器';
     else if (!peer) reason = '请选择协作接收器';
     else if (selected.pairing || peer.pairing) reason = '请先结束配对';
-    else if ([selected, peer].some(d => (d.update?.ext ?? 0) < 3)) reason = '两根接收器均需扩展固件 v3 或更高版本';
+    else if ([selected, peer].some(d => (d.update?.ext ?? 0) < 3)) reason = '两台接收器均需扩展固件 v3 或更高版本';
     else if ([selected, peer].some(d => d.storedRole === 1 || (d.satMask & ~(d.autoMask ?? 0))))
       reason = '请先解除手动无线中继';
   }
@@ -37,9 +39,12 @@ export function WiredRelayControls({ dongles, selected, pair, busy, setBusy, ref
   }
   return <div className="space-y-2">
     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-      <span className="font-semibold">有线中继</span>
+      <span className="inline-flex items-center gap-1 font-semibold">
+        {tr('有线中继')}
+        <ControlHelp label="有线中继" text="用两台接入电脑的 USB 接收器协同接收数据。使用时请保持两台都在线。" />
+      </span>
       <div className="flex items-center gap-2">
-        {reason && <span className="text-zinc-500">{reason}</span>}
+        {reason && <span className="text-zinc-500">{tr(reason)}</span>}
         {!enabled && candidates.length > 1 && <HSelect value={peer?.serial ?? ''}
           onChange={setChoice} options={candidates.map(d => ({ value: d.serial, label: d.serial }))} />}
         <HSwitch ariaLabel="有线中继" checked={enabled} disabled={busy || !!reason} onChange={toggle}/>
@@ -51,14 +56,14 @@ export function WiredRelayControls({ dongles, selected, pair, busy, setBusy, ref
         const slots = d?.slots.filter(s => s.used) ?? [];
         return <div key={serial} className="glass-well min-w-0 rounded-xl px-3 py-2 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-1">
-            <b>接收器 {i === 0 ? 'A' : 'B'}</b>
-            <span>{!d ? '未连接' : !bothOnline ? '等待另一根棒' : d.wiredPolling ? '轮询中' : '等待驱动调度'}</span>
+            <b>{tr('接收器')} {tr(i === 0 ? 'A' : 'B')}</b>
+            <span>{tr(!d ? '未连接' : !bothOnline ? '等待另一台接收器' : d.wiredPolling ? '轮询中' : '等待驱动调度')}</span>
           </div>
           <div className="break-all font-mono text-[10px] text-zinc-500">{serial}</div>
           <ul className="mt-1 space-y-0.5 border-l border-zinc-400/40 pl-2">
-            {slots.map(s => <li key={s.slot}>{s.nickname || s.serial || s.pairId || `槽位 S${s.slot}`} · {s.active ? '在线' : '离线'}</li>)}
+            {slots.map(s => <li key={s.slot}>{s.nickname || s.serial || s.pairId || tr(`槽位 S${s.slot}`)} · {tr(s.active ? '在线' : '离线')}</li>)}
           </ul>
-          {d && !slots.length && <span className="text-zinc-500">尚无绑定 TK</span>}
+          {d && !slots.length && <span className="text-zinc-500">{tr('暂无配对设备')}</span>}
         </div>;
       })}
     </div>}

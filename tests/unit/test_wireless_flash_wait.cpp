@@ -154,6 +154,29 @@ TEST(WirelessFlashWaitTest, KeepsConfirmedResultWhenCompletionRacesWithStop) {
   EXPECT_EQ(job.WaitForWirelessFlash(completion, [&] { writer.set_value(installed); }, 0ms), installed);
 }
 
+TEST(WirelessFlashWaitTest, CancellationExceptionStillWaitsForWriterAndKeepsBothLeases) {
+  xjb::bridge::BackgroundJob job;
+  std::promise<FlashResult> worker;
+  auto done = worker.get_future();
+  std::promise<void> stop;
+  auto stopping = stop.get_future();
+  auto run = std::async(std::launch::async, [&] {
+    auto permit = job.ReserveFlash();
+    return job.WaitForWirelessFlash(done, [&] {
+      stop.set_value();
+      throw std::runtime_error("stop failed");
+    }, 0ms);
+  });
+  EXPECT_EQ(stopping.wait_for(3s), std::future_status::ready);
+  EXPECT_EQ(run.wait_for(10ms), std::future_status::timeout);
+  lh::platform::TrackingUsbLease driver;
+  EXPECT_FALSE(driver.TryAcquire());
+  EXPECT_TRUE(lh::platform::FirmwareFlashLock::IsLocked());
+  worker.set_value({false, "writer drained"});
+  EXPECT_THROW(run.get(), std::runtime_error);
+  EXPECT_TRUE(driver.TryAcquire());
+}
+
 TEST(WirelessFlashWaitTest, CompletedUpdateDoesNotRequestStop) {
   xjb::bridge::BackgroundJob job;
   std::promise<FlashResult> writer;

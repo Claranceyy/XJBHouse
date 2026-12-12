@@ -1,4 +1,5 @@
 #include "ui.hpp"
+#include "platform/firmware_access.hpp"
 #include "receiver_update.hpp"
 #include "self_update.hpp"
 #include "lh/build_time.h"
@@ -793,13 +794,10 @@ void Job::Start(std::function<bool(Job&)> work, bool devices) {
     std::unique_lock lock(g_deviceMutex, std::defer_lock);
     if (devices) lock.lock();  // a stopped scan may still be finishing
     try {
-      // Canonical lock order: FirmwareFlashLock FIRST, then FirmwareActivity.
-      lh::platform::FirmwareFlashLock flashLock;
-      lh::platform::FirmwareActivity activity;
-      if (devices && !flashLock.TryAcquire()) {
-        Fail("another process or window is already flashing firmware; wait for it to finish or close SteamVR first");
-      } else if (devices && !activity.Acquire()) {
-        Fail("desktop update in progress");
+      std::string why;
+      if (devices) permit_ = lh::platform::OfflineFlash::Reserve(&why);
+      if (devices && !permit_) {
+        Fail(why);
       } else {
         ok = work(*this);
       }
@@ -808,6 +806,7 @@ void Job::Start(std::function<bool(Job&)> work, bool devices) {
     } catch (...) {
       Fail("unexpected error");
     }
+    permit_.reset();
     ok_ = ok;
     finished_ = true;
     running_ = false;
@@ -1170,7 +1169,8 @@ bool Ui::RuntimesClosed() {
   if (autoInstall_ && !autoClosed_ && !closeJob_.Running()) {
     autoClosed_ = true;
     closeJob_.Start([](Job& j) {
-      if (!CloseRuntimes()) { j.Fail("Couldn't close them, close them manually"); return false; }
+      lh::platform::FirmwareFlashLock guard;
+      if (!guard.TryAcquire() || !CloseRuntimes(guard)) { j.Fail("Hardware busy or unable to close VR"); return false; }
       return true;
     }, false);
   }
@@ -1180,7 +1180,8 @@ bool Ui::RuntimesClosed() {
   ImGui::BeginDisabled(closeJob_.Running());
   if (BigButton(closeJob_.Running() ? "Closing..." : "Close them")) {
     closeJob_.Start([](Job& j) {
-      if (!CloseRuntimes()) { j.Fail("Couldn't close them, close them manually"); return false; }
+      lh::platform::FirmwareFlashLock guard;
+      if (!guard.TryAcquire() || !CloseRuntimes(guard)) { j.Fail("Hardware busy or unable to close VR"); return false; }
       return true;
     }, false);
   }
@@ -2059,7 +2060,7 @@ void Ui::DonglePage() {
             *reason = "couldn't reboot the selected dongle"; return false;
           };
           if (!EnterReceiverBootloader(dongle.NordicDfu(), board->soc, dongle.serial, location, enter, &target, &error,
-                                       /*callerHoldsFlashLock=*/true)) {
+                                       j.FlashPermit())) {
             j.Fail(error); return false;
           }
           if (const auto* port = std::get_if<lh::dfu::BootloaderPort>(&target)) return flashDfu(j, *port, dongle.board, dongle.serial);
@@ -2177,7 +2178,7 @@ void Ui::RadioWiredPage(bool restore) {
         ++current_;
         const fs::path image = restore ? StockRadioImage(root, d.model.hwid) : OurRadioImage(d.model.family);
         std::string error;
-        const bool ok = FlashWired(root, d, image, [&](float f, const std::string& s) { j.Status(f, d.serial + ": " + s); }, &error);
+        const bool ok = FlashWired(*j.FlashPermit(), root, d, image, [&](float f, const std::string& s) { j.Status(f, d.serial + ": " + s); }, &error);
         j.Log(d.model.name + " " + d.serial + (ok ? ": done" : ": failed (" + error + ")"));
         all = all && ok;
         if (!ok) j.Fail(d.serial + ": " + error);
