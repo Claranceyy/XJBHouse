@@ -213,6 +213,14 @@ function clearMockCalibTimer() {
   }
 }
 
+function mockPair(st: WebPreviewState, serial: unknown, seconds: number) {
+  const target = [st.dongle, ...st.extraDongles].find(x => x.serial === serial);
+  if (!target) throw new Error('接收器未就绪');
+  target.pairing = seconds > 0;
+  target.pairUntil = seconds > 0 ? Date.now() / 1000 + seconds : 0;
+  return target;
+}
+
 export function mockBridgeInvoke<T>(method: string, params: Record<string, unknown>): T {
   const st = getWebPreviewState();
   const d = st.dongle;
@@ -284,8 +292,11 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
 
     case 'dongles.identify':
     case 'dongles.power_off':
+      return { ok: true } as unknown as T;
+
     case 'dongles.pair':
     case 'dongles.stop_pair':
+      mockPair(st, params.serial, method === 'dongles.pair' ? Number(params.seconds ?? 30) : 0);
       return { ok: true } as unknown as T;
 
     case 'dongles.set_active':
@@ -1405,11 +1416,13 @@ export function mockHandleTelemetryCmd(command: Record<string, unknown>): number
     return 1;
   }
   if (command.cmd === 'pair') {
-    const secs = Number(command.seconds ?? 30);
-    const targetSerial = String(command.receiver ?? st.dongle.serial);
-    const target = [st.dongle, ...st.extraDongles].find((x) => x.serial === targetSerial) ?? st.dongle;
-    target.pairing = secs > 0;
-    target.pairUntil = secs > 0 ? Date.now() / 1000 + secs : 0;
+    if (!command.receiver) return 1;
+    const target = mockPair(st, command.receiver, Number(command.seconds ?? 30));
+    st.telemetry.dongles = [
+      ...(st.telemetry.dongles ?? []).filter(d => d.serial !== target.serial),
+      { serial: target.serial, role: target.role, netBase: target.netBase, pairing: target.pairing },
+    ];
+    emitWebEvent('xjb://telemetry-state', cloneMockTelemetry(st.telemetry));
     return 1;
   }
   if (command.cmd === 'repeaterMode') {

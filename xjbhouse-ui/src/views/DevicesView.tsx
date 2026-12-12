@@ -1,5 +1,6 @@
 import { tr, msg } from '../i18n';
 import { ControlHelp } from '../components/ControlHelp';
+import { DoormanPairButton, type PairingControls } from '../components/DoormanPairing';
 import { collectOtaItems } from '../lib/otaBatch';
 import { BodyBindingsWriter, loadSharedBodyMap } from '../bodyMap';
 import { WiredRelayControls } from '../components/WiredRelayControls';
@@ -404,6 +405,7 @@ interface DragPayload {
 
 export function DevicesView({
   receiverListReady,
+  pairing,
   wiredPair,
   isDark,
   dongles,
@@ -429,6 +431,7 @@ export function DevicesView({
   dongles: BridgeDongle[];
   wiredPair: string[];
   receiverListReady: boolean;
+  pairing: PairingControls;
   selectedSerial: string;
   onSelectSerial: (ser: string) => void;
   refreshDongles: () => Promise<void>;
@@ -456,7 +459,6 @@ export function DevicesView({
         satMask?: number;
         autoMask?: number;
         role?: 'main' | 'repeater';
-        pairing?: boolean;
         until: number;
       }
     >
@@ -494,7 +496,6 @@ export function DevicesView({
         satMask?: number;
         autoMask?: number;
         role?: 'main' | 'repeater';
-        pairing?: boolean;
       },
       ttlMs = 2500,
     ) => {
@@ -522,7 +523,6 @@ export function DevicesView({
         satMask: nextSatMask,
         autoMask: nextAutoMask,
         role: ov.role !== undefined ? ov.role : d.role,
-        pairing: ov.pairing !== undefined ? ov.pairing : d.pairing,
         relaying: nextSatMask === 0 ? false : d.relaying,
       };
     });
@@ -531,8 +531,6 @@ export function DevicesView({
   const otaItems = useMemo(() => collectOtaItems(viewDongles, wiredPair), [viewDongles, wiredPair]);
   const dongle = viewDongles.find((d) => d.serial === selectedSerial) ?? viewDongles[0] ?? null;
 
-  const peerPairing = !!dongle && wiredPair.includes(dongle.serial) &&
-    viewDongles.some(d => d.serial !== dongle.serial && wiredPair.includes(d.serial) && d.pairing);
   const mainCandidates = viewDongles.filter(
     (x) =>
       x.serial !== dongle?.serial && !wiredPair.includes(x.serial) &&
@@ -1896,6 +1894,7 @@ export function DevicesView({
                       : 'paired';
               setManageTab(nextTab);
               setManageModalOpen(true);
+              if (!dongle) void refreshDongles();
               void scanUsb(true);
             }}
           >
@@ -3103,75 +3102,39 @@ export function DevicesView({
                             </HBadge>
                           ) : (
                             <HBadge tone="zinc" className="text-[11px]">
-                              {tr(telemetryConnected ? 'SteamVR 原装模式' : '未接入接收器')}
+                              {tr(!receiverListReady ? '正在查找接收器…' : telemetryConnected ? 'SteamVR 原装模式' : '未接入接收器')}
                             </HBadge>
                           )}
                         </div>
 
-                        <HButton
-                          variant={dongle?.pairing ? 'amber' : 'primary'}
-                          size="sm"
-                          disabled={flashRunning || (peerPairing && !dongle?.pairing) || (!dongle && !telemetryConnected)}
-                          title={
-                            tr(!dongle && !telemetryConnected
+                        {dongle ? (
+                          <DoormanPairButton
+                            controls={pairing}
+                            dongle={dongle}
+                            enabled={manageModalOpen && !flashTarget && !flashRunning && !guideOpen}
+                            compact
+                          />
+                        ) : (
+                          <HButton
+                            variant="primary"
+                            size="sm"
+                            disabled={!receiverListReady || flashRunning || pairing.snapshot.blocked || !!pairing.status || !telemetryConnected}
+                            title={tr(!receiverListReady ? '正在等待读取接收器列表' : !telemetryConnected
                               ? '请接入 Doorman 接收器，或在 SteamVR 中启动 XJB 定位驱动后再配对'
-                              : undefined)
-                          }
-                          onClick={async () => {
-                            if (dongle) {
-                              const nextPairing = !dongle.pairing;
-                              try {
-                                if (telemetryConnected) {
-                                  await sendTelemetryCmd(
-                                    {
-                                      cmd: 'pair',
-                                      receiver: dongle.serial,
-                                      seconds: nextPairing ? 30 : 0,
-                                    },
-                                    true,
-                                  );
-                                  setDongleOptimistic(
-                                    dongle.serial,
-                                    { pairing: nextPairing },
-                                    nextPairing ? 30000 : 2000,
-                                  );
-                                  toast(
-                                    nextPairing
-                                      ? '已开始配对，请在 30 秒内让设备进入配对模式'
-                                      : '已停止无线配对',
-                                  );
-                                } else {
-                                  await callBridge(
-                                    nextPairing ? 'dongles.pair' : 'dongles.stop_pair',
-                                    {
-                                      serial: dongle.serial,
-                                      seconds: 30,
-                                      slot: -1,
-                                    },
-                                  );
-                                  setDongleOptimistic(
-                                    dongle.serial,
-                                    { pairing: nextPairing },
-                                    nextPairing ? 30000 : 2000,
-                                  );
-                                  await refreshDongles();
-                                }
-                              } catch (e) {
-                                toast(String(e), true);
-                              }
-                            } else if (telemetryConnected) {
+                              : undefined)}
+                            onClick={async () => {
                               try {
                                 await sendTelemetryCmd({ cmd: 'pair', seconds: 30 });
                                 toast('已请求 SteamVR 开始配对，请在 30 秒内让设备进入配对模式');
                               } catch (e) {
                                 toast(String(e), true);
                               }
-                            }
-                          }}
-                        >
-                          <WifiIcon className="size-3.5" />
-                          {tr(dongle?.pairing ? '停止配对' : peerPairing ? '其他接收器正在配对' : '开始配对（30 秒）')}
-                        </HButton>
+                            }}
+                          >
+                            <WifiIcon className="size-3.5" />
+                            {tr('开始配对（30 秒）')}
+                          </HButton>
+                        )}
                       </div>
 
                       {/* 2. 已配对设备列表（单槽解绑 + USB 有线恢复原厂固件） */}

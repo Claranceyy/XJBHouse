@@ -46,6 +46,7 @@ import {
 } from './backend';
 import { MiniTarkovWindow } from './components/MiniTarkovWindow';
 import { mergeDonglesWithTelemetry } from './lib/mergeDongleTelemetry';
+import { useDoormanPairing } from './components/DoormanPairing';
 import {
   HMD_THEME_SPECS,
   applyHmdThemeVariables,
@@ -512,7 +513,7 @@ export function App() {
   const [dongles, setDongles] = useState<BridgeDongle[] | null>(null);
   const [wiredPair, setWiredPair] = useState<string[]>([]);
   const [selectedDongleSerial, setSelectedDongleSerial] = useState('');
-  const effectiveDongles = useMemo(
+  const reportedDongles = useMemo(
     () => mergeDonglesWithTelemetry(dongles ?? [], liveState),
     [dongles, liveState],
   );
@@ -1062,6 +1063,11 @@ export function App() {
     return task;
   }, []);
   refreshDonglesFnRef.current = refreshDongles;
+  const pairing = useDoormanPairing(
+    { dongles: reportedDongles, wiredPair, driver: telemetryConnected, blocked: isFlashing },
+    isFlashingRef, refreshDongles, toast,
+  );
+  const effectiveDongles = pairing.dongles;
 
   const openGuide = useCallback((triggerEl?: HTMLElement | null, step?: GuideStepId, route?: FirmwareRoute) => {
     if (isFlashingRef.current) {
@@ -2996,6 +3002,7 @@ export function App() {
               {activeTab === 'devices' && (
                 <DevicesView
                   receiverListReady={dongles !== null}
+                  pairing={pairing}
                   wiredPair={wiredPair}
                   isDark={isDark}
                   dongles={effectiveDongles}
@@ -3058,6 +3065,7 @@ export function App() {
       {/* First-Use & Hardware Setup Guide Modal */}
       <SetupGuideModal
         open={guideOpen}
+        pairing={pairing}
         firstRun={firstRunGuide}
         driverCheckFailed={driver.installerStatusFailed}
         triggerEl={guideTriggerEl}

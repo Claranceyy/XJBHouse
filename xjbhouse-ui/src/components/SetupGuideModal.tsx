@@ -1,5 +1,6 @@
 import { joinNames, msg, tr, useLocale } from '../i18n';
 import { ControlHelp } from './ControlHelp';
+import { DoormanPairButton, type PairingControls } from './DoormanPairing';
 import { LanguagePicker } from './LanguagePicker';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -101,6 +102,7 @@ export interface SetupGuideModalProps {
   telemetryConnected?: boolean;
   appVersion?: string;
   dongles: BridgeDongle[];
+  pairing: PairingControls;
   refreshDongles: () => Promise<void>;
   pushLocalLog: (level: string, text: string) => void;
   pushLocalLogsBatch?: (entries: Array<{ level: string; text: string }>) => void;
@@ -500,6 +502,7 @@ function SetupGuideModalInner({
   telemetryConnected = false,
   appVersion = '1.3.6.05',
   dongles,
+  pairing,
   refreshDongles,
   pushLocalLog,
   pushLocalLogsBatch,
@@ -522,6 +525,7 @@ function SetupGuideModalInner({
   const [wirelessMode, setWirelessMode] = useState<WirelessMode>(() =>
     resolveInitialMode(initialStep, dongles.length),
   );
+  const modeChosen = useRef(false);
   const [step, setStep] = useState<ActiveStepId>(() => normalizeStep(initialStep));
 
   // Driver step state
@@ -558,7 +562,6 @@ function SetupGuideModalInner({
 
   // Pair state
   const [pairDongleSerial, setPairDongleSerial] = useState('');
-  const [pairingBusy, setPairingBusy] = useState(false);
 
   // State-backed Portal callback refs
   const [panelEl, setPanelEl] = useState<HTMLElement | null>(null);
@@ -593,8 +596,6 @@ function SetupGuideModalInner({
   stepRef.current = step;
   const donglesCountRef = useRef(dongles.length);
   donglesCountRef.current = dongles.length;
-  const pairingBusyRef = useRef(pairingBusy);
-  pairingBusyRef.current = pairingBusy;
   const scanInFlightRef = useRef(false);
   const pendingScanRadiosRef = useRef<boolean | null>(null);
   const jobStartLockRef = useRef(false);
@@ -666,6 +667,7 @@ function SetupGuideModalInner({
       const targetStep = normalizeStep(initialStep);
       prevInitialStepRef.current = initialStep;
       setStep(targetStep);
+      modeChosen.current = false;
       setWirelessMode(resolveInitialMode(initialStep, donglesCountRef.current));
       setRadioSubTab('tk');
       setBsConfirm(false);
@@ -726,6 +728,13 @@ function SetupGuideModalInner({
       setSteamvrDraft(installerStatus.steamvrRoot);
     }
   }, [installerStatus?.steamvrRoot]);
+
+  // Discovery can finish after the wizard opens. Preserve an explicit stock selection.
+  useEffect(() => {
+    if (!open || modeChosen.current || step === 'done' || pairing.snapshot.blocked) return;
+    if (dongles.length) setWirelessMode('doorman');
+    else if (step === 'hello' || step === 'mode') void refreshDongles();
+  }, [open, step, dongles.length, pairing.snapshot.blocked, refreshDongles]);
 
   const activeSteps = wirelessMode === 'doorman' ? DOORMAN_STEPS : STOCK_STEPS;
   const currentStepIdx = Math.max(0, activeSteps.indexOf(step));
@@ -1238,7 +1247,7 @@ function SetupGuideModalInner({
 
   // Sequential chained polling while on the pair step
   useEffect(() => {
-    if (!open || step !== 'pair' || flashBusy) return;
+    if (!open || step !== 'pair' || flashBusy || (pairing.status && !telemetryConnected)) return;
     let cancelled = false;
     let timerId: number | null = null;
 
@@ -1247,7 +1256,7 @@ function SetupGuideModalInner({
       timerId = window.setTimeout(async () => {
         timerId = null;
         if (cancelled) return;
-        if (!pairingBusyRef.current && !flashBusyRef.current) {
+        if (!flashBusyRef.current) {
           try {
             await refreshDongles();
           } catch {
@@ -1263,7 +1272,7 @@ function SetupGuideModalInner({
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [open, step, flashBusy, refreshDongles]);
+  }, [open, step, flashBusy, refreshDongles, pairing.status, telemetryConnected]);
 
   const invokeJobNow = async (
     method: string,
@@ -1868,7 +1877,7 @@ function SetupGuideModalInner({
                     <HButton
                       variant="secondary"
                       size="xs"
-                      disabled={pairingBusy}
+                      disabled={flashBusy}
                       onClick={() => void refreshDongles()}
                     >
                       <ArrowPathIcon className="size-3.5 text-zinc-500 dark:text-zinc-300" />
@@ -2122,7 +2131,10 @@ function SetupGuideModalInner({
                             type="button"
                             role="radio"
                             aria-checked={selected}
-                            onClick={() => setWirelessMode(opt.id)}
+                            onClick={() => {
+                              modeChosen.current = true;
+                              setWirelessMode(opt.id);
+                            }}
                             className={`flex cursor-pointer flex-col justify-between rounded-xl p-4 text-left transition-all duration-150 ${
                               selected
                                 ? 'bg-[rgba(var(--xjb-accent-rgb),0.05)] ring-2 ring-[var(--xjb-accent)] dark:bg-[rgba(var(--xjb-accent-rgb),0.10)]'
@@ -2838,40 +2850,14 @@ function SetupGuideModalInner({
 
                         {/* Pair Action */}
                         <div className="p-4">
-                          <HButton
-                            variant={targetDongle?.pairing ? 'amber' : 'primary'}
-                            className="w-full"
-                            disabled={!targetDongle || pairingBusy}
-                            onClick={async () => {
-                              if (!targetDongle) return;
-                              setPairingBusy(true);
-                              try {
-                                if (targetDongle.pairing) {
-                                  await callBridge('dongles.stop_pair', {
-                                    serial: targetDongle.serial,
-                                    seconds: 30,
-                                    slot: -1,
-                                  });
-                                  toast('已停止配对');
-                                } else {
-                                  await callBridge('dongles.pair', {
-                                    serial: targetDongle.serial,
-                                    seconds: 30,
-                                    slot: -1,
-                                  });
-                                  toast('已开始配对，请在 30 秒内让设备进入配对模式');
-                                }
-                                await refreshDongles();
-                              } catch (e) {
-                                toast(String(e), true);
-                              } finally {
-                                setPairingBusy(false);
-                              }
-                            }}
-                          >
-                            <WifiIcon className="size-4" />
-                            {tr(targetDongle?.pairing ? '停止配对' : '开始配对（30 秒）')}
-                          </HButton>
+                          {targetDongle ? (
+                            <DoormanPairButton controls={pairing} dongle={targetDongle} enabled={open && !flashBusy} />
+                          ) : (
+                            <HButton variant="primary" className="w-full" disabled>
+                              <WifiIcon className="size-4" />
+                              {tr('开始配对（30 秒）')}
+                            </HButton>
+                          )}
 
                           <div className="mt-3.5 grid grid-cols-2 gap-3">
                             <div className="rounded-lg bg-zinc-900/[0.03] px-3 py-2.5 dark:bg-white/[0.03]">
