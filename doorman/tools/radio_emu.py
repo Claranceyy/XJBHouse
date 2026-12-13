@@ -151,7 +151,7 @@ class Radio:
         return txb + b'\x00' * (total - len(txb))
 
     def xfer_csn(self, mosi):
-        """Exact single-CSN transfer clocking only len(mosi) bytes (models Valve Watchman v3 split-CSN reads)."""
+        """Exact single-CSN transfer clocking only len(mosi) bytes (for short/aborted CSN tests)."""
         self.run()
         if self.reset: raise Fail('reset')
         tx, mtx = self.r32(SPIS + 0x544), self.r32(SPIS + 0x548)
@@ -248,36 +248,33 @@ def main():
         r.lead = True; check("'l' 0 -> 'l' 00 (still prefixed)", r.cmd(b'l\x00', 0x6C) == b'l\x00'); r.lead = False
         check('0x81 -> 82 01', r.cmd(b'\x81', 0x82) == b'\x82\x01')
 
-        # Valve Watchman v3 warm LWU handshake (0x421adc -> 0x421b46): 'l' 1 (lead0 still 0 on main MCU)
-        # followed immediately by a 1-byte 0x81 CSN #1 + 2-byte 0x00 CSN #2 continuation read (0x42103c).
-        r.xfer_csn(b'l\x01')
-        c1 = r.xfer_csn(b'\x81')
+        # Real Watchman v3 single-CSN LWU handshake (0x4153e4 + 0x42103c, ops[2] = bx lr keeps CSN low):
+        r.xfer(b'l\x01')
+        check("single-CSN 'l' 1 + 'f' -> 'l' 01", r.xfer(b'f') == b'l\x01')
+        r.lead = True
+        r.xfer(b'c\xff')
+        check("single-CSN 'c' + 0x81 -> device id", r.xfer(b'\x81\xff') == b'c' + bytes(range(1, 9)))
+        check("single-CSN 0x81 + 'Y' -> 82 01", r.xfer(b'Y\xff') == b'\x82\x01')
         r.run()
-        check('split-CSN mid-reply keeps P0.20 low (no spurious edge)', not (r.r32(0x50000504) >> 20) & 1)
-        c2 = r.xfer_csn(b'\x00\x00')
-        check(f"split-CSN 'l' 1 + 1B 0x81 -> [03] then ['l', 01] ({(c1 + c2).hex()})", c1 == b'\x03' and c2 == b'l\x01')
+        check("'Y' raises P0.20 immediately for ['Y', 0]", (r.r32(0x50000504) >> 20) & 1)
+        check("'Y' ack arrives intact in 'l' mode", r.xfer(b'\x00\x00') == b'Y\x00')
+        r.cmd(b'[' + bytes(16), ACK('['))
+
+        # Short/aborted CSN before 'Y' or a new command must never leave ATTN (P0.20) stuck low:
+        r.xfer_csn(b'\x81\xff')          # loads [00, 03, 82, 01] (4 B)
+        cy = r.xfer_csn(b'Y\xff')        # short 2 B CSN (< 4 B) while delivering 'Y'
         r.run()
-        check('split-CSN raises P0.20 for queued 0x82 reply after completion', (r.r32(0x50000504) >> 20) & 1)
-        c_82 = r.xfer_csn(b'\x00' * 4)
-        check(f"queued 0x81 reply arrives in 'l' mode ({c_82.hex()})", c_82 == b'\x00\x03\x82\x01')
-        # Valve LWU CSN #8/#9/#10 collision: 'Y' (59 ff) sent while 0x81's 4-byte reply [00 03 82 01] is loaded!
-        r.xfer_csn(b'\x81\xff')
-        cy1 = r.xfer_csn(b'Y\xff')       # clocks [00, 03] of 0x81 reply while delivering 'Y'
-        cy2 = r.xfer_csn(b'\x00\x00')    # CSN #2 must still finish [82, 01] of 0x81 reply!
-        check(f"'Y' mid-reply finishes 0x81 tail before 'Y' ack ({(cy1 + cy2).hex()})", cy1 == b'\x00\x03' and cy2 == b'\x82\x01')
+        check("short-CSN 'Y' still raises P0.20 immediately", cy == b'\x00\x03' and ((r.r32(0x50000504) >> 20) & 1))
+        check("short-CSN 'Y' ack arrives without tail read", r.xfer_csn(b'\x00' * 4) == b'\x00\x03Y\x00')
+        r.cmd(b'[' + bytes(16), ACK('['))
+
+        r.xfer_csn(b'X\xff')             # loads [00, 06, 'X', v0..v3] (7 B)
+        ab1 = r.xfer_csn(b'\x00\x00')    # short 2 B CSN (< 7 B)
+        r.xfer_csn(b'l\x00')             # next command arrives without finishing old reply
         r.run()
-        check("'Y' ack raises P0.20 right after 0x81 tail completes", (r.r32(0x50000504) >> 20) & 1)
-        cy3 = r.xfer_csn(b'\x00' * 4)
-        check(f"'Y' ack arrives intact ({cy3.hex()})", cy3 == b'\x00\x03\x59\x00')
-        r.lead = True; r.cmd(b'[' + bytes(16), ACK('[')); r.lead = False
-        # Aborted partial read recovery: if master sends a new command mid-reply instead of 0x00 filler, drop stale partial.
-        r.xfer_csn(b'l\x01')
-        r.xfer_csn(b'\x00\x00\x00')
-        r.xfer_csn(b'X\xff')
-        ab1 = r.xfer_csn(b'\x00\x00')   # reads [0x00, 0x06] of 'X' reply, leaving 5 bytes unread
-        check('aborted split-CSN setup', ab1 == b'\x00\x06')
-        r.xfer_csn(b'l\x00')             # master abandons partial 'X' and sends 'l' 0!
-        r.lead = True; check("aborted partial reply dropped cleanly on new cmd", r.cmd(b'\x00', 0x6C) == b'l\x00'); r.lead = False
+        check("short-CSN partial consumed cleanly on next cmd", ab1 == b'\x00\x06' and ((r.r32(0x50000504) >> 20) & 1))
+        check("'l' 0 reply arrives intact after short-CSN", r.xfer_csn(b'\x00' * 4) == b'\x00\x03l\x00')
+        r.lead = False
     for label, image in (('our own image', fw), ('Valve Index radio image' if IDX else 'HTC 2016 image', htc)):
         print(f'stage {label} ({len(image)} B), 56-byte blocks like the LPC')
         img = image + b'\xff' * (-len(image) % 56)
@@ -316,6 +313,11 @@ def main():
         if rep != AB('Z') + b'\x00': check(f'Z(.fw) at {off:#x}', False)
     check("'[' (.fw trailer) -> 5b 00", r.cmd(b'[' + radio_signature(fw), ACK('[')) == AB('[') + b'\x00')
     check(f'  ...marker 0x01051974 at +{MARK_OFF:#x}', r.r32(STAGE + MARK_OFF) == 0x01051974)
+    # Double-signed .fw regression (--force-update appends a second 56 B footer, making main MCU hash fw + trailer):
+    check("'Y' (double-footer negative check) -> 59 00", r.cmd(b'Y', ACK('Y')) == AB('Y') + b'\x00')
+    for off in range(0, len(fw_trailer), 48): r.cmd(b'Z' + fw_trailer[off:off + 48], ACK('Z'))
+    check("'[' with double-footer signature -> 5b 01 (refused)", r.cmd(b'[' + radio_signature(fw_trailer), ACK('[')) == AB('[') + b'\x01')
+    check('  ...no marker written on double-footer hash', r.r32(STAGE + MARK_OFF) == 0xFFFFFFFF)
 
     print('stage truncated image (must still be refused)')
     trunc = fw[:max(64, (len(fw) - 48) & ~3)]
@@ -333,6 +335,24 @@ def main():
     for _ in range(5): r.xfer(b'\x00')
     check('link started (RADIO.POWER = 1)', r.r32(0x40001FFC) == 1)
     check("'X' still answered", len(r.cmd(b'X', 0x58)) == 5)
+    if IDX:
+        # Tracker 3.0 pairing mode: if pairing command 'T' only clocks 2 B of a 4 B pending reply and the
+        # main MCU then stops polling and waits purely for ATTN, assigning a slot (0x52) MUST still raise P0.20.
+        r.cmd(b'l\x01', 0x6C); r.lead = True
+        r.xfer_csn(b'\x81\xff'); r.run()
+        ht = r.xfer_csn(b'T\xff'); r.run()
+        pkt = bytearray(22); pkt[0] = 21; pkt[1] = 3; pkt[2:6] = struct.pack('<I', 0xB1C2D3E4)
+        pkt[6] = 1; pkt[7:15] = bytes(range(1, 9)); pkt[15] = 2; pkt[16:18] = b'\xff\xff'; pkt[19] = 40
+        r.mu.mem_write(r.r32(0x40001504), bytes(pkt)); r.w32(0x40001400, 1); r.w32(0x40001110, 1)
+        for _ in range(4):
+            r.mu.emu_start(r.pc | 1, 0xFFFFFFFF, count=2000)
+            r.pc = r.mu.reg_read(UC_ARM_REG_PC)
+            if getattr(r, 'pend_gpio', None):
+                op, v = r.pend_gpio; o = r.r32(0x50000504)
+                r.w32(0x50000504, o | v if op == 'set' else o & ~v); r.pend_gpio = None
+        check("pairing 0x52 after short-CSN 'T' raises P0.20 immediately", ht == b'\x00\x03' and ((r.r32(0x50000504) >> 20) & 1))
+        check("pairing 0x52 delivered on first ATTN read", r.xfer_csn(b'\x00' * 4) == b'\x00\x02\x52\x00')
+        r.cmd(b'l\x00', 0x6C); r.lead = False
     img = htc + b'\xff' * (-len(htc) % 56)
     check("'Y' -> 59 00", r.cmd(b'Y', ACK('Y')) == AB('Y') + b'\x00')
     for off in range(0, len(img), 56): r.cmd(b'Z' + img[off:off + 56], ACK('Z'))
@@ -372,8 +392,12 @@ def main():
         check('    ...marker 0x01051974', r.r32(STAGE + MARK_OFF) == 0x01051974)
     check("F0 'Z' without 'Y' -> 2", a.req(b'\xf0Z' + bytes(4) + bytes(8))[2] == 2)
     r.cmd(b'Y', ACK('Y'))
+    check("wired 'Y' open -> air 'Y' refused (cross-path guard)", a.req(b'\xf0Y') == b'\xf0Y\x01')
     check("main MCU 'Y' takes staging over (air Z refused)", a.req(b'\xf0Z' + bytes(4) + bytes(8))[2] == 2)
     r.cmd(b'[' + bytes(16), ACK('['))
+    check("air 'Y' open after wired closed -> 0", a.req(b'\xf0Y') == b'\xf0Y\x00')
+    check("air 'Y' open -> wired 'Y' refused (cross-path guard)", r.cmd(b'Y', ACK('Y')) == AB('Y') + b'\x01')
+    a.req(b'\xf0[' + bytes(16))
     rep = a.req(b'\xf0R'); check("F0 'R' -> 0, reset scheduled", rep == b'\xf0R\x00' and r.r32(a.s['air_reset_at']) != 0)
     r.mu.mem_write(a.s['air_reset_at'], bytes(4))
     print('reset')

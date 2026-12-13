@@ -254,7 +254,7 @@ static uint8_t spi_tx[80];
 #define RQ_BYTES 1024                  /* replies to the LPC (events + downlink frames), [len][frame] */
 static uint8_t rq[RQ_BYTES];
 static uint16_t rq_head, rq_tail;      /* byte ring */
-static uint8_t tx_loaded, tx_sent, tx_used;   /* reply in spi_tx: bytes to clock / clocked / ring bytes */
+static uint8_t tx_loaded, tx_used;     /* reply in spi_tx: bytes to clock / ring bytes (0 = none) */
 
 static uint8_t lead0;                  /* Index: 'l' 1 = every reply starts with a 0x00 byte */
 static uint16_t rq_used(void) { return (uint16_t)((rq_tail - rq_head) & (RQ_BYTES - 1)); }
@@ -295,25 +295,22 @@ static void spis_init(void)
 
 static void load_reply_and_release(void)
 {
-  if (!tx_loaded) {
-    tx_sent = 0; tx_used = 0;
-    if (rq_used()) {
-      uint8_t h = rq[rq_head], n = h & 0x7F, o = 0;
-      if (h & 0x80) spi_tx[o++] = 0;
-      spi_tx[o] = (uint8_t)(n + 1);
-      for (int i = 0; i < n; i++) spi_tx[o + 1 + i] = rq[(rq_head + 1 + i) & (RQ_BYTES - 1)];
-      tx_loaded = (uint8_t)(o + n + 1);                     /* bytes the master must clock */
-      tx_used = (uint8_t)(n + 1);                           /* ring bytes this reply takes */
-    } else {
-      spi_tx[0] = 0;
-    }
+  tx_loaded = 0; tx_used = 0;
+  if (rq_used()) {
+    uint8_t h = rq[rq_head], n = h & 0x7F, o = 0;
+    if (h & 0x80) spi_tx[o++] = 0;
+    spi_tx[o] = (uint8_t)(n + 1);
+    for (int i = 0; i < n; i++) spi_tx[o + 1 + i] = rq[(rq_head + 1 + i) & (RQ_BYTES - 1)];
+    tx_loaded = (uint8_t)(o + n + 1);                       /* bytes the master must clock */
+    tx_used = (uint8_t)(n + 1);                             /* ring bytes this reply takes */
+  } else {
+    spi_tx[0] = 0;
   }
-  S_TXPTR = (uint32_t)(spi_tx + tx_sent);
-  S_MAXTX = tx_loaded ? (uint8_t)(tx_loaded - tx_sent) : 1;
+  S_TXPTR = (uint32_t)spi_tx; S_MAXTX = tx_loaded ? tx_loaded : 1;
   S_RXPTR = (uint32_t)spi_rx; S_MAXRX = sizeof spi_rx;
   NRF_SPIS1->TASKS_RELEASE = 1;
 #ifdef DML_IDX
-  if (tx_loaded && !tx_sent) NRF_P0->OUTSET = 1u << ATTN_PIN; else NRF_P0->OUTCLR = 1u << ATTN_PIN;
+  if (tx_loaded) NRF_P0->OUTSET = 1u << ATTN_PIN; else NRF_P0->OUTCLR = 1u << ATTN_PIN;
 #endif
 }
 
@@ -567,12 +564,11 @@ static void handle_lpc_frame(const uint8_t *f, uint32_t n)
   case 'c': {
     uint8_t b[9] = { 'c' }; memcpy(b + 1, (const void *)NRF_FICR->DEVICEID, 8); reply_push(b, 9); return;
   }
-  case 'Y':                                                /* drop unstarted replies; if a reply's head
-                                                              was already clocked during 'Y', finish its
-                                                              tail on CSN #2 before loading 'Y' 0 */
+  case 'Y':                                                /* drop pending replies: during staging only
+                                                              2-byte updater replies are ever pending, so
+                                                              they never stretch a Z frame with fill */
     if (!stage_begin(0)) { reply2('Y', 1); return; }
-    if (tx_loaded && !tx_sent) tx_loaded = 0;
-    tx_used = 0;
+    if (tx_loaded) { rq_head = (rq_head + tx_used) & (RQ_BYTES - 1); tx_loaded = 0; }
     rq_head = rq_tail;
     reply2('Y', 0); return;
   case 'Z': reply2('Z', !stg_air && stage_write(f + 1, n - 1) ? 0 : 1); return;
@@ -624,16 +620,20 @@ static void spis_poll(void)
 #ifdef DML_IDX
     NRF_P0->OUTCLR = 1u << ATTN_PIN;
 #endif
-    if (tx_loaded) {
-      if (ntx >= (uint32_t)(tx_loaded - tx_sent) ||
-          (tx_sent > 0 && nrx > 0 && spi_rx[0] != 0x00 && spi_rx[0] != 0xFF)) {
-        rq_head = (rq_head + tx_used) & (RQ_BYTES - 1);
-        tx_loaded = 0;
-        tx_sent = 0;
-      } else {
-        tx_sent = (uint8_t)(tx_sent + ntx);
-      }
+#ifdef DML_IDX
+    /* Match Valve's stock nRF52 radio (0x84d8..0x852a): Watchman v3 keeps CSN low across
+     * part 1 + part 2 (ops[2] = bx lr), so any clocked EVENTS_END consumes the loaded reply
+     * instead of leaving a half-read frame blocking rq or starving ATTN. */
+    if (tx_loaded && ntx > 0) {
+      rq_head = (rq_head + tx_used) & (RQ_BYTES - 1);
+      tx_loaded = 0;
     }
+#else
+    if (tx_loaded && ntx >= tx_loaded) {                   /* the master clocked our whole reply */
+      rq_head = (rq_head + tx_used) & (RQ_BYTES - 1);
+      tx_loaded = 0;
+    }
+#endif
     addr_check();
 #ifdef DML_DIAG
     /* dev: log every unusual transfer (not the 0x70/0x71/0x83 data stream, or one where we sent more

@@ -995,10 +995,14 @@ bool FlashWired(const lh::platform::OfflineFlash& permit, const fs::path& steamv
 
   std::vector<std::string> args{Utf8(tool)};
   if (device.model.family == RadioFamily::Newer) {
+    // Do NOT pass --force-update with .fw containers: lighthouse_watchman_update treats
+    // --force-update inputs as raw .bin files and appends a second 56-byte 0xC0DEA1DE footer
+    // (_lwu_tmp_file), causing Watchman v3's LWU to hash payload + inner footer (len + 56)
+    // while the nRF52 radio hashes HDR_LEN, failing stage_commit ('[' -> 1) every time.
     if (!device.serial.empty() && device.serial[0] != '(') {
-      args.insert(args.end(), {"-s", device.serial, "--target=nrf52", "--force-update", stagedImage.argPath});
+      args.insert(args.end(), {"-s", device.serial, "--target=nrf52", stagedImage.argPath});
     } else {
-      args.insert(args.end(), {"--target=nrf52", "--force-update", stagedImage.argPath});
+      args.insert(args.end(), {"--target=nrf52", stagedImage.argPath});
     }
   } else if (device.model.hwid == kWandHwid) {
     // The wand: "-r" radio, "n" its NEO VRC (28de:2012; "v" is 28de:2010, not a wand). The tool
