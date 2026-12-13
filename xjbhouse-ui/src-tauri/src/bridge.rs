@@ -1,6 +1,4 @@
 use libloading::Library;
-#[path = "wired_trace.rs"]
-mod wired_trace;
 use serde_json::{json, Value};
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_ulonglong, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
@@ -363,11 +361,7 @@ impl NativeBridge {
             None
         };
         let ticket = crate::diagnostics::bridge_begin(method, params);
-        let bridge = self.loaded_path.as_deref();
-        wired_trace::observe(method, params, None, bridge);
         let result = self.call_inner(method, params);
-        let observed = result.as_ref().map_err(|error| error.message.as_str());
-        wired_trace::observe(method, params, Some(observed), bridge);
         crate::diagnostics::bridge_end(method, ticket, &result);
         result
     }
