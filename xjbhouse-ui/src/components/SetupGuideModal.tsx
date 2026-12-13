@@ -433,7 +433,7 @@ function SetupGuideModalInner({
   refreshInstallerStatus,
   steamvrRunning = false,
   telemetryConnected = false,
-  appVersion = '1.3.6.05',
+  appVersion = '1.3.7',
   dongles,
   pairing,
   refreshDongles,
@@ -1342,7 +1342,7 @@ function SetupGuideModalInner({
         // Pre-flash driver sync
         const st = liveSt;
         if (st?.installed) {
-          const curAppVer = appVersionRef.current || st.version || '1.3.6.05';
+          const curAppVer = appVersionRef.current || st.version || '1.3.7';
           if (isInstalledDriverOutdated(st, curAppVer)) {
             if (approval?.syncDriverRoot !== st.steamvrRoot) {
               failPreflight('定位驱动状态已变化，请重新确认驱动更新和刷写');

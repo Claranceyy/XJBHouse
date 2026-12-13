@@ -363,7 +363,7 @@ export function FlashUpdateModal({
   const effectiveSteamvrRoot = effectiveStatus?.steamvrRoot ?? '';
   const effectiveSteamvrRootRef = useRef(effectiveSteamvrRoot);
   effectiveSteamvrRootRef.current = effectiveSteamvrRoot;
-  const effectiveAppVersion = appVersion || effectiveStatus?.version || '1.3.6.05';
+  const effectiveAppVersion = appVersion || effectiveStatus?.version || '1.3.7';
   const effectiveAppVersionRef = useRef(effectiveAppVersion);
   effectiveAppVersionRef.current = effectiveAppVersion;
 
@@ -744,7 +744,7 @@ export function FlashUpdateModal({
       return { ok: true, steamvrRoot: baseRoot };
     }
 
-    const curAppVer = effectiveAppVersionRef.current || st.version || '1.3.6.05';
+    const curAppVer = effectiveAppVersionRef.current || st.version || '1.3.7';
     if (!isInstalledDriverOutdated(st, curAppVer)) {
       return { ok: true, steamvrRoot: baseRoot };
     }

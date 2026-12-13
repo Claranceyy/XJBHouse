@@ -453,7 +453,7 @@ export function FirmwareView({
   const stRunningRuntimes = st?.runningRuntimes ?? [];
   const hasRunning = stRunningRuntimes.length > 0;
   const runningRuntimesKey = stRunningRuntimes.join('|');
-  const cleanVersion = (appVersion || st?.version || '1.3.6.05').split('-')[0].replace(/^v/i, '');
+  const cleanVersion = (appVersion || st?.version || '1.3.7').split('-')[0].replace(/^v/i, '');
   const driver = driverSetup(st, appVersion);
   const pathEdited = Boolean(st && steamvrDraft.trim() !== st.steamvrRoot);
   const outdated = isInstalledDriverOutdated(st, appVersion);

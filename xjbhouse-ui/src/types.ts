@@ -491,7 +491,7 @@ export interface InstallerStatus {
 }
 
 export function formatVersionTag(ver: string | undefined): string {
-  const clean = (ver || '1.3.6.05').split('-')[0].replace(/^v/i, '');
+  const clean = (ver || '1.3.7').split('-')[0].replace(/^v/i, '');
   return `v${clean}`;
 }
 

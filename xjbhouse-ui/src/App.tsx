@@ -2727,7 +2727,7 @@ export function App() {
               </span>
               <div className="flex items-center gap-1.5">
                 <span className="xjb-val-pill rounded-md px-2 py-0.5 font-mono text-[10.5px] font-semibold">
-                  v{(appInfo?.version || '1.3.6.05').split('-')[0]}
+                  v{(appInfo?.version || '1.3.7').split('-')[0]}
                 </span>
                 <button
                   type="button"
@@ -2916,7 +2916,7 @@ export function App() {
               tone: 'sky',
               icon: 'update',
               title: `发现 XJBHouse 新版本 ${otaInfo.latestVersion}`,
-              detail: `当前 v${(appInfo?.version || '1.3.6.05').split('-')[0]} → ${otaInfo.latestVersion}${
+              detail: `当前 v${(appInfo?.version || '1.3.7').split('-')[0]} → ${otaInfo.latestVersion}${
                 otaInfo.releaseName && otaInfo.releaseName !== otaInfo.latestVersion
                   ? ` · ${otaInfo.releaseName}`
                   : ''
@@ -3016,7 +3016,7 @@ export function App() {
                   installerStatus={installerStatus}
                   refreshInstallerStatus={driver.refreshFlashStatus}
                   steamvrRunning={isSteamvrActive}
-                  appVersion={appInfo?.version || '1.3.6.05'}
+                  appVersion={appInfo?.version || '1.3.7'}
                   pushLocalLog={pushLocalLog}
                   pushLocalLogsBatch={pushLocalLogsBatch}
                   guideOpen={guideOpen}
@@ -3039,7 +3039,7 @@ export function App() {
                   onRouteHandled={consumeFirmwareRoute}
                   otaInfo={otaInfo}
                   onOtaInfoChange={setOtaInfo}
-                  appVersion={appInfo?.version || '1.3.6.05'}
+                  appVersion={appInfo?.version || '1.3.7'}
                   onOpenGuide={openGuide}
                   onFlashBusyChange={handleFirmwareFlashBusyChange}
                   onDeviceTypeBusyChange={handleDeviceTypeFlashBusyChange}
@@ -3073,7 +3073,7 @@ export function App() {
         refreshInstallerStatus={driver.refreshFlashStatus}
         steamvrRunning={isSteamvrActive}
         telemetryConnected={telemetryConnected}
-        appVersion={appInfo?.version || '1.3.6.05'}
+        appVersion={appInfo?.version || '1.3.7'}
         dongles={effectiveDongles}
         refreshDongles={refreshDongles}
         pushLocalLog={pushLocalLog}

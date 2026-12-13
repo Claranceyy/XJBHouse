@@ -538,7 +538,7 @@
   "[Radio] {0} 无线电升级成功 (0x6A00002D)": ["[Radio] {0} radio update successful (0x6A00002D)", "[Radio] {0} の無線モジュール更新成功 (0x6A00002D)", "[Radio] {0} 무선 모듈 업데이트 성공(0x6A00002D)"],
   "目标目录: {0}": ["Target folder — {0}", "対象フォルダー — {0}", "대상 폴더 — {0}"],
   "已校验原厂驱动备份 (driver_lighthouse.stock.dll)": ["Stock driver backup verified (driver_lighthouse.stock.dll)", "純正ドライバーのバックアップを検証しました (driver_lighthouse.stock.dll)", "순정 드라이버 백업 검증 완료(driver_lighthouse.stock.dll)"],
-  "已写入 XJBHouse 驱动 v1.3.6.05 并同步配置文件": ["XJBHouse driver v1.3.6.05 installed and configuration files synced", "XJBHouse ドライバー v1.3.6.05 を書き込み、設定ファイルを同期しました", "XJBHouse 드라이버 v1.3.6.05 설치 및 설정 파일 동기화 완료"],
+  "已写入 XJBHouse 驱动 v1.3.7 并同步配置文件": ["XJBHouse driver v1.3.7 installed and configuration files synced", "XJBHouse ドライバー v1.3.7 を書き込み、設定ファイルを同期しました", "XJBHouse 드라이버 v1.3.7 설치 및 설정 파일 동기화 완료"],
   "已恢复 SteamVR 原厂 driver_lighthouse.dll": ["Restored SteamVR's stock driver_lighthouse.dll", "SteamVR 純正の driver_lighthouse.dll を復元しました", "SteamVR 순정 driver_lighthouse.dll 복원 완료"],
   "运行中的进程已变化，请重新确认": ["Running processes changed. Please confirm again.", "実行中のプロセスが変わりました。再確認してください。", "실행 중인 프로세스가 변경되었습니다. 다시 확인하세요."],
   "正在核对接收器 {0} 硬件身份...": ["Verifying hardware identity of receiver {0}…", "レシーバー {0} のハードウェア識別情報を照合中…", "수신기 {0}의 하드웨어 식별 정보 확인 중…"],
