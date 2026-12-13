@@ -2181,7 +2181,10 @@ void Ui::RadioWiredPage(bool restore) {
         const bool ok = FlashWired(*j.FlashPermit(), root, d, image, [&](float f, const std::string& s) { j.Status(f, d.serial + ": " + s); }, &error);
         j.Log(d.model.name + " " + d.serial + (ok ? ": done" : ": failed (" + error + ")"));
         all = all && ok;
-        if (!ok) j.Fail(d.serial + ": " + error);
+        if (!ok) {
+          j.Fail(d.serial + ": " + error);
+          break;
+        }
       }
       return all;
     });

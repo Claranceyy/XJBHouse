@@ -81,6 +81,46 @@ for (const driver of [false, true]) {
     assert.deepEqual(h.calls.map(c => c.seconds), [30, 29]);
   });
 
+  test(route + ' recognizes a new binding in a vacated slot without extending the deadline', async () => {
+    const h = simulation(driver);
+    const slot = h.d.slots[0];
+    slot.pairId = 'A1';
+    h.start();
+    await Promise.resolve();
+    h.report(500, true);
+    Object.assign(slot, { used: false, pairId: '' });
+    h.report(950, true, 0);
+    Object.assign(slot, { used: true, pairId: 'B2' });
+    h.report(2100, false, 1);
+    await Promise.resolve();
+    assert.equal(h.status.added, 1);
+    assert.equal(h.status.deadline, 30000);
+    h.report(2600, true, 1);
+    slot.used = false;
+    h.report(2800, true, 0);
+    Object.assign(slot, { used: true, pairId: 'A1' });
+    h.report(3000, false, 1); // An old snapshot is not another new device.
+    slot.pairId = 'B2';
+    h.report(3200, false, 1);
+    h.report(6100, false, 1);
+    assert.equal(h.status, null);
+    assert.deepEqual(h.calls.map(c => c.seconds), [30, 27]);
+  });
+
+  test(route + ' does not rearm on an identity refresh or a reconnect', async () => {
+    const h = simulation(driver);
+    const slot = h.d.slots[0];
+    slot.pairId = 'A1';
+    h.start();
+    await Promise.resolve();
+    h.report(800, true);
+    Object.assign(slot, { active: true, serial: 'LHR-NEW' });
+    h.report(1300, false);
+    h.report(4000, false);
+    assert.equal(h.status, null);
+    assert.deepEqual(h.calls.map(c => c.seconds), [30]);
+  });
+
   test(route + ' serializes a stop behind an outstanding renewal and ignores rapid clicks', async () => {
     const h = simulation(driver);
     h.start();

@@ -1107,6 +1107,15 @@ char* FlashWired(const json& params) {
       if (it->model.family == openhouse::installer::RadioFamily::Unsupported) {
         return Err("不支持为该设备 (" + it->model.name + ") 刷写无线电固件");
       }
+      if (params.contains("expectedDevices")) {
+        const auto& expected = params["expectedDevices"];
+        if (!expected.is_array() || expected.size() != requestedSerials.size() ||
+            std::none_of(expected.begin(), expected.end(), [&](const json& item) {
+              return item.is_object() && item.value("serial", std::string{}) == ser &&
+                     (!item.contains("pid") || item["pid"] == it->pid) &&
+                     (!item.contains("hwid") || item["hwid"] == it->model.hwid);
+            })) return Err(ser + ": 设备连接已变化，已停止后续刷写。");
+      }
       chosen.push_back(*it);
     }
     std::string uniqErr;
@@ -1127,30 +1136,37 @@ char* FlashWired(const json& params) {
 
   if (!g_job.Start([chosen, steamvr, restore](BackgroundJob& job) {
     ScopedReleaseAllHandles releaseAllGuard;
-    bool allOk = true;
-    std::vector<std::string> failureErrors;
+    const auto stop = [&](const std::string& message) {
+      job.Log(message);
+      job.Fail(message);
+      return false;
+    };
     for (size_t i = 0; i < chosen.size(); ++i) {
       if (lh::platform::OfflineRuntimeRunning()) {
-        const std::string msg = "检测到 SteamVR 或本地追踪服务仍在运行，已中止后续有线刷写";
-        job.Log(msg);
-        failureErrors.push_back(msg);
-        allOk = false;
-        break;
+        return stop("检测到 SteamVR 或本地追踪服务仍在运行，已中止后续有线刷写");
       }
       const auto& d = chosen[i];
+      // A preceding readback may have waited for USB re-enumeration. Recheck
+      // later targets and serial-less updater constraints before another write.
+      if (i) {
+        ScopedReleaseAllHandles release;
+        const auto live = openhouse::installer::FindWiredDevicesEx(false, false);
+        if (std::none_of(live.begin(), live.end(), [&](const auto& item) {
+              return item.serial == d.serial && item.pid == d.pid && item.model.hwid == d.model.hwid &&
+                     item.bootloader == d.bootloader;
+            })) return stop(d.serial + ": 设备连接已变化，已停止后续刷写。");
+        std::string reason;
+        if (!openhouse::installer::ValidateWiredFlashBatchUniqueness(live, {d}, &reason)) return stop(reason);
+      }
       const fs::path img = restore
           ? openhouse::installer::StockRadioImage(steamvr, d.model.hwid)
           : openhouse::installer::OurRadioImage(d.model.family);
-      if (img.empty()) {
-        job.Log(d.serial + ": 未找到匹配的无线电固件文件");
-        failureErrors.push_back(d.serial + ": 缺少固件镜像");
-        allOk = false;
-        continue;
-      }
+      if (img.empty()) return stop(d.serial + ": 未找到匹配的无线电固件文件");
       job.Log(d.model.name + " (" + d.serial + "): 开始有线" +
               std::string(restore ? "恢复原厂固件" : "刷入 Doorman 无线电固件") +
               " (" + openhouse::installer::Utf8(img.filename()) + ")");
       std::string err;
+      openhouse::installer::WiredReadback check;
       const bool ok = openhouse::installer::FlashWired(
           *job.FlashPermit(), steamvr, d, img,
           [&](float f, const std::string& st) {
@@ -1158,30 +1174,21 @@ char* FlashWired(const json& params) {
             job.Status(overall, d.serial + ": " + st);
           },
           &err,
-          [&](const std::string& line) { job.Log(line); });
-      job.Log(d.model.name + " (" + d.serial + (ok ? "): 刷写完成" : "): 失败 - " + err));
-      if (!ok) {
-        failureErrors.push_back(d.serial + ": " + err);
-        allOk = false;
-        if (i + 1 < chosen.size() &&
-            (!openhouse::installer::FindWiredDevicesEx(/*bootloadersOnly=*/true).empty() ||
-             err.find("Bootloader") != std::string::npos)) {
-          const std::string abortMsg = "检测到有线设备停留在 Bootloader 模式，已中止本批次后续设备刷写以避免冲突";
-          job.Log(abortMsg);
-          failureErrors.push_back(abortMsg);
-          break;
-        }
+        [&](const std::string& line) { job.Log(line); }, &check);
+      using openhouse::installer::WiredOutcome;
+      if (check.outcome != WiredOutcome::NotRun) {
+        job.RecordWiredCheck({{"serial", d.serial}, {"hwid", d.model.hwid}, {"pid", d.pid},
+                              {"restore", restore}, {"expected", check.expected}, {"observed", check.observed},
+                              {"state", check.outcome == WiredOutcome::Verified ? "verified" :
+                                        check.outcome == WiredOutcome::Mismatch ? "mismatch" : "pending"}});
       }
-    }
-    if (!failureErrors.empty()) {
-      std::string combined;
-      for (const auto& e : failureErrors) {
-        if (!combined.empty()) combined += "；";
-        combined += e;
+      if (!ok || check.outcome != WiredOutcome::Verified) {
+        if (i + 1 < chosen.size()) job.Log("已停止本批次后续刷写。");
+        return stop(d.serial + ": " + err);
       }
-      job.Fail(combined);
+      job.Log(d.serial + ": 已确认设备运行目标版本 " + FormatHex32(check.observed));
     }
-    return allOk;
+    return true;
   }, true, true, std::move(reservation))) {
     return Err("当前已有另一个刷写任务正在运行");
   }

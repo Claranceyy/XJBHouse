@@ -1,6 +1,6 @@
 // 原生内置 SpaceCalibrator 空间校准引擎：
 //  1) 单次 8 字手眼/世界标定 (A_k * C = Y * B_k，SVD 旋转轴配准 + 线性最小二乘平移)
-//  2) 绑头追踪器持续校准 (支架偏移 C 自动学习、开机 0 秒瞬时对齐、Coasting 光学遮挡冻结保护)
+//  2) 绑头追踪器持续校准 (支架偏移 C 自动学习、稳定后快速对齐、Coasting 光学遮挡冻结保护)
 //  3) 手动空间微调 (X/Y/Z cm、Yaw/Pitch/Roll deg、Scale %) 与按房间 settings.json 持久化
 #pragma once
 
@@ -231,12 +231,21 @@ class SpaceCalibrator {
     SpaceCalibManual manual;
   };
 
+  struct ContinuousCorrection {
+    Eigen::Isometry3d target;
+    double since;
+    double lastSampleTime;
+    double weightedTime = 0.0;
+  };
+
   std::string CurrentSlotKey() const { return roomId_.empty() ? std::string("default") : roomId_; }
   bool IsStaticRefHmd(const CalibRefPose* hmd) const;
   void ClearSamplingBuffers();
   void SaveToCurrentSlot();
   void ApplyRoomSlot(const std::string& key);
   void ResetContinuousRuntimeState();
+  std::optional<ContinuousCorrection> ObserveContinuousCorrection(
+      double now, const Eigen::Isometry3d& target, const Eigen::Vector3d& trackerPosition, double motionWeight);
   static Eigen::Isometry3d ApplyManualTransform(const Eigen::Isometry3d& baseY, const SpaceCalibManual& m);
 
   bool enabled_ = true;
@@ -288,7 +297,7 @@ class SpaceCalibrator {
   double outlierStableSince_ = -1e300;
   bool hostRecenterPending_ = false;
   double hostRecenterUntil_ = -1e300;
-  double lastContTime_ = -1e300;
+  std::optional<ContinuousCorrection> continuousCorrection_;
   std::optional<double> liveOffsetMm_;
 
   std::vector<CalibSamplePair> samples_;

@@ -1,6 +1,7 @@
-import { joinNames, msg, tr, useLocale } from '../i18n';
+import { msg, tr, useLocale } from '../i18n';
+import { GuideFlashConfirmation, GuideJobProgress, type GuideApproval } from './GuideFlash';
 import { ControlHelp } from './ControlHelp';
-import { DoormanPairButton, type PairingControls } from './DoormanPairing';
+import { DoormanPairButton, pairingLabel, type PairingControls } from './DoormanPairing';
 import { LanguagePicker } from './LanguagePicker';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -8,7 +9,6 @@ import {
   BASE_MODEL_CONFIRM,
   BASE_MODEL_HELP,
   DFU_MODEL_HELP,
-  RECEIVER_UPDATE_CHECK,
   RECEIVER_UPDATE_SCOPE,
 } from '../lib/firmwareMessages';
 import { driverSetup, type GuideExit } from '../lib/onboarding';
@@ -27,6 +27,7 @@ import {
 } from '@heroicons/react/20/solid';
 import { callBridge, formatBridgeError, hardwareJobs } from '../backend';
 import { JOB_BUSY } from '../lib/jobObserver';
+import { wiredResult, wiredSelection } from '../lib/wiredResult';
 import { flashAfterUpdateBlock, flashPreflightBlock } from '../lib/flashPreflight';
 import {
   EASE_MORPH,
@@ -54,11 +55,9 @@ import {
   HBadge,
   HButton,
   HCollapse,
-  HConfirmDialog,
   HInput,
   HSegmented,
   HSelect,
-  HSwitch,
   HSwitchRow,
   PixelBrandMark,
 } from './ui';
@@ -116,8 +115,6 @@ export interface SetupGuideModalProps {
   initialStep?: GuideStepId;
   initialRoute?: FirmwareRoute;
 }
-
-const MAX_GUIDE_LOG_LINES = 300;
 
 type WirelessMode = 'stock' | 'doorman';
 
@@ -252,10 +249,12 @@ function buildFlipTransform(fromRect: DOMRect | null, restRect: DOMRect): string
 function GuideBoardPillSelector({
   selectedBoardId,
   onSelect,
+  disabled,
   settleTick,
 }: {
   selectedBoardId: number;
   onSelect: (boardId: number) => void;
+  disabled: boolean;
   settleTick: number;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -386,6 +385,7 @@ function GuideBoardPillSelector({
               else btnRefs.current.delete(m.id);
             }}
             type="button"
+            disabled={disabled}
             aria-pressed={active}
             onClick={() => onSelect(m.id)}
             onKeyDown={(e) => handleKeyDown(e, idx)}
@@ -400,73 +400,6 @@ function GuideBoardPillSelector({
         );
       })}
     </div>
-  );
-}
-
-/* ---- Pure-GPU scaleX Job Progress Bar (Shown Only While Running or Finished) ---- */
-function GuideJobProgress({ jobStatus }: { jobStatus: JobStatus | null }) {
-  const active = Boolean(jobStatus && (jobStatus.running || jobStatus.finished || jobStatus.error));
-  const lastJobRef = useRef<JobStatus | null>(jobStatus);
-  if (active && jobStatus) {
-    lastJobRef.current = jobStatus;
-  }
-  const displayJob = (active ? jobStatus : lastJobRef.current) ?? null;
-
-  const rawProgress = displayJob && Number.isFinite(displayJob.progress) ? displayJob.progress : 0;
-  const pct = Math.max(0, Math.min(100, Math.round(rawProgress * 100)));
-  const allLogs = displayJob && Array.isArray(displayJob.logs) ? displayJob.logs : [];
-  const truncated = allLogs.length > MAX_GUIDE_LOG_LINES;
-  const displayedLogs = truncated ? allLogs.slice(-MAX_GUIDE_LOG_LINES) : allLogs;
-
-  return (
-    <HCollapse open={active} unmountOnExit>
-      {displayJob && (
-        <div className="space-y-2 rounded-xl border border-zinc-900/[0.08] bg-zinc-50/90 p-3.5 dark:border-white/10 dark:bg-white/[0.025]">
-          <div className="flex items-center justify-between gap-2 text-xs">
-            <span
-              className={`min-w-0 break-words font-medium ${
-                displayJob.running
-                  ? 'text-zinc-900 dark:text-zinc-100'
-                  : !displayJob.ok
-                    ? 'text-rose-700 dark:text-rose-300'
-                    : 'text-emerald-700 dark:text-emerald-300'
-              }`}
-            >
-              {tr(displayJob.running
-                ? displayJob.statusText || '正在刷写固件...'
-                : !displayJob.ok
-                    ? (displayJob.finished ? '刷写失败：' : '') + (displayJob.error || displayJob.statusText)
-                  : displayJob.statusText || '刷写已完成')}
-            </span>
-            <span className="shrink-0 font-mono text-xs font-semibold tabular-nums text-zinc-500 dark:text-zinc-400">
-              {pct}%
-            </span>
-          </div>
-
-          <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-zinc-900/10 dark:bg-white/10">
-            <div
-              className="xjb-progress-fill h-full w-full origin-left motion-reduce:transition-none"
-              style={{ transform: `scaleX(${pct / 100})` }}
-            />
-          </div>
-
-          <HCollapse open={allLogs.length > 0}>
-            <div className="space-y-1 pt-0.5">
-              {truncated && (
-                <div className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
-                  {tr('仅显示最新')} {MAX_GUIDE_LOG_LINES} {tr('条日志（共')} {allLogs.length} {tr('条）')}
-                </div>
-              )}
-              <div className="max-h-20 overflow-y-auto font-mono text-[11.5px] leading-relaxed text-zinc-600 dark:text-zinc-300">
-                {displayedLogs.map((line, idx) => (
-                  <div key={idx}>{line}</div>
-                ))}
-              </div>
-            </div>
-          </HCollapse>
-        </div>
-      )}
-    </HCollapse>
   );
 }
 
@@ -544,19 +477,12 @@ function SetupGuideModalInner({
   const [jobStatus, setJobStatus] = useState<JobStatus | null>(null);
   const [checkingFlash, setCheckingFlash] = useState(false);
   const [closingForFlash, setClosingForFlash] = useState(false);
-  const [pendingSteamvrJob, setPendingSteamvrJob] = useState<{
-    method: string;
-    params: Record<string, unknown>;
-    status: InstallerStatus;
-    runtimes: string[];
-    approvedRuntimes: string[];
-    syncDriverRoot: string | null;
-  } | null>(null);
+  const [pendingSteamvrJob, setPendingSteamvrJob] = useState<GuideApproval | null>(null);
   const [selectedBoardId, setSelectedBoardId] = useState<number>(1);
   const boardPicker = useRef<HTMLDivElement>(null);
   const [boardDir, setBoardDir] = useState<number>(1);
   const [radioSubTab, setRadioSubTab] = useState<'tk' | 'basestation'>('tk');
-  const [wiredSel, setWiredSel] = useState<Record<string, boolean>>({});
+  const [wiredSel, setWiredSel] = useState<Set<string>>(() => new Set());
   const [bsConfirm, setBsConfirm] = useState(false);
   const [dfuBoardConfirm, setDfuBoardConfirm] = useState(false);
 
@@ -670,6 +596,7 @@ function SetupGuideModalInner({
       modeChosen.current = false;
       setWirelessMode(resolveInitialMode(initialStep, donglesCountRef.current));
       setRadioSubTab('tk');
+      setWiredSel(new Set());
       setBsConfirm(false);
       setDfuBoardConfirm(false);
       setInstallerLogs([]);
@@ -1183,7 +1110,10 @@ function SetupGuideModalInner({
         return;
       }
       scanInFlightRef.current = true;
-      if (mountedRef.current) setScanningHw(true);
+      if (mountedRef.current) {
+        setScanningHw(true);
+        if (includeRadios) setWiredSel(new Set());
+      }
       try {
         await callBridge('dongles.set_active', { active: false }).catch(() => {});
         if (!mountedRef.current || !openRef.current) return;
@@ -1471,25 +1401,34 @@ function SetupGuideModalInner({
 
       const effectiveParams = liveSt ? { ...params, steamvr: liveSt.steamvrRoot } : params;
 
+      const normalize = (job: JobStatus) => method === 'firmware.flash_wired' ? wiredResult(job, effectiveParams) : job;
       const showJob = (next: JobStatus) => {
         if (!mountedRef.current || !openRef.current) return;
         setClosingForFlash(false);
         setJobStatus(preflightLogs.length ? { ...next, logs: [...preflightLogs, ...next.logs] } : next);
       };
-      const snap = await hardwareJobs.run(() => callBridge<JobStatus>(method, effectiveParams), showJob);
+      const snap = normalize(await hardwareJobs.run(
+        () => callBridge<JobStatus>(method, effectiveParams), next => showJob(normalize(next)),
+      ));
       if (!mountedRef.current || !openRef.current) return;
-      const summary = snap.ok && method === 'firmware.flash_dongle_existing'
-        ? '接收器 · ' + (snap.statusText || '任务结束') + '。' + RECEIVER_UPDATE_CHECK
-        : snap.ok && method === 'firmware.flash_wired'
-          ? 'USB 刷写任务已结束。请拔下数据线并打开设备电源，在「无线配对」中确认设备是否在线。'
-          : snap.statusText;
-      showJob({ ...snap, statusText: summary });
+      if (snap.ok && method === 'firmware.flash_dongle_existing') {
+        // Receiver success does not imply all paired devices were updated.
+        const staged = snap.logs.some(line => line.includes('已暂存'));
+        showJob({
+          ...snap,
+          statusText: staged
+            ? '接收器刷写完成。已暂存的设备请重新开机后核对版本。'
+            : '接收器刷写完成。设备更新结果见日志。',
+          logs: snap.statusText ? [...snap.logs, snap.statusText] : snap.logs,
+        });
+      } else {
+        showJob(snap);
+      }
       jobStartLockRef.current = false;
       flashBusyRef.current = false;
       onFlashBusyChangeRef.current?.(false);
       appendLocalLogs(snap.ok ? 'info' : 'error', snap.logs);
       if (snap.ok) {
-        toastRef.current(snap.statusText || '任务已结束，请在向导中查看结果。');
         pushLocalLogRef.current('info', snap.statusText || '向导刷写任务已完成');
       } else {
         const msg = snap.error || snap.statusText || '刷写任务失败';
@@ -1522,10 +1461,18 @@ function SetupGuideModalInner({
     }
   };
 
-  const startJob = async (method: string, params: Record<string, unknown>) => {
+  const startJob = async (
+    method: string, params: Record<string, unknown>, targets?: FirmwareWiredDevice[],
+  ) => {
+    if (method === 'firmware.flash_wired') {
+      if (!targets?.length || scanInFlightRef.current) return;
+      // Derive the command and the review list from the very same selection.
+      params = { ...params, ...wiredSelection(targets) };
+    }
     if (jobStartLockRef.current || flashBusyRef.current || pendingSteamvrJob || installerBusy || closingRuntimes) return;
     jobStartLockRef.current = true;
     flashBusyRef.current = true;
+    setJobStatus(null);
     setCheckingFlash(true);
     let launch: InstallerStatus | null = null;
     try {
@@ -1540,9 +1487,11 @@ function SetupGuideModalInner({
       const running = live.runningRuntimes;
       const needsClose = running.length > 0 || steamvrRunningRef.current || telemetryConnectedRef.current;
       const willSyncDriver = isInstalledDriverOutdated(live, appVersionRef.current || live.version);
-      if (needsClose || willSyncDriver) {
+      if (needsClose || willSyncDriver || targets) {
         setPendingSteamvrJob({
           method,
+          targets,
+          gen1: targets?.some(w => isGuideViveWand10(w) || isGuideTracker10(w)),
           params,
           status: live,
           approvedRuntimes: live.runtimeIds ?? running,
@@ -1620,6 +1569,7 @@ function SetupGuideModalInner({
 
   const resetStepTransientState = () => {
     setJobStatus(null);
+    setWiredSel(new Set());
     setDfuBoardConfirm(false);
     setBsConfirm(false);
   };
@@ -1654,7 +1604,7 @@ function SetupGuideModalInner({
   };
 
   const selectBoard = (nextId: number) => {
-    if (nextId === selectedBoardId) return;
+    if (flashBusyRef.current || nextId === selectedBoardId) return;
     setBoardDir(getBoardOrderIndex(nextId) >= getBoardOrderIndex(selectedBoardId) ? 1 : -1);
     setSelectedBoardId(nextId);
     setDfuBoardConfirm(false);
@@ -1708,11 +1658,11 @@ function SetupGuideModalInner({
     : st?.steamvrValid && !st.packageHasDriver && !driverReady ? '安装包缺少定位驱动。请完整解压 XJBHouse 安装包后再试。'
     : driverReady && showReinstall ? '仅在排查问题时重装。如需卸载 XJB 驱动，请到「驱动」页点「恢复原厂驱动」。'
     : driver.hint;
-  const busy = flashBusy || checkingFlash || installerBusy || closingRuntimes;
+  const busy = flashBusy || checkingFlash || installerBusy || closingRuntimes || !!pendingSteamvrJob;
   const flashBlock = driverCheckFailed
     ? '无法确认驱动状态，请先回到「驱动安装」重新检测。'
     : flashDriverBlock(st);
-  const flashDisabled = busy || Boolean(flashBlock);
+  const flashDisabled = busy || scanningHw || Boolean(flashBlock);
   const pairingPending = wirelessMode === 'doorman' && (dongles.length === 0 || !totalPaired);
 
   const closeGuide = (reason: GuideExit) => {
@@ -1851,7 +1801,7 @@ function SetupGuideModalInner({
                         <HButton
                           variant="amber"
                           size="xs"
-                          disabled={closingRuntimes || flashBusy}
+                          disabled={busy}
                           onClick={() => void handleCloseRuntimes()}
                         >
                           {tr(closingRuntimes ? '关闭中...' : '关闭 Steam 和 SteamVR')}
@@ -1860,7 +1810,7 @@ function SetupGuideModalInner({
                       <HButton
                         variant="secondary"
                         size="xs"
-                        disabled={scanningHw || flashBusy}
+                        disabled={scanningHw || busy}
                         onClick={() => void scanHardware(step === 'radio')}
                       >
                         <ArrowPathIcon
@@ -2189,12 +2139,7 @@ function SetupGuideModalInner({
                           </HButton>
                         </div>
                       ) : (
-                        <>
-                          {tr('刷写前请核对型号。刷写时请勿拔线、断电或启动 SteamVR。已刷好固件可点「下一步」。')}
-                          {step === 'dongle' && fwScan?.doormanDongles?.some(d => d.needsUpdate) && (
-                            <p className="mt-1">{tr('点「升级固件」后，软件会')}{tr(RECEIVER_UPDATE_SCOPE)}</p>
-                          )}
-                        </>
+                        tr('请核对型号，刷写时勿拔线、断电或启动 SteamVR。')
                       )}
                     </div>
                   )}
@@ -2221,21 +2166,24 @@ function SetupGuideModalInner({
                                 </span>
                               </div>
                               {d.needsUpdate ? (
-                                <HButton
-                                  variant="primary"
-                                  size="xs"
-                                  disabled={flashDisabled}
-                                  onClick={() =>
-                                    void startJob('firmware.flash_dongle_existing', {
-                                      serial: d.serial,
-                                      updateRadios: true,
-                                      force: true,
-                                      steamvr,
-                                    })
-                                  }
-                                >
-                                  {tr('升级固件')}
-                                </HButton>
+                                <div className="flex shrink-0 items-center gap-2">
+                                  <ControlHelp label={tr('升级固件')} text={RECEIVER_UPDATE_SCOPE} />
+                                  <HButton
+                                    variant="primary"
+                                    size="xs"
+                                    disabled={flashDisabled}
+                                    onClick={() =>
+                                      void startJob('firmware.flash_dongle_existing', {
+                                        serial: d.serial,
+                                        updateRadios: true,
+                                        force: true,
+                                        steamvr,
+                                      })
+                                    }
+                                  >
+                                    {tr('升级接收器和设备')}
+                                  </HButton>
+                                </div>
                               ) : (
                                 <HBadge tone="emerald">{tr('已就绪')}</HBadge>
                               )}
@@ -2286,6 +2234,7 @@ function SetupGuideModalInner({
                         <div ref={boardPicker} tabIndex={-1} className="space-y-2.5 p-3">
                           <GuideBoardPillSelector
                             selectedBoardId={selectedBoardId}
+                            disabled={busy}
                             onSelect={selectBoard}
                             settleTick={openSettleTick}
                           />
@@ -2305,6 +2254,7 @@ function SetupGuideModalInner({
                                     label: b.display,
                                     sublabel: `${b.soc ?? ''} · ${b.bootloader === 'nordic_dfu' ? 'DFU 串口' : 'UF2 磁盘'}`,
                                   }))}
+                                disabled={busy}
                                 onChange={selectBoard}
                                 className="min-w-0 flex-1"
                               />
@@ -2422,6 +2372,7 @@ function SetupGuideModalInner({
                                   help={DFU_MODEL_HELP}
                                   accent
                                   checked={dfuBoardConfirm}
+                                  disabled={busy}
                                   onChange={setDfuBoardConfirm}
                                 />
                                 <div className="space-y-1.5">
@@ -2465,8 +2416,6 @@ function SetupGuideModalInner({
                           })()}
                         </div>
                       </div>
-
-                      <GuideJobProgress jobStatus={jobStatus} />
                     </div>
                   )}
 
@@ -2476,16 +2425,15 @@ function SetupGuideModalInner({
                       <div className="flex items-center justify-between gap-3">
                         <HSegmented<'tk' | 'basestation'>
                           value={radioSubTab}
+                          disabled={busy}
                           items={[
                             { id: 'tk', label: '追踪器 / 手柄' },
                             { id: 'basestation', label: '1.0 基站（可选）' },
                           ]}
                           onChange={(nextTab) => {
+                            if (flashBusyRef.current) return;
                             setRadioSubTab(nextTab);
-                            if (!flashBusyRef.current) {
-                              setJobStatus(null);
-                              setBsConfirm(false);
-                            }
+                            resetStepTransientState();
                           }}
                         />
                       </div>
@@ -2500,11 +2448,7 @@ function SetupGuideModalInner({
                             const tk10Count = normalWired.filter(isGuideTracker10).length;
                             const hasDupWand10 = wand10Count > 1;
                             const hasDupTk10 = tk10Count > 1;
-                            const hasSingleGen1 =
-                              !hasDupWand10 && !hasDupTk10 && (wand10Count === 1 || tk10Count === 1);
-                            const selectedNormal = normalWired.filter(
-                              (w) => wiredSel[w.serial] ?? true,
-                            );
+                            const selectedNormal = normalWired.filter(w => wiredSel.has(w.serial));
                             const selectedBlockedByDup = selectedNormal.some(
                               (w) =>
                                 (isGuideViveWand10(w) && hasDupWand10) ||
@@ -2521,7 +2465,7 @@ function SetupGuideModalInner({
                                           {tr('处于刷机模式的设备')}
                                         </span>
                                         <HBadge tone="rose" className="font-mono text-[10.5px]">
-                                          {bootDevices.length} {tr('台')}
+                                          {bootDevices.length}
                                         </HBadge>
                                       </div>
                                       <HButton
@@ -2562,7 +2506,7 @@ function SetupGuideModalInner({
                                         {tr('USB 有线连接设备')}
                                       </span>
                                       <HBadge tone="zinc" className="font-mono text-[10.5px]">
-                                        {tr(normalWired.length > 0 ? `${normalWired.length} 台` : '未连接')}
+                                        {normalWired.length || tr('未连接')}
                                       </HBadge>
                                     </div>
                                     <HButton
@@ -2570,7 +2514,7 @@ function SetupGuideModalInner({
                                       size="xs"
                                       disabled={
                                         flashDisabled ||
-                                        normalWired.length === 0 ||
+                                        selectedNormal.length === 0 ||
                                         selectedBlockedByDup
                                       }
                                       title={
@@ -2578,20 +2522,9 @@ function SetupGuideModalInner({
                                           ? '请只保留一台同型号的 1.0 设备，再刷写固件'
                                           : undefined)
                                       }
-                                      onClick={() => {
-                                        const serials = selectedNormal.map((w) => w.serial);
-                                        if (serials.length === 0) {
-                                          toast('请至少勾选一台有线设备', true);
-                                          return;
-                                        }
-                                        void startJob('firmware.flash_wired', {
-                                          restore: false,
-                                          serials,
-                                          steamvr,
-                                        });
-                                      }}
+                                      onClick={() => void startJob('firmware.flash_wired', { restore: false, steamvr }, selectedNormal)}
                                     >
-                                      {tr('刷写所选设备')}
+                                      {msg('刷写已选（{0}）', selectedNormal.length)}
                                     </HButton>
                                   </div>
 
@@ -2611,47 +2544,19 @@ function SetupGuideModalInner({
                                     </div>
                                   )}
 
-                                  {hasSingleGen1 && (
-                                    <div className="flex items-start gap-2 bg-sky-500/[0.07] px-4 py-2 text-[11px] leading-relaxed text-zinc-700 dark:bg-sky-400/[0.08] dark:text-zinc-200">
-                                      <ExclamationTriangleIcon className="mt-0.5 size-3.5 shrink-0 text-sky-600 dark:text-sky-300" />
-                                      <div>
-                                        {wand10Count === 1 ? (
-                                          <>
-                                            <span className="font-semibold text-zinc-900 dark:text-white">
-                                              {tr('1.0 手柄刷写须知：')}
-                                            </span>
-                                            {tr('一次只连接 1 支。刷写时手柄会重启，听到断开提示音也请勿拔线。')}
-                                          </>
-                                        ) : (
-                                          <>
-                                            <span className="font-semibold text-zinc-900 dark:text-white">
-                                              {tr('1.0 追踪器刷写须知：')}
-                                            </span>
-                                            {tr('一次请仅连接 1 台 VIVE Tracker 1.0，刷写期间请勿拔掉 USB 数据线。')}
-                                          </>
-                                        )}
-                                      </div>
-                                    </div>
-                                  )}
-
                                   {normalWired.length === 0 ? (
-                                    <div className="space-y-1.5 px-4 py-5 text-center">
-                                      <div className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                                        {tr('请用 USB 数据线将追踪器或手柄（含 1.0 / 2.0 手柄）连接电脑，再点右上角「扫描」')}
-                                      </div>
-                                      <div className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-                                        {tr('如果扫描不到，请使用')}<strong className="font-semibold text-zinc-700 dark:text-zinc-200">{tr('带数据传输功能')}</strong>{tr('的 USB 线。纯充电线无法识别设备。1.0 设备一次只连接 1 台。')}
-                                      </div>
+                                    <div className="px-4 py-5 text-center text-xs text-zinc-600 dark:text-zinc-300">
+                                      {tr('用 USB 数据线连接设备后点「扫描」。')}
                                     </div>
                                   ) : (
                                     <div className="max-h-48 divide-y divide-zinc-900/[0.06] overflow-y-auto dark:divide-white/[0.07]">
                                       {normalWired.map((w) => {
-                                        const on = wiredSel[w.serial] ?? true;
+                                        const on = wiredSel.has(w.serial);
                                         const isWandBoot = isGuideWandBootloader(w);
                                         return (
-                                          <div
+                                          <label
                                             key={w.serial}
-                                            className={`flex items-center justify-between gap-3 px-4 py-2.5 ${
+                                            className={`flex items-center justify-between gap-3 px-4 py-2.5 ${flashDisabled ? 'cursor-default' : 'cursor-pointer'} ${
                                               isWandBoot ? 'bg-amber-500/[0.05] dark:bg-amber-400/[0.06]' : ''
                                             }`}
                                           >
@@ -2672,24 +2577,24 @@ function SetupGuideModalInner({
                                                   {isWandBoot ? `PID ${fmtPidHexGuide(w.pid)}` : w.serial}
                                                 </span>
                                               </div>
-                                              {isWandBoot && (
-                                                <div className="mt-0.5 text-[11px] text-amber-800 dark:text-amber-200/90">
-                                                  {tr('请核对手柄后再点「刷写所选设备」。刷写期间请勿拔线。')}
-                                                </div>
-                                              )}
                                             </div>
-                                            <ControlHelp
-                                              label={`刷写有线设备 ${w.serial}`}
-                                              text="打开表示选中这台设备。点击「刷写所选设备」才会开始刷写。"
-                                            />
-                                            <HSwitch
-                                              ariaLabel={`刷写有线设备 ${w.serial}`}
+                                            <input
+                                              type="checkbox"
+                                              aria-label={msg('选择设备 {0}', w.serial)}
+                                              className="size-4 shrink-0 cursor-pointer accent-blue-500 disabled:cursor-default disabled:opacity-60"
                                               checked={on}
-                                              onChange={(v) =>
-                                                setWiredSel((prev) => ({ ...prev, [w.serial]: v }))
-                                              }
+                                              disabled={flashDisabled || !w.serial}
+                                              onChange={e => {
+                                                const checked = e.currentTarget.checked;
+                                                setWiredSel(prev => {
+                                                  const next = new Set(prev);
+                                                  if (checked) next.add(w.serial);
+                                                  else next.delete(w.serial);
+                                                  return next;
+                                                });
+                                              }}
                                             />
-                                          </div>
+                                          </label>
                                         );
                                       })}
                                     </div>
@@ -2711,6 +2616,7 @@ function SetupGuideModalInner({
                               help={BASE_MODEL_HELP}
                               accent
                               checked={bsConfirm}
+                              disabled={busy}
                               onChange={setBsConfirm}
                             />
                           </div>
@@ -2777,11 +2683,7 @@ function SetupGuideModalInner({
                                     </div>
                                   </div>
                                 ))}
-                                {!bsConfirm ? (
-                                  <div className="text-[11px] text-amber-700 dark:text-amber-300">
-                                    {tr(BASE_CONFIRM_REQUIRED)}
-                                  </div>
-                                ) : !fwScan?.hasStockBaseImage ? (
+                                {!fwScan?.hasStockBaseImage ? (
                                   <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
                                     {tr('未找到原厂 1.0 固件，暂时无法还原。')}
                                   </div>
@@ -2795,8 +2697,6 @@ function SetupGuideModalInner({
                           </div>
                         </div>
                       )}
-
-                      <GuideJobProgress jobStatus={jobStatus} />
                     </div>
                   )}
 
@@ -2829,7 +2729,7 @@ function SetupGuideModalInner({
                                 </span>
                               </div>
                               <HBadge tone={targetDongle.pairing ? 'amber' : 'emerald'} dot>
-                                {tr(targetDongle.pairing ? '配对中' : '在线')}
+                                {targetDongle.pairing ? pairingLabel(pairing.status, targetDongle.serial) : tr('在线')}
                               </HBadge>
                             </>
                           ) : (
@@ -2922,13 +2822,19 @@ function SetupGuideModalInner({
                           <HButton size="xs" variant="secondary" onClick={() => goToStep('pair')}>{tr('检查配对')}</HButton>
                         </div>
                       )}
-                      <div className="rounded-xl bg-zinc-900/[0.03] px-4 py-3 text-xs leading-relaxed text-zinc-600 ring-1 ring-inset ring-zinc-900/[0.06] dark:bg-white/[0.025] dark:text-zinc-400 dark:ring-white/[0.07]">
-                        {tr('安装或更新驱动后，请重启 SteamVR。到「设备」页检查设备是否在线。如需配对，请打开「管理设备」→「无线配对」。')}
-                      </div>
+                      {driverReady && installerLogs.length > 0 && (
+                        <div className="text-sm text-zinc-700 dark:text-zinc-200">
+                          {tr('XJB 定位驱动已就绪，重启 SteamVR 后生效')}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
               </div>
+
+              {(step === 'dongle' || step === 'radio') && jobStatus && (
+                <GuideJobProgress job={jobStatus} />
+              )}
 
               {/* Clean Sticky Footer */}
               <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-zinc-900/[0.07] bg-zinc-900/[0.015] px-6 py-3.5 dark:border-white/[0.07] dark:bg-white/[0.01]">
@@ -2964,7 +2870,9 @@ function SetupGuideModalInner({
                     </HButton>
                   ) : (
                     <HButton variant="primary" size="sm" disabled={busy} onClick={goNext}>
-                      {tr(step === 'hello' ? '开始配置' : step === 'driver' && !driverReady ? '暂时跳过' : '下一步')}
+                      {step === 'pair' && pairing.status && pairing.status.serial === targetDongle?.serial
+                        ? tr('结束配对并继续')
+                        : tr(step === 'hello' ? '开始配置' : step === 'driver' && !driverReady ? '暂时跳过' : '下一步')}
                       <ChevronRightIcon className="size-3.5" />
                     </HButton>
                   )}
@@ -2976,29 +2884,10 @@ function SetupGuideModalInner({
       </div>
 
       {closeConfirmation.dialog}
-      <HConfirmDialog
-        open={open && pendingSteamvrJob !== null}
-        title={tr(pendingSteamvrJob?.syncDriverRoot ? '刷写前将更新 XJB 定位驱动' : '刷写前将强制关闭 Steam 和 SteamVR')}
-        description={
-          pendingSteamvrJob?.runtimes.length
-            ? msg('将强制关闭 Steam、SteamVR 和相关进程（{0}）。当前 VR 游戏将退出，未保存的进度可能丢失。请先保存游戏。',
-                joinNames(pendingSteamvrJob.runtimes))
-            : '将先更新 XJB 定位驱动，确认没有其他程序占用设备后才会开始刷写。'
-        }
-        danger={Boolean(pendingSteamvrJob?.runtimes.length)}
-        confirmLabel={
-          pendingSteamvrJob?.syncDriverRoot
-            ? pendingSteamvrJob.runtimes.length ? '关闭 Steam 和 SteamVR、更新驱动并刷写' : '更新驱动并刷写'
-            : '强制关闭 Steam 和 SteamVR 并刷写'
-        }
+      <GuideFlashConfirmation
+        job={open ? pendingSteamvrJob : null}
         onClose={() => setPendingSteamvrJob(null)}
-        onConfirm={() => {
-          const job = pendingSteamvrJob;
-          setPendingSteamvrJob(null);
-          if (job) {
-            void invokeJobNow(job.method, job.params, job);
-          }
-        }}
+        onConfirm={job => void invokeJobNow(job.method, job.params, job)}
       />
     </Dialog>
   );

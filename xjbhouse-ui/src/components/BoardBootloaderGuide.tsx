@@ -88,13 +88,6 @@ function HolyiotSvg({ heightClass = 'h-36' }: { heightClass?: string }) {
       <text x="230" y="56" textAnchor="middle" fill="#18181b" fontSize="11" fontWeight="700" fontFamily="monospace">
         S
       </text>
-
-      <text x="216" y="80" textAnchor="middle" fill="#fbbf24" fontSize="10.5" fontWeight="700">
-        {tr('磁铁靠近 LED 窗口')}
-      </text>
-      <text x="216" y="95" textAnchor="middle" fill="#cbd5e1" fontSize="9.5">
-        {tr('触发内部磁簧开关进 DFU')}
-      </text>
     </svg>
   );
 }
@@ -149,7 +142,7 @@ function NordicSvg({ heightClass = 'h-36' }: { heightClass?: string }) {
       <circle cx="217" cy="72" r="18" fill="none" stroke="#fbbf24" strokeWidth="2.2" />
       <line x1="217" y1="90" x2="217" y2="122" stroke="#fbbf24" strokeWidth="1.8" />
       <text x="217" y="138" textAnchor="middle" fill="#fbbf24" fontSize="11" fontWeight="700">
-        {tr('按下侧边方形 RESET 键')}
+        RESET
       </text>
     </svg>
   );
@@ -209,10 +202,10 @@ function ProMicroSvg({ heightClass = 'h-36' }: { heightClass?: string }) {
       <line x1="176" y1="42.5" x2="149" y2="42.5" stroke="#fbbf24" strokeWidth="2" />
       <polygon points="143,42.5 151,38 151,47" fill="#fbbf24" />
       <text x="181" y="39" fill="#fbbf24" fontSize="10" fontWeight="700">
-        {tr('连续短接两次')}
+        GND ↔ RST × 2
       </text>
       <text x="181" y="52" fill="#fbbf24" fontSize="9.5">
-        {tr('进入 UF2 刷机盘')}
+        UF2
       </text>
 
       {/* Ceramic chip antenna + optional 31.2mm wire */}
@@ -223,10 +216,7 @@ function ProMicroSvg({ heightClass = 'h-36' }: { heightClass?: string }) {
       {/* Solder callout */}
       <line x1="133" y1="122" x2="174" y2="122" stroke="#fbbf24" strokeWidth="1.4" />
       <text x="178" y="120" fill="#fbbf24" fontSize="9.5" fontWeight="700">
-        {tr('选焊 31.2mm 天线')}
-      </text>
-      <text x="178" y="133" fill="#cbd5e1" fontSize="8.5">
-        {tr('陶瓷天线右端焊盘')}
+        {tr('天线（可选）')}
       </text>
 
       {/* 31.2 mm dimension bar */}
@@ -244,7 +234,7 @@ function ProMicroSvg({ heightClass = 'h-36' }: { heightClass?: string }) {
 function KuroshinSvg({ heightClass = 'h-36' }: { heightClass?: string }) {
   const padXs = [99, 108, 117, 126, 135];
   return (
-    <svg viewBox="0 0 280 158" className={`${heightClass} w-full select-none`} role="img" aria-label={tr('Kuroshin 短接 1 号与 5 号焊盘进 DFU 图示')}>
+    <svg viewBox="0 0 210 158" className={`${heightClass} w-full select-none`} role="img" aria-label={tr('Kuroshin 短接 1 号与 5 号焊盘进 DFU 图示')}>
       {/* USB-A metal plug at bottom */}
       <rect x="86" y="128" width="38" height="22" rx="2.5" fill="#cbd5e1" stroke="#64748b" strokeWidth="1.2" />
 
@@ -279,7 +269,7 @@ function KuroshinSvg({ heightClass = 'h-36' }: { heightClass?: string }) {
         strokeLinecap="round"
       />
       <text x="117" y="13" textAnchor="middle" fill="#fbbf24" fontSize="10" fontWeight="700">
-        {tr('短接 1 与 5')}
+        1 ↔ 5
       </text>
 
       {/* Row of 5 pads at top-right */}
@@ -303,20 +293,6 @@ function KuroshinSvg({ heightClass = 'h-36' }: { heightClass?: string }) {
           </g>
         );
       })}
-
-      {/* Callout notes on right */}
-      <text x="154" y="52" fill="#fbbf24" fontSize="10.5" fontWeight="700">
-        {tr('拆开外壳 · 短接焊盘 1 &amp; 5')}
-      </text>
-      <text x="154" y="69" fill="#e2e8f0" fontSize="9.5">
-        {tr('芯片面朝上，USB 插头朝下')}
-      </text>
-      <text x="154" y="85" fill="#e2e8f0" fontSize="9.5">
-        {tr('镊子轻触芯片上方 1、5 号孔')}
-      </text>
-      <text x="154" y="106" fill="#fbbf24" fontSize="9">
-        {tr('仅二次元图案 PCB 版本经实测')}
-      </text>
     </svg>
   );
 }
@@ -351,10 +327,10 @@ function GenericBoardSvg({
       <circle cx="168" cy="66" r="17" fill="none" stroke="#fbbf24" strokeWidth="2.2" />
       <line x1="185" y1="66" x2="212" y2="66" stroke="#fbbf24" strokeWidth="1.8" />
       <text x="216" y="62" fill="#fbbf24" fontSize="10.5" fontWeight="700">
-        {tr(isUf2 ? '双击 RESET' : '单击 RESET')}
+        {isUf2 ? 'RESET × 2' : 'RESET'}
       </text>
       <text x="216" y="77" fill="#cbd5e1" fontSize="9.2">
-        {tr(isUf2 ? '弹出 UF2 磁盘' : '进入 DFU 串口')}
+        {isUf2 ? 'UF2' : 'DFU'}
       </text>
     </svg>
   );
@@ -373,7 +349,7 @@ function BaseStationSvg({ heightClass = 'h-28' }: { heightClass?: string }) {
       <circle cx="52" cy="64" r="9" fill="#3f3f46" stroke="#fbbf24" strokeWidth="2.2" />
       <circle cx="52" cy="64" r="14" fill="none" stroke="rgba(251,191,36,0.5)" strokeWidth="1.2" strokeDasharray="3 2" />
       <text x="52" y="96" textAnchor="middle" fill="#fbbf24" fontSize="9" fontWeight="700">
-        {tr('按住模式键')}
+        Channel
       </text>
       {/* Micro-USB port */}
       <rect x="100" y="59" width="20" height="10" rx="2" fill="#94a3b8" />
@@ -384,7 +360,7 @@ function BaseStationSvg({ heightClass = 'h-28' }: { heightClass?: string }) {
       <circle cx="168" cy="64" r="8" fill="#18181b" stroke="#94a3b8" strokeWidth="1.6" />
       <circle cx="168" cy="64" r="2.4" fill="#e4e4e7" />
       <text x="168" y="96" textAnchor="middle" fill="#e4e4e7" fontSize="8.5">
-        {tr('12V 电源')}
+        12V
       </text>
     </svg>
   );

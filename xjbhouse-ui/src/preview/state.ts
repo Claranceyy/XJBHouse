@@ -85,6 +85,7 @@ export interface MockFlashJobRuntime {
   error: string;
   finalStatusText: string;
   finalLogs: string[];
+  wiredChecks?: JobStatus['wiredChecks'];
   onFinish?: () => void;
   snapshot: JobStatus;
 }
@@ -1205,6 +1206,12 @@ export function getWebPreviewState(): WebPreviewState {
       },
     },
   };
+  if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('stock') === '1') {
+    webPreviewState.telemetry.receivers = [
+      { kind: 'watchman', serial: 'RX-001', connected: '' },
+      { kind: 'watchman', serial: 'RX-002', connected: 'LHR-9A120002' },
+    ];
+  }
   return webPreviewState;
 }
 

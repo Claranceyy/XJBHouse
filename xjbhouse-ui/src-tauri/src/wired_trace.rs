@@ -21,7 +21,7 @@ fn fields(value: &Value, keys: &[&str]) -> Value {
     )
 }
 
-fn receivers(snapshot: &Value) -> Value {
+fn receivers(snapshot: &Value, detailed: bool) -> Value {
     let mut result = fields(snapshot, &["paused", "busy"]);
     if let Some(list) = snapshot["dongles"].as_array() {
         result["dongles"] = Value::Array(
@@ -50,7 +50,7 @@ fn receivers(snapshot: &Value) -> Value {
                                 .iter()
                                 .filter(|s| s["used"] == true || s["active"] == true)
                                 .map(|s| {
-                                    fields(
+                                    let mut slot = fields(
                                         s,
                                         &[
                                             "slot",
@@ -62,7 +62,15 @@ fn receivers(snapshot: &Value) -> Value {
                                             "radio",
                                             "storedRadio",
                                         ],
-                                    )
+                                    );
+                                    if detailed {
+                                        for key in ["pollsPerSec", "lossPercent", "framesPerSec", "rssiDongle"] {
+                                            if let Some(value) = s.get(key) {
+                                                slot[key] = value.clone();
+                                            }
+                                        }
+                                    }
+                                    slot
                                 })
                                 .collect(),
                         );
@@ -123,6 +131,20 @@ impl Trace {
         }
     }
 
+    fn usb_scan(&mut self, data: &Value) {
+        let sample = fields(
+            data,
+            &["busy", "firmwareFolder", "activeWiredSkipped", "wiredDevices"],
+        );
+        // An unchanged version *after* the job is essential evidence. Only
+        // record scans the UI has already done, never acquire another HID handle.
+        if self.stop_marker.is_some() {
+            self.write("usb.scan", sample);
+        } else {
+            self.changed("usb.scan", sample);
+        }
+    }
+
     fn job(&mut self, data: &Value) {
         let id = data["jobId"].as_u64();
         if matches!((id, self.job_id), (Some(new), Some(old)) if new < old) {
@@ -162,6 +184,7 @@ impl Trace {
                     "progress",
                     "statusText",
                     "error",
+                    "wiredChecks",
                 ],
             ),
         );
@@ -226,18 +249,7 @@ pub(super) fn observe(
         Some(Err(error)) => trace.write("bridge.error", json!({"method":method,"error":error})),
         Some(Ok(data)) => match method {
             "job.status" => trace.job(data),
-            "firmware.scan_usb" | "firmware.scan_all" => trace.changed(
-                "usb.scan",
-                fields(
-                    data,
-                    &[
-                        "busy",
-                        "firmwareFolder",
-                        "activeWiredSkipped",
-                        "wiredDevices",
-                    ],
-                ),
-            ),
+            "firmware.scan_usb" | "firmware.scan_all" => trace.usb_scan(data),
             "dongles.snapshot" => {
                 // An unchanged receiver during the pairing window is also an observation.
                 if trace
@@ -247,13 +259,14 @@ pub(super) fn observe(
                     trace.last.remove("receiver.snapshot");
                     trace.last_receiver_sample = Some(Instant::now());
                 }
-                trace.changed("receiver.snapshot", receivers(data));
+                let detailed = trace.stop_marker.is_some();
+                trace.changed("receiver.snapshot", receivers(data, detailed));
             }
             _ => {
                 trace.write(
                     "reply",
                     json!({"method":method,"ok":true,
-                    "state":fields(data, &["running","finished","ok","error"])}),
+                    "state":fields(data, &["jobId","running","finished","ok","error","wiredChecks"])}),
                 );
                 if method == "firmware.flash_wired" {
                     trace.job(data);
@@ -266,6 +279,25 @@ pub(super) fn observe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_test_keeps_identical_readbacks_without_changing_normal_logging() {
+        for explicit in [true, false] {
+            let dir = std::env::temp_dir().join(format!(
+                "xjb-wire-samples-{}-{}-{explicit}", std::process::id(), timestamp_ms()
+            ));
+            let mut trace = Trace::open(dir.clone(), explicit, None).unwrap();
+            let usb = json!({"wiredDevices":[{"serial":"LHR-A","radioVersion":45}]});
+            trace.usb_scan(&usb);
+            trace.usb_scan(&usb);
+            drop(trace);
+            let path = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+            let raw = fs::read_to_string(&path).unwrap();
+            assert_eq!(raw.matches("usb.scan").count(), if explicit { 2 } else { 1 });
+            fs::remove_file(path).unwrap();
+            fs::remove_dir(dir).unwrap();
+        }
+    }
 
     #[test]
     fn logs_are_indexed_by_job_across_incremental_and_full_responses() {
@@ -309,10 +341,11 @@ mod tests {
         trace.job(&running);
         trace.job(&json!({"running":false,"finished":true,"ok":true,"logs":["sending","Done"]}));
         let data = json!({"dongles":[{"serial":"D","pairing":true,"slots":[
-            {"slot":0,"used":true,"active":false,"radio":0,"storedRadio":45},
+            {"slot":0,"used":true,"active":false,"radio":0,"storedRadio":45,"pollsPerSec":0},
             {"slot":1,"used":false,"active":false}
         ]}]});
-        trace.changed("receiver.snapshot", receivers(&data));
+        assert!(receivers(&data, false)["dongles"][0]["slots"][0].get("pollsPerSec").is_none());
+        trace.changed("receiver.snapshot", receivers(&data, true));
         drop(trace);
         let path = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
         let records: Vec<Value> = fs::read_to_string(&path)
@@ -330,6 +363,7 @@ mod tests {
         assert_eq!(slot.as_array().unwrap().len(), 1);
         assert_eq!(slot[0]["radio"], 0);
         assert_eq!(slot[0]["storedRadio"], 45);
+        assert_eq!(slot[0]["pollsPerSec"], 0);
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
     }

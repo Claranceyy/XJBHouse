@@ -12,16 +12,30 @@ export type PairingSnapshot = {
   blocked: boolean;
 };
 
-export type PairingStatus = { serial: string; deadline: number; stopping: boolean };
+export type PairingStatus = { serial: string; deadline: number; stopping: boolean; added: number };
 type Session = PairingStatus & {
   driver: boolean;
   paired: number;
+  occupied: Set<number>;
+  seenIds: Set<string>;
+  released: Set<number>;
   lastOpen: number;
   sending: boolean;
 };
 
 function pairedCount(d: BridgeDongle) {
   return Math.max(d.paired, d.slots.filter(s => s.used).length);
+}
+
+// Only a previously identified slot can establish a replacement. Reconnecting
+// or replaying a stale report for a known binding must never renew pairing.
+function rememberSlots(s: Session, d: BridgeDongle) {
+  for (const slot of d.slots) {
+    if (!slot.used || !slot.pairId) continue;
+    s.occupied.add(slot.slot);
+    s.seenIds.add(slot.pairId);
+  }
+  s.released.clear();
 }
 
 export function pairingBlock(d: BridgeDongle, snapshot: PairingSnapshot): string {
@@ -52,7 +66,7 @@ export function createDoormanPairing(io: {
   }
 
   function publish(s: Session) {
-    io.changed({ serial: s.serial, deadline: s.deadline, stopping: s.stopping });
+    io.changed({ serial: s.serial, deadline: s.deadline, stopping: s.stopping, added: s.added });
   }
 
   // Never switch transport halfway through a window or follow a replacement receiver.
@@ -85,7 +99,6 @@ export function createDoormanPairing(io: {
     // Stop may have been requested while the bridge/driver was acknowledging a start.
     if (s.stopping || io.now() >= s.deadline) return stop(s);
     s.lastOpen = io.now();
-    if (seconds === WINDOW_MS / 1000) io.toast('30 秒内可连续配对多台设备');
   }
 
   function stop(s: Session) {
@@ -111,21 +124,31 @@ export function createDoormanPairing(io: {
       return;
     }
     if (s.sending) return;
+    const paired = pairedCount(d);
+    if (paired < s.paired) {
+      for (const slot of d.slots) {
+        if (!slot.used && s.occupied.has(slot.slot)) s.released.add(slot.slot);
+      }
+    }
     if (d.pairing) {
       s.lastOpen = now;
       return;
     }
     // The receiver closes on the first stored device. Only a newly occupied slot
     // authorizes another start. An old snapshot or a reconnect cannot reopen it.
-    const paired = pairedCount(d);
-    if (paired <= s.paired) {
+    const replaced = paired === s.paired && d.slots.some(slot =>
+      slot.used && slot.pairId && s.released.has(slot.slot) && !s.seenIds.has(slot.pairId));
+    if (paired <= s.paired && !replaced) {
       if (now - s.lastOpen >= REPORT_GRACE_MS) finish(s);
       return;
     }
     // The device accepts whole seconds. Never round a renewal past the original deadline.
     const remaining = Math.floor((s.deadline - now) / 1000);
     if (!remaining) return finish(s);
+    s.added += replaced ? 1 : paired - s.paired;
     s.paired = paired;
+    rememberSlots(s, d);
+    publish(s);
     void send(s, remaining);
   }
 
@@ -141,8 +164,10 @@ export function createDoormanPairing(io: {
     const now = io.now();
     current = {
       serial, driver: snapshot.driver, deadline: now + WINDOW_MS, paired: pairedCount(d),
-      sending: false, stopping, lastOpen: now,
+      sending: false, stopping, lastOpen: now, added: 0,
+      occupied: new Set(), seenIds: new Set(), released: new Set(),
     };
+    rememberSlots(current, d);
     publish(current);
     void send(current, stopping ? 0 : WINDOW_MS / 1000);
   }

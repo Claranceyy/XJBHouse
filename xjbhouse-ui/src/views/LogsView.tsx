@@ -16,6 +16,8 @@ import { SteamVrLogAnalyzer } from '../components/SteamVrLogAnalyzer';
 import { HBadge, HButton, HCard, HSwitch } from '../components/ui';
 import type { TelemetryLog } from '../types';
 
+const logMetadataColor = 'text-zinc-600 dark:text-zinc-400';
+
 export function LogsView({
   logs,
   onClearLogs,
@@ -45,7 +47,7 @@ export function LogsView({
   }, [logs, showDebug, paused]);
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="diagnostic-log flex h-full flex-col">
       <HCard className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <div className="glass-panel-header flex shrink-0 flex-wrap items-center justify-between gap-2.5 px-4 py-2.5">
           <div className="flex items-center gap-3.5">
@@ -125,7 +127,7 @@ export function LogsView({
           className="glass-well min-h-0 flex-1 overflow-y-auto border-0 py-3.5 pr-4 pl-2 font-mono text-xs leading-relaxed"
         >
           {visibleLogs.length === 0 ? (
-            <div className="pl-3 text-zinc-400 dark:text-zinc-500">{tr('暂无日志输出')}</div>
+            <div className={`pl-3 ${logMetadataColor}`}>{tr('暂无日志输出')}</div>
           ) : (
             visibleLogs.map((l, idx) => {
               const dt = Number.isFinite(l?.t)
@@ -143,12 +145,12 @@ export function LogsView({
               const lvl = (l?.level ?? 'INFO').toUpperCase();
               const lvlCls =
                 lvl === 'ERROR' || lvl === 'ERR'
-                  ? 'text-rose-700/90 dark:text-rose-400'
+                  ? 'text-rose-700 dark:text-rose-400'
                   : lvl === 'WARN' || lvl === 'WARNING'
-                    ? 'text-amber-700/90 dark:text-amber-300'
+                    ? 'text-amber-800 dark:text-amber-300'
                     : lvl === 'DEBUG'
-                      ? 'text-zinc-400 dark:text-zinc-500'
-                      : 'text-zinc-700 dark:xjb-accent-text';
+                      ? logMetadataColor
+                      : 'text-zinc-700 dark:text-sky-300';
               return (
                 <div
                   key={idx}
@@ -156,14 +158,14 @@ export function LogsView({
                 >
                   <span
                     aria-hidden="true"
-                    className="text-right text-[11px] tabular-nums text-zinc-400/75 select-none dark:text-zinc-600"
+                    className={`text-right text-[11px] tabular-nums select-none ${logMetadataColor}`}
                   >
                     {idx + 1}
                   </span>
                   <div className="min-w-0 break-words">
-                    <span className="text-zinc-400 dark:text-zinc-500">[{dt}]</span>{' '}
+                    <span className={logMetadataColor}>[{dt}]</span>{' '}
                     <span className={`font-semibold ${lvlCls}`}>[{lvl}]</span>{' '}
-                    <span className="text-zinc-500 dark:text-violet-300/80">
+                    <span className="text-zinc-600 dark:text-violet-300/80">
                       {l?.serial ?? 'XJBHouse'}:
                     </span>{' '}
                     <span className="text-zinc-800 dark:text-zinc-200">{hasTauri() ? l?.text : tr(l?.text)}</span>

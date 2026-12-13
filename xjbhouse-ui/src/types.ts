@@ -543,11 +543,24 @@ export function isInstalledDriverOutdated(
   return isSemverOlder(st.installedVersion, appVer || st.version);
 }
 
+export interface WiredCheck {
+  serial: string;
+  pid: number;
+  hwid: number;
+  restore: boolean;
+  expected: number;
+  observed: number;
+  state: 'verified' | 'mismatch' | 'pending';
+}
+
 export interface JobStatus {
   /** Absent on legacy bridges. Zero denotes the idle initial state. */
   jobId?: number;
   /** First log index in a bridge response, zero for a complete snapshot. */
   logOffset?: number;
+  wiredChecks?: WiredCheck[];
+  /** Derived in the UI from this invocation's complete, identity-checked result. */
+  wiredOutcome?: WiredCheck['state'];
   running: boolean;
   finished: boolean;
   ok: boolean;

@@ -1,5 +1,6 @@
 #include "doorman_versions.h"
 #include "radio.hpp"
+#include "wired_verification.hpp"
 #include "common/dongle_bank.hpp"
 #include "common/doorman_ota_slot.hpp"
 #include "common/hidapi_lock.hpp"
@@ -245,12 +246,14 @@ uint32_t ConnectedSerial(hid_device* dev, uint32_t* radio) {
   return 0;
 }
 
+std::string LhrSerial(uint32_t v);
+
 // Reads a wired USB device's radio firmware version via Interface 2 (VrController HID) feature
 // report 0x83 (TLV type 5). Wired Interface 2 has no numbered Report ID (65-byte hidapi buffer
 // with reportId 0x00); falls back to 0xFF (64-byte) if 0x00 is rejected. Retries briefly when
 // 0x83 answers with radioVersion == 0, because a freshly plugged Watchman v3 triggers an async
 // SPI 'X' query to its nRF52 radio on the first GetRadioVersion() call.
-uint32_t WiredRadioVersion(hid_device* dev) {
+uint32_t WiredRadioVersion(hid_device* dev, const WiredDevice* target) {
   auto queryWithReportId = [&](uint8_t reportId, size_t reportLen, bool* parsedOut) -> uint32_t {
     *parsedOut = false;
     unsigned char req[65]{};
@@ -262,9 +265,10 @@ uint32_t WiredRadioVersion(hid_device* dev) {
       unsigned char buf[65]{};
       buf[0] = reportId;
       const int n = hid_get_feature_report(dev, buf, reportLen);
-      uint32_t rv = 0;
-      if (ParseVrcVersionReport(buf, n, &rv)) {
+      uint32_t rv = 0, serial = 0;
+      if (ParseVrcVersionReport(buf, n, &rv, &serial)) {
         *parsedOut = true;
+        if (target && target->serial.starts_with("LHR-") && serial && LhrSerial(serial) != target->serial) return 0;
         return rv;
       }
       Sleep(5);
@@ -864,7 +868,8 @@ std::vector<WiredDevice> FindWiredDevices() {
   return FindWiredDevicesEx(false, true);
 }
 
-std::vector<WiredDevice> FindWiredDevicesEx(bool bootloadersOnly, bool probeRadioVersion) {
+std::vector<WiredDevice> FindWiredDevicesEx(bool bootloadersOnly, bool probeRadioVersion,
+                                            const WiredDevice* target) {
   std::vector<WiredDevice> out;
   std::set<std::string> seenV3BootKeys;
   hid_device_info* list = lh::HidEnumerateLocked(kValve, 0);
@@ -878,7 +883,7 @@ std::vector<WiredDevice> FindWiredDevicesEx(bool bootloadersOnly, bool probeRadi
       if (d->product_id != kWired2 && d->product_id != kTracker10 && d->product_id != kWand) continue;
       if (d->interface_number != 2 || !d->path) continue;
       const std::string serial = Narrow(d->serial_number);
-      if (serial.empty()) continue;
+      if (serial.empty() || (target && (target->pid != d->product_id || target->serial != serial))) continue;
       vrcPathsByDev[{d->product_id, serial}].push_back({d->path, d->usage_page});
     }
     for (auto& [key, vec] : vrcPathsByDev) {
@@ -921,12 +926,13 @@ std::vector<WiredDevice> FindWiredDevicesEx(bool bootloadersOnly, bool probeRadi
     WiredDevice w;
     w.serial = Narrow(d->serial_number);
     w.pid = d->product_id;
+    if (target && (target->pid != w.pid || target->serial != w.serial)) continue;
     if (std::any_of(out.begin(), out.end(), [&](const WiredDevice& o) { return !o.bootloader && o.serial == w.serial; })) continue;
     if (hid_device* dev = HidPool::Take(d->path)) {   // kept open between scans (HidPool)
       w.model = ModelFor(HardwareId(dev));
       HidPool::Give(d->path, dev, w.model.hwid != 0);
     }
-    if (w.model.hwid == 0) continue;  // couldn't read it (in use?)
+    if (w.model.hwid == 0 || (target && target->model.hwid != w.model.hwid)) continue;
     // An unknown device's radio, by how it's plugged in: the nRF51 devices have their own USB ids.
     if (!w.model.known) w.model.family = w.pid == kWired2 ? RadioFamily::Newer : RadioFamily::Tracker10;
     // A headset (Index, Beyond...) is on 28de:2300 too: never listed.
@@ -935,7 +941,7 @@ std::vector<WiredDevice> FindWiredDevicesEx(bool bootloadersOnly, bool probeRadi
       for (const auto& cand : it->second) {
         if (ScanStopping()) break;
         if (hid_device* vrcDev = HidPool::Take(cand.path)) {
-          const uint32_t rv = WiredRadioVersion(vrcDev);
+          const uint32_t rv = WiredRadioVersion(vrcDev, target);
           HidPool::Give(cand.path, vrcDev, rv != 0);
           if (rv != 0) {
             w.radioVersion = rv;
@@ -959,7 +965,9 @@ fs::path WatchmanUpdateTool(const fs::path& steamvr) {
 }
 
 bool FlashWired(const lh::platform::OfflineFlash& permit, const fs::path& steamvr, const WiredDevice& device, const fs::path& image, const Progress& progress,
-                std::string* error, const std::function<void(const std::string&)>& log) {
+                std::string* error, const std::function<void(const std::string&)>& log,
+                WiredReadback* readback) {
+  if (readback) *readback = {};
   auto setError = [&](const std::string& msg) {
     if (error) *error = msg;
   };
@@ -971,6 +979,13 @@ bool FlashWired(const lh::platform::OfflineFlash& permit, const fs::path& steamv
   std::error_code ec;
   if (!fs::exists(tool, ec)) {
     setError("SteamVR's firmware updater isn't there (" + Utf8(tool) + ")");
+    return false;
+  }
+  RadioImage target;
+  std::string imageError;
+  if (!LoadRadioImage(image, &target, &imageError) || !ValidRadioVersion(target.version) ||
+      target.family != device.model.family) {
+    setError(imageError.empty() ? "无法确认目标固件版本或设备型号不匹配，已停止刷写。" : imageError);
     return false;
   }
   ScopedAsciiImage stagedImage;
@@ -1065,7 +1080,31 @@ bool FlashWired(const lh::platform::OfflineFlash& permit, const fs::path& steamv
     return false;
   }
 
-  if (progress) progress(1.0f, "Done");
+  if (progress) progress(0.96f, "正在核对固件版本，请保持 USB 连接。");
+  const auto result = VerifyWiredRadio(device, target.version,
+      [&] {
+        // The updater has exited. Keep the original offline permit and use fresh HID
+        // handles for every read, including after a USB removal and re-enumeration.
+        struct Release { ~Release() { ReleaseDeviceHandles(); } } release;
+        return FindWiredDevicesEx(false, true, &device);
+      },
+      [] { return lh::platform::OfflineRuntimeRunning(); },
+      [](auto delay) { std::this_thread::sleep_for(delay); },
+      [&](int attempt, uint32_t observed) {
+        if (!log) return;
+        char versions[96];
+        std::snprintf(versions, sizeof versions, " USB #%d  target=0x%08X  radio=0x%08X",
+                      attempt + 1, target.version, observed);
+        log(device.serial + versions);
+      });
+  if (readback) *readback = result;
+  if (result.outcome != WiredOutcome::Verified) {
+    setError(result.outcome == WiredOutcome::Mismatch
+                 ? "固件未生效。请重新开机后核对版本。"
+                 : "版本待确认。请重新连接 USB 并检查设备版本。");
+    return false;
+  }
+  if (progress) progress(1.0f, "已确认设备运行目标版本。");
   return true;
 }
 

@@ -26,7 +26,7 @@ const tabs: { id: Tab; title: string }[] = [
   { id: 'wireless', title: '无线 / 接收器' }, { id: 'bases', title: '基站与解算' },
   { id: 'events', title: '异常时间线' },
 ];
-const classInput = 'rounded-lg border border-zinc-900/10 bg-white/70 px-2.5 py-1.5 text-xs text-zinc-800 dark:border-white/10 dark:bg-zinc-800 dark:text-zinc-100';
+const classInput = 'rounded-lg border border-zinc-900/10 bg-white/70 px-2.5 py-1.5 text-xs text-zinc-800 placeholder:text-zinc-600 dark:border-white/10 dark:bg-zinc-800 dark:text-zinc-100 dark:placeholder:text-zinc-400';
 const muted = 'text-zinc-500 dark:text-zinc-400';
 const column = 'whitespace-nowrap px-3 py-2.5 text-left align-top';
 const heading = 'border-b border-zinc-900/10 bg-zinc-900/[0.035] text-[11px] font-semibold text-zinc-600 dark:border-white/10 dark:bg-white/[0.035] dark:text-zinc-300';
@@ -443,7 +443,7 @@ export function SteamVrLogAnalyzer({ open, onClose, toast }: { open: boolean; on
   return <Dialog open={open} onClose={onClose} className="fixed inset-0 z-50">
     <DialogBackdrop className="fixed inset-0 bg-zinc-950/50 backdrop-blur-sm dark:bg-black/70" />
     <div className="fixed inset-0 flex items-center justify-center p-4 sm:p-6">
-      <DialogPanel className="glass-modal flex h-[min(790px,92vh)] w-full max-w-[1240px] flex-col overflow-hidden rounded-2xl shadow-2xl dark:shadow-black/80">
+      <DialogPanel className="diagnostic-log glass-modal flex h-[min(790px,92vh)] w-full max-w-[1240px] flex-col overflow-hidden rounded-2xl text-zinc-900 shadow-2xl scheme-light dark:text-zinc-100 dark:shadow-black/80 dark:scheme-dark">
         <header className="glass-panel-header flex shrink-0 flex-wrap items-center justify-between gap-3 px-5 py-4">
           <div className="flex min-w-0 items-center gap-3">
             {selected && <HButton size="sm" onClick={goBack}><ArrowLeftIcon className="size-4" /> {tr('返回日志列表')}</HButton>}
@@ -469,7 +469,7 @@ export function SteamVrLogAnalyzer({ open, onClose, toast }: { open: boolean; on
             <div className="min-w-0 flex-1">
               <h3 className="text-sm font-bold text-zinc-800 dark:text-white">{tr('选择原始日志文件')}</h3>
               <div className={'mt-1 break-all text-[11px] select-text ' + muted}>{listing?.directory ?? tr(native ? '尚未找到 '+originNames[origin]+'目录' : '浏览器预览：请手动导入原始日志')}</div>
-              {listing && <div className="mt-2 flex flex-wrap gap-1.5"><HBadge tone="accent">{tr('本机')} {listing.files.length} {tr('个文件')}</HBadge><HBadge>{msg(origin === 'steamvr' ? '{0} 个进程会话' : '{0} 个驱动会话', totalSessions)}</HBadge><HBadge>{trackingSessions} {tr('个追踪会话')}</HBadge></div>}
+              {listing && <div className="mt-2 flex flex-wrap gap-1.5"><HBadge tone="sky">{tr('本机')} {listing.files.length} {tr('个文件')}</HBadge><HBadge>{msg(origin === 'steamvr' ? '{0} 个进程会话' : '{0} 个驱动会话', totalSessions)}</HBadge><HBadge>{trackingSessions} {tr('个追踪会话')}</HBadge></div>}
             </div>
             <HButton size="sm" disabled={busy} onClick={() => fileInput.current?.click()}><DocumentTextIcon className="size-4" /> {tr('导入日志文件')}</HButton>
             <input ref={fileInput} type="file" accept=".txt,.log,text/plain" className="hidden" onChange={e => { const f=e.target.files?.[0]; e.target.value=''; if(f) void importFile(f); }} />
@@ -496,7 +496,7 @@ export function SteamVrLogAnalyzer({ open, onClose, toast }: { open: boolean; on
                     {f.error && <div className="mt-1 max-w-[310px] whitespace-normal text-[10px] text-amber-700 dark:text-amber-300">{tr(f.error)}</div>}
                   </td>
                   <td className={column}>{first ? <><div>{formatLogTime(first)}</div><div className={muted}>{tr('至')} {formatLogTime(last)}</div></> : <span className={muted}>{tr('无可识别时间')}</span>}</td>
-                  <td className={column}><HBadge tone={f.kind==='tracking'?'accent':f.kind==='compositor'?'indigo':'zinc'}>{tr(logKindNames[f.kind])}</HBadge></td>
+                  <td className={column}><HBadge tone={f.kind==='tracking'?'sky':f.kind==='compositor'?'indigo':'zinc'}>{tr(logKindNames[f.kind])}</HBadge></td>
                   <td className={column}>{tr(date ? f.filtered.length + ' / ' + f.sessions.length : f.sessions.length)}</td>
                   <td className={column}><div className="flex flex-wrap gap-1.5">
                     <HButton variant="primary" size="sm" disabled={busy || !f.filtered.length} onClick={() => f.filtered.length === 1 ? void openLog(f,f.filtered[0]) : setExpanded(isExpanded?null:f.key)}>

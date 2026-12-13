@@ -1,6 +1,7 @@
 import { tr, msg } from '../i18n';
 import { ControlHelp } from '../components/ControlHelp';
-import { DoormanPairButton, type PairingControls } from '../components/DoormanPairing';
+import { DoormanPairButton, pairingLabel, type PairingControls } from '../components/DoormanPairing';
+import { StockPairControl } from '../components/StockPairControl';
 import { collectOtaItems } from '../lib/otaBatch';
 import { BodyBindingsWriter, loadSharedBodyMap } from '../bodyMap';
 import { WiredRelayControls } from '../components/WiredRelayControls';
@@ -23,6 +24,7 @@ import {
 import {
   callBridge,
   detectRunningStreamers,
+  hardwareJobs,
   sendTelemetryCmd,
 } from '../backend';
 import { resolveHmdStatusMeta } from '../lib/hmdStatus';
@@ -54,6 +56,7 @@ import {
   HButton,
   HCard,
   HCollapse,
+  HConfirmDialog,
   HInput,
   HSegmented,
   HSelect,
@@ -556,6 +559,13 @@ export function DevicesView({
   const [usbScan, setUsbScan] = useState<FirmwareScanUsb | null>(null);
   const [scanningUsb, setScanningUsb] = useState(false);
   const [manageModalOpen, setManageModalOpen] = useState(false);
+  const [pendingForget, setPendingForget] = useState<{
+    receiver: string; slot: number; pairId: string; serial: string; label: string;
+  } | null>(null);
+  const [forgetting, setForgetting] = useState(false);
+  useEffect(() => {
+    if (!manageModalOpen || flashTarget || guideOpen) setPendingForget(null);
+  }, [manageModalOpen, flashTarget, guideOpen]);
   const [manageTab, setManageTab] = useState<'paired' | 'add'>('paired');
   const [usbGuideOpen, setUsbGuideOpen] = useState(false);
   const [usbGuideKind, setUsbGuideKind] = useState<'basestation' | 'board'>('basestation');
@@ -1432,11 +1442,12 @@ export function DevicesView({
   );
 
   const handleUnbindPairedSlot = useCallback(
-    async (dongleSerial: string, slotNum: number, silent = false, warnOnError = false) => {
+    async (dongleSerial: string, slotNum: number, silent = false, warnOnError = false, expectedPairId?: string) => {
       try {
         await callBridge('dongles.forget', {
           serial: dongleSerial,
           slot: slotNum,
+          ...(expectedPairId !== undefined ? { expectedPairId } : {}),
         });
         const slotKey = `slot:${dongleSerial}:${slotNum}`;
         const curMap = desiredMapRef.current;
@@ -1452,14 +1463,14 @@ export function DevicesView({
           await persistBindings(nextMap, true).catch(() => {});
         }
         if (!silent) {
-          toast(`已取消 S${slotNum} 的无线配对`);
+          toast(msg('已解除 S{0} 的配对', slotNum));
         }
         await refreshDongles();
       } catch (e) {
         if (!silent) {
           toast(String(e), true);
         } else if (warnOnError) {
-          toast(`自动取消 S${slotNum} 配对失败，请手动点「取消配对」。${String(e)}`, true);
+          toast(msg('S{0} 解除配对失败。{1}', slotNum, String(e)), true);
         }
       }
     },
@@ -1471,7 +1482,9 @@ export function DevicesView({
       if (completedTarget.kind !== 'wired' || !detail?.restore) return;
       const explicitSlot = completedTarget.pairedSlotRef;
       if (explicitSlot) {
-        await handleUnbindPairedSlot(explicitSlot.dongleSerial, explicitSlot.slot, true, true);
+        if (explicitSlot.pairId) {
+          await handleUnbindPairedSlot(explicitSlot.dongleSerial, explicitSlot.slot, true, true, explicitSlot.pairId);
+        }
         return;
       }
       const restoredSer = completedTarget.device.serial;
@@ -1479,8 +1492,8 @@ export function DevicesView({
       const tasks: Array<Promise<void>> = [];
       for (const d of donglesRef.current) {
         for (const sl of d.slots ?? []) {
-          if (sl?.used && sl.serial && serialMatches(sl.serial, restoredSer)) {
-            tasks.push(handleUnbindPairedSlot(d.serial, sl.slot, true, true));
+          if (sl?.used && sl.pairId && sl.serial && serialMatches(sl.serial, restoredSer)) {
+            tasks.push(handleUnbindPairedSlot(d.serial, sl.slot, true, true, sl.pairId));
           }
         }
       }
@@ -2965,6 +2978,8 @@ export function DevicesView({
       {(() => {
         const manageVisible = manageModalOpen && flashTarget === null;
         const pairedSlots = dongle ? (dongle.slots ?? []).filter((s) => Boolean(s?.used)) : [];
+        const pairingBusy = !!pairing.status || !!dongle?.pairing || pairing.snapshot.blocked;
+        const forgetBlocked = flashRunning || pairingBusy || forgetting || guideOpen;
         const wiredLhCount = wiredBootloaderDevices.length + wiredNormalDevices.length;
         const otherUsbCount =
           usbUf2Drives.length +
@@ -2986,6 +3001,19 @@ export function DevicesView({
               return sSer && serialMatches(sSer, w.serial);
             }),
         );
+
+        const confirmForget = () => {
+          const request = pendingForget;
+          if (!request || !manageVisible || forgetBlocked || hardwareJobs.busy) return;
+          const current = pairedSlots.find(sl => sl.slot === request.slot);
+          if (!current || dongle?.serial !== request.receiver || current.pairId !== request.pairId ||
+              resolveSlotSerial(current) !== request.serial) {
+            toast(tr('配对设备已变化，请重新选择。'), true);
+            return;
+          }
+          setForgetting(true);
+          void handleUnbindPairedSlot(request.receiver, request.slot).finally(() => setForgetting(false));
+        };
 
         return (
           <Dialog
@@ -3020,7 +3048,7 @@ export function DevicesView({
                         </DialogTitle>
                         {dongle?.pairing && (
                           <HBadge tone="amber" dot className="px-2 py-0.5 text-[11px]">
-                            {tr('配对中')}
+                            {pairingLabel(pairing.status, dongle.serial)}
                           </HBadge>
                         )}
                       </div>
@@ -3111,34 +3139,22 @@ export function DevicesView({
                           <DoormanPairButton
                             controls={pairing}
                             dongle={dongle}
-                            enabled={manageModalOpen && !flashTarget && !flashRunning && !guideOpen}
+                            enabled={manageVisible && !flashRunning && !guideOpen && !forgetting}
                             compact
                           />
                         ) : (
-                          <HButton
-                            variant="primary"
-                            size="sm"
-                            disabled={!receiverListReady || flashRunning || pairing.snapshot.blocked || !!pairing.status || !telemetryConnected}
-                            title={tr(!receiverListReady ? '正在等待读取接收器列表' : !telemetryConnected
-                              ? '请接入 Doorman 接收器，或在 SteamVR 中启动 XJB 定位驱动后再配对'
-                              : undefined)}
-                            onClick={async () => {
-                              try {
-                                await sendTelemetryCmd({ cmd: 'pair', seconds: 30 });
-                                toast('已请求 SteamVR 开始配对，请在 30 秒内让设备进入配对模式');
-                              } catch (e) {
-                                toast(String(e), true);
-                              }
-                            }}
-                          >
-                            <WifiIcon className="size-3.5" />
-                            {tr('开始配对（30 秒）')}
-                          </HButton>
+                          <StockPairControl
+                            receivers={liveState?.receivers ?? []}
+                            ready={receiverListReady}
+                            online={telemetryConnected}
+                            blocked={flashRunning || pairingBusy || guideOpen || forgetting}
+                            toast={toast}
+                          />
                         )}
                       </div>
 
                       {/* 2. 已配对设备列表（单槽解绑 + USB 有线恢复原厂固件） */}
-                      <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:border-white/[0.08] dark:bg-white/[0.025]">
+                      {dongle && <div className="divide-y divide-zinc-900/[0.06] overflow-hidden rounded-xl border border-zinc-900/[0.08] bg-white/80 dark:divide-white/[0.07] dark:bg-white/[0.025]">
                         <div className="flex items-center justify-between gap-2 px-4 py-2.5">
                           <div className="flex items-center gap-2">
                             <span className="text-xs font-bold text-zinc-900 dark:text-white">
@@ -3150,13 +3166,9 @@ export function DevicesView({
                           </div>
                         </div>
 
-                        {!dongle ? (
+                        {pairedSlots.length === 0 ? (
                           <div className="px-4 py-5 text-center text-xs text-zinc-500 dark:text-zinc-400">
-                            {tr('仅显示 Doorman 配对记录。原装接收器无需刷写固件。')}
-                          </div>
-                        ) : pairedSlots.length === 0 ? (
-                          <div className="px-4 py-5 text-center text-xs text-zinc-500 dark:text-zinc-400">
-                            {tr('暂无配对记录。已刷好 Doorman 固件可直接配对。需要刷写时请打开「USB 刷写与还原」。')}
+                            {tr('暂无配对记录')}
                           </div>
                         ) : (
                           <div className="divide-y divide-zinc-900/[0.06] dark:divide-white/[0.07]">
@@ -3179,7 +3191,7 @@ export function DevicesView({
                                 <div
                                   key={sl.slot}
                                   className={`flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 transition ${
-                                    sl.active ? '' : 'opacity-55 saturate-0 hover:opacity-80'
+                                    sl.active ? '' : 'opacity-75 hover:opacity-100'
                                   }`}
                                 >
                                   <div className="min-w-0 flex-1">
@@ -3279,6 +3291,7 @@ export function DevicesView({
                                               pairedSlotRef: {
                                                 dongleSerial: dongle.serial,
                                                 slot: sl.slot,
+                                                pairId: sl.pairId,
                                               },
                                             });
                                             return;
@@ -3313,6 +3326,7 @@ export function DevicesView({
                                               pairedSlotRef: {
                                                 dongleSerial: dongle.serial,
                                                 slot: sl.slot,
+                                                pairId: sl.pairId,
                                               },
                                             });
                                           } else {
@@ -3331,13 +3345,13 @@ export function DevicesView({
                                     <HButton
                                       variant="danger"
                                       size="xs"
-                                      disabled={flashRunning}
-                                      title={tr('立即取消接收器与这台设备的配对，同时移除身体部位绑定。再次使用时需要重新配对。')}
-                                      onClick={() =>
-                                        void handleUnbindPairedSlot(dongle.serial, sl.slot)
-                                      }
+                                      disabled={forgetBlocked}
+                                      onClick={() => setPendingForget({
+                                        receiver: dongle.serial, slot: sl.slot, pairId: sl.pairId, serial: resolvedSer,
+                                        label: `S${sl.slot} · ${displayId}`,
+                                      })}
                                     >
-                                      {tr('取消配对')}
+                                      {tr('解除配对')}
                                     </HButton>
                                   </div>
                                 </div>
@@ -3345,7 +3359,7 @@ export function DevicesView({
                             })}
                           </div>
                         )}
-                      </div>
+                      </div>}
 
                       {/* 3. 已插入 USB 但未在当前槽位中的设备（按实时读取的无线电版本智能展示对应操作） */}
                       {unmatchedWiredForRestore.length > 0 &&
@@ -3623,6 +3637,7 @@ export function DevicesView({
                                                     ? {
                                                         dongleSerial: dongle.serial,
                                                         slot: matchedPaired.slot,
+                                                        pairId: matchedPaired.pairId,
                                                       }
                                                     : undefined,
                                               });
@@ -3908,11 +3923,22 @@ export function DevicesView({
                 {/* Footer */}
                 <div className="flex shrink-0 items-center justify-end border-t border-zinc-900/[0.08] px-5 py-3 dark:border-white/10">
                   <HButton variant="secondary" size="sm" onClick={() => setManageModalOpen(false)}>
-                    {tr('完成')}
+                    {pairing.status && pairing.status.serial === dongle?.serial ? tr('结束配对并关闭') : tr('完成')}
                   </HButton>
                 </div>
               </DialogPanel>
             </div>
+            <HConfirmDialog
+              open={manageVisible && !!pendingForget}
+              title={msg('解除 {0} 的配对？', pendingForget?.label ?? '')}
+              description={pendingForget && itemToBodySlot[`slot:${pendingForget.receiver}:${pendingForget.slot}`]
+                ? tr('对应的身体部位绑定也会移除。再次使用需重新配对。')
+                : tr('再次使用需重新配对。')}
+              confirmLabel={tr('解除配对')}
+              danger
+              onConfirm={confirmForget}
+              onClose={() => setPendingForget(null)}
+            />
           </Dialog>
         );
       })()}

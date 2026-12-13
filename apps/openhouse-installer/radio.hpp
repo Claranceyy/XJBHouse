@@ -268,10 +268,18 @@ inline bool ValidateWiredFlashBatchUniqueness(const std::vector<WiredDevice>& li
   return true;
 }
 std::vector<WiredDevice> FindWiredDevices();
-std::vector<WiredDevice> FindWiredDevicesEx(bool bootloadersOnly, bool probeRadioVersion = true);
+// During post-update verification, open only the original device's interfaces.
+std::vector<WiredDevice> FindWiredDevicesEx(bool bootloadersOnly, bool probeRadioVersion = true,
+                                            const WiredDevice* target = nullptr);
 fs::path WatchmanUpdateTool(const fs::path& steamvr);
+enum class WiredOutcome { NotRun, Pending, Verified, Mismatch };
+struct WiredReadback {
+  WiredOutcome outcome = WiredOutcome::NotRun;
+  uint32_t expected = 0, observed = 0;
+};
 bool FlashWired(const lh::platform::OfflineFlash& permit, const fs::path& steamvr, const WiredDevice& device, const fs::path& image, const Progress& progress,
-                std::string* error, const std::function<void(const std::string&)>& log = nullptr);
+                std::string* error, const std::function<void(const std::string&)>& log = nullptr,
+                WiredReadback* readback = nullptr);
 bool ExitWatchmanBootloader(const lh::platform::OfflineFlash& permit, const fs::path& steamvr, const Progress& progress, std::string* error,
                             const std::function<void(const std::string&)>& log = nullptr);
 

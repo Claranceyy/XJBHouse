@@ -250,7 +250,8 @@ class Dongle {
   void Pair(int seconds, int slot, Done done);  // slot -1: the first free one
   void StopPairing(Done done);
   void CheckWiredBindings(std::vector<std::string>& ids, Done done);
-  void Forget(int slot, Done done);             // -1: every slot
+  // Automatic cleanup supplies the original pair ID. Manual actions can still clear all slots (-1).
+  void Forget(int slot, Done done, const std::string& expectedPairId = {});
   void PowerOff(int slot, Done done);           // host command 0x9f "off!" through the radio
   void Identify(int slot, Done done);           // read its config over the radio for its name
   // Read unnamed devices' configs by itself (off while the driver runs: it names them).

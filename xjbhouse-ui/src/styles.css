@@ -385,6 +385,16 @@ canvas {
   background-color: var(--xjb-accent-hover);
 }
 
+.diagnostic-log .xjb-btn-primary {
+  color: var(--xjb-accent-button-fg, var(--xjb-accent-fg));
+  /* Update the foreground and fill together when the accent changes. */
+  transition: box-shadow 0.25s ease;
+}
+
+.diagnostic-log .xjb-btn-primary:hover {
+  color: var(--xjb-accent-button-hover-fg, var(--xjb-accent-fg));
+}
+
 .xjb-switch[data-checked] {
   background-color: var(--xjb-accent);
   border-color: rgba(255, 255, 255, 0.2);

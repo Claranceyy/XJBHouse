@@ -59,6 +59,7 @@ class BackgroundJob {
     status_.clear();
     error_.clear();
     logs_.clear();
+    wiredChecks_.clear();
   }
 
   using Permit = lh::platform::OfflineFlash::Permit;
@@ -87,6 +88,7 @@ class BackgroundJob {
       status_ = "正在初始化硬件通道...";
       error_.clear();
       logs_.clear();
+      wiredChecks_.clear();
       jobId_ = ++sequence_;
       running_.store(true);
     }
@@ -177,6 +179,11 @@ class BackgroundJob {
     error_ = err;
   }
 
+  void RecordWiredCheck(json check) {
+    std::lock_guard lock(mu_);
+    wiredChecks_.push_back(std::move(check));
+  }
+
   json Snapshot(uint64_t knownJob = 0, uint64_t offset = 0) const {
     std::vector<std::string> lines;
     json state;
@@ -187,6 +194,7 @@ class BackgroundJob {
       state = {{"jobId", jobId_}, {"logOffset", offset}, {"running", running_.load()},
                {"finished", finished_}, {"ok", ok_}, {"progress", progress_},
                {"statusText", status_}, {"error", error_}};
+      if (finished_ && !wiredChecks_.empty()) state["wiredChecks"] = wiredChecks_;
     }
     state["logs"] = std::move(lines);
     return state;
@@ -206,6 +214,7 @@ class BackgroundJob {
   std::string status_;
   std::string error_;
   std::vector<std::string> logs_;
+  std::vector<json> wiredChecks_;
   std::thread thread_;
 };
 

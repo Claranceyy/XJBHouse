@@ -168,7 +168,7 @@ TEST(SpaceCalibrator, RejectsSingleAxisMotionWithHelpfulError) {
   EXPECT_NE(st.lastError.find("8 字"), std::string::npos) << st.lastError;
 }
 
-TEST(SpaceCalibrator, ContinuousMountLearningZeroSecondInstantAlignAndCoastingFreeze) {
+TEST(SpaceCalibrator, ContinuousMountLearningStableStartupAndCoastingFreeze) {
   const Eigen::Isometry3d session1Y = MakeIso(Eigen::Vector3d(0.95, -0.12, -1.65), 82.0, -1.2, 0.8);
   const Eigen::Isometry3d mountC = MakeIso(Eigen::Vector3d(0.0, 0.115, -0.045), 90.0, -15.0, 5.0);
   const Eigen::Isometry3d mountCInv = mountC.inverse();
@@ -200,7 +200,7 @@ TEST(SpaceCalibrator, ContinuousMountLearningZeroSecondInstantAlignAndCoastingFr
   EXPECT_LT(PosErrorMm(cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity()).translation(), session1Y.translation()), 1.0);
   EXPECT_LT(AngleErrorDeg(cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity()).linear(), session1Y.linear()), 0.1);
 
-  // 2. 持久化后模拟下次开机（一体机 Guardian 坐标系完全改变为 session2Y），验证第 1 帧 0 秒瞬时对齐！
+  // 2. 开机时先收到一帧带过冲的有效位姿，随后用稳定样本对齐新 Guardian 坐标系。
   const nlohmann::json persisted = cal.ToJson();
   SpaceCalibrator rebooted;
   rebooted.SetRoomId("room-cont");
@@ -212,17 +212,26 @@ TEST(SpaceCalibrator, ContinuousMountLearningZeroSecondInstantAlignAndCoastingFr
   const Eigen::Isometry3d firstB = MakeIso(Eigen::Vector3d(0.12, 1.62, -0.20), 18.0, -6.0, 3.0);
   const Eigen::Isometry3d firstA = session2Y * firstB * mountCInv;
 
+  const CalibRefPose hmd{"PICO4-HMD", true, true, 0.2, firstA};
+  const CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 1, 0.2, firstB};
+  CalibTargetPose overshotTk = headTk;
+  overshotTk.worldFromTarget.translation().x() += 0.030;
+  const auto savedAlignment = rebooted.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
   double t2 = 100.0;
-  {
-    CalibRefPose hmd{"PICO4-HMD", true, true, 0.2, firstA};
-    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 1, 0.2, firstB};
+  rebooted.Step(t2, &hmd, {}, {overshotTk});
+  EXPECT_TRUE(rebooted.EffectiveRawFromWorld(Eigen::Isometry3d::Identity()).isApprox(savedAlignment));
+  for (int i = 0; i < 3; ++i) {
+    t2 += 0.04;
     rebooted.Step(t2, &hmd, {}, {headTk});
+    EXPECT_TRUE(rebooted.EffectiveRawFromWorld(Eigen::Isometry3d::Identity()).isApprox(savedAlignment));
   }
+  t2 += 0.04;
+  rebooted.Step(t2, &hmd, {}, {headTk});
   ASSERT_EQ(rebooted.Telemetry().state, "aligned");
   ASSERT_TRUE(rebooted.Active());
-  const Eigen::Isometry3d alignedAtZeroSec = rebooted.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
-  EXPECT_LT(PosErrorMm(alignedAtZeroSec.translation(), session2Y.translation()), 0.5);
-  EXPECT_LT(AngleErrorDeg(alignedAtZeroSec.linear(), session2Y.linear()), 0.05);
+  const Eigen::Isometry3d startupAlignment = rebooted.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
+  EXPECT_LT(PosErrorMm(startupAlignment.translation(), session2Y.translation()), 0.5);
+  EXPECT_LT(AngleErrorDeg(startupAlignment.linear(), session2Y.linear()), 0.05);
 
   // 3. Coasting 遮挡纯 IMU 滑行冻结保护：TK 被手遮挡进入 Coasting 并飘走 0.8m / 35°，严禁污染校准矩阵！
   const Eigen::Isometry3d beforeFreeze = rebooted.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
@@ -256,6 +265,57 @@ TEST(SpaceCalibrator, ContinuousMountLearningZeroSecondInstantAlignAndCoastingFr
   const Eigen::Isometry3d converged = rebooted.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
   EXPECT_LT(PosErrorMm(converged.translation(), driftedGuardianY.translation()), 2.0);
   EXPECT_LT(AngleErrorDeg(converged.linear(), driftedGuardianY.linear()), 0.2);
+}
+
+TEST(SpaceCalibrator, ContinuousCorrectionUsesStableWindowsAndWaitsAfterFastMotion) {
+  SpaceCalibrator cal;
+  cal.LoadFromJson({
+      {"continuous", true}, {"contTrackerSerial", "LHR-HEAD"},
+      {"mount", {{"learned", true}, {"trackerSerial", "LHR-HEAD"}, {"p", {0, 0, 0}}, {"q", {1, 0, 0, 0}}}},
+  });
+  ASSERT_TRUE(cal.Telemetry().mountLearned);
+  const auto head = MakeIso(Eigen::Vector3d(0.10, 1.60, -0.20), 0.0, 0.0, 0.0);
+  const CalibRefPose hmd{"QUEST3", true, true, 0.1, head};
+  const CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.1, head};
+  double now = 10.0;
+  auto step = [&](const CalibTargetPose& tracker) {
+    now += 0.04;
+    cal.Step(now, &hmd, {}, {tracker});
+  };
+  auto offsetMm = [&] {
+    return cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity()).translation().x() * 1000.0;
+  };
+  for (int i = 0; i < 4; ++i) step(headTk);
+  ASSERT_TRUE(cal.Active());
+
+  step(headTk);
+  step(headTk);
+  EXPECT_NEAR(offsetMm(), 0.0, 1e-8);
+  CalibTargetPose overshotTk = headTk;
+  overshotTk.worldFromTarget.translation().x() -= 0.015;
+  step(overshotTk);
+  // A small overshoot on the last sample contributes only its share of the window.
+  const double beforeFastMotion = offsetMm();
+  EXPECT_GT(beforeFastMotion, 0.3);
+  EXPECT_LT(beforeFastMotion, 0.6);
+
+  CalibTargetPose fastTk = headTk;
+  fastTk.angularSpeedRad = 2.8;
+  fastTk.worldFromTarget.translation().x() -= 0.035;
+  for (int i = 0; i < 4; ++i) step(fastTk);
+  EXPECT_DOUBLE_EQ(offsetMm(), beforeFastMotion);
+
+  CalibTargetPose driftedTk = headTk;
+  driftedTk.worldFromTarget.translation().x() -= 0.025;
+  for (int i = 0; i < 3; ++i) {
+    step(driftedTk);
+    EXPECT_DOUBLE_EQ(offsetMm(), beforeFastMotion);
+  }
+  step(driftedTk);
+  const double corrected = offsetMm();
+  EXPECT_GT(corrected, beforeFastMotion + 1.0);
+  step(driftedTk);
+  EXPECT_DOUBLE_EQ(offsetMm(), corrected);
 }
 
 TEST(SpaceCalibrator, ManualAdjustmentsScaleAndRoomPersistenceRoundTrip) {
@@ -654,6 +714,7 @@ TEST(SpaceCalibrator, ProtectedHeadTrackerFlagAndTiltDamping) {
   EXPECT_TRUE(cal.IsProtectedHeadTracker("LHR-HEAD"));
   EXPECT_FALSE(cal.ShouldHideTracker("LHR-HEAD"));
   EXPECT_FALSE(cal.IsProtectedHeadTracker("LHR-LEFT-FOOT"));
+  EXPECT_EQ(cal.CalibrationExemptSerials(), std::vector<std::string>{"LHR-HEAD"});
 
   ASSERT_TRUE(cal.SetContinuous(true, "LHR-HEAD", true, &err)) << err;
   EXPECT_TRUE(cal.IsProtectedHeadTracker("LHR-HEAD"));
@@ -661,8 +722,10 @@ TEST(SpaceCalibrator, ProtectedHeadTrackerFlagAndTiltDamping) {
 
   cal.SetEnabled(false, std::nullopt);
   EXPECT_FALSE(cal.IsProtectedHeadTracker("LHR-HEAD"));
+  EXPECT_TRUE(cal.CalibrationExemptSerials().empty());
   cal.SetEnabled(true, true);
   EXPECT_TRUE(cal.IsProtectedHeadTracker("LHR-HEAD"));
+  EXPECT_EQ(cal.CalibrationExemptSerials(), std::vector<std::string>{"LHR-HEAD"});
 
   double now = 0.0;
   for (int i = 0; i < 260 && !cal.Telemetry().mountLearned; ++i) {
@@ -674,14 +737,18 @@ TEST(SpaceCalibrator, ProtectedHeadTrackerFlagAndTiltDamping) {
   }
   ASSERT_TRUE(cal.Telemetry().mountLearned);
 
-  // 验证 3° 水平偏航与 3° 俯仰倾斜同时出现 0.5 秒时：俯仰倾斜变化幅度显著小于水平偏航（4 倍慢阻尼抗脚部摆动）
   const Eigen::Isometry3d headAtOrigin = MakeIso(Eigen::Vector3d(0.0, 1.60, 0.0), 0.0, 0.0, 0.0);
+  const CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.1, headAtOrigin};
+  const CalibRefPose alignedHmd{"QUEST3", true, true, 0.1, baseY * headAtOrigin};
+  now += 0.033;
+  cal.Step(now, &alignedHmd, {}, {headTk});
+
+  // 从稳定头部位置开始，给足约半秒的修正时间，比较同幅度俯仰与偏航的响应。
   const Eigen::Isometry3d tiltedTargetY = MakeIso(Eigen::Vector3d(0.0, 0.0, 0.0), 3.0, 3.0, 0.0);
-  for (int i = 0; i < 15; ++i) {
+  const CalibRefPose tiltedHmd{"QUEST3", true, true, 0.1, tiltedTargetY * headAtOrigin};
+  for (int i = 0; i < 17; ++i) {
     now += 0.033;
-    CalibRefPose hmd{"QUEST3", true, true, 0.1, tiltedTargetY * headAtOrigin};
-    CalibTargetPose headTk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.1, headAtOrigin};
-    cal.Step(now, &hmd, {}, {headTk});
+    cal.Step(now, &tiltedHmd, {}, {headTk});
   }
   const Eigen::Isometry3d dampedY = cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
   const Eigen::Vector3d upAfter = dampedY.linear() * Eigen::Vector3d::UnitY();

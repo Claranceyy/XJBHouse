@@ -40,6 +40,10 @@ constexpr double kSteadyFullWeightAngRad = 1.0;
 constexpr double kSteadyZeroWeightAngRad = 2.4;
 constexpr double kSteadyFullWeightLinMps = 0.50;
 constexpr double kSteadyZeroWeightLinMps = 1.10;
+constexpr double kContinuousCorrectionIntervalSec = 0.100;
+constexpr double kContinuousCorrectionMaxGapSec = 0.075;
+constexpr double kContinuousCorrectionMaxPositionDeltaM = 0.020;
+constexpr double kContinuousCorrectionMaxAngleDeltaRad = 2.0 * kDegToRad;
 
 bool IsFiniteIsometry(const Eigen::Isometry3d& iso) {
   return iso.matrix().allFinite();
@@ -859,8 +863,44 @@ void SpaceCalibrator::ResetContinuousRuntimeState() {
   outlierStableSince_ = -1e300;
   hostRecenterPending_ = false;
   hostRecenterUntil_ = -1e300;
-  lastContTime_ = -1e300;
+  continuousCorrection_.reset();
   liveOffsetMm_.reset();
+}
+
+std::optional<SpaceCalibrator::ContinuousCorrection> SpaceCalibrator::ObserveContinuousCorrection(
+    double now, const Eigen::Isometry3d& target, const Eigen::Vector3d& trackerPosition, double motionWeight) {
+  if (motionWeight <= 0.0) {
+    continuousCorrection_.reset();
+    return std::nullopt;
+  }
+  if (continuousCorrection_ && now <= continuousCorrection_->lastSampleTime) return std::nullopt;
+
+  // Compare candidates at the tracker position so a rotation far from the origin cannot look like translation.
+  if (!continuousCorrection_ || now - continuousCorrection_->lastSampleTime > kContinuousCorrectionMaxGapSec ||
+      (target * trackerPosition - continuousCorrection_->target * trackerPosition).norm() >
+          kContinuousCorrectionMaxPositionDeltaM ||
+      RotationDistanceRad(target.linear(), continuousCorrection_->target.linear()) > kContinuousCorrectionMaxAngleDeltaRad) {
+    continuousCorrection_ = ContinuousCorrection{target, now, now};
+    return std::nullopt;
+  }
+
+  auto& correction = *continuousCorrection_;
+  const double sampleWeight = (now - correction.lastSampleTime) * motionWeight;
+  correction.weightedTime += sampleWeight;
+  correction.lastSampleTime = now;
+  // Average the accepted samples over the interval so its last sample cannot get the whole correction weight.
+  const double blend = sampleWeight / correction.weightedTime;
+  const Eigen::Vector3d mappedTracker = (1.0 - blend) * (correction.target * trackerPosition) +
+                                        blend * (target * trackerPosition);
+  const Eigen::Quaterniond previous(correction.target.linear());
+  const Eigen::Quaterniond observed(target.linear());
+  correction.target.linear() = previous.slerp(blend, observed).normalized().toRotationMatrix();
+  correction.target.translation() = mappedTracker - correction.target.linear() * trackerPosition;
+  if (now - correction.since < kContinuousCorrectionIntervalSec) return std::nullopt;
+
+  const ContinuousCorrection confirmed = correction;
+  correction = ContinuousCorrection{confirmed.target, now, now};
+  return confirmed;
 }
 
 void SpaceCalibrator::NotifyHostRecenter() {
@@ -1188,7 +1228,7 @@ void SpaceCalibrator::SetRoomId(const std::string& roomId) {
     return;
   }
 
-  // 切换到新房间：重置瞬时对齐标记，以便持续模式在新房间首帧立即对齐
+  // 切换到新房间后，使用一段稳定的光学位姿重新确认对齐。
   instantAligned_ = false;
   ResetContinuousRuntimeState();
   if (state_ != "sampling" && state_ != "computing") {
@@ -1540,6 +1580,7 @@ void SpaceCalibrator::Step(double now,
   if (continuous_ && enabled_ && !contTrackerSerial_.empty()) {
     const CalibTargetPose* tgt = findTarget(contTrackerSerial_);
     if (!hmd || !hmd->connected || !hmd->valid || !IsFiniteIsometry(hmd->rawFromRef)) {
+      continuousCorrection_.reset();
       hasLastStepPose_ = false;
       recenterCalmFrames_ = 0;
       recenterFromHmd_ = false;
@@ -1547,6 +1588,7 @@ void SpaceCalibrator::Step(double now,
       return;
     }
     if (!tgt || !tgt->connected) {
+      continuousCorrection_.reset();
       if (instantAligned_) {
         wasDisconnected_ = true;
       }
@@ -1564,6 +1606,7 @@ void SpaceCalibrator::Step(double now,
     const bool opticalValid = tgt->valid && tgt->state == TrackingState::Tracking &&
                               tgt->basesSeen >= 1 && IsFiniteIsometry(tgt->worldFromTarget);
     if (!opticalValid) {
+      continuousCorrection_.reset();
       if (instantAligned_) {
         if (tgt->state == TrackingState::Uninitialized) {
           wasDisconnected_ = true;
@@ -1648,7 +1691,6 @@ void SpaceCalibrator::Step(double now,
           liveNeedsMultiAxis_ = false;
           liveQualityHint_.clear();
           ResetContinuousRuntimeState();
-          lastContTime_ = now;
           hasLastStepPose_ = true;
           lastStepTime_ = now;
           lastHmdRaw_ = hmd->rawFromRef;
@@ -1678,7 +1720,7 @@ void SpaceCalibrator::Step(double now,
     }
 
     // mountLearned == true：支架偏移已知
-    state_ = "aligned";
+    state_ = hasCalibration_ ? "aligned" : "idle";
 
     // 瞬时理想变换：A_t * C = Y_inst * B_t  =>  Y_inst = A_t * C * B_t^-1
     const Eigen::Isometry3d expectedTargetInRaw = hmd->rawFromRef * mountC_;
@@ -1700,7 +1742,6 @@ void SpaceCalibrator::Step(double now,
 
     // 断连重连（BOOTSTRAPPED -> CALIBRATED）或遮挡恢复后的光学热身门控：冻结 y_ 等待光学位姿彻底稳定
     if (instantAligned_ && hasCalibration_ && now < recoveryReadyAt_) {
-      lastContTime_ = now;
       recordStepPose();
       const Eigen::Vector3d currentMapped = (y_ * tgt->worldFromTarget).translation();
       liveOffsetMm_ = (expectedTargetInRaw.translation() - currentMapped).norm() * 1000.0;
@@ -1708,6 +1749,7 @@ void SpaceCalibrator::Step(double now,
     }
 
     if (!calmMotion) {
+      continuousCorrection_.reset();
       recenterCalmFrames_ = 0;
       recenterFromHmd_ = false;
       hasOutlierCandidate_ = false;
@@ -1716,17 +1758,20 @@ void SpaceCalibrator::Step(double now,
     }
 
     if (!instantAligned_ || !hasCalibration_) {
-      // 开机 0 秒瞬时对齐！第 1 帧有效光学数据即刻精确恢复
-      y_ = yInst;
+      // 确认短时间内的头显与头部追踪器相对位姿一致，再使用已学习的支架偏移对齐。
+      const Eigen::Vector3d trackerPosition = tgt->worldFromTarget.translation();
+      const auto correction = ObserveContinuousCorrection(now, yInst, trackerPosition, 1.0);
+      if (!correction) return;
+      y_ = correction->target;
       hasCalibration_ = true;
       instantAligned_ = true;
+      state_ = "aligned";
       recenterCalmFrames_ = 0;
       recenterFromHmd_ = false;
       hasOutlierCandidate_ = false;
-      lastContTime_ = now;
       recordStepPose();
       recordGoodAnchor();
-      liveOffsetMm_ = 0.0;
+      liveOffsetMm_ = (expectedTargetInRaw.translation() - (y_ * trackerPosition)).norm() * 1000.0;
       SaveToCurrentSlot();
       lastAutoSaveTime_ = now;
       dirty_ = true;
@@ -1755,6 +1800,7 @@ void SpaceCalibrator::Step(double now,
                                     (instHeadOffsetMm > kOutlierFreezeMm) ||
                                     (instRotDiffRad > kOutlierFreezeDeg * kDegToRad);
     if (isOutlierMagnitude) {
+      continuousCorrection_.reset();
       const bool hostSignaledRecenter = (now <= hostRecenterUntil_);
       bool hmdStepDetected = false;
       if (hasGoodAnchor_ && (now - lastGoodTime_ <= 1.0)) {
@@ -1794,7 +1840,6 @@ void SpaceCalibrator::Step(double now,
           recenterCalmFrames_ = 0;
           recenterFromHmd_ = false;
           hostRecenterUntil_ = -1e300;
-          lastContTime_ = now;
           recordStepPose();
           recordGoodAnchor();
           liveOffsetMm_ = 0.0;
@@ -1803,7 +1848,6 @@ void SpaceCalibrator::Step(double now,
           dirty_ = true;
           return;
         }
-        lastContTime_ = now;
         recordStepPose();
         liveOffsetMm_ = instHeadOffsetMm;
         return;
@@ -1830,7 +1874,6 @@ void SpaceCalibrator::Step(double now,
           if (now - outlierStableSince_ >= holdNeedSec) {
             y_ = yInst;
             hasOutlierCandidate_ = false;
-            lastContTime_ = now;
             recordStepPose();
             recordGoodAnchor();
             liveOffsetMm_ = 0.0;
@@ -1841,7 +1884,6 @@ void SpaceCalibrator::Step(double now,
           }
         }
       }
-      lastContTime_ = now;
       recordStepPose();
       liveOffsetMm_ = instHeadOffsetMm;
       return;
@@ -1854,7 +1896,7 @@ void SpaceCalibrator::Step(double now,
     // 刚体运动一致性门控：头显与头顶追踪器刚性绑定，单步旋转角增量不一致（如遮挡前夕扭曲）时跳过更新；
     // 若上一帧曾因单帧野值跳变污染 lastHmdRaw_ 而本帧已回到与 y_ 紧密吻合态，仍需刷新可靠锚点供后续重置中心比对。
     if (haveRecentStep && std::abs(stepRotA - stepRotB) > kMaxRigidRotMismatchDeg * kDegToRad) {
-      lastContTime_ = now;
+      continuousCorrection_.reset();
       recordStepPose();
       if (instHeadOffsetMm < 25.0 && instRotDiffRad < 2.5 * kDegToRad) {
         recordGoodAnchor();
@@ -1864,7 +1906,6 @@ void SpaceCalibrator::Step(double now,
       return;
     }
 
-    const double dt = (lastContTime_ > -1e200) ? std::clamp(now - lastContTime_, 0.0, 0.25) : 0.0;
     const double stepDt = haveRecentStep ? (now - lastStepTime_) : 0.0;
     const double linSpeedB = (stepDt >= 0.005) ? (stepPosB / stepDt) : 0.0;
     const double maxAngSpeed = std::max(tgt->angularSpeedRad, hmd->angularSpeedRad);
@@ -1875,11 +1916,10 @@ void SpaceCalibrator::Step(double now,
                                                   (kSteadyZeroWeightLinMps - kSteadyFullWeightLinMps),
                                               0.0, 1.0);
     const double motionWeight = angWeight * linWeight;
-    lastContTime_ = now;
-    if (dt > 0.0 && motionWeight > 0.0) {
-      const double effDt = dt * motionWeight;
+    if (const auto correction = ObserveContinuousCorrection(now, yInst, pB, motionWeight)) {
+      const double effDt = correction->weightedTime;
       Eigen::Quaterniond qCur(y_.linear());
-      Eigen::Quaterniond qTarget(yInst.linear());
+      Eigen::Quaterniond qTarget(correction->target.linear());
       qCur.normalize();
       qTarget.normalize();
 
@@ -1917,7 +1957,7 @@ void SpaceCalibrator::Step(double now,
 
       // 围绕当前绑头追踪器中心平滑过渡平移（带单步创新度限幅，防止瞬态毛刺拉偏全身），消除远原点旋转杠杆效应
       const Eigen::Vector3d mappedCur = y_ * pB;
-      const Eigen::Vector3d mappedTarget = yInst * pB;
+      const Eigen::Vector3d mappedTarget = correction->target * pB;
       Eigen::Vector3d deltaPos = mappedTarget - mappedCur;
       const double deltaPosNorm = deltaPos.norm();
       if (deltaPosNorm > kMaxStepPosM) {

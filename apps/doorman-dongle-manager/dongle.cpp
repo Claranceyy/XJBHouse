@@ -1419,8 +1419,20 @@ void Dongle::StopPairing(Done done) {
   }, done);
 }
 
-void Dongle::Forget(int slot, Done done) {
+void Dongle::Forget(int slot, Done done, const std::string& expectedPairId) {
   Queue([=, this] {
+    if (!expectedPairId.empty()) {
+      // The worker may have been paused throughout the flash. Read the actual
+      // pairing page here, immediately before forgetting, not the UI snapshot.
+      if (slot < 0 || slot >= kSlots) return done(false, "invalid slot index");
+      const uint8_t first = uint8_t(slot / 6 * 6);
+      Reply reply;
+      if (!Command(kSlotsCmd, &first, 1, &reply) || (reply.data[60] & 1))
+        return done(false, "无法确认接收器槽位，已保留配对。");
+      const uint8_t* entry = reply.data.data() + 10 * (slot - first);
+      if (!entry[0] || Hex(entry + 2, 8) != expectedPairId)
+        return done(false, "接收器槽位已变化，已保留配对。");
+    }
     const uint8_t a = slot < 0 ? 0xFF : uint8_t(slot);
     const bool ok = Command(kForget, &a, 1, nullptr);
     if (done) done(ok, ok ? (slot < 0 ? "Every slot unpaired" : "Slot " + std::to_string(slot) + " unpaired") : "the dongle didn't answer");

@@ -60,6 +60,12 @@ export function useDoormanPairing(
 
 export type PairingControls = ReturnType<typeof useDoormanPairing>;
 
+export function pairingLabel(status: PairingStatus | null, serial: string) {
+  return status?.serial === serial && status.added > 0
+    ? msg('本次已配对 {0} 台', status.added)
+    : tr('配对中');
+}
+
 export function DoormanPairButton({ controls, dongle, enabled, compact = false }: {
   controls: PairingControls;
   dongle: BridgeDongle;

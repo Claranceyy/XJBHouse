@@ -114,6 +114,7 @@ function startMockFlashJob(
     error?: string;
     finalStatusText: string;
     finalLogs?: string[];
+    wiredChecks?: JobStatus['wiredChecks'];
     onFinish?: () => void;
   },
 ): JobStatus {
@@ -144,6 +145,7 @@ function startMockFlashJob(
     error: errMsg,
     finalStatusText: cfg.finalStatusText,
     finalLogs: cfg.finalLogs ?? [],
+    wiredChecks: willOk ? cfg.wiredChecks : undefined,
     onFinish: willOk ? cfg.onFinish : undefined,
     snapshot,
   };
@@ -201,6 +203,7 @@ function pollMockFlashJob(st: WebPreviewState): JobStatus {
     statusText: job.ok ? job.finalStatusText : job.error || '刷写失败',
     error: job.ok ? '' : job.error,
     logs: finalLogs,
+    wiredChecks: job.wiredChecks,
   };
   return { ...job.snapshot, logs: [...job.snapshot.logs] };
 }
@@ -873,16 +876,24 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
           },
         ],
         ok: true,
-        finalStatusText: `${targetSerial}: Done`,
+        finalStatusText: `${targetSerial}: 已确认设备运行目标版本。`,
+        wiredChecks: serials.flatMap(serial => {
+          const w = st.usbScan.wiredDevices?.find(d => d.serial === serial);
+          if (!w) return [];
+          const t10 = w.family === 'tracker10';
+          const expected = restore ? (t10 ? 1497924533 : 1562882729)
+            : (w.packagedRadioVersion || (t10 ? 0x0a00001f : 0x6a00002e));
+          return [{ serial, pid: w.pid, hwid: w.hwid, expected, observed: expected, restore, state: 'verified' as const }];
+        }),
         finalLogs: [
           'Done',
           `[复检] ${targetSerial} 已回到应用态 PID 0x2300，无 28de:2301 残留`,
         ],
         onFinish: () => {
           st.usbScan.wiredDevices = (st.usbScan.wiredDevices ?? []).map((w) => {
-            if (w.serial !== targetSerial) return w;
+            if (!serials.includes(w.serial)) return w;
             const isT10 = w.family === 'tracker10';
-            const pkgVer = isT10 ? 0x0a00001f : 0x6a00002e;
+            const pkgVer = w.packagedRadioVersion || (isT10 ? 0x0a00001f : 0x6a00002e);
             return restore
               ? {
                   ...w,
@@ -1416,7 +1427,12 @@ export function mockHandleTelemetryCmd(command: Record<string, unknown>): number
     return 1;
   }
   if (command.cmd === 'pair') {
-    if (!command.receiver) return 1;
+    if (!command.receiver) throw new Error('no receiver');
+    const stock = st.telemetry.receivers.find(r => r.kind === 'watchman' && r.serial === command.receiver);
+    if (stock) {
+      if (stock.connected || stock.linked) throw new Error('receiver in use');
+      return 1;
+    }
     const target = mockPair(st, command.receiver, Number(command.seconds ?? 30));
     st.telemetry.dongles = [
       ...(st.telemetry.dongles ?? []).filter(d => d.serial !== target.serial),

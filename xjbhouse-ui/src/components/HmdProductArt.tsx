@@ -374,6 +374,17 @@ export function saveRememberedHmdArtId(id: HmdArtId): void {
   }
 }
 
+function contrastTextOnAccent(hex: string): string {
+  const [red, green, blue] = [1, 3, 5].map((offset) => {
+    const value = Number.parseInt(hex.slice(offset, offset + 2), 16) / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  });
+  const luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+  const contrastWithBlack = (luminance + 0.05) / 0.05;
+  const contrastWithWhite = 1.05 / (luminance + 0.05);
+  return contrastWithBlack >= contrastWithWhite ? '#000000' : '#FFFFFF';
+}
+
 export function applyHmdThemeVariables(id: HmdArtId, isDark: boolean): HmdThemeSpec {
   const spec = HMD_THEME_SPECS[id] ?? HMD_THEME_SPECS.unknown;
 
@@ -408,6 +419,8 @@ export function applyHmdThemeVariables(id: HmdArtId, isDark: boolean): HmdThemeS
     root.style.setProperty('--xjb-accent', mode.accent);
     root.style.setProperty('--xjb-accent-hover', mode.accentHover);
     root.style.setProperty('--xjb-accent-fg', mode.accentFg);
+    root.style.setProperty('--xjb-accent-button-fg', contrastTextOnAccent(mode.accent));
+    root.style.setProperty('--xjb-accent-button-hover-fg', contrastTextOnAccent(mode.accentHover));
     root.style.setProperty('--xjb-accent-bar', mode.accentBar);
     root.style.setProperty('--xjb-accent-rgb', rgbTriplet);
     root.style.setProperty('--xjb-accent-2', accent2);

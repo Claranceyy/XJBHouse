@@ -19,9 +19,9 @@ import {
   DFU_MODEL_HELP,
   RECEIVER_UPDATE_CHECK,
   RECEIVER_UPDATE_SCOPE,
-  WIRED_UPDATE_CHECK,
 } from '../lib/firmwareMessages';
 import { JOB_BUSY } from '../lib/jobObserver';
+import { wiredResult, wiredSelection } from '../lib/wiredResult';
 import { flashAfterUpdateBlock, flashPreflightBlock } from '../lib/flashPreflight';
 import {
   flashDriverBlock,
@@ -74,7 +74,7 @@ export type FlashTarget =
       device: FirmwareWiredDevice;
       defaultRestore?: boolean;
       lockMode?: boolean;
-      pairedSlotRef?: { dongleSerial: string; slot: number };
+      pairedSlotRef?: { dongleSerial: string; slot: number; pairId: string };
     }
   | {
       kind: 'wiredBootloader';
@@ -122,7 +122,7 @@ export interface FlashUpdateModalProps {
   onClose: () => void;
 }
 
-type ModalPhase = 'preflight' | 'running' | 'success' | 'error';
+type ModalPhase = 'preflight' | 'running' | 'success' | 'error' | 'pending' | 'mismatch';
 
 const MAX_RENDERED_LOG_LINES = 300;
 
@@ -263,18 +263,12 @@ function delayMs(ms: number): Promise<void> {
 function buildSuccessSummary(
   target: FlashTarget,
   jobStatusText: string,
-  actualWiredMode?: 'flash' | 'restore',
 ): string {
   if (target.kind === 'basestation') {
     return `${jobStatusText || '1.0 基站操作已结束'}。请断开 USB 并重新插拔 12V 电源。`;
   }
   if (target.kind === 'wired') {
-    const devLabel = `${target.device.modelName || '有线设备'} (${target.device.serial})`;
-    const isRestore = actualWiredMode ? actualWiredMode === 'restore' : Boolean(target.defaultRestore);
-    if (isRestore) {
-      return `${devLabel} 恢复原厂固件的任务已结束。请拔掉 USB 数据线，再用原装接收器检查设备能否连接。`;
-    }
-    return `${devLabel} 的 USB 刷写任务已结束。${WIRED_UPDATE_CHECK}`;
+    return jobStatusText;
   }
   if (target.kind === 'dongle') {
     return `接收器 ${target.dongle.serial} · ${jobStatusText || '任务结束，请检查版本'}`;
@@ -360,8 +354,6 @@ export function FlashUpdateModal({
   onJobCompleteRef.current = onJobComplete;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
-  const wiredModeRef = useRef(wiredMode);
-  wiredModeRef.current = wiredMode;
   const steamvrOnlineRef = useRef(telemetryConnected || steamvrRunning);
   steamvrOnlineRef.current = telemetryConnected || steamvrRunning;
 
@@ -563,23 +555,17 @@ export function FlashUpdateModal({
   }, []);
 
   const finishJobSuccess = useCallback(
-    (currentTarget: FlashTarget, jobStatusText: string) => {
+    (currentTarget: FlashTarget, jobStatusText: string, restoreUsed?: boolean) => {
       startInFlightRef.current = false;
       onBusyChangeRef.current?.(false);
-      const restoreUsed =
-        currentTarget.kind === 'wired' ? wiredModeRef.current === 'restore' : undefined;
-      const summary = buildSuccessSummary(
-        currentTarget,
-        jobStatusText,
-        currentTarget.kind === 'wired' ? wiredModeRef.current : undefined,
-      );
+      const summary = buildSuccessSummary(currentTarget, jobStatusText);
       if (jobStatusText) {
         pushLocalLogRef.current('info', jobStatusText);
       }
       setSuccessSummary(summary);
       setProgress(1);
       setPhase('success');
-      toastRef.current(currentTarget.kind === 'wired' ? 'USB 操作已结束，请检查设备连接。' : summary);
+      toastRef.current(summary);
       // Await post-job cleanup (e.g. `dongles.forget` auto-unbind after wired restore) BEFORE
       // running background refreshes so `firmware.scan_usb` try_write never races with it.
       void (async () => {
@@ -597,12 +583,13 @@ export function FlashUpdateModal({
   );
 
   const finishJobError = useCallback(
-    (currentTarget: FlashTarget | null, errMsg: string, refreshBadges = true) => {
+    (currentTarget: FlashTarget | null, errMsg: string, refreshBadges = true,
+     outcome?: JobStatus['wiredOutcome']) => {
       startInFlightRef.current = false;
       onBusyChangeRef.current?.(false);
       pushLocalLogRef.current('error', errMsg);
       setErrorText(errMsg);
-      setPhase('error');
+      setPhase(outcome === 'pending' || outcome === 'mismatch' ? outcome : 'error');
       toastRef.current(errMsg, true);
       if (refreshBadges && currentTarget) {
         refreshBadgesInBackground(currentTarget);
@@ -857,15 +844,17 @@ export function FlashUpdateModal({
         setStageText(next.statusText || initialStatus);
         setLogs([...preflightLogsRef.current, ...next.logs]);
       };
-      const snap = await hardwareJobs.run(() => callBridge<JobStatus>(method, params), showJob);
+      const result = await hardwareJobs.run(() => callBridge<JobStatus>(method, params), showJob);
       if (!mountedRef.current || activeRunIdRef.current !== runId) return;
+      const snap = method === 'firmware.flash_wired' ? wiredResult(result, params) : result;
       showJob(snap);
       appendLocalLogs(snap.ok ? 'info' : 'error', snap.logs);
-      const curTarget = targetRef.current;
-      if (snap.ok && curTarget) {
-        finishJobSuccess(curTarget, snap.statusText);
+      const curTarget = target;
+      if (snap.ok && curTarget && (curTarget.kind !== 'wired' || snap.wiredOutcome === 'verified')) {
+        finishJobSuccess(curTarget, snap.statusText, params.restore === true);
       } else {
-        finishJobError(curTarget, snap.error || snap.statusText || '刷写任务失败，请查看下方详细日志');
+        finishJobError(curTarget, snap.error || snap.statusText || '刷写任务失败，请查看下方详细日志',
+          true, snap.wiredOutcome);
       }
     } catch (e) {
       if (!mountedRef.current || activeRunIdRef.current !== runId) return;
@@ -965,7 +954,7 @@ export function FlashUpdateModal({
           'firmware.flash_wired',
           {
             restore,
-            serials: [target.device.serial],
+            ...wiredSelection([target.device]),
             steamvr,
           },
           restore
@@ -1120,7 +1109,7 @@ export function FlashUpdateModal({
       stripClass = 'bg-sky-500 dark:bg-sky-400';
     } else if (phase === 'success') {
       stripClass = 'bg-emerald-500 dark:bg-emerald-400';
-    } else if (phase === 'error' || target.kind === 'wiredBootloader') {
+    } else if (phase === 'error' || phase === 'mismatch' || target.kind === 'wiredBootloader') {
       stripClass = 'bg-rose-500 dark:bg-rose-400';
     }
 
@@ -1412,14 +1401,14 @@ export function FlashUpdateModal({
                 className={`mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-xl ring-1 ring-inset ${
                   phase === 'success'
                     ? 'bg-emerald-500/12 text-emerald-700 ring-emerald-500/25 dark:bg-emerald-400/14 dark:text-emerald-300 dark:ring-emerald-400/25'
-                    : phase === 'error' || target?.kind === 'wiredBootloader'
+                    : phase === 'error' || phase === 'mismatch' || target?.kind === 'wiredBootloader'
                       ? 'bg-rose-500/12 text-rose-700 ring-rose-500/25 dark:bg-rose-400/14 dark:text-rose-300 dark:ring-rose-400/25'
                       : 'bg-amber-500/12 text-amber-700 ring-amber-500/25 dark:bg-amber-400/14 dark:text-amber-300 dark:ring-amber-400/25'
                 }`}
               >
                 {phase === 'success' ? (
                   <CheckCircleIcon className="size-5" />
-                ) : phase === 'error' ? (
+                ) : phase === 'error' || phase === 'pending' || phase === 'mismatch' ? (
                   <ShieldExclamationIcon className="size-5" />
                 ) : target?.kind === 'wiredBootloader' ? (
                   <WrenchScrewdriverIcon className="size-5" />
@@ -1880,24 +1869,26 @@ export function FlashUpdateModal({
             )}
 
             {/* ERROR STATE */}
-            {phase === 'error' && (
+            {(phase === 'error' || phase === 'pending' || phase === 'mismatch') && (
               <div className="space-y-3">
                 <div
                   role="alert"
-                  className="flex items-start gap-3 rounded-xl bg-rose-500/[0.10] p-4 ring-1 ring-inset ring-rose-500/25 dark:bg-rose-400/[0.10] dark:ring-rose-400/25"
+                  className={`flex items-start gap-3 rounded-xl p-4 ring-1 ring-inset ${phase === 'pending'
+                    ? 'bg-amber-500/10 text-amber-950 ring-amber-500/25 dark:text-amber-100'
+                    : 'bg-rose-500/10 text-rose-950 ring-rose-500/25 dark:text-rose-100'}`}
                 >
-                  <ShieldExclamationIcon className="mt-0.5 size-5 shrink-0 text-rose-600 dark:text-rose-400" />
+                  <ShieldExclamationIcon className="mt-0.5 size-5 shrink-0" />
                   <div className="min-w-0 space-y-1">
-                    <div className="text-sm font-bold text-rose-950 dark:text-rose-100">
-                      {tr('刷写未完成')}
+                    <div className="text-sm font-bold">
+                      {tr(phase === 'pending' ? '版本待确认' : phase === 'mismatch' ? '固件未生效' : '刷写未完成')}
                     </div>
-                    <p className="break-words text-xs leading-relaxed text-rose-900/90 dark:text-rose-200/90">
+                    <p className="break-words text-xs leading-relaxed">
                       {tr(errorText || '刷写过程中发生错误，请查看下方详细日志。')}
                     </p>
                   </div>
                 </div>
 
-                {isWiredKind &&
+                {phase === 'error' && isWiredKind &&
                   (target?.kind === 'wired' && target.device.family === 'tracker10' ? (
                     <div className="flex items-start gap-2.5 rounded-xl bg-amber-500/[0.10] px-3.5 py-2.5 text-xs leading-relaxed text-amber-950 ring-1 ring-inset ring-amber-600/25 dark:bg-amber-400/[0.09] dark:text-amber-200 dark:ring-amber-300/25">
                       <ExclamationTriangleIcon className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-300" />
@@ -1918,7 +1909,7 @@ export function FlashUpdateModal({
 
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
-                    <span>{tr('本次错误日志')}</span>
+                    <span>{tr(phase === 'pending' ? '本次操作日志' : '本次错误日志')}</span>
                     <span className="font-mono tabular-nums">
                       {tr(logsTruncated
                         ? `仅显示最新 ${MAX_RENDERED_LOG_LINES} 条日志（共 ${logs.length} 条）`
@@ -2015,6 +2006,9 @@ export function FlashUpdateModal({
                 </HButton>
               )}
 
+              {(phase === 'pending' || phase === 'mismatch') && (
+                <HButton variant="secondary" size="sm" onClick={onClose}>{tr('关闭')}</HButton>
+              )}
               {phase === 'error' && (
                 <>
                   <HButton variant="secondary" size="sm" onClick={onClose}>

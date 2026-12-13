@@ -17,6 +17,7 @@
 #include "radio.hpp"
 #include "receiver_update.hpp"
 #include "system.hpp"
+#include "wired_verification.hpp"
 
 namespace openhouse::installer {
 fs::path StockRadioImageExact(const fs::path& steamvr, uint32_t hwid);
@@ -24,6 +25,85 @@ fs::path StockRadioImageExact(const fs::path& steamvr, uint32_t hwid);
 
 namespace {
 using namespace openhouse::installer;
+
+class WiredReadbackTest : public testing::Test {
+ protected:
+  static constexpr uint32_t stock = 0x5D27B2A9, dm = 0x6A00002E;
+  WiredDevice target{"LHR-01234567", 0x2300, {0x84020109, "Tracker", RadioFamily::Newer, true}, 0, false};
+  int scans = 0, runtimeChecks = 0, stopAt = 0;
+
+  WiredReadback Run(uint32_t expected, std::vector<WiredDevice> samples, bool duplicate = false) {
+    return VerifyWiredRadio(target, expected, [&] {
+      const auto& sample = samples[std::min(size_t(scans++), samples.size() - 1)];
+      if (sample.serial.empty()) return std::vector<WiredDevice>{};
+      if (duplicate) return std::vector<WiredDevice>{sample, sample};
+      return std::vector<WiredDevice>{sample};
+    }, [&] { return ++runtimeChecks == stopAt; },
+    [](auto delay) { EXPECT_GT(delay.count(), 0); }, [](int, uint32_t) {});
+  }
+  WiredDevice Reading(uint32_t version) {
+    auto dev = target;
+    dev.radioVersion = version;
+    return dev;
+  }
+};
+
+TEST_F(WiredReadbackTest, SuccessfulWatchmanButDoormanStillRunning) {
+  std::string why;
+  EXPECT_EQ(ClassifyWatchmanOutput(0, {"Found 1 matching device", "Sending reset command",
+      "Successfully updated firmware.", "Waiting for firmware to apply update...", "Done"}, &why), WatchmanOutcome::Ok);
+  auto old = Reading(dm);
+  const auto result = Run(stock, {old, old, old, old});
+  EXPECT_EQ(result.outcome, WiredOutcome::Mismatch);
+  EXPECT_EQ(result.expected, stock);
+  EXPECT_EQ(result.observed, dm);
+  EXPECT_EQ(scans, 17);
+}
+
+TEST_F(WiredReadbackTest, LateReconnectBothDirectionsAndConsecutiveSamples) {
+  for (const auto to : {dm, stock}) {
+    const auto before = Reading(to == dm ? stock : dm);
+    auto after = Reading(to);
+    scans = 0;
+    EXPECT_EQ(Run(to, {before, before, {}, Reading(0), after, {}, after, after}).outcome, WiredOutcome::Verified);
+    EXPECT_EQ(scans, 8);
+  }
+}
+
+TEST_F(WiredReadbackTest, UnknownUnstableOrDifferentDeviceNeverConfirms) {
+  const auto good = Reading(dm);
+  for (int n = 0; n < 8; ++n) {
+    auto other = good;
+    if (n == 0) other.serial = "LHR-76543210";
+    if (n == 1) other.pid = 0x2301;
+    if (n == 2) other.model.hwid++;
+    if (n == 3) other.bootloader = true;
+    if (n == 4) other.radioVersion = 0;
+    if (n == 5) other.radioVersion = UINT32_MAX;
+    if (n == 6) other.model.family = RadioFamily::Tracker10;
+    if (n == 7) other = {};
+    scans = 0;
+    EXPECT_EQ(Run(dm, {good, other}).outcome, WiredOutcome::Pending);
+  }
+  EXPECT_EQ(Run(dm, {good}, true).outcome, WiredOutcome::Pending);
+  std::vector<WiredDevice> unstable(17, Reading(stock));
+  unstable.back() = good;
+  scans = 0;
+  EXPECT_EQ(Run(dm, unstable).outcome, WiredOutcome::Pending);
+  scans = 0;
+  EXPECT_EQ(Run(0, {good}).outcome, WiredOutcome::Pending);
+  target.serial = "(bootloader)";
+  EXPECT_EQ(Run(dm, {good}).outcome, WiredOutcome::Pending);
+  EXPECT_EQ(scans, 0);
+}
+
+TEST_F(WiredReadbackTest, RuntimeReappearanceBeforeOrDuringReadStopsImmediately) {
+  for (stopAt = 1; stopAt <= 4; ++stopAt) {
+    scans = runtimeChecks = 0;
+    EXPECT_EQ(Run(dm, {Reading(dm)}).outcome, WiredOutcome::Pending);
+    EXPECT_EQ(scans, stopAt / 2);
+  }
+}
 
 // ---- F1: ClassifyWatchmanOutput ----
 

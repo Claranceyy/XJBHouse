@@ -703,7 +703,10 @@ char* DongleCommand(const std::string& method, const json& params) {
   if (method == "dongles.forget") {
     const std::string serial = params.value("serial", std::string{});
     const int slot = params.value("slot", -1);
-    return RunDongleAction(serial, [=](auto d, auto done) { d->Forget(slot, std::move(done)); });
+    const std::string expected = params.value("expectedPairId", std::string{});
+    if (params.contains("expectedPairId") && (expected.size() != 16 || slot < 0))
+      return Err("无法确认接收器槽位，已保留配对。");
+    return RunDongleAction(serial, [=](auto d, auto done) { d->Forget(slot, std::move(done), expected); });
   }
 
   if (method == "dongles.power_off") {

@@ -4046,7 +4046,7 @@ class Provider : public IServerTrackedDeviceProvider {
     // 校准步进降频节流：
     //  - 避免在 2000Hz 主循环中用 90Hz 的陈旧头显位姿反复匹配 250Hz 追踪器产生相位差噪声与无谓 CPU 开销；
     //  - 静态采样与支架学习按宿主头显采样节拍运行（最高 ~90Hz）；
-    //  - 持续校准稳态平滑按 ~30Hz（>= 33ms 且宿主有新采样帧）步进，但若头顶追踪器丢光/断连则 0.5ms 立即触发冻结。
+    //  - 持续校准按 ~30Hz 检查位姿，SpaceCalibrator 在位姿稳定时降频修正；丢光/断连在主循环中立即触发冻结。
     bool shouldStepCalib = false;
     if (spaceCalib_.Enabled()) {
       const bool hostFresh = !steamvrHost_ || (hostSnap.sampleSeq != 0 && hostSnap.sampleSeq != lastCalibHostSeq_);
