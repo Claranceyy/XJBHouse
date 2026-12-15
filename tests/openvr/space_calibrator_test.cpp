@@ -703,6 +703,91 @@ TEST(SpaceCalibrator, MidSessionDisconnectWarmupBlocksBootstrappedPoseJump) {
   EXPECT_LT(PosErrorMm(cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity()).translation(), baseY.translation()), 1.0);
 }
 
+namespace {
+
+class ContinuousRecoveryTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    cal.LoadFromJson({
+        {"continuous", true}, {"contTrackerSerial", "LHR-HEAD"},
+        {"mount", {{"learned", true}, {"trackerSerial", "LHR-HEAD"}, {"p", {0, 0, 0}}, {"q", {1, 0, 0, 0}}}},
+    });
+    for (int i = 0; i < 8; ++i) Step(10.0 + i * 0.033);
+    ASSERT_TRUE(cal.Telemetry().mountLearned);
+    ASSERT_TRUE(cal.Active());
+    ASSERT_EQ(cal.Telemetry().state, "aligned");
+    before = Current();
+  }
+
+  void Step(double now) { cal.Step(now, &hmd, {}, {tracker}); }
+
+  Eigen::Isometry3d Current() const {
+    return cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity());
+  }
+
+  SpaceCalibrator cal;
+  CalibRefPose hmd{"QUEST3", true, true, 0.0, Eigen::Isometry3d::Identity()};
+  CalibTargetPose tracker{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.0,
+                          Eigen::Isometry3d::Identity()};
+  Eigen::Isometry3d before = Eigen::Isometry3d::Identity();
+};
+
+TEST_F(ContinuousRecoveryTest, MissingObservationsDoNotConfirmAnOpticalOutlier) {
+  tracker.worldFromTarget.translation().x() = 0.60;
+  constexpr double firstOutlier = 10.30;
+  Step(firstOutlier);
+  ASSERT_TRUE(Current().matrix().isApprox(before.matrix(), 1e-12));
+
+  constexpr double resumed = firstOutlier + 300.0;
+  Step(resumed);
+  EXPECT_TRUE(Current().matrix().isApprox(before.matrix(), 1e-12));
+  // A stable, densely observed shift can still be accepted, but only after a fresh hold.
+  for (int i = 1; i <= 10; ++i) {
+    Step(resumed + i * 0.05);
+    EXPECT_TRUE(Current().matrix().isApprox(before.matrix(), 1e-12)) << "frame=" << i;
+  }
+  for (int i = 11; i <= 52; ++i) Step(resumed + i * 0.05);
+  EXPECT_NEAR(Current().translation().x(), -0.60, 1e-9);
+}
+
+TEST_F(ContinuousRecoveryTest, HmdTrackingRecoveryDoesNotInferRecenterFromStaleAnchor) {
+  hmd.valid = false;
+  Step(10.30);
+  hmd.valid = true;
+  hmd.rawFromRef.translation().x() = 0.60;
+  constexpr double recovered = 10.33;
+  for (int i = 0; i < 48; ++i) {
+    Step(recovered + i * 0.033);  // Stay inside the reconnect warmup.
+    EXPECT_TRUE(Current().matrix().isApprox(before.matrix(), 1e-12)) << "frame=" << i;
+  }
+  // Tracking settles before the warmup ends. No spurious translation may linger.
+  hmd.rawFromRef.translation().setZero();
+  Step(recovered + SpaceCalibrator::kReconnectWarmupSec + 0.033);
+  EXPECT_TRUE(Current().matrix().isApprox(before.matrix(), 1e-12));
+}
+
+TEST_F(ContinuousRecoveryTest, ExplicitHostRecenterStillSnapsAfterRecoveryWarmup) {
+  hmd.valid = false;
+  Step(10.30);
+  hmd.valid = true;
+  constexpr double recovered = 10.33;
+  Step(recovered);
+  const double afterWarmup = recovered + SpaceCalibrator::kReconnectWarmupSec + 0.033;
+
+  // Leave the HMD shifted and give the host's explicit recenter event no help from a fresh anchor.
+  hmd.rawFromRef.translation().x() = 0.60;
+  cal.NotifyHostRecenter();
+  for (int i = 0; i < SpaceCalibrator::kRecenterConfirmFrames; ++i) {
+    Step(afterWarmup + i * 0.033);
+    if (i + 1 < SpaceCalibrator::kRecenterConfirmFrames) {
+      EXPECT_TRUE(Current().matrix().isApprox(before.matrix(), 1e-12));
+    }
+  }
+  EXPECT_NEAR(Current().translation().x(), 0.60, 1e-9);
+}
+
+}  // namespace
+
 TEST(SpaceCalibrator, ProtectedHeadTrackerFlagAndTiltDamping) {
   const Eigen::Isometry3d baseY = MakeIso(Eigen::Vector3d(0.0, 0.0, 0.0), 0.0, 0.0, 0.0);
 

@@ -283,6 +283,7 @@ class SpaceCalibrator {
   Eigen::Isometry3d recenterCandidateY_ = Eigen::Isometry3d::Identity();
   bool wasDisconnected_ = false;
   bool wasCoasting_ = false;
+  bool wasHmdUnavailable_ = false;
   double recoveryReadyAt_ = -1e300;
   bool hasLastStepPose_ = false;
   double lastStepTime_ = -1e300;
@@ -295,6 +296,7 @@ class SpaceCalibrator {
   bool hasOutlierCandidate_ = false;
   Eigen::Isometry3d outlierCandidateY_ = Eigen::Isometry3d::Identity();
   double outlierStableSince_ = -1e300;
+  double outlierLastSampleTime_ = -1e300;
   bool hostRecenterPending_ = false;
   double hostRecenterUntil_ = -1e300;
   std::optional<ContinuousCorrection> continuousCorrection_;
