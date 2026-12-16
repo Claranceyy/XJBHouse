@@ -840,15 +840,24 @@ void FinalizeDerivedUeParams(std::array<float, kUeCount>& out) {
   At(out, UeParam::EyeLidLeft) = openL;
   At(out, UeParam::EyeLidRight) = openR;
 
-  const float expL = ClampF(openL * 0.8f + (openL > 0.5f ? wideL * 0.2f * openL : 0.0f), 0.0f, 1.0f);
-  const float expR = ClampF(openR * 0.8f + (openR > 0.5f ? wideR * 0.2f * openR : 0.0f), 0.0f, 1.0f);
+  auto smoothStep = [](float e0, float e1, float x) -> float {
+    if (e1 <= e0) return x >= e1 ? 1.0f : 0.0f;
+    const float t = ClampF((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+  };
+
+  const float expL = ClampF(openL * 0.8f + smoothStep(0.45f, 0.65f, openL) * wideL * 0.2f * openL, 0.0f, 1.0f);
+  const float expR = ClampF(openR * 0.8f + smoothStep(0.45f, 0.65f, openR) * wideR * 0.2f * openR, 0.0f, 1.0f);
   At(out, UeParam::EyeLidExpandedLeft) = expL;
   At(out, UeParam::EyeLidExpandedRight) = expR;
 
+  // Smooth EyeLidExpandedSqueeze transition near full closure (eliminates discontinuous cliff at open=0.08).
+  const float sqBlendL = smoothStep(0.82f, 0.96f, 1.0f - openL);
+  const float sqBlendR = smoothStep(0.82f, 0.96f, 1.0f - openR);
   At(out, UeParam::EyeLidExpandedSqueezeLeft) =
-      (openL <= 0.08f && squintL > 0.01f) ? -squintL : expL;
+      ClampF(expL + ((-squintL) - expL) * sqBlendL, -1.0f, 1.0f);
   At(out, UeParam::EyeLidExpandedSqueezeRight) =
-      (openR <= 0.08f && squintR > 0.01f) ? -squintR : expR;
+      ClampF(expR + ((-squintR) - expR) * sqBlendR, -1.0f, 1.0f);
 
   // Brows
   const float browDownL = ClampF(0.5f * (Get(out, UeParam::BrowPinchLeft) + Get(out, UeParam::BrowLowererLeft)), 0.0f, 1.0f);
@@ -1513,6 +1522,607 @@ bool PicoEyeSampleToGazePair(const PicoEyeSample& sample, EyeGazePair& out) {
     return true;
   }
   return false;
+}
+
+// ==================== BlinkGazeHoldFilter ====================
+
+namespace {
+
+constexpr float kDegToRad = kPi / 180.0f;
+constexpr float kRadToDeg = 180.0f / kPi;
+
+float LerpF(float a, float b, float t) {
+  return a + (b - a) * ClampF(t, 0.0f, 1.0f);
+}
+
+float SmoothStepF(float edge0, float edge1, float x) {
+  if (edge1 <= edge0) return x >= edge1 ? 1.0f : 0.0f;
+  const float t = ClampF((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+  return t * t * (3.0f - 2.0f * t);
+}
+
+float ExpSmoothAlphaF(float dtSec, float tauSec) {
+  if (dtSec <= 0.0f || tauSec <= 1e-5f) return 1.0f;
+  return 1.0f - std::exp(-dtSec / tauSec);
+}
+
+float OneEuroAlphaF(float dtSec, float cutoffHz) {
+  if (dtSec <= 0.0f || cutoffHz <= 0.0f) return 1.0f;
+  const float tau = 1.0f / (2.0f * kPi * cutoffHz);
+  return 1.0f / (1.0f + tau / dtSec);
+}
+
+void OpenVrDirToAnglesDeg(const float dir[3], float& outYawDeg, float& outPitchDeg) {
+  outYawDeg = std::atan2(dir[0], -dir[2]) * kRadToDeg;
+  outPitchDeg = std::asin(ClampF(dir[1], -1.0f, 1.0f)) * kRadToDeg;
+}
+
+void AnglesDegToUnityDir(float yawDeg, float pitchDeg, float outUnity[3]) {
+  const float yaw = ClampF(yawDeg, -70.0f, 70.0f) * kDegToRad;
+  const float pitch = ClampF(pitchDeg, -60.0f, 60.0f) * kDegToRad;
+  const float cosPitch = std::cos(pitch);
+  const float x = std::sin(yaw) * cosPitch;
+  const float y = std::sin(pitch);
+  const float z = std::cos(yaw) * cosPitch;  // VRChat / Unity +Z forward
+  const float len = std::sqrt(x * x + y * y + z * z);
+  if (!std::isfinite(len) || len < 1e-6f) {
+    outUnity[0] = 0.0f;
+    outUnity[1] = 0.0f;
+    outUnity[2] = 1.0f;
+    return;
+  }
+  outUnity[0] = x / len;
+  outUnity[1] = y / len;
+  outUnity[2] = z / len;
+}
+
+}  // namespace
+
+void BlinkGazeHoldFilter::Reset() {
+  history_.fill(Sample{});
+  head_ = 0;
+  count_ = 0;
+  holding_ = false;
+  everDeepClosed_ = false;
+  holdStartMs_ = 0;
+  reopenMs_ = 0;
+  heldBaseline_ = 1.0f;
+  blocked_ = false;
+  held_ = Sample{};
+  blending_ = false;
+  blendStartMs_ = 0;
+  blendFrom_ = Sample{};
+}
+
+void BlinkGazeHoldFilter::Push(const Sample& sample) {
+  history_[head_] = sample;
+  head_ = (head_ + 1) % kHistory;
+  if (count_ < kHistory) {
+    ++count_;
+  }
+}
+
+float BlinkGazeHoldFilter::MaxOpenness(int64_t nowMs, int64_t windowMs) const {
+  float best = 0.0f;
+  bool seen = false;
+  for (size_t i = 0; i < count_; ++i) {
+    const size_t idx = (head_ + kHistory - 1 - i) % kHistory;
+    const Sample& s = history_[idx];
+    if (nowMs > s.tsMs + windowMs) {
+      break;
+    }
+    best = std::max(best, s.openness);
+    seen = true;
+  }
+  if (!seen && count_ > 0) {
+    best = history_[(head_ + kHistory - 1) % kHistory].openness;
+  }
+  return best;
+}
+
+const BlinkGazeHoldFilter::Sample* BlinkGazeHoldFilter::LastOpen(float floorOpenness) const {
+  // Walk newest -> oldest to grab the most recent clean open-eye sample BEFORE Bell's upward roll.
+  for (size_t i = 0; i < count_; ++i) {
+    const size_t idx = (head_ + kHistory - 1 - i) % kHistory;
+    const Sample& s = history_[idx];
+    if (s.openness >= floorOpenness && s.valid) {
+      return &s;
+    }
+  }
+  return nullptr;
+}
+
+BlinkGazeHoldFilter::Result BlinkGazeHoldFilter::Process(
+    int64_t nowMs,
+    float openness,
+    bool hasOpenness,
+    bool hasLiveGaze,
+    float liveYawDeg,
+    float livePitchDeg,
+    float liveVergenceHalfDeg,
+    bool enabled,
+    float blinkEnterThreshold) {
+  Result out{};
+  if (!enabled || !hasOpenness) {
+    Reset();
+    out.hasOutput = hasLiveGaze;
+    out.yawDeg = liveYawDeg;
+    out.pitchDeg = livePitchDeg;
+    out.vergenceHalfDeg = liveVergenceHalfDeg;
+    return out;
+  }
+
+  constexpr float kBlinkDrop = 0.30f;
+  constexpr int64_t kBaselineWindowMs = 150;
+  constexpr int64_t kHalfLidReleaseMs = 170;  // > kBaselineWindowMs so half-lidded baseline settles cleanly
+  constexpr int64_t kRecoverMs = 60;
+  constexpr float kHandoffDeg = 2.5f;
+  constexpr int64_t kTailMs = 250;
+  constexpr int64_t kBlendMs = 60;
+  constexpr int64_t kMaxHoldMs = 1500;
+
+  const float blinkEnter = ClampF(blinkEnterThreshold, 0.05f, 0.85f);
+  const float blinkRelease = ClampF(
+      std::max(blinkEnter + 0.25f, 0.55f),
+      std::min(blinkEnter + 0.05f, 0.95f),
+      0.95f);
+  const float open = ClampF(openness, 0.0f, 1.0f);
+
+  // If eyes are open yet no valid gaze is arriving (e.g. headset removed), clear stale history.
+  if (!hasLiveGaze && !holding_ && open >= blinkEnter) {
+    Reset();
+    return out;
+  }
+
+  Push(Sample{nowMs, open, hasLiveGaze, liveYawDeg, livePitchDeg, liveVergenceHalfDeg});
+
+  const float baseline = MaxOpenness(nowMs, kBaselineWindowMs);
+  const float level = holding_ ? std::max(baseline, heldBaseline_) : baseline;
+  const float openFloor = std::max(blinkEnter, level - 0.05f);
+  const float releaseAt = std::min(blinkRelease, std::max(blinkEnter + 0.05f, openFloor));
+  const float dropped = level - open;
+
+  const bool closed = (open < blinkEnter) || (dropped >= kBlinkDrop);
+  const bool opened = (open >= releaseAt) && (dropped < kBlinkDrop * 0.5f);
+
+  if (holding_) {
+    if (open < blinkEnter) {
+      everDeepClosed_ = true;
+    }
+    if (nowMs - holdStartMs_ > kMaxHoldMs) {
+      holding_ = false;
+      everDeepClosed_ = false;
+      blocked_ = true;  // Require genuine reopen before holding again (sleeping eyes release cleanly)
+      blending_ = false;
+      reopenMs_ = 0;
+    } else if (!everDeepClosed_ &&
+               (nowMs - holdStartMs_) >= kHalfLidReleaseMs &&
+               open >= blinkEnter + 0.08f &&
+               hasLiveGaze) {
+      // User intentionally lowered eyelids to half-open/squint rather than completing a blink:
+      // smoothly release back to live gaze instead of staying frozen for 1.5 s.
+      holding_ = false;
+      everDeepClosed_ = false;
+      reopenMs_ = 0;
+      blending_ = true;
+      blendStartMs_ = nowMs;
+      blendFrom_ = held_;
+    } else if (opened) {
+      if (reopenMs_ == 0) {
+        reopenMs_ = nowMs;
+      }
+      const int64_t since = nowMs - reopenMs_;
+      if (since >= kRecoverMs && hasLiveGaze) {
+        const float dev = std::hypot(liveYawDeg - held_.yawDeg, livePitchDeg - held_.pitchDeg);
+        if (dev <= kHandoffDeg || since >= kTailMs) {
+          holding_ = false;
+          everDeepClosed_ = false;
+          reopenMs_ = 0;
+          blending_ = true;
+          blendStartMs_ = nowMs;
+          blendFrom_ = held_;
+        }
+      }
+    } else {
+      reopenMs_ = 0;
+    }
+
+    if (holding_) {
+      out.holding = true;
+      out.hasOutput = true;
+      out.yawDeg = held_.yawDeg;
+      out.pitchDeg = held_.pitchDeg;
+      out.vergenceHalfDeg = held_.vergenceHalfDeg;
+      return out;
+    }
+  } else {
+    if (!closed) {
+      blocked_ = false;
+    }
+    if (closed && !blocked_) {
+      if (const Sample* ref = LastOpen(openFloor)) {
+        held_ = *ref;
+        heldBaseline_ = baseline;
+        holding_ = true;
+        everDeepClosed_ = (open < blinkEnter);
+        holdStartMs_ = nowMs;
+        reopenMs_ = 0;
+        blending_ = false;
+        out.holding = true;
+        out.hasOutput = true;
+        out.yawDeg = held_.yawDeg;
+        out.pitchDeg = held_.pitchDeg;
+        out.vergenceHalfDeg = held_.vergenceHalfDeg;
+        return out;
+      }
+      // Arrived already closed before any open frame was observed: report holding without latching noise.
+      out.holding = true;
+      out.hasOutput = false;
+      return out;
+    }
+  }
+
+  if (blending_) {
+    if (!hasLiveGaze) {
+      out.blending = true;
+      out.hasOutput = true;
+      out.yawDeg = blendFrom_.yawDeg;
+      out.pitchDeg = blendFrom_.pitchDeg;
+      out.vergenceHalfDeg = blendFrom_.vergenceHalfDeg;
+      return out;
+    }
+    const float t = ClampF(static_cast<float>(nowMs - blendStartMs_) / static_cast<float>(kBlendMs), 0.0f, 1.0f);
+    if (t >= 1.0f) {
+      blending_ = false;
+    } else {
+      out.blending = true;
+      out.hasOutput = true;
+      out.yawDeg = LerpF(blendFrom_.yawDeg, liveYawDeg, t);
+      out.pitchDeg = LerpF(blendFrom_.pitchDeg, livePitchDeg, t);
+      out.vergenceHalfDeg = LerpF(blendFrom_.vergenceHalfDeg, liveVergenceHalfDeg, t);
+      return out;
+    }
+  }
+
+  out.hasOutput = hasLiveGaze;
+  out.yawDeg = liveYawDeg;
+  out.pitchDeg = livePitchDeg;
+  out.vergenceHalfDeg = liveVergenceHalfDeg;
+  return out;
+}
+
+// ==================== PicoSpaceProEyeProcessor ====================
+
+void PicoSpaceProEyeProcessor::Reset() {
+  hasTime_ = false;
+  lastNowMs_ = 0;
+  ResetTemporalState();
+}
+
+void PicoSpaceProEyeProcessor::ResetTemporalState() {
+  blinkInit_ = false;
+  filtBlinkL_ = 0.0f;
+  filtBlinkR_ = 0.0f;
+  winkLatchArmed_ = false;
+  latchedBlinkL_ = 0.0f;
+  latchedBlinkR_ = 0.0f;
+  blinkGazeHold_.Reset();
+  lastGeomVergenceHalfDeg_ = 0.0f;
+  vergenceFilterInit_ = false;
+  filtVergenceHalfDeg_ = 0.0f;
+  hasPupil_ = false;
+  filtPupilMm_ = 4.0f;
+}
+
+PicoSpaceProEyeOutput PicoSpaceProEyeProcessor::Process(const PicoSpaceProEyeInput& in) {
+  PicoSpaceProEyeOutput out{};
+
+  // 0. Time step (reset temporal state cleanly after stream pauses > 600 ms).
+  float dt = 1.0f / 90.0f;
+  if (!hasTime_ || in.nowMs < lastNowMs_ || (in.nowMs - lastNowMs_) > 600) {
+    ResetTemporalState();
+  } else if (in.nowMs > lastNowMs_) {
+    dt = ClampF(static_cast<float>(in.nowMs - lastNowMs_) * 0.001f, 0.002f, 0.25f);
+  } else {
+    dt = 0.002f;
+  }
+  lastNowMs_ = in.nowMs;
+  hasTime_ = true;
+
+  const bool hasNativePico =
+      in.nativeFresh && in.nativeEye != nullptr && in.nativeEye->decoded && in.nativeEye->etPicoAvailable;
+  const bool hasShapes = in.shapesFresh && in.picoShapes != nullptr;
+
+  // 1. Eyelid openness fusion:
+  //    PICO Space Pro native EyeTrackingDataEvent openness is near-binary (0 or 1), whereas
+  //    UDP 29765 PxrFTInfo EyeBlinkL/R is smooth continuous analog [~0.065..0.953].
+  //    Prefer UDP 29765 analog blink whenever fresh so partial-open / sleeping-peek states are preserved,
+  //    and fall back to native openness only when UDP 29765 is offline.
+  float rawBlinkL = 0.0f;
+  float rawBlinkR = 0.0f;
+  bool hasOpennessSignal = false;
+  if (hasShapes) {
+    rawBlinkL = ClampF((*in.picoShapes)[PICO_EyeBlinkL], 0.0f, 1.0f);
+    rawBlinkR = ClampF((*in.picoShapes)[PICO_EyeBlinkR], 0.0f, 1.0f);
+    hasOpennessSignal = true;
+
+    // Gentle C1-smooth closure assist ONLY near full closure (>= 0.80 blink) when native agrees closed (< 0.05).
+    // Leaves intermediate peeking/drowsy states (blink 0.15..0.80) completely untouched.
+    if (hasNativePico) {
+      if (std::isfinite(in.nativeEye->leftOpenness) && in.nativeEye->leftOpenness < 0.05f) {
+        const float w = SmoothStepF(0.80f, 0.92f, rawBlinkL) * 0.30f;
+        rawBlinkL = LerpF(rawBlinkL, 1.0f, w);
+      }
+      if (std::isfinite(in.nativeEye->rightOpenness) && in.nativeEye->rightOpenness < 0.05f) {
+        const float w = SmoothStepF(0.80f, 0.92f, rawBlinkR) * 0.30f;
+        rawBlinkR = LerpF(rawBlinkR, 1.0f, w);
+      }
+    }
+
+    // PICO Wink Symmetric-Collapse Latch:
+    // When winking while the open eye looks toward the FOV edge, PICO's blink estimator
+    // collapses to symmetric ~0.4-0.6 on both eyes. Arm on clean wink; hold through collapse zone;
+    // release immediately on both-open or genuine double-blink.
+    constexpr float kTriggerHigh = 0.65f;
+    constexpr float kTriggerLow = 0.30f;
+    constexpr float kCollapseLow = 0.35f;
+    constexpr float kSymmetryBand = 0.10f;
+
+    const bool cleanWink =
+        (rawBlinkL >= kTriggerHigh && rawBlinkR <= kTriggerLow) ||
+        (rawBlinkR >= kTriggerHigh && rawBlinkL <= kTriggerLow);
+    const bool bothOpen = (rawBlinkL <= kTriggerLow && rawBlinkR <= kTriggerLow);
+    const bool bothClosed = (rawBlinkL >= kTriggerHigh && rawBlinkR >= kTriggerHigh);
+
+    if (cleanWink) {
+      winkLatchArmed_ = true;
+    } else if (bothOpen || bothClosed) {
+      winkLatchArmed_ = false;
+    }
+
+    const bool inCollapseZone = winkLatchArmed_ &&
+        rawBlinkL >= kCollapseLow && rawBlinkL < kTriggerHigh &&
+        rawBlinkR >= kCollapseLow && rawBlinkR < kTriggerHigh &&
+        std::fabs(rawBlinkL - rawBlinkR) < kSymmetryBand;
+
+    if (inCollapseZone) {
+      rawBlinkL = latchedBlinkL_;
+      rawBlinkR = latchedBlinkR_;
+    } else {
+      latchedBlinkL_ = rawBlinkL;
+      latchedBlinkR_ = rawBlinkR;
+    }
+  } else {
+    winkLatchArmed_ = false;
+    if (hasNativePico) {
+      if (std::isfinite(in.nativeEye->leftOpenness)) {
+        rawBlinkL = ClampF(1.0f - ClampF(in.nativeEye->leftOpenness, 0.0f, 1.0f), 0.0f, 1.0f);
+        hasOpennessSignal = true;
+      }
+      if (std::isfinite(in.nativeEye->rightOpenness)) {
+        rawBlinkR = ClampF(1.0f - ClampF(in.nativeEye->rightOpenness, 0.0f, 1.0f), 0.0f, 1.0f);
+        hasOpennessSignal = true;
+      }
+    }
+    latchedBlinkL_ = rawBlinkL;
+    latchedBlinkR_ = rawBlinkR;
+  }
+
+  const float preCalOpenL = ClampF(1.0f - rawBlinkL, 0.0f, 1.0f);
+  const float preCalOpenR = ClampF(1.0f - rawBlinkR, 0.0f, 1.0f);
+
+  // Subtract Space Pro closed-eye resting openness floor (~0.06) without applying gain amplification,
+  // so closed eyes shut cleanly to 0.0 while preserving full continuous intermediate peeking travel.
+  float calOpenL = preCalOpenL;
+  float calOpenR = preCalOpenR;
+  if (hasShapes) {
+    constexpr float kClosedOpenFloor = 0.06f;
+    calOpenL = ClampF((preCalOpenL - kClosedOpenFloor) / (1.0f - kClosedOpenFloor), 0.0f, 1.0f);
+    calOpenR = ClampF((preCalOpenR - kClosedOpenFloor) / (1.0f - kClosedOpenFloor), 0.0f, 1.0f);
+  }
+
+  float blinkL = ClampF(1.0f - calOpenL, 0.0f, 1.0f);
+  float blinkR = ClampF(1.0f - calOpenR, 0.0f, 1.0f);
+
+  // Asymmetric fast-close (4 ms) / smooth-open (12 ms) filter preserves fast blinks without jitter.
+  if (!blinkInit_) {
+    filtBlinkL_ = blinkL;
+    filtBlinkR_ = blinkR;
+    blinkInit_ = true;
+  } else {
+    constexpr float kTauCloseSec = 0.004f;
+    constexpr float kTauOpenSec = 0.012f;
+    const float aL = ExpSmoothAlphaF(dt, (blinkL >= filtBlinkL_) ? kTauCloseSec : kTauOpenSec);
+    const float aR = ExpSmoothAlphaF(dt, (blinkR >= filtBlinkR_) ? kTauCloseSec : kTauOpenSec);
+    filtBlinkL_ += aL * (blinkL - filtBlinkL_);
+    filtBlinkR_ += aR * (blinkR - filtBlinkR_);
+  }
+  blinkL = ClampF(filtBlinkL_, 0.0f, 1.0f);
+  blinkR = ClampF(filtBlinkR_, 0.0f, 1.0f);
+
+  if (hasOpennessSignal) {
+    out.gaze.hasOpenness = true;
+    out.gaze.leftOpen = ClampF(1.0f - blinkL, 0.0f, 1.0f);
+    out.gaze.rightOpen = ClampF(1.0f - blinkR, 0.0f, 1.0f);
+  }
+
+  // 2. 3D Binocular Gaze Geometry:
+  //    epipolar vertical alignment, divergence clamp (no wall-eye), single-eye wink / unilateral
+  //    peeking gaze borrowing, and history-backed blink gaze hold (suppresses Bell's phenomenon).
+  constexpr float kMaxGazeDeg = 45.0f;  // 45 deg -> 1.0 (matches PicoEyeSampleToGazePair & VdQuaternionToGaze)
+  constexpr float kBlinkEnter = 0.22f;
+  constexpr float kEyeClosingBlinkThresh = 0.78f;
+
+  bool hasValidGaze = false;
+  if (hasNativePico) {
+    float combDir[3]{};
+    float leftDir[3]{};
+    float rightDir[3]{};
+    const bool hasComb = TryNormalizePicoForwardDir(in.nativeEye->combinedVector, combDir);
+    const bool hasLeft = TryNormalizePicoForwardDir(in.nativeEye->leftVector, leftDir);
+    const bool hasRight = TryNormalizePicoForwardDir(in.nativeEye->rightVector, rightDir);
+
+    const bool leftClosing = hasOpennessSignal && ((preCalOpenL < kBlinkEnter) || (blinkL >= kEyeClosingBlinkThresh));
+    const bool rightClosing = hasOpennessSignal && ((preCalOpenR < kBlinkEnter) || (blinkR >= kEyeClosingBlinkThresh));
+    const bool leftUsable = hasLeft && !leftClosing;
+    const bool rightUsable = hasRight && !rightClosing;
+
+    bool hasLiveCandidate = false;
+    float liveYawDeg = 0.0f;
+    float livePitchDeg = 0.0f;
+    float liveVergenceHalfDeg = 0.0f;
+
+    if (leftUsable && rightUsable) {
+      float yawL = 0.0f, pitchL = 0.0f;
+      float yawR = 0.0f, pitchR = 0.0f;
+      OpenVrDirToAnglesDeg(leftDir, yawL, pitchL);
+      OpenVrDirToAnglesDeg(rightDir, yawR, pitchR);
+
+      float rawCenterYaw = 0.5f * (yawL + yawR);
+      float rawCenterPitch = 0.5f * (pitchL + pitchR);
+      if (hasComb) {
+        OpenVrDirToAnglesDeg(combDir, rawCenterYaw, rawCenterPitch);
+      }
+
+      // OpenVR (+X right): inward convergence means left eye turns +yaw and right eye turns -yaw.
+      // Clamp negative divergence (eliminates wall-eye glitches) while keeping true near convergence.
+      liveVergenceHalfDeg = ClampF(0.5f * (yawL - yawR), 0.0f, 14.0f);
+      liveYawDeg = ClampF(rawCenterYaw, -65.0f, 65.0f);
+      livePitchDeg = ClampF(rawCenterPitch, -55.0f, 55.0f);
+      lastGeomVergenceHalfDeg_ = liveVergenceHalfDeg;
+      hasLiveCandidate = true;
+    } else if (leftUsable || rightUsable) {
+      // Single-eye wink or unilateral peeking: borrow open eye + smoothly decaying vergence.
+      lastGeomVergenceHalfDeg_ *= std::exp(-dt / 0.25f);
+      liveVergenceHalfDeg = lastGeomVergenceHalfDeg_;
+
+      float eyeYaw = 0.0f, eyePitch = 0.0f;
+      if (leftUsable) {
+        OpenVrDirToAnglesDeg(leftDir, eyeYaw, eyePitch);
+        liveYawDeg = ClampF(eyeYaw - liveVergenceHalfDeg, -65.0f, 65.0f);
+      } else {
+        OpenVrDirToAnglesDeg(rightDir, eyeYaw, eyePitch);
+        liveYawDeg = ClampF(eyeYaw + liveVergenceHalfDeg, -65.0f, 65.0f);
+      }
+      livePitchDeg = ClampF(eyePitch, -55.0f, 55.0f);
+      hasLiveCandidate = true;
+    } else if (hasComb) {
+      float combYaw = 0.0f, combPitch = 0.0f;
+      OpenVrDirToAnglesDeg(combDir, combYaw, combPitch);
+      liveYawDeg = ClampF(combYaw, -65.0f, 65.0f);
+      livePitchDeg = ClampF(combPitch, -55.0f, 55.0f);
+      lastGeomVergenceHalfDeg_ *= std::exp(-dt / 0.25f);
+      liveVergenceHalfDeg = lastGeomVergenceHalfDeg_;
+      hasLiveCandidate = true;
+    }
+
+    // Use max(preCalOpenL, preCalOpenR) so bilateral blinks hold cleanly while single-eye winks/peeks stay live.
+    const float effOpenForHold = std::max(preCalOpenL, preCalOpenR);
+    const BlinkGazeHoldFilter::Result hold = blinkGazeHold_.Process(
+        in.nowMs,
+        effOpenForHold,
+        hasOpennessSignal,
+        hasLiveCandidate,
+        liveYawDeg,
+        livePitchDeg,
+        liveVergenceHalfDeg,
+        true,
+        kBlinkEnter);
+
+    float centerYawDeg = 0.0f;
+    float centerPitchDeg = 0.0f;
+    float geomVergenceHalfDeg = 0.0f;
+    if (hold.hasOutput) {
+      centerYawDeg = hold.yawDeg;
+      centerPitchDeg = hold.pitchDeg;
+      geomVergenceHalfDeg = hold.vergenceHalfDeg;
+      out.holdingBlinkGaze = hold.holding;
+      hasValidGaze = true;
+    } else if ((hold.holding && (hasComb || hasLeft || hasRight || hasOpennessSignal)) ||
+               (hasOpennessSignal && effOpenForHold < kBlinkEnter)) {
+      // Eyes are closed (initial blink/sleep or long-sleep after hold timeout with zeroed gaze vectors):
+      // emit neutral forward gaze rather than dropping eyeValid and popping avatar eyelids open.
+      centerYawDeg = 0.0f;
+      centerPitchDeg = 0.0f;
+      geomVergenceHalfDeg = 0.0f;
+      out.holdingBlinkGaze = hold.holding;
+      hasValidGaze = true;
+    } else {
+      vergenceFilterInit_ = false;
+    }
+
+    if (hasValidGaze) {
+      // Physiological low-pass (~6 Hz) on vergence so near focus glides steadily without flicker.
+      if (out.holdingBlinkGaze || !vergenceFilterInit_) {
+        filtVergenceHalfDeg_ = geomVergenceHalfDeg;
+        vergenceFilterInit_ = true;
+      } else {
+        const float aV = OneEuroAlphaF(dt, 6.0f);
+        filtVergenceHalfDeg_ += aV * (geomVergenceHalfDeg - filtVergenceHalfDeg_);
+      }
+
+      const float leftYawDeg = ClampF(centerYawDeg + filtVergenceHalfDeg_, -60.0f, 60.0f);
+      const float rightYawDeg = ClampF(centerYawDeg - filtVergenceHalfDeg_, -60.0f, 60.0f);
+
+      out.gaze.leftX = ClampF(leftYawDeg / kMaxGazeDeg, -1.0f, 1.0f);
+      out.gaze.leftY = ClampF(centerPitchDeg / kMaxGazeDeg, -1.0f, 1.0f);
+      out.gaze.rightX = ClampF(rightYawDeg / kMaxGazeDeg, -1.0f, 1.0f);
+      out.gaze.rightY = ClampF(centerPitchDeg / kMaxGazeDeg, -1.0f, 1.0f);
+      AnglesDegToUnityDir(leftYawDeg, centerPitchDeg, out.gaze.leftVecUnity);
+      AnglesDegToUnityDir(rightYawDeg, centerPitchDeg, out.gaze.rightVecUnity);
+      out.gaze.leftValid = true;
+      out.gaze.rightValid = true;
+      out.gaze.hasRawVec = true;
+    }
+
+    // 3. Pupil diameter blink/NaN hold + gentle smoothing (prevents 0.5 snap during blinks).
+    float sumMm = 0.0f;
+    int validPupilCount = 0;
+    if (std::isfinite(in.nativeEye->leftPupil) &&
+        in.nativeEye->leftPupil > 0.5f && in.nativeEye->leftPupil < 12.0f &&
+        blinkL < 0.65f) {
+      sumMm += in.nativeEye->leftPupil;
+      ++validPupilCount;
+    }
+    if (std::isfinite(in.nativeEye->rightPupil) &&
+        in.nativeEye->rightPupil > 0.5f && in.nativeEye->rightPupil < 12.0f &&
+        blinkR < 0.65f) {
+      sumMm += in.nativeEye->rightPupil;
+      ++validPupilCount;
+    }
+    if (validPupilCount > 0) {
+      const float avgMm = sumMm / static_cast<float>(validPupilCount);
+      if (!hasPupil_) {
+        hasPupil_ = true;
+        filtPupilMm_ = avgMm;
+      } else {
+        filtPupilMm_ += ExpSmoothAlphaF(dt, 0.09f) * (avgMm - filtPupilMm_);
+      }
+    }
+    if (hasPupil_) {
+      out.gaze.hasDilation = true;
+      out.gaze.dilation = ClampF((filtPupilMm_ - 2.0f) / 6.0f, 0.0f, 1.0f);
+    }
+  } else if (in.nativeFresh && in.nativeEye != nullptr && in.nativeEye->decoded &&
+             in.nativeEye->hasGaze2D &&
+             std::isfinite(in.nativeEye->leftGazeX) && std::isfinite(in.nativeEye->leftGazeY) &&
+             std::isfinite(in.nativeEye->rightGazeX) && std::isfinite(in.nativeEye->rightGazeY)) {
+    blinkGazeHold_.Reset();
+    vergenceFilterInit_ = false;
+    out.gaze.leftValid = true;
+    out.gaze.rightValid = true;
+    out.gaze.leftX = ClampF(in.nativeEye->leftGazeX, -1.0f, 1.0f);
+    out.gaze.leftY = ClampF(in.nativeEye->leftGazeY, -1.0f, 1.0f);
+    out.gaze.rightX = ClampF(in.nativeEye->rightGazeX, -1.0f, 1.0f);
+    out.gaze.rightY = ClampF(in.nativeEye->rightGazeY, -1.0f, 1.0f);
+    hasValidGaze = true;
+  } else {
+    blinkGazeHold_.Reset();
+    vergenceFilterInit_ = false;
+  }
+
+  out.eyeValid = hasValidGaze || out.gaze.hasOpenness;
+  return out;
 }
 
 void MixDualSourceUe(
@@ -2674,12 +3284,14 @@ void FaceTrackingEngine::ProcessAndSendFrame(
       const bool useVec = (nativeEyeVec != nullptr && nativeEyeVec->hasRawVec);
       if (useVec) {
         if (!offHeadMuted) {
-          lrVec[0] = nativeEyeVec->leftVecUnity[0];
-          lrVec[1] = nativeEyeVec->leftVecUnity[1];
-          lrVec[2] = nativeEyeVec->leftVecUnity[2];
-          lrVec[3] = nativeEyeVec->rightVecUnity[0];
-          lrVec[4] = nativeEyeVec->rightVecUnity[1];
-          lrVec[5] = nativeEyeVec->rightVecUnity[2];
+          // Derive Unity +Z gaze rays from cooked/filtered EyeLeft/Right so /tracking/eye/LeftRightVec
+          // honors eyeSmoothing, gazeScale, gazeOffsetY, shapeRanges, and BlinkGazeHold consistently.
+          const float yawL = ClampF(Get(cooked, UeParam::EyeLeftX), -1.0f, 1.0f) * 45.0f;
+          const float pitchL = ClampF(Get(cooked, UeParam::EyeLeftY), -1.0f, 1.0f) * 45.0f;
+          const float yawR = ClampF(Get(cooked, UeParam::EyeRightX), -1.0f, 1.0f) * 45.0f;
+          const float pitchR = ClampF(Get(cooked, UeParam::EyeRightY), -1.0f, 1.0f) * 45.0f;
+          AnglesDegToUnityDir(yawL, pitchL, lrVec);
+          AnglesDegToUnityDir(yawR, pitchR, lrVec + 3);
         }
         const float vecEps = std::max(0.002f, tuning.deadband);
         bool changed = !hasSentNativeEye_ || !lastNativeWasVec_;
@@ -2879,6 +3491,8 @@ void FaceTrackingEngine::WorkerLoop() {
       lastPicoHookTry = now - std::chrono::seconds(5);
       lastLoggedPicoHooked = false;
       lastLoggedPicoDiag.clear();
+      hasConsumedPicoNative_ = false;
+      picoEyeProcessor_.Reset();
       workerHasPicoNativeEye_ = false;
       if (oscQueryRunning) {
         oscQuery_.Stop();
@@ -2948,6 +3562,8 @@ void FaceTrackingEngine::WorkerLoop() {
       lastPicoHookTry = now - std::chrono::seconds(5);
       lastLoggedPicoHooked = false;
       lastLoggedPicoDiag.clear();
+      hasConsumedPicoNative_ = false;
+      picoEyeProcessor_.Reset();
       workerHasPicoNativeEye_ = false;
     } else {
       if (!PicoSdkHook::IsInstalled() && (now - lastPicoHookTry) >= std::chrono::milliseconds(1500)) {
@@ -3101,6 +3717,7 @@ void FaceTrackingEngine::WorkerLoop() {
 
     bool anyNewFrame = false;
     bool vdGotFrame = false;
+    bool picoUdpGotFrame = false;
     auto pollInto = [&](SrcId id, bool enabled, auto&& fn) {
       if (!enabled) return;
       bool ev = false;
@@ -3116,6 +3733,8 @@ void FaceTrackingEngine::WorkerLoop() {
         if (id == SRC_VD) {
           lastVdFrame = frameNow;
           vdGotFrame = true;
+        } else if (id == SRC_PICO) {
+          picoUdpGotFrame = true;
         }
       }
     };
@@ -3135,6 +3754,7 @@ void FaceTrackingEngine::WorkerLoop() {
       uint64_t seq = 0;
       int64_t sampleMs = 0;
       bool sampleValid = false;
+      bool hasNewNative = false;
       {
         std::lock_guard<std::mutex> lk(picoNativeMu_);
         seq = picoNativeSeq_;
@@ -3142,6 +3762,7 @@ void FaceTrackingEngine::WorkerLoop() {
         sampleValid = latestPicoNativeValid_;
         if (seq != consumedPicoNativeSeq) {
           nativeSample = latestPicoNative_;
+          hasNewNative = true;
         }
       }
       const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -3149,31 +3770,52 @@ void FaceTrackingEngine::WorkerLoop() {
       picoNativeStreamAlive = sampleValid && sampleMs > 0 && (nowMs - sampleMs) <= 500;
       if (picoNativeStreamAlive) {
         steamVrGazeWasLive = true;
-      } else if (steamVrGazeWasLive && steamVrEyeForwardEnabled_.load(std::memory_order_acquire)) {
-        EmitSteamVrEyeGaze(PicoOpenVrGazeSample{});
-        steamVrGazeWasLive = false;
+      } else {
+        if (steamVrGazeWasLive && steamVrEyeForwardEnabled_.load(std::memory_order_acquire)) {
+          EmitSteamVrEyeGaze(PicoOpenVrGazeSample{});
+          steamVrGazeWasLive = false;
+        }
+        hasConsumedPicoNative_ = false;
+        picoEyeProcessor_.Reset();
+        workerHasPicoNativeEye_ = false;
       }
-      if (seq != consumedPicoNativeSeq) {
+      if (hasNewNative) {
         consumedPicoNativeSeq = seq;
-        EyeGazePair gp{};
-        if (PicoEyeSampleToGazePair(nativeSample, gp)) {
+        lastConsumedPicoNative_ = nativeSample;
+        hasConsumedPicoNative_ = true;
+      }
+      if (hasNewNative || (picoUdpGotFrame && picoNativeStreamAlive && hasConsumedPicoNative_)) {
+        const bool shapesFresh = hasLastPicoShapes_ && (nowMs - lastPicoShapesMs_) <= 500;
+        PicoSpaceProEyeInput eyeIn{};
+        eyeIn.nativeEye = &lastConsumedPicoNative_;
+        eyeIn.nativeFresh = picoNativeStreamAlive || hasNewNative;
+        eyeIn.picoShapes = shapesFresh ? &lastPicoShapes_ : nullptr;
+        eyeIn.shapesFresh = shapesFresh;
+        eyeIn.nowMs = nowMs;
+
+        const PicoSpaceProEyeOutput eyeOut = picoEyeProcessor_.Process(eyeIn);
+        if (eyeOut.eyeValid) {
           std::array<float, 52> baseShapes{};
-          if (hasLastPicoShapes_ && (nowMs - lastPicoShapesMs_) <= 1000) {
+          if (shapesFresh) {
             baseShapes = lastPicoShapes_;
           }
           std::array<float, kUeCount> nativeUe{};
-          MapPico52ToUe(baseShapes.data(), &gp, nativeUe);
+          MapPico52ToUe(baseShapes.data(), &eyeOut.gaze, nativeUe);
           slots[SRC_PICO_NATIVE].ue = nativeUe;
-          slots[SRC_PICO_NATIVE].eyeValid = gp.leftValid || gp.rightValid || gp.hasOpenness;
+          slots[SRC_PICO_NATIVE].eyeValid = true;
           slots[SRC_PICO_NATIVE].faceValid = false;
           slots[SRC_PICO_NATIVE].everReceived = true;
           slots[SRC_PICO_NATIVE].lastUpdate = frameNow;
-          workerPicoNativeEye_ = gp;
-          workerHasPicoNativeEye_ = gp.hasRawVec;
+          workerPicoNativeEye_ = eyeOut.gaze;
+          workerHasPicoNativeEye_ = eyeOut.gaze.hasRawVec;
           anyNewFrame = true;
+        } else {
+          slots[SRC_PICO_NATIVE].eyeValid = false;
+          workerHasPicoNativeEye_ = false;
         }
       }
     } else {
+      hasConsumedPicoNative_ = false;
       workerHasPicoNativeEye_ = false;
     }
     if (vdImmediateSignaled && !vdGotFrame) {
@@ -3208,8 +3850,10 @@ void FaceTrackingEngine::WorkerLoop() {
     else if (plan.effEye == "steamlink") chosenEye = isFreshEye(SRC_SL) ? SRC_SL : -1;
     else if (plan.effEye == "pico") chosenEye = isFreshEye(SRC_PICO) ? SRC_PICO : -1;
     else if (plan.effEye == "pico_space_pro") {
+      const bool nativeOwnsEye =
+          picoNativeStreamAlive && hasConsumedPicoNative_ && lastConsumedPicoNative_.etPicoAvailable;
       if (isFreshPicoNativeEye()) chosenEye = SRC_PICO_NATIVE;
-      else if (isFreshEye(SRC_PICO)) chosenEye = SRC_PICO;  // Fallback to UDP 29765 when SDK hook unavailable/stale
+      else if (!nativeOwnsEye && isFreshEye(SRC_PICO)) chosenEye = SRC_PICO;  // Fallback to UDP 29765 when SDK hook unavailable/stale
     }
     else if (plan.effEye == "mobile") chosenEye = pickFirst({SRC_LIVELINK, SRC_MEOWFACE}, isFreshEye);
     else if (plan.effEye == "etvr" || plan.effEye == "osc") chosenEye = isFreshEye(SRC_OSC) ? SRC_OSC : -1;

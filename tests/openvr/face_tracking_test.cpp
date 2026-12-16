@@ -1026,4 +1026,374 @@ TEST(PicoSpaceProTest, HardwareFaultGuardAndDiagnosticTelemetry) {
   EXPECT_TRUE(loggedPico);
 }
 
+PicoEyeVector MakePicoOpenVrDir(float yawDeg, float pitchDeg) {
+  constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+  const float y = yawDeg * kDegToRad;
+  const float p = pitchDeg * kDegToRad;
+  const float cp = std::cos(p);
+  return PicoEyeVector{true, std::sin(y) * cp, std::sin(p), -std::cos(y) * cp};
+}
+
+TEST(PicoSpaceProTest, AnalogEyelidFusionPreservesPeekingOverBinaryNativeOpenness) {
+  constexpr size_t kBlinkL = 28;
+  constexpr size_t kBlinkR = 38;
+
+  PicoSpaceProEyeProcessor proc;
+  PicoEyeSample native{};
+  native.decoded = true;
+  native.etPicoAvailable = true;
+  native.combinedVector = MakePicoOpenVrDir(5.0f, 0.0f);
+  native.leftVector = native.combinedVector;
+  native.rightVector = native.combinedVector;
+  native.leftPupil = 4.5f;
+  native.rightPupil = 4.5f;
+
+  // 1) Sleeping closed (UDP 29765 blink=0.94 -> raw open=0.06 <= 0.06 floor -> cleanly 0.0)
+  std::array<float, 52> shapes{};
+  shapes[kBlinkL] = 0.94f;
+  shapes[kBlinkR] = 0.94f;
+  native.leftOpenness = 0.0f;
+  native.rightOpenness = 0.0f;
+  auto closedOut = proc.Process(PicoSpaceProEyeInput{&native, true, &shapes, true, 1000});
+  EXPECT_TRUE(closedOut.eyeValid);
+  EXPECT_TRUE(closedOut.gaze.hasOpenness);
+  EXPECT_NEAR(closedOut.gaze.leftOpen, 0.0f, 1e-4f);
+  EXPECT_NEAR(closedOut.gaze.rightOpen, 0.0f, 1e-4f);
+
+  // 2) Slightly peeking while sleeping: UDP 29765 reports analog blink=0.75 (25% raw open),
+  //    while native protobuf jumps straight to binary 1.0 -> MUST stay ~0.20 (NOT snap to 1.0!).
+  shapes[kBlinkL] = 0.75f;
+  shapes[kBlinkR] = 0.75f;
+  native.leftOpenness = 1.0f;
+  native.rightOpenness = 1.0f;
+  PicoSpaceProEyeOutput peekOut{};
+  for (int i = 1; i <= 10; ++i) {
+    peekOut = proc.Process(PicoSpaceProEyeInput{&native, true, &shapes, true, 1000 + i * 11});
+  }
+  EXPECT_TRUE(peekOut.eyeValid);
+  EXPECT_GT(peekOut.gaze.leftOpen, 0.15f);
+  EXPECT_LT(peekOut.gaze.leftOpen, 0.25f);
+  EXPECT_NEAR(peekOut.gaze.leftOpen, peekOut.gaze.rightOpen, 1e-4f);
+
+  // 3) Monotonic continuous progression across partial openness levels despite native staying 1.0
+  float prevOpen = peekOut.gaze.leftOpen;
+  int64_t t = 1200;
+  for (float blink : {0.55f, 0.35f, 0.15f, 0.0f}) {
+    shapes[kBlinkL] = blink;
+    shapes[kBlinkR] = blink;
+    PicoSpaceProEyeOutput o{};
+    for (int step = 0; step < 8; ++step) {
+      t += 11;
+      o = proc.Process(PicoSpaceProEyeInput{&native, true, &shapes, true, t});
+    }
+    EXPECT_GT(o.gaze.leftOpen, prevOpen + 0.10f);
+    prevOpen = o.gaze.leftOpen;
+  }
+  EXPECT_GT(prevOpen, 0.98f);
+
+  // 4) Native-only fallback when UDP 29765 is offline (shapesFresh = false) still uses native openness
+  PicoSpaceProEyeProcessor nativeOnlyProc;
+  native.leftOpenness = 0.0f;
+  native.rightOpenness = 1.0f;
+  auto nativeOnly = nativeOnlyProc.Process(PicoSpaceProEyeInput{&native, true, nullptr, false, 1000});
+  EXPECT_TRUE(nativeOnly.eyeValid);
+  EXPECT_TRUE(nativeOnly.gaze.hasOpenness);
+  EXPECT_NEAR(nativeOnly.gaze.leftOpen, 0.0f, 1e-4f);
+  EXPECT_NEAR(nativeOnly.gaze.rightOpen, 1.0f, 1e-4f);
+}
+
+TEST(PicoSpaceProTest, WinkCollapseLatchAndUnilateralPeeking) {
+  constexpr size_t kBlinkL = 28;
+  constexpr size_t kBlinkR = 38;
+
+  PicoSpaceProEyeProcessor proc;
+  PicoEyeSample native{};
+  native.decoded = true;
+  native.etPicoAvailable = true;
+  native.leftOpenness = 1.0f;
+  native.rightOpenness = 1.0f;
+  native.leftVector = MakePicoOpenVrDir(-35.0f, -30.0f);   // garbage behind shut left eyelid
+  native.rightVector = MakePicoOpenVrDir(15.0f, 4.0f);     // clean open right eye
+  native.combinedVector = MakePicoOpenVrDir(-10.0f, -15.0f);
+
+  std::array<float, 52> shapes{};
+  // Clean left wink (L=0.85, R=0.08) -> arms latch & borrows open right eye (+X)
+  shapes[kBlinkL] = 0.85f;
+  shapes[kBlinkR] = 0.08f;
+  auto w1 = proc.Process(PicoSpaceProEyeInput{&native, true, &shapes, true, 1000});
+  EXPECT_TRUE(w1.eyeValid);
+  EXPECT_LT(w1.gaze.leftOpen, 0.12f);
+  EXPECT_GT(w1.gaze.rightOpen, 0.90f);
+  EXPECT_GT(w1.gaze.leftX, 0.25f);   // Borrowed open right eye (+15 deg -> +0.333)
+  EXPECT_GT(w1.gaze.rightX, 0.25f);
+  EXPECT_GT(w1.gaze.leftVecUnity[0], 0.20f);
+
+  // Open eye looks toward FOV edge -> PICO collapses to symmetric (0.48, 0.50): latch holds wink!
+  shapes[kBlinkL] = 0.48f;
+  shapes[kBlinkR] = 0.50f;
+  auto w2 = proc.Process(PicoSpaceProEyeInput{&native, true, &shapes, true, 1011});
+  EXPECT_LT(w2.gaze.leftOpen, 0.15f);
+  EXPECT_GT(w2.gaze.rightOpen, 0.88f);
+
+  // Real double-blink (0.88, 0.86) releases latch immediately
+  shapes[kBlinkL] = 0.88f;
+  shapes[kBlinkR] = 0.86f;
+  auto w3 = proc.Process(PicoSpaceProEyeInput{&native, true, &shapes, true, 1022});
+  EXPECT_LT(w3.gaze.leftOpen, 0.15f);
+  EXPECT_LT(w3.gaze.rightOpen, 0.30f);
+
+  // After release, symmetric half-open (0.48, 0.50) passes through symmetrically (latch disarmed)
+  shapes[kBlinkL] = 0.48f;
+  shapes[kBlinkR] = 0.50f;
+  PicoSpaceProEyeOutput w4{};
+  for (int i = 1; i <= 8; ++i) {
+    w4 = proc.Process(PicoSpaceProEyeInput{&native, true, &shapes, true, 1022 + i * 11});
+  }
+  EXPECT_NEAR(w4.gaze.leftOpen, w4.gaze.rightOpen, 0.05f);
+  EXPECT_GT(w4.gaze.leftOpen, 0.40f);
+  EXPECT_LT(w4.gaze.leftOpen, 0.55f);
+
+  // Unilateral peeking while sleeping: left closed (0.94), right slightly peeking (0.70 -> ~0.26 open)
+  PicoSpaceProEyeProcessor peekProc;
+  shapes[kBlinkL] = 0.94f;
+  shapes[kBlinkR] = 0.70f;
+  auto uniPeek = peekProc.Process(PicoSpaceProEyeInput{&native, true, &shapes, true, 1000});
+  EXPECT_TRUE(uniPeek.eyeValid);
+  EXPECT_NEAR(uniPeek.gaze.leftOpen, 0.0f, 1e-4f);
+  EXPECT_GT(uniPeek.gaze.rightOpen, 0.20f);
+  EXPECT_LT(uniPeek.gaze.rightOpen, 0.30f);
+  // Peeking right eye (+15 deg) drives gaze instead of closed left eye garbage (-35 deg)
+  EXPECT_GT(uniPeek.gaze.leftX, 0.25f);
+  EXPECT_GT(uniPeek.gaze.rightX, 0.25f);
+}
+
+TEST(PicoSpaceProTest, BinocularDivergenceClampEpipolarAlignmentAndPupilHold) {
+  constexpr size_t kBlinkL = 28;
+  constexpr size_t kBlinkR = 38;
+
+  // 1) Divergent wall-eye + vertical mismatch -> clamped parallel & epipolar aligned
+  PicoSpaceProEyeProcessor proc;
+  PicoEyeSample wallEye{};
+  wallEye.decoded = true;
+  wallEye.etPicoAvailable = true;
+  wallEye.combinedVector = MakePicoOpenVrDir(0.0f, 2.0f);
+  wallEye.leftVector = MakePicoOpenVrDir(-5.0f, 8.0f);
+  wallEye.rightVector = MakePicoOpenVrDir(5.0f, -6.0f);
+  wallEye.leftOpenness = 1.0f;
+  wallEye.rightOpenness = 1.0f;
+  wallEye.leftPupil = 5.0f;   // (5 - 2) / 6 = 0.50
+  wallEye.rightPupil = 5.0f;
+
+  std::array<float, 52> openShapes{};
+  auto cleaned = proc.Process(PicoSpaceProEyeInput{&wallEye, true, &openShapes, true, 1000});
+  EXPECT_TRUE(cleaned.eyeValid);
+  EXPECT_GE(cleaned.gaze.leftX, cleaned.gaze.rightX - 1e-4f);
+  EXPECT_NEAR(cleaned.gaze.leftY, cleaned.gaze.rightY, 1e-5f);
+  EXPECT_TRUE(cleaned.gaze.hasDilation);
+  EXPECT_NEAR(cleaned.gaze.dilation, 0.50f, 1e-4f);
+
+  // 2) Blink with NaN pupils holds prior pupil dilation instead of snapping/dropping
+  PicoEyeSample blinkNan = wallEye;
+  blinkNan.leftPupil = std::numeric_limits<float>::quiet_NaN();
+  blinkNan.rightPupil = std::numeric_limits<float>::quiet_NaN();
+  blinkNan.leftOpenness = 0.0f;
+  blinkNan.rightOpenness = 0.0f;
+  std::array<float, 52> closedShapes{};
+  closedShapes[kBlinkL] = 0.94f;
+  closedShapes[kBlinkR] = 0.94f;
+  auto heldPupil = proc.Process(PicoSpaceProEyeInput{&blinkNan, true, &closedShapes, true, 1011});
+  EXPECT_TRUE(heldPupil.gaze.hasDilation);
+  EXPECT_NEAR(heldPupil.gaze.dilation, 0.50f, 1e-4f);
+
+  // 3) True near convergence (left=+5 deg inward, right=-5 deg inward) is preserved
+  PicoSpaceProEyeProcessor nearProc;
+  PicoEyeSample nearEye{};
+  nearEye.decoded = true;
+  nearEye.etPicoAvailable = true;
+  nearEye.combinedVector = MakePicoOpenVrDir(0.0f, 0.0f);
+  nearEye.leftVector = MakePicoOpenVrDir(5.0f, 0.0f);
+  nearEye.rightVector = MakePicoOpenVrDir(-5.0f, 0.0f);
+  nearEye.leftOpenness = 1.0f;
+  nearEye.rightOpenness = 1.0f;
+  auto nearOut = nearProc.Process(PicoSpaceProEyeInput{&nearEye, true, &openShapes, true, 1000});
+  EXPECT_TRUE(nearOut.eyeValid);
+  EXPECT_GT(nearOut.gaze.leftX, nearOut.gaze.rightX + 0.15f);
+  EXPECT_GT(nearOut.gaze.leftVecUnity[0], nearOut.gaze.rightVecUnity[0] + 0.10f);
+}
+
+TEST(PicoSpaceProTest, BlinkGazeHoldBellRollbackSleepReleaseAndHalfLidRelease) {
+  BlinkGazeHoldFilter hold;
+
+  // Steady open fixation at (12 deg, 4 deg)
+  int64_t t = 1000;
+  for (int i = 0; i < 10; ++i) {
+    auto r = hold.Process(t, 0.95f, true, true, 12.0f, 4.0f, 1.0f, true, 0.22f);
+    EXPECT_FALSE(r.holding);
+    EXPECT_NEAR(r.yawDeg, 12.0f, 1e-4f);
+    EXPECT_NEAR(r.pitchDeg, 4.0f, 1e-4f);
+    t += 11;
+  }
+
+  // Pre-blink partial dip with Bell's phenomenon upward spike (+22 deg), then fast drop (0.95 -> 0.45)
+  hold.Process(t, 0.68f, true, true, 12.0f, 22.0f, 1.0f, true, 0.22f);
+  t += 11;
+  auto heldFast = hold.Process(t, 0.45f, true, true, 12.0f, 28.0f, 1.0f, true, 0.22f);
+  EXPECT_TRUE(heldFast.holding);
+  EXPECT_NEAR(heldFast.yawDeg, 12.0f, 0.5f);
+  EXPECT_NEAR(heldFast.pitchDeg, 4.0f, 0.5f);  // Rolled back BEFORE +22 deg Bell spike!
+  t += 11;
+
+  // Deep closed blink with garbage gaze
+  auto heldDeep = hold.Process(t, 0.05f, true, true, -20.0f, -35.0f, 0.0f, true, 0.22f);
+  EXPECT_TRUE(heldDeep.holding);
+  EXPECT_NEAR(heldDeep.pitchDeg, 4.0f, 0.5f);
+
+  // Reopen still rebounding (+18 deg) -> stays held during 60ms recover window
+  t += 22;
+  auto reopenEarly = hold.Process(t, 0.95f, true, true, 12.0f, 18.0f, 1.0f, true, 0.22f);
+  EXPECT_TRUE(reopenEarly.holding);
+  EXPECT_NEAR(reopenEarly.pitchDeg, 4.0f, 0.5f);
+
+  // Rebound returns within 2.5 deg after >= 60ms -> transitions to 60ms smooth blend
+  t += 70;
+  auto releaseStart = hold.Process(t, 0.95f, true, true, 13.0f, 5.0f, 1.0f, true, 0.22f);
+  EXPECT_TRUE(releaseStart.blending);
+  t += 30;
+  auto midBlend = hold.Process(t, 0.95f, true, true, 22.0f, 5.0f, 1.0f, true, 0.22f);
+  EXPECT_TRUE(midBlend.blending);
+  EXPECT_GT(midBlend.yawDeg, 14.0f);
+  EXPECT_LT(midBlend.yawDeg, 20.0f);
+  t += 40;
+  auto postBlend = hold.Process(t, 0.95f, true, true, 22.0f, 5.0f, 1.0f, true, 0.22f);
+  EXPECT_FALSE(postBlend.holding);
+  EXPECT_FALSE(postBlend.blending);
+  EXPECT_NEAR(postBlend.yawDeg, 22.0f, 0.1f);
+
+  // Intentional half-lidded squint (0.95 -> 0.45 held without deep-closing): releases in ~170ms (not 1.5s!)
+  t += 20;
+  auto squintStart = hold.Process(t, 0.45f, true, true, 5.0f, -2.0f, 0.5f, true, 0.22f);
+  EXPECT_TRUE(squintStart.holding);
+  for (int i = 0; i < 16; ++i) {
+    t += 11;  // 16 * 11 = 176ms >= 170ms
+    hold.Process(t, 0.45f, true, true, 5.0f, -2.0f, 0.5f, true, 0.22f);
+  }
+  t += 70;
+  auto squintLive = hold.Process(t, 0.45f, true, true, -8.0f, -4.0f, 0.5f, true, 0.22f);
+  EXPECT_FALSE(squintLive.holding);
+  EXPECT_NEAR(squintLive.yawDeg, -8.0f, 0.2f);
+
+  // Long-close sleeping timeout (> 1500ms) releases hold and blocks re-trigger until reopened
+  t += 20;
+  hold.Process(t, 0.95f, true, true, -10.0f, 3.0f, 0.5f, true, 0.22f);
+  t += 11;
+  auto sleepStart = hold.Process(t, 0.05f, true, true, 5.0f, -20.0f, 0.0f, true, 0.22f);
+  EXPECT_TRUE(sleepStart.holding);
+  EXPECT_NEAR(sleepStart.yawDeg, -10.0f, 0.5f);
+  t += 1600;
+  auto sleepReleased = hold.Process(t, 0.05f, true, true, 5.0f, -20.0f, 0.0f, true, 0.22f);
+  EXPECT_FALSE(sleepReleased.holding);
+  EXPECT_NEAR(sleepReleased.yawDeg, 5.0f, 0.1f);
+  t += 20;
+  auto staysBlocked = hold.Process(t, 0.05f, true, true, 8.0f, -15.0f, 0.0f, true, 0.22f);
+  EXPECT_FALSE(staysBlocked.holding);
+  EXPECT_NEAR(staysBlocked.yawDeg, 8.0f, 0.1f);
+}
+
+TEST(FaceTrackingTypesTest, SmoothEyeLidExpandedSqueezeTransition) {
+  auto evalSqueeze = [](float open, float squint) {
+    std::array<float, kUeCount> ue{};
+    ue.fill(0.0f);
+    ue[static_cast<size_t>(UeParam::EyeOpennessLeft)] = open;
+    ue[static_cast<size_t>(UeParam::EyeOpennessRight)] = open;
+    ue[static_cast<size_t>(UeParam::EyeSquintLeft)] = squint;
+    ue[static_cast<size_t>(UeParam::EyeSquintRight)] = squint;
+    FinalizeDerivedUeParams(ue);
+    return ue[static_cast<size_t>(UeParam::EyeLidExpandedSqueezeLeft)];
+  };
+
+  // Peeking at 25% open stays positive even when squinting
+  EXPECT_GT(evalSqueeze(0.25f, 0.6f), 0.15f);
+  // No sudden jump across the old open=0.08 threshold
+  const float above = evalSqueeze(0.09f, 0.6f);
+  const float below = evalSqueeze(0.07f, 0.6f);
+  EXPECT_LT(std::fabs(above - below), 0.20f);
+  // Fully closed reaches -squint cleanly
+  EXPECT_NEAR(evalSqueeze(0.0f, 0.6f), -0.6f, 1e-4f);
+}
+
+TEST(PicoSpaceProTest, SleepingWithZeroGazeVectorsKeepsEyelidsClosed) {
+  constexpr size_t kBlinkL = 28;
+  constexpr size_t kBlinkR = 38;
+  PicoSpaceProEyeProcessor proc;
+
+  // Case 1: Headset resumes while user already has eyes shut and PICO zeroes gaze vectors.
+  PicoEyeSample zeroSleep{};
+  zeroSleep.decoded = true;
+  zeroSleep.etPicoAvailable = true;
+  zeroSleep.leftOpenness = 0.0f;
+  zeroSleep.rightOpenness = 0.0f;
+  // leftVector/rightVector/combinedVector remain default invalid (0,0,0).
+
+  std::array<float, 52> shapes{};
+  shapes[kBlinkL] = 0.95f;
+  shapes[kBlinkR] = 0.95f;
+
+  PicoSpaceProEyeInput in{};
+  in.nativeEye = &zeroSleep;
+  in.nativeFresh = true;
+  in.picoShapes = &shapes;
+  in.shapesFresh = true;
+  in.nowMs = 1000;
+
+  auto out = proc.Process(in);
+  EXPECT_TRUE(out.eyeValid);
+  EXPECT_TRUE(out.gaze.hasOpenness);
+  EXPECT_NEAR(out.gaze.leftOpen, 0.0f, 0.01f);
+  EXPECT_NEAR(out.gaze.rightOpen, 0.0f, 0.01f);
+
+  // Case 2: User was awake, then sleeps > 1.5s (past BlinkGazeHold kMaxHoldMs) with zero gaze vectors.
+  PicoEyeSample awake = zeroSleep;
+  awake.leftOpenness = 1.0f;
+  awake.rightOpenness = 1.0f;
+  awake.combinedVector = MakePicoOpenVrDir(0.0f, 0.0f);
+  awake.leftVector = awake.combinedVector;
+  awake.rightVector = awake.combinedVector;
+  shapes[kBlinkL] = 0.05f;
+  shapes[kBlinkR] = 0.05f;
+  in.nativeEye = &awake;
+  for (int i = 0; i < 6; ++i) {
+    in.nowMs += 11;
+    out = proc.Process(in);
+  }
+  EXPECT_TRUE(out.eyeValid);
+  EXPECT_GT(out.gaze.leftOpen, 0.90f);
+
+  // Now sleep for > 2 seconds with zeroed native gaze vectors.
+  shapes[kBlinkL] = 0.95f;
+  shapes[kBlinkR] = 0.95f;
+  in.nativeEye = &zeroSleep;
+  for (int i = 0; i < 200; ++i) {
+    in.nowMs += 11;
+    out = proc.Process(in);
+    EXPECT_TRUE(out.eyeValid);
+  }
+  EXPECT_TRUE(out.gaze.hasOpenness);
+  EXPECT_NEAR(out.gaze.leftOpen, 0.0f, 0.01f);
+  EXPECT_NEAR(out.gaze.rightOpen, 0.0f, 0.01f);
+
+  // Slightly peek open while still half-asleep -> immediately reflects intermediate openness (not 0 or 1)!
+  shapes[kBlinkL] = 0.72f;
+  shapes[kBlinkR] = 0.72f;
+  in.nativeEye = &awake;  // native openness jumps binary to 1.0
+  for (int i = 0; i < 8; ++i) {
+    in.nowMs += 11;
+    out = proc.Process(in);
+  }
+  EXPECT_TRUE(out.eyeValid);
+  EXPECT_GT(out.gaze.leftOpen, 0.15f);
+  EXPECT_LT(out.gaze.leftOpen, 0.35f);
+  EXPECT_GT(out.gaze.rightOpen, 0.15f);
+  EXPECT_LT(out.gaze.rightOpen, 0.35f);
+}
+
 }  // namespace

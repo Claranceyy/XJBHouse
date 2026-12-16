@@ -131,6 +131,116 @@ bool DecodeMeowFaceUdpPacket(
 // Pure physical normalization (zero expressive enhancement or smoothing).
 bool PicoEyeSampleToGazePair(const PicoEyeSample& sample, EyeGazePair& out);
 
+// History-backed blink gaze hold & rebound handoff stabilizer for avatar/OSC eye gaze.
+// Suppresses Bell's phenomenon upward spikes during blink entry/exit with hysteresis,
+// fast-drop rollback, 60 ms rebound blend, 1500 ms long-close sleep release, and
+// 160 ms intentional half-lidded release (never freezes gaze when squinting/peeking).
+class BlinkGazeHoldFilter {
+ public:
+  static constexpr size_t kHistory = 64;
+
+  struct Result {
+    bool holding = false;
+    bool blending = false;
+    bool hasOutput = false;
+    float yawDeg = 0.0f;
+    float pitchDeg = 0.0f;
+    float vergenceHalfDeg = 0.0f;
+  };
+
+  void Reset();
+
+  Result Process(
+      int64_t nowMs,
+      float openness,
+      bool hasOpenness,
+      bool hasLiveGaze,
+      float liveYawDeg,
+      float livePitchDeg,
+      float liveVergenceHalfDeg,
+      bool enabled = true,
+      float blinkEnterThreshold = 0.22f);
+
+ private:
+  struct Sample {
+    int64_t tsMs = 0;
+    float openness = 1.0f;
+    bool valid = false;
+    float yawDeg = 0.0f;
+    float pitchDeg = 0.0f;
+    float vergenceHalfDeg = 0.0f;
+  };
+
+  void Push(const Sample& sample);
+  float MaxOpenness(int64_t nowMs, int64_t windowMs) const;
+  const Sample* LastOpen(float floorOpenness) const;
+
+  std::array<Sample, kHistory> history_{};
+  size_t head_ = 0;
+  size_t count_ = 0;
+
+  bool holding_ = false;
+  bool everDeepClosed_ = false;
+  int64_t holdStartMs_ = 0;
+  int64_t reopenMs_ = 0;
+  float heldBaseline_ = 1.0f;
+  bool blocked_ = false;
+  Sample held_{};
+
+  bool blending_ = false;
+  int64_t blendStartMs_ = 0;
+  Sample blendFrom_{};
+};
+
+// Stateful PICO Space Pro eye fusion & stabilizer for OSC / VRChat / UI output
+// (SteamVR OpenVR `/eyetracking` ETFR passthrough remains pure 1:1 native).
+// Fuses UDP 29765 smooth analog EyeBlinkL/R (eliminating native protobuf 0/1 quantization)
+// with native 3D binocular gaze, wink symmetric-collapse latch, divergence clamp,
+// epipolar pitch alignment, single-eye gaze borrowing, blink gaze hold, and pupil NaN hold.
+struct PicoSpaceProEyeInput {
+  const PicoEyeSample* nativeEye = nullptr;
+  bool nativeFresh = false;
+  const std::array<float, 52>* picoShapes = nullptr;
+  bool shapesFresh = false;
+  int64_t nowMs = 0;
+};
+
+struct PicoSpaceProEyeOutput {
+  bool eyeValid = false;
+  EyeGazePair gaze{};
+  bool holdingBlinkGaze = false;
+};
+
+class PicoSpaceProEyeProcessor {
+ public:
+  void Reset();
+  PicoSpaceProEyeOutput Process(const PicoSpaceProEyeInput& in);
+
+ private:
+  void ResetTemporalState();
+
+  bool hasTime_ = false;
+  int64_t lastNowMs_ = 0;
+
+  // PICO Wink symmetric-collapse latch + asymmetric fast-close / smooth-open eyelid filter
+  bool blinkInit_ = false;
+  float filtBlinkL_ = 0.0f;
+  float filtBlinkR_ = 0.0f;
+  bool winkLatchArmed_ = false;
+  float latchedBlinkL_ = 0.0f;
+  float latchedBlinkR_ = 0.0f;
+
+  // 3D gaze blink-hold & smooth vergence state
+  BlinkGazeHoldFilter blinkGazeHold_{};
+  float lastGeomVergenceHalfDeg_ = 0.0f;
+  bool vergenceFilterInit_ = false;
+  float filtVergenceHalfDeg_ = 0.0f;
+
+  // Pupil diameter blink/NaN hold + smoothing
+  bool hasPupil_ = false;
+  float filtPupilMm_ = 4.0f;
+};
+
 // Combines an optional eye-region UE snapshot with an optional face/mouth UE snapshot.
 void MixDualSourceUe(
     const std::array<float, kUeCount>* eyeUe,
@@ -423,6 +533,9 @@ class FaceTrackingEngine {
   bool latestPicoNativeValid_ = false;
   int64_t latestPicoNativeMs_ = 0;
   uint64_t picoNativeSeq_ = 0;
+  PicoEyeSample lastConsumedPicoNative_{};
+  bool hasConsumedPicoNative_ = false;
+  PicoSpaceProEyeProcessor picoEyeProcessor_{};
   EyeGazePair workerPicoNativeEye_{};
   bool workerHasPicoNativeEye_ = false;
 
