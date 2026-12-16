@@ -42,6 +42,7 @@ constexpr double kSteadyFullWeightLinMps = 0.50;
 constexpr double kSteadyZeroWeightLinMps = 1.10;
 constexpr double kContinuousCorrectionIntervalSec = 0.100;
 constexpr double kContinuousCorrectionMaxGapSec = 0.075;
+constexpr double kOutlierMaxObservationGapSec = 0.150;  // Allow missed ticks at ~30 Hz, not unobserved hold time.
 constexpr double kContinuousCorrectionMaxPositionDeltaM = 0.020;
 constexpr double kContinuousCorrectionMaxAngleDeltaRad = 2.0 * kDegToRad;
 
@@ -849,6 +850,7 @@ void SpaceCalibrator::ResetContinuousRuntimeState() {
   recenterCandidateY_ = Eigen::Isometry3d::Identity();
   wasDisconnected_ = false;
   wasCoasting_ = false;
+  wasHmdUnavailable_ = false;
   recoveryReadyAt_ = -1e300;
   hasLastStepPose_ = false;
   lastStepTime_ = -1e300;
@@ -861,6 +863,7 @@ void SpaceCalibrator::ResetContinuousRuntimeState() {
   hasOutlierCandidate_ = false;
   outlierCandidateY_ = Eigen::Isometry3d::Identity();
   outlierStableSince_ = -1e300;
+  outlierLastSampleTime_ = -1e300;
   hostRecenterPending_ = false;
   hostRecenterUntil_ = -1e300;
   continuousCorrection_.reset();
@@ -1581,7 +1584,11 @@ void SpaceCalibrator::Step(double now,
     const CalibTargetPose* tgt = findTarget(contTrackerSerial_);
     if (!hmd || !hmd->connected || !hmd->valid || !IsFiniteIsometry(hmd->rawFromRef)) {
       continuousCorrection_.reset();
+      if (instantAligned_) wasHmdUnavailable_ = true;
       hasLastStepPose_ = false;
+      // Never infer a host recenter by comparing poses across lost HMD tracking.
+      hasGoodAnchor_ = false;
+      hasOutlierCandidate_ = false;
       recenterCalmFrames_ = 0;
       recenterFromHmd_ = false;
       liveOffsetMm_.reset();
@@ -1625,11 +1632,12 @@ void SpaceCalibrator::Step(double now,
     }
 
     coastingFrozen_ = false;
-    if (wasDisconnected_ || wasCoasting_) {
-      const double warmupSec = wasDisconnected_ ? kReconnectWarmupSec : kCoastingWarmupSec;
+    if (wasDisconnected_ || wasCoasting_ || wasHmdUnavailable_) {
+      const double warmupSec = (wasDisconnected_ || wasHmdUnavailable_) ? kReconnectWarmupSec : kCoastingWarmupSec;
       recoveryReadyAt_ = std::max(recoveryReadyAt_, now + warmupSec);
       wasDisconnected_ = false;
       wasCoasting_ = false;
+      wasHmdUnavailable_ = false;
       hasLastStepPose_ = false;
       recenterCalmFrames_ = 0;
       recenterFromHmd_ = false;
@@ -1740,7 +1748,7 @@ void SpaceCalibrator::Step(double now,
       lastGoodTargetWorld_ = tgt->worldFromTarget;
     };
 
-    // 断连重连（BOOTSTRAPPED -> CALIBRATED）或遮挡恢复后的光学热身门控：冻结 y_ 等待光学位姿彻底稳定
+    // 追踪器断连/遮挡或 HMD 丢追恢复后的热身：冻结 y_，且不把热身位姿存为可靠锚点。
     if (instantAligned_ && hasCalibration_ && now < recoveryReadyAt_) {
       recordStepPose();
       const Eigen::Vector3d currentMapped = (y_ * tgt->worldFromTarget).translation();
@@ -1857,7 +1865,9 @@ void SpaceCalibrator::Step(double now,
       recenterFromHmd_ = false;
       const bool rigidStepOk =
           !haveRecentStep || (std::abs(stepRotA - stepRotB) < 5.0 * kDegToRad && stepPosB < 0.10);
-      if (!hasOutlierCandidate_) {
+      const double observationGap = now - outlierLastSampleTime_;
+      outlierLastSampleTime_ = now;
+      if (!hasOutlierCandidate_ || !(observationGap > 0.0 && observationGap <= kOutlierMaxObservationGapSec)) {
         hasOutlierCandidate_ = true;
         outlierCandidateY_ = yInst;
         outlierStableSince_ = now;
