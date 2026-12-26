@@ -44,17 +44,20 @@ void AngleAxisRotate(const T aa[3], const T p[3], T out[3]) {
   }
 }
 
-// CStateTimestep (0x34bbb0): constant acceleration / angular velocity propagation.
+// Only the motion prefix (position through angular velocity) participates in
+// propagation. All later states are carried through unchanged.
+constexpr int kMotionSize = kOmega + 3;
+
 template <typename T>
-void StateTimestep(const T* x, double dtPos, double dtRot, T* out) {
+void MotionTimestep(const T* x, double dtPos, double dtRot, T* out) {
   using std::cos;
   using std::sin;
   using std::sqrt;
-  for (int i = 0; i < kStateSize; i++) out[i] = x[i];
   for (int i = 0; i < 3; i++) {
     out[kPos + i] = (dtPos * 0.5 * x[kAcc + i] + x[kVel + i]) * dtPos + x[kPos + i];
     out[kVel + i] = dtPos * x[kAcc + i] + x[kVel + i];
     out[kAcc + i] = x[kAcc + i];
+    out[kOmega + i] = x[kOmega + i];
   }
   T wx = dtRot * x[13], wy = dtRot * x[14], wz = dtRot * x[15];
   T n2 = wx * wx + wy * wy + wz * wz;
@@ -72,6 +75,13 @@ void StateTimestep(const T* x, double dtPos, double dtRot, T* out) {
   out[10] = qw * wx + qx * c + (qy * wz - qz * wy);
   out[11] = qw * wy + qy * c + (qz * wx - qx * wz);
   out[12] = wz * qw + wy * qx + (c * qz - wx * qy);
+}
+
+// CStateTimestep (0x34bbb0): constant acceleration / angular velocity propagation.
+template <typename T>
+void StateTimestep(const T* x, double dtPos, double dtRot, T* out) {
+  MotionTimestep(x, dtPos, dtRot, out);
+  for (int i = kMotionSize; i < kStateSize; i++) out[i] = x[i];
 }
 
 // CQuaternionNormalizer (0x349f60)

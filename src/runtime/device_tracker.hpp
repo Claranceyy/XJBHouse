@@ -28,6 +28,7 @@
 #include "lh/session.hpp"
 #include "room_map.hpp"
 #include "room_solver.hpp"
+#include "used_light_history.hpp"
 #include "tracking/lighthouse_direct.hpp"
 #include "tracking/tracking_source.hpp"
 
@@ -166,7 +167,8 @@ class DeviceTracker {
   // Runs queued IMU and optical work after the session has processed base identities.
   void Process();
 
-  TrackerOutput Output() const;
+  // Borrowed until the next Process(). Session readers hold the session lock.
+  const TrackerOutput& Output() const { return output_; }
   // TDM/disambiguator counters for diagnostics (no effect on tracking).
   const lh::tdm::TdmStats& SourceStats() const { return source_.Stats(); }
   uint64_t FramesHandled() const { return framesHandled_; }
@@ -301,7 +303,7 @@ class DeviceTracker {
   double lastReacquireAt_ = -1e300;        // Now() of that reacquire
   double reacquireBlockedUntil_ = -1e300;  // Now() before which another is not even queued
   int reacquireBurst_ = 0;                 // reacquires since the tracker last settled
-  std::map<uint32_t, std::deque<std::pair<double, int>>> recentUsed_;  // (sync time, sensors) of used frames, 0.5 s
+  std::map<uint32_t, UsedLightHistory> recentUsed_;
   std::optional<double> switchedAt_;
   double handedOverAt_ = -1e9;       // the last switch of primary base: its correction glides (UpdateOutput)
   double coastRecoveredAt_ = -1e9;   // the last exit from >kCoastAfter darkness: its correction glides
@@ -312,7 +314,13 @@ class DeviceTracker {
   bool lh2_ = false;        // LH2 ("sync on beam") optical frames seen on this tracker
   double sweepInterval_ = 1.0 / 60;  // of the last frame's base
   double inertialLag_ = 0.12;  // s behind the newest IMU sample the filter may advance without light
-  TrackerOutput output_, lastRaw_;
+  TrackerOutput output_;
+  // Smoothing needs the previous motion, not its per-base diagnostic vectors.
+  struct RawMotion {
+    double deviceTime = 0;
+    Eigen::Isometry3d worldFromImu = Eigen::Isometry3d::Identity();
+    Eigen::Vector3d velocity = Eigen::Vector3d::Zero(), angularVelocity = Eigen::Vector3d::Zero();
+  } lastRaw_;
   double lastSmoothAt_ = 0;  // Now() of the last smoothed output
   bool haveSmooth_ = false;
   Eigen::Vector3d offsetP_ = Eigen::Vector3d::Zero();

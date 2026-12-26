@@ -337,9 +337,13 @@ void TelemetryServer::SetSettings(std::string text) {
 }
 
 std::vector<TelemetryServer::Command> TelemetryServer::TakeCommands() {
+  // Keep idle pose submissions independent of the socket and JSON work under
+  // mutex_. Both changes to the hint are serialized with the queue itself.
+  if (!commandsPending_.load(std::memory_order_acquire)) return {};
   std::lock_guard lock(mutex_);
   std::vector<Command> out;
   out.swap(commands_);
+  commandsPending_.store(false, std::memory_order_release);
   return out;
 }
 
@@ -421,6 +425,7 @@ void TelemetryServer::Main() {
             }
           }
           commands_.push_back({it->id, std::move(line)});
+          commandsPending_.store(true, std::memory_order_release);
         }
         it->in.erase(0, start);
         if (it->in.size() > kMaxCommand) drop = true;

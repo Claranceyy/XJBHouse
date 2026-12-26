@@ -1110,7 +1110,7 @@ void SessionImpl::UpdateMixedLight(const DeviceId& id, Device& d) {
   constexpr double kCalmSpeed = 0.5, kCalmTurn = 2.0;  // m/s, rad/s
   if (now_ < d.nextLightCheck) return;
   d.nextLightCheck = now_ + kCheckEvery;
-  const auto out = d.tracker->Output();
+  const auto& out = d.tracker->Output();
   if (out.state == TrackingState::Tracking) d.lastTracked = now_;
   runtime::MixedLightView view;
   view.mode = d.lightMode;
@@ -1375,7 +1375,7 @@ void SessionImpl::Process(const DeviceId& id, Device& d) {
   TakeKeyframes(d);
   TakeContradictions(id, d);
   CollectLogs(&d);
-  const auto out = d.tracker->Output();
+  const auto& out = d.tracker->Output();
   if (out.state != d.lastState) {
     // Track completed intervals >=100 ms using counters only. Flush a compact
     // INFO summary at most every 10 s per device; don't write every transition.
@@ -1873,7 +1873,7 @@ DevicePose SessionImpl::MakePose(const Device& d) const {
   DevicePose pose;
   pose.imuFromHead = ToPose(d.imuFromHead);
   if (!d.tracker) return pose;
-  const auto out = d.tracker->Output();
+  const auto& out = d.tracker->Output();
   pose.state = out.state;
   pose.result = out.result;
   pose.valid = out.valid;
@@ -1960,7 +1960,7 @@ std::vector<DeviceUpdate> SessionImpl::Updates() const {
   out.reserve(devices_.size());
   for (const auto& [id, d] : devices_) {
     if (!d.tracker) continue;
-    DeviceUpdate u;
+    auto& u = out.emplace_back();
     u.serial = id;
     u.role = d.info.role;
     // As Snapshot(): a preinitialized device shows connected (not tracking) before it attaches.
@@ -1975,7 +1975,6 @@ std::vector<DeviceUpdate> SessionImpl::Updates() const {
       u.pose.result = TrackingResult::Uninitialized;
     }
     if (d.input && u.enabled) u.input = d.input->State();
-    out.push_back(std::move(u));
   }
   return out;
 }

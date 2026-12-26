@@ -44,6 +44,60 @@ lh::OpticalFrame Frame(const lh::TrackedObjectModel& m, int step, uint32_t seria
   return f;
 }
 
+TEST(TrackerCore, GroupedImuRowsMatchSingleAxisUpdatesForEveryClippingMask) {
+  using namespace lh::direct;
+  for (unsigned mask = 0; mask < 64; ++mask) {
+    SCOPED_TRACE(mask);
+    lh::LighthouseDirect tracker(Object());
+    lh::BaseConfig base;
+    base.valid = true; base.serial = 123; base.cal.resize(14);
+    tracker.OnBaseConfig(base, {});
+    lh::LighthouseDirect::Seed seed;
+    seed.base = base.serial;
+    seed.time = 1;
+    ASSERT_TRUE(tracker.SeedPose(seed));
+    lh::ImuSample sample;
+    sample.time = 1.002;
+    sample.accel = {0.25, 9.71, -0.16};
+    sample.gyro = {-0.11, 0.09, 0.12};
+    sample.saturated = mask;
+
+    // Stock saturation handling drops the selected axes. Build the old
+    // one-row-at-a-time measurement as an independent ordering check.
+    auto reference = tracker.Filter();
+    const double dt = sample.time - seed.time;
+    reference.ComputeProcessNoise(dt);
+    reference.Predict(dt, dt);
+    std::vector<Residual> rows;
+    std::vector<double> values, variances;
+    for (int kind = 0; kind < 2; ++kind) {
+      for (int axis = 0; axis < 3; ++axis) {
+        if (mask & (1u << (kind == 0 ? axis + 3 : axis))) continue;
+        rows.push_back({1, {}, [kind, axis](const Jet* x, Jet* out) {
+          Jet xyz[3];
+          if (kind == 0) ImuGyro(x, xyz);
+          else ImuAccel(x, xyz);
+          *out = xyz[axis];
+        }});
+        values.push_back(kind == 0 ? sample.gyro[axis] : sample.accel[axis]);
+        variances.push_back(kind == 0 ? 1.6e-5 : axis == 2 ? 0.003 : 0.0015);
+      }
+    }
+    rows.push_back({1, {}, [](const Jet* x, Jet* out) { *out = QuaternionNormalizer(x); }});
+    values.push_back(0);
+    variances.push_back(1e-8);
+    const int m = int(values.size());
+    const Mat R = Eigen::Map<Vec>(variances.data(), m).asDiagonal();
+    reference.imuUpdate = true;
+    ASSERT_TRUE(reference.Update(rows, R, Eigen::Map<Vec>(values.data(), m)));
+
+    tracker.OnImu(sample);
+    ASSERT_TRUE(tracker.ProcessImuUntil(sample.time + 0.001));
+    for (int i = 0; i < kStateSize; ++i) EXPECT_DOUBLE_EQ(tracker.Filter().x[i], reference.x[i]);
+    EXPECT_LT((tracker.Filter().P - reference.P).cwiseAbs().maxCoeff(), 1e-13);
+  }
+}
+
 TEST(TrackerCore, SyntheticBootstrapOpticalImuAndLoss) {
   const auto model = Object();
   lh::LighthouseDirect tracker(model);

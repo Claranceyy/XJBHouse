@@ -3,6 +3,7 @@
 
 #include <Eigen/Geometry>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <cstdio>
@@ -18,6 +19,24 @@ Residual Normalizer() {
   return {1, [](const double* x, double* out) { out[0] = QuaternionNormalizer(x); },
           [](const Jet* x, Jet* out) { out[0] = QuaternionNormalizer(x); }};
 }
+
+// Both sensor models already return XYZ. Evaluate once and pack just the
+// axes kept by the saturation checks, in the same order as the measurements.
+struct ImuRows {
+  int kind;
+  unsigned axes;
+
+  template <class T>
+  void operator()(const T* x, T* out) const {
+    T xyz[3];
+    if (kind == 0) ImuGyro(x, xyz);
+    else ImuAccel(x, xyz);
+    int row = 0;
+    for (int i = 0; i < 3; ++i)
+      if (axes & (1u << i)) out[row++] = xyz[i];
+  }
+};
+
 Eigen::Isometry3d SolverPose(const solver::Pose& p) {
   Eigen::Isometry3d t = Eigen::Isometry3d::Identity();
   t.translation() = Eigen::Vector3d(p.p.data());
@@ -120,6 +139,9 @@ bool LighthouseDirect::ImuUpdate(const ImuSample& sample) {
   if (!(0 <= dt && dt <= 0.25)) return false;
   std::vector<Residual> residuals;
   std::vector<double> measurements, variances;
+  residuals.reserve(3);
+  measurements.reserve(7);
+  variances.reserve(7);
   filter_.ComputeProcessNoise(dt);
   // Not stock: a saturated accelerometer axis means the device accelerates harder than
   // the IMU can say, by an unknown amount. The prediction is then much less certain than
@@ -138,6 +160,7 @@ bool LighthouseDirect::ImuUpdate(const ImuSample& sample) {
   double predicted[2][3] = {};
   if (sample.saturated && !stockSat) { ImuGyro(filter_.xLin, predicted[0]); ImuAccel(filter_.xLin, predicted[1]); }
   for (int kind = 0; kind < 2; ++kind) {
+    unsigned axes = 0;
     for (int axis = 0; axis < 3; ++axis) {
       const int bit = kind == 0 ? axis + 3 : axis;
       bool bound = false;
@@ -147,16 +170,12 @@ bool LighthouseDirect::ImuUpdate(const ImuSample& sample) {
         if (limit == 0 || predicted[kind][axis] * (limit > 0 ? 1 : -1) >= std::fabs(limit)) continue;
         bound = true;
       }
-      residuals.push_back({1,
-        [=](const double* x, double* out) {
-          double r[3]; if (kind == 0) ImuGyro(x, r); else ImuAccel(x, r); out[0] = r[axis];
-        },
-        [=](const Jet* x, Jet* out) {
-          Jet r[3]; if (kind == 0) ImuGyro(x, r); else ImuAccel(x, r); out[0] = r[axis];
-        }});
+      axes |= 1u << axis;
       measurements.push_back(kind == 0 ? sample.gyro[size_t(axis)] : sample.accel[size_t(axis)]);
       variances.push_back(bound ? (kind == 0 ? 0.25 : 4.0) : kind == 0 ? 1.6e-5 : (axis == 2 ? 0.003 : 0.0015) * vibrationAccelScale_);
     }
+    const ImuRows rows{kind, axes};
+    if (axes) residuals.push_back({std::popcount(axes), rows, rows});
   }
   if (sample.saturated) filter_.flags |= 0x400;
   {
@@ -500,21 +519,30 @@ bool LighthouseDirect::ApplyOpticalResiduals(const OpticalFrame& frame, const Ba
   std::vector<Residual> residuals;
   std::vector<double> z, facing;
   std::vector<bool> sorted;
+  residuals.reserve(samples.size() + 1);
+  z.reserve(samples.size() + 1);
+  facing.reserve(samples.size());
+  sorted.reserve(samples.size());
+  // All residuals are consumed synchronously below while the model and the
+  // station calibration are alive. Avoid copying their data for every diode.
+  const auto* cal = base.cal.data();
+  const int baseModel = base.model;
   bool referenced = false;  // FollowRotorWobble
   for (const auto& s : samples) {
     const int idx = model_.IndexOf(s.sensor);
-    const auto point = model_.points[size_t(idx)], normal = model_.normals[size_t(idx)];
+    const auto* point = model_.points[size_t(idx)].data();
+    const auto* normal = model_.normals[size_t(idx)].data();
     const double offset = s.time + 0.5 * s.width - time;
-    const double cos = SensorNormalCosAngle(filter_.xLin, 0.0, point.data(), normal.data(), alt);
+    const double cos = SensorNormalCosAngle(filter_.xLin, 0.0, point, normal, alt);
     if (!(cos >= 0.3)) continue;
-    const auto cal = base.cal;
-    const int baseModel = base.model;
+    const int axis = s.axis;
     // LH2: a point outside the plane model's domain has no prediction; skip it.
-    if (baseModel != 1 && !std::isfinite(SensorAngular(filter_.xLin, offset, point.data(), s.axis, cal.data(), alt, baseModel)))
+    if (baseModel != 1 && !std::isfinite(SensorAngular(filter_.xLin, offset, point, axis, cal, alt, baseModel)))
       continue;
-    residuals.push_back({1,
-      [=](const double* x, double* r) { r[0] = SensorAngular(x, offset, point.data(), s.axis, cal.data(), alt, baseModel); },
-      [=](const Jet* x, Jet* r) { r[0] = SensorAngular(x, offset, point.data(), s.axis, cal.data(), alt, baseModel); }});
+    const auto evaluate = [=](const auto* x, auto* r) {
+      r[0] = SensorAngular(x, offset, point, axis, cal, alt, baseModel);
+    };
+    residuals.push_back({1, evaluate, evaluate});
     z.push_back(s.angle); facing.push_back(cos);
     sorted.push_back((s.flags2 & kSampleSorted) != 0);
     referenced |= (s.flags2 & kSampleReferenced) != 0;

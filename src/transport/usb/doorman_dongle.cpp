@@ -272,6 +272,10 @@ std::shared_ptr<const radio::Image> RadioImageFor(uint32_t version, std::string*
   return image;
 }
 
+static bool RadioUpdatePending(RadioUpdateState s) {
+  return s != RadioUpdateState::None && s != RadioUpdateState::Done && s != RadioUpdateState::Failed;
+}
+
 const char* RadioUpdateStateName(RadioUpdateState s) {
   switch (s) {
     case RadioUpdateState::None: return "none";
@@ -1280,6 +1284,10 @@ void DoormanDongle::Pump(double now) {
     nextRep_ = now + 0.08;
   }
   for (auto& [slot, frame] : downs) {
+    // The slot can start updating after a host request was queued. The updater's own
+    // post-commit shutdown uses Downlink directly with its write lease.
+    if (frame.size() >= 2 && frame[0] == 'P' && frame[1] == 0x9f && slot >= 0 && slot < kSlots &&
+        RadioUpdatePending(slots_[slot].job.state)) continue;
     Downlink(slot, frame.data(), frame.size());
     if (slot >= 0 && slot < kSlots) slots_[slot].hostBusyT = now;
   }
@@ -2414,6 +2422,12 @@ bool DoormanDongle::Command(const DeviceId& serial, const std::array<uint8_t, 64
     std::lock_guard lock(mutex_);
     for (auto& e : eps_) if (e.serial == serial && e.kind == EndpointKind::Imu) slot = e.iface;
     if (slot < 0) return false;
+    if (report[0] == 0xff && report[1] == 0x9f && slot < kSlots &&
+        (wantRadioUpdate_[size_t(slot)] != DoormanCarriers::PairId{} ||
+         (size_t(slot) < statsCache_.size() && RadioUpdatePending(statsCache_[size_t(slot)].update)))) {
+      *status = "radio-update-in-progress";
+      return true;  // handled here, never retry via another receiver
+    }
     // Radio 'P' frame, as Valve's dongles tunnel host feature reports to a device's main MCU
     // (HTC's and Valve's main firmwares, and ours, all read it this way):
     //   [0xff][cmd][len][data] -> [P][cmd][len][data]   (command; cmd >= 0x80)

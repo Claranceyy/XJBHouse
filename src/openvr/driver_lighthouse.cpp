@@ -2240,6 +2240,7 @@ class Provider : public IServerTrackedDeviceProvider {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
     uint64_t lastUpdateSeq = 0;
+    HostDevicesSnapshot hostSnap;
     std::map<std::string, double> lastLoopErrLog;
     auto logLoopException = [&](const std::string& msg) {
       try {
@@ -2316,10 +2317,11 @@ class Provider : public IServerTrackedDeviceProvider {
 
         // First-priority hot path: push fresh TK/controller/HMD poses to SteamVR BEFORE any
         // slow 250ms snapshot / 50ms telemetry JSON / 1s settings.json I/O work.
-        HostDevicesSnapshot hostSnap;
+        // A single RunFrame sample spans many faster IMU passes. Keep a private
+        // copy, including the external devices, until the host publishes again.
         if (steamvrHost_) {
           std::lock_guard lock(hostPollMutex_);
-          hostSnap = latestHostDevices_;
+          if (hostSnap.sampleSeq != latestHostDevices_.sampleSeq) hostSnap = latestHostDevices_;
         }
         if (!devices_.empty()) {
           const double poseSteadyNow = SteadyNowFor(now);

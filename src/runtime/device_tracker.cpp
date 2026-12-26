@@ -4,6 +4,7 @@
 #include "tracking/lighthouse_model.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <set>
 #include <cmath>
@@ -13,6 +14,24 @@
 
 namespace lh::runtime {
 namespace {
+// A normal sweep only needs a bit per diode. Preserve both original counts
+// for unusual sensor IDs: rejection diagnostics exclude negative IDs.
+struct SensorCounts { int nonnegative, total; };
+
+SensorCounts CountSensors(const OpticalFrame& frame) {
+  uint64_t mask = 0;
+  for (const auto& sample : frame.samples) {
+    if (unsigned(sample.sensor) >= 64) {
+      std::set<int> ids;
+      for (const auto& s : frame.samples) ids.insert(s.sensor);
+      return {int(std::distance(ids.lower_bound(0), ids.end())), int(ids.size())};
+    }
+    mask |= uint64_t{1} << sample.sensor;
+  }
+  const int count = std::popcount(mask);
+  return {count, count};
+}
+
 // How well a device must know a base relative to another before the room takes it (and so
 // places a new base). Not stock: 4x stock's variances (0x1a98e8, 0x1a96c8: 8 mm, 0.2 deg),
 // 16 mm and 0.4 deg. The room solver refines a placement from then on, so waiting for stock's
@@ -390,10 +409,9 @@ void DeviceTracker::HandleFrame(const OpticalFrame& incoming) {
   } else if (recovery.rejectedRows >= 4) {
     ++refusedLit_;
   }
+  const auto lit = frame.baseSerial && (wasTracking || usedLight) ? CountSensors(frame) : SensorCounts{};
   if (frame.baseSerial && wasTracking) {
-    std::set<int> lit;
-    for (const auto& s : frame.samples) if (s.sensor >= 0) lit.insert(s.sensor);
-    if (lit.size() >= 4) {
+    if (lit.nonnegative >= 4) {
       int& streak = rejectStreak_[{frame.baseSerial, frame.axis & 1}];
       if (filter_->Filter().rejectCount != rejectsBefore) {
         ++streak;
@@ -436,11 +454,7 @@ void DeviceTracker::HandleFrame(const OpticalFrame& incoming) {
   }
   if (frame.baseSerial && usedLight) {
     lastUsed_[frame.baseSerial] = frame.syncTime;
-    std::set<int> lit;
-    for (const auto& s : frame.samples) lit.insert(s.sensor);
-    auto& recent = recentUsed_[frame.baseSerial];
-    recent.push_back({frame.syncTime, int(lit.size())});
-    while (!recent.empty() && recent.front().first < frame.syncTime - 2) recent.pop_front();
+    recentUsed_[frame.baseSerial].Add(frame.syncTime, lit.total);
   }
   if (!wasTracking && filter_->Bootstrapped()) OnAcquired();
   int filterBases = 0;
@@ -846,17 +860,7 @@ void DeviceTracker::CheckHealth() {
     // one: a base glimpsed on 1-2 sensors anchors nothing. Count the 0.5 s window up to
     // the base's newest well-lit sweep so SobDisambiguator's ~50-90 ms hold does not
     // truncate LH2 sweep counts, and allow up to 0.2 s behind Now() for LH2 hold.
-    const auto lit = [&](uint32_t base, double* last) {
-      *last = -1e9;
-      for (const auto& [t, sensors] : recentUsed_[base])
-        if (sensors >= 4) *last = t;
-      int n = 0;
-      for (const auto& [t, sensors] : recentUsed_[base])
-        if (sensors >= 4 && *last - t < 0.5) ++n;
-      return n;
-    };
-    double primaryLast = 0;
-    lit(primary, &primaryLast);
+    const double primaryLast = recentUsed_[primary].LastLit();
     uint32_t visible = 0;
     int bestLit = 0;
     const double maxDark = lh2_ ? 0.2 : 0.1;
@@ -864,11 +868,12 @@ void DeviceTracker::CheckHealth() {
       const uint32_t b = filter_->BaseSerial(slot);
       const RoomBase* candidate = b ? room_->Base(b) : nullptr;
       if (!candidate || candidate->relearn) continue;
-      double last = 0;
+      const auto& light = recentUsed_[b];
+      if (Now() - light.LastLit() >= maxDark) continue;
       // Half its sweeps in the last 0.5 s (a weakly lit base fails to reacquire on).
       const double sweeps = 0.5 / std::max(sweepInterval_ * 0.5, 1.0 / 120);
-      const int n = lit(b, &last);
-      if (n >= 0.4 * sweeps && Now() - last < maxDark && n > bestLit) {
+      const int n = light.WellLitCount();
+      if (n >= 0.4 * sweeps && n > bestLit) {
         bestLit = n;
         visible = b;
       }
@@ -1019,13 +1024,14 @@ TrackerOutput DeviceTracker::RawOutput(Eigen::Vector3d* rawWorldAccel) const {
   }
   const auto& f = filter_->Filter();
   out.primary = filter_->BaseSerial(0);
+  out.bases.reserve(4);
   for (int slot = 0; slot < 4; ++slot)
     if (filter_->BaseSerial(slot)) out.bases.push_back(filter_->BaseSerial(slot));
+  out.coverage.reserve(recentUsed_.size());
+  const double now = Now();
   for (const auto& [base, recent] : recentUsed_) {
-    DevicePose::Coverage c{base, 0, 0};
-    for (const auto& [t, sensors] : recent)
-      if (Now() - t < 0.5) { ++c.frames; c.sensors += sensors; }
-    if (c.frames) { c.sensors /= c.frames; out.coverage.push_back(c); }
+    const auto c = recent.Coverage(base, now);
+    if (c.frames) out.coverage.push_back(c);
   }
   out.updates = f.updateCount - std::min(f.updateCount, updatesAtAcquire_);
   const RoomBase* base = room_->Base(out.primary);
@@ -1106,7 +1112,7 @@ void DeviceTracker::UpdateOutput() {
     // Keep a valid raw sample as the starting point if smoothing is switched back on.
     haveSmooth_ = raw.valid;
     if (raw.valid) {
-      lastRaw_ = raw;
+      lastRaw_ = {raw.deviceTime, raw.worldFromImu, raw.velocity, raw.angularVelocity};
       lastSmoothAt_ = Now();
     }
     offsetP_.setZero();
@@ -1115,7 +1121,7 @@ void DeviceTracker::UpdateOutput() {
     recoverySpanQ_ = 0.0;
     coastAnchor_.reset();
     heldPose_.reset();
-    output_ = raw;
+    output_ = std::move(raw);
     return;
   }
   constexpr double kCoastTau = 0.12, kCoastAfter = 0.06, kHandoverGlide = 0.25, kHandoverGlideFor = 0.5;
@@ -1271,9 +1277,9 @@ void DeviceTracker::UpdateOutput() {
       recoverySpanQ_ = 0.0;
     }
   }
-  lastRaw_ = raw;
+  lastRaw_ = {raw.deviceTime, raw.worldFromImu, raw.velocity, raw.angularVelocity};
   lastSmoothAt_ = Now();
-  TrackerOutput out = raw;
+  TrackerOutput out = std::move(raw);
   Eigen::Vector3d outP = p + offsetP_;
   Eigen::Quaterniond outQ = (offsetQ_ * q).normalized();
   // Still: the pose it came to rest at, whatever few-sensor optics (one base, a side
@@ -1291,7 +1297,7 @@ void DeviceTracker::UpdateOutput() {
     out.angularVelocity.setZero();
     out.acceleration.setZero();
     coastAnchor_.reset();
-    output_ = out;
+    output_ = std::move(out);
     return;
   }
   heldPose_.reset();
@@ -1304,28 +1310,28 @@ void DeviceTracker::UpdateOutput() {
   // not darkness yet.
   if (dark > std::max(kCoastAfter, 1.25 * sweepInterval_)) {
     if (!coastAnchor_) {
-      coastAnchor_ = CoastAnchor{outP, raw.velocity, raw.deviceTime, outP, raw.velocity, raw.deviceTime};
+      coastAnchor_ = CoastAnchor{outP, out.velocity, out.deviceTime, outP, out.velocity, out.deviceTime};
     }
     if (antiStrength > 0.0) {
       // 抑过冲模式（非 HMD）：Coasting 期间实时响应 IMU 反向刹车或静止信号，迅速刹停不再硬滑。
-      const double coastDt = std::clamp(raw.deviceTime - coastAnchor_->lastTime, 0.0, 0.1);
+      const double coastDt = std::clamp(out.deviceTime - coastAnchor_->lastTime, 0.0, 0.1);
       const double tauBase = 0.12 - 0.075 * antiStrength;   // s: 0.12 -> 0.045
       const double tauBrake = 0.045 - 0.033 * antiStrength; // s: 0.045 -> 0.012
       const double speed = coastAnchor_->lastVel.norm();
       const double decel = speed > 1e-4 ? (-rawWorldAccel.dot(coastAnchor_->lastVel) / speed) : 0.0;
-      const double velRatio = speed > 1e-4 ? (raw.velocity.dot(coastAnchor_->lastVel) / (speed * speed)) : 0.0;
-      const bool braking = still_ || raw.velocity.norm() < 0.15 || decel > 3.0 || velRatio < 0.35;
+      const double velRatio = speed > 1e-4 ? (out.velocity.dot(coastAnchor_->lastVel) / (speed * speed)) : 0.0;
+      const bool braking = still_ || out.velocity.norm() < 0.15 || decel > 3.0 || velRatio < 0.35;
       const double tau = braking ? tauBrake : tauBase;
       const double decay = coastDt > 0.0 ? std::exp(-coastDt / tau) : 1.0;
       coastAnchor_->lastPos += coastAnchor_->lastVel * (tau * (1.0 - decay));
       coastAnchor_->lastVel *= decay;
-      coastAnchor_->lastTime = raw.deviceTime;
+      coastAnchor_->lastTime = out.deviceTime;
       outP = coastAnchor_->lastPos;
       out.velocity = coastAnchor_->lastVel;
       out.acceleration.setZero();
       offsetP_ = outP - p;
     } else {
-      const double t = std::max(0.0, raw.deviceTime - coastAnchor_->time);
+      const double t = std::max(0.0, out.deviceTime - coastAnchor_->time);
       const double decay = std::exp(-t / kCoastTau);
       outP = coastAnchor_->position + coastAnchor_->velocity * kCoastTau * (1 - decay);
       out.velocity = coastAnchor_->velocity * decay;
@@ -1344,10 +1350,8 @@ void DeviceTracker::UpdateOutput() {
     if (out.velocity.norm() < 0.03) out.velocity.setZero();
     if (out.angularVelocity.norm() < 0.08) out.angularVelocity.setZero();
   }
-  output_ = out;
+  output_ = std::move(out);
 }
-
-TrackerOutput DeviceTracker::Output() const { return output_; }
 
 // Physically still (lying on a bed or a desk, standing in a charger): the gyro, less
 // the filter's bias, below ~0.9 deg/s and the accelerometer within 0.04 m/s^2 of its

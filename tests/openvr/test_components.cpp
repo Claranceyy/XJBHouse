@@ -878,6 +878,21 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   EXPECT_EQ(dj[1]["main"], "OHDG-A");
   EXPECT_EQ(dj[1]["heard"], nlohmann::json::parse(R"([{"slot":2,"perSec":100.0,"rssi":-62}])"));
   EXPECT_EQ(next[1]["level"], "DEBUG");
+  // Polling an idle queue must not consume the next wakeup. Each command
+  // must appear exactly once, including after a previous batch was drained.
+  for (int id : {1, 2}) {
+    EXPECT_TRUE(server.TakeCommands().empty());
+    const std::string line = "{\"type\":\"command\",\"id\":" + std::to_string(id) + "}\n";
+    ASSERT_EQ(lh::net::SendSome(s, line.data(), line.size()), long(line.size()));
+    std::vector<lh::openvr::TelemetryServer::Command> commands;
+    for (int i = 0; i < 200 && commands.empty(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      commands = server.TakeCommands();
+    }
+    ASSERT_EQ(commands.size(), 1u);
+    EXPECT_EQ(nlohmann::json::parse(commands.front().json)["id"], id);
+    EXPECT_TRUE(server.TakeCommands().empty());
+  }
   lh::net::Close(s);
   server.Stop();
 }

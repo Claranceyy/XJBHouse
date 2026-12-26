@@ -159,6 +159,7 @@ class TelemetryServer {
   std::deque<PendingLog> pendingLogs_;
   std::deque<std::string> backlog_;
   std::vector<Command> commands_;
+  std::atomic<bool> commandsPending_{false};
   std::string settings_ = "{}";
   uint64_t settingsRev_ = 1;
   std::string lastFaceConfigDump_;

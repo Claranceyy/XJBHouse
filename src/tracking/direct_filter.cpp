@@ -119,24 +119,28 @@ void DirectFilter::ComputeProcessNoise(double dt) {
 }
 
 void DirectFilter::Predict(double dtPos, double dtRot) {
-  Jet xj[kStateSize], r[kStateSize];
-  for (int i = 0; i < kStateSize; i++) xj[i] = Jet(x[i], i);
-  StateTimestep(xj, dtPos, dtRot, r);
-  for (int i = 0; i < kStateSize; i++) xLin[i] = r[i].a;
+  // The Jacobian outside the motion block is identity. Differentiate only
+  // that block, but propagate every cross-covariance across the full n rows.
+  using MotionJet = ceres::Jet<double, kMotionSize>;
+  MotionJet xj[kMotionSize], r[kMotionSize];
+  for (int i = 0; i < kMotionSize; i++) xj[i] = MotionJet(x[i], i);
+  MotionTimestep(xj, dtPos, dtRot, r);
+  for (int i = 0; i < kMotionSize; i++) xLin[i] = r[i].a;
+  std::copy(x + kMotionSize, x + kStateSize, xLin + kMotionSize);
   // Ppred = F P F^T + Q. F is the identity except in the rows of the states that move over a
   // step (position, velocity, orientation: 10 of 31-49, with ~37 entries off the identity), so
   // only those rows of F P and those columns of (F P) F^T are summed; the others are copies.
   // The same products as the dense form up to summation order; the dense pair of 49x49 GEMMs
   // per IMU sample was most of the driver's CPU time.
-  struct Row { int i; int count; int j[kStateSize]; double v[kStateSize]; };
-  Row rows[kStateSize];
+  struct Row { int i; int count; int j[kMotionSize]; double v[kMotionSize]; };
+  Row rows[kMotionSize];
   int moving = 0;
-  for (int i = 0; i < n; i++) {
+  for (int i = 0; i < kMotionSize; i++) {
     Row& row = rows[moving];
     row.i = i;
     row.count = 0;
     bool identity = true;
-    for (int j = 0; j < n; j++) {
+    for (int j = 0; j < kMotionSize; j++) {
       const double f = r[i].v[j];
       if (f != (i == j ? 1.0 : 0.0)) identity = false;
       if (f != 0.0) { row.j[row.count] = j; row.v[row.count] = f; ++row.count; }

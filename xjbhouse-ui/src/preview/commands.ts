@@ -216,6 +216,30 @@ function clearMockCalibTimer() {
   }
 }
 
+function mockPowerOff(st: WebPreviewState, serial: string) {
+  const device = st.telemetry.devices.find(d => d.serial === serial);
+  if (device) {
+    device.connected = device.valid = false;
+    device.state = device.result = 'offline';
+    device.basesSeen = 0;
+    device.bases = [];
+    device.seeing = [];
+    device.coverage = [];
+  }
+  for (const rx of st.telemetry.receivers) {
+    if (rx.connected !== serial) continue;
+    rx.connected = '';
+    rx.linked = false;
+    rx.kBytesPerSec = rx.framesPerSec = 0;
+  }
+  for (const d of [st.dongle, ...st.extraDongles]) {
+    for (const slot of d.slots) {
+      if (slot.serial === serial) slot.active = false;
+    }
+    d.joined = d.slots.filter(s => s.active).length;
+  }
+}
+
 function mockPair(st: WebPreviewState, serial: unknown, seconds: number) {
   const target = [st.dongle, ...st.extraDongles].find(x => x.serial === serial);
   if (!target) throw new Error('接收器未就绪');
@@ -294,8 +318,18 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
     }
 
     case 'dongles.identify':
-    case 'dongles.power_off':
       return { ok: true } as unknown as T;
+    case 'dongles.power_off': {
+      const target = [d, ...st.extraDongles].find(x => x.serial === params.serial);
+      const slot = target?.slots.find(s => s.slot === params.slot);
+      if (!target || !slot?.active) throw new Error('Slot is offline');
+      if (slot.serial) mockPowerOff(st, slot.serial);
+      else {
+        slot.active = false;
+        target.joined = target.slots.filter(s => s.active).length;
+      }
+      return { ok: true } as T;
+    }
 
     case 'dongles.pair':
     case 'dongles.stop_pair':
@@ -603,7 +637,7 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
 
     case 'installer.install': {
       st.installer.installed = true;
-      st.installer.installedVersion = '1.3.7';
+      st.installer.installedVersion = '1.3.7.01';
       st.installer.driverOutdated = false;
       st.installer.replaced = false;
       st.installer.driverRepairRequired = false;
@@ -616,7 +650,7 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
         logs: [
           `目标目录: ${st.installer.steamvrRoot}`,
           '已校验原厂驱动备份 (driver_lighthouse.stock.dll)',
-          '已写入 XJBHouse 驱动 v1.3.7 并同步配置文件',
+          '已写入 XJBHouse 驱动 v1.3.7.01 并同步配置文件',
         ],
         status,
       } as unknown as T;
@@ -1754,7 +1788,13 @@ export function mockHandleTelemetryCmd(command: Record<string, unknown>): number
       text: '已生成模拟诊断包 C:\\Users\\demo\\AppData\\Local\\XJBHouse\\reports\\xjb-diag-preview.zip',
     });
     return 1;
-  } else if (command.cmd === 'pair' || command.cmd === 'identify' || command.cmd === 'powerOff') {
+  } else if (command.cmd === 'powerOff') {
+    const device = st.telemetry.devices.find(d => d.serial === command.serial);
+    if (!device?.connected || !device.enabled || !['tracker', 'controller'].includes(device.role)) {
+      throw new Error('Device cannot be powered off');
+    }
+    mockPowerOff(st, device.serial);
+  } else if (command.cmd === 'pair' || command.cmd === 'identify') {
     return 1;
   } else {
     throw new Error(`浏览器预览未实现遥测指令 ${String(command.cmd)}`);

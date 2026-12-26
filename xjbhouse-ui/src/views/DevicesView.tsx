@@ -1,8 +1,9 @@
-import { tr, msg } from '../i18n';
+import { tr, msg, joinNames } from '../i18n';
 import { ControlHelp } from '../components/ControlHelp';
 import { DoormanPairButton, pairingLabel, type PairingControls } from '../components/DoormanPairing';
 import { StockPairControl } from '../components/StockPairControl';
 import { collectOtaItems } from '../lib/otaBatch';
+import { collectPowerOffTargets, powerOffDevices } from '../lib/devicePower';
 import { BodyBindingsWriter, loadSharedBodyMap } from '../bodyMap';
 import { WiredRelayControls } from '../components/WiredRelayControls';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -1218,6 +1219,28 @@ export function DevicesView({
     );
   }, [dongles, liveState?.devices, liveState?.receivers]);
 
+  const [poweringOff, setPoweringOff] = useState(false);
+  const powerTargets = useMemo(
+    () => collectPowerOffTargets(viewDongles, telemetryConnected ? liveState : null),
+    [viewDongles, telemetryConnected, liveState],
+  );
+  const powerBlocked = poweringOff || flashRunning || pairing.snapshot.blocked || hardwareJobs.busy;
+  const powerOffAll = async () => {
+    if (powerBlocked || hardwareJobs.busy || !powerTargets.length) return;
+    setPoweringOff(true);
+    try {
+      const { sent, failed } = await powerOffDevices(powerTargets, sendTelemetryCmd, callBridge);
+      if (failed.length) {
+        toast(msg('已向 {0} 台设备发送关机指令，{1} 台未确认（{2}）', sent, failed.length, joinNames(failed)), true);
+      } else {
+        toast(msg('已向 {0} 台设备发送关机指令', sent));
+      }
+      if (powerTargets.some(t => 'receiver' in t)) void refreshDongles();
+    } finally {
+      if (mountedRef.current) setPoweringOff(false);
+    }
+  };
+
   // 反向查询：每个 itemKey 当前装备在哪个身体部位
   const itemToBodySlot = useMemo<Record<string, TarkovBodySlotId>>(() => {
     const rev: Record<string, TarkovBodySlotId> = {};
@@ -2399,8 +2422,8 @@ export function DevicesView({
 
         {/* 右列：全高度接收器 10 槽位与原装设备列表（按住拖至左侧部位绑定，全部直接展示） */}
         <HCard className="col-span-6 flex flex-col p-3.5">
-          <div className="mb-2 flex items-center justify-between border-b border-zinc-900/[0.08] pb-2 dark:border-white/10">
-            <div className="flex items-center gap-2">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-zinc-900/[0.08] pb-2 dark:border-white/10">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
               <span className="text-sm font-bold text-zinc-900 dark:text-white">
                 {tr(dongle ? 'Doorman 接收器槽位' : '已连接追踪设备')}
               </span>
@@ -2408,6 +2431,18 @@ export function DevicesView({
                 {tr('拖到左侧人形图，绑定身体部位')}
               </span>
             </div>
+            <HButton
+              variant="danger"
+              size="sm"
+              className="shrink-0 whitespace-nowrap"
+              title={tr('关闭所有接收器上的在线手柄和追踪器，不影响头显和基站')}
+              disabled={powerBlocked || !powerTargets.length}
+              onClick={powerOffAll}
+            >
+              {poweringOff ? <ArrowPathIcon className="size-3.5 animate-spin" /> : <PowerIcon className="size-3.5" />}
+              {poweringOff ? tr('正在发送关机指令…') : tr('关闭所有设备')}
+              {!poweringOff && <span className="tabular-nums">({powerTargets.length})</span>}
+            </HButton>
           </div>
 
           <div className="flex flex-1 flex-col gap-1.5">
@@ -2656,6 +2691,7 @@ export function DevicesView({
                             <HButton
                               variant="secondary"
                               size="xs"
+                              disabled={poweringOff}
                               onClick={() => {
                                 if (telemetryConnected && liveSlotSerial) {
                                   void sendTelemetryCmd({
@@ -2799,6 +2835,7 @@ export function DevicesView({
                               <HButton
                                 variant="danger"
                                 size="xs"
+                                disabled={poweringOff || !dv.connected}
                                 onClick={() =>
                                   void sendTelemetryCmd({ cmd: 'powerOff', serial: dv.serial }).catch(
                                     (e) => toast(String(e), true),
@@ -2931,7 +2968,7 @@ export function DevicesView({
                       <HButton
                         variant="secondary"
                         size="xs"
-                        disabled={!dv.connected}
+                        disabled={poweringOff || !dv.connected}
                         onClick={() =>
                           void sendTelemetryCmd({ cmd: 'powerOff', serial: dv.serial }).catch((e) =>
                             toast(String(e), true),

@@ -2150,6 +2150,27 @@ TEST_F(DoormanRadioUpdate, AnOldButCompatibleRadioWaitsToBeAsked) {
   EXPECT_TRUE(radio.committed);
 }
 
+TEST_F(DoormanRadioUpdate, HostPowerOffCannotInterruptRadioTransfer) {
+  radio.version = DML_RADIO_MIN_HTC;
+  Restart(false);
+  Plug("A", L"TESTA");
+  Step();
+  Connect("A", 1, kA1, 0b10);
+  StepUntil([&] { return Slot1().radio != 0; });
+  ASSERT_TRUE(transport->StartRadioUpdate("OHDG-TESTA/1"));
+  // Use the reader's clock throughout the transfer, including the injected host command.
+  for (int i = 0; i < 400 && radio.staged.empty(); ++i) Access::Pass(*transport);
+  ASSERT_TRUE(radio.open);
+  ASSERT_FALSE(radio.staged.empty());
+  ASSERT_FALSE(radio.committed);
+  ASSERT_TRUE(lh::platform::FirmwareFlashLock::IsLocked());
+  transport->PowerOff(Serial(kA1));
+  for (int i = 0; i < 400 && !radio.restartAsked; ++i) Access::Pass(*transport);
+  EXPECT_FALSE(radio.poweredOff);
+  EXPECT_TRUE(radio.committed) << Slot1().update << " " << Slot1().updateError;
+  EXPECT_TRUE(radio.restartAsked);
+}
+
 TEST_F(DoormanRadioUpdate, ARadioWithoutRestartIsTurnedOffToInstall) {
   radio.version = DML_RADIO_MIN_HTC - 1;
   radio.answersRestart = false;

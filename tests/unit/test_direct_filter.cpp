@@ -23,6 +23,36 @@ lh::direct::DirectFilter PreConvergence() {
 
 lh::direct::Vec Zero() { return lh::direct::Vec::Zero(49); }
 
+TEST(DirectPrediction, MotionBlockMatchesFullJacobianIncludingBaseCrossCovariances) {
+  using namespace lh::direct;
+  for (int n : {31, 37, 43, 49}) {
+    for (double dt : {0.0, 0.001, 0.017}) {
+      SCOPED_TRACE(n);
+      SCOPED_TRACE(dt);
+      DirectFilter f;
+      f.DefaultState();
+      f.n = n;
+      f.x[kVel] = 0.31;
+      f.x[kAcc + 1] = -0.81;
+      f.x[kOmega] = 1.72;
+      f.x[kOmega + 2] = -0.41;
+      f.x[kAltBase0] = 3.7;
+      for (int i = 0; i < n; ++i)
+        for (int j = 0; j < n; ++j) f.P(i, j) = (i == j ? 1.0 : 0.01 / (1 + std::abs(i - j)));
+      f.ComputeProcessNoise(dt);
+      Jet x[kStateSize], y[kStateSize];
+      for (int i = 0; i < kStateSize; ++i) x[i] = Jet(f.x[i], i);
+      StateTimestep(x, dt, dt * 0.8, y);
+      Mat F(n, n);
+      for (int i = 0; i < n; ++i) F.row(i) = y[i].v.head(n).transpose();
+      const Mat expected = F * f.P.topLeftCorner(n, n) * F.transpose() + f.Q.topLeftCorner(n, n);
+      f.Predict(dt, dt * 0.8);
+      for (int i = 0; i < kStateSize; ++i) EXPECT_DOUBLE_EQ(f.xLin[i], y[i].a);
+      EXPECT_LT((f.Ppred - expected).cwiseAbs().maxCoeff(), 1e-13);
+    }
+  }
+}
+
 // Every refusal must leave exactly one reason and, where the limit is a value, the
 // value and the limit it was compared with. A stale reason between calls is the
 // failure mode this guards: a log would attribute one frame's rejection to the next.

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -30,12 +31,47 @@
 #include "runtime/room_map.hpp"
 #include "runtime/room_solver.hpp"
 #include "runtime/sob_channels.hpp"
+#include "runtime/used_light_history.hpp"
 #include "tracking/lighthouse_model.hpp"
 #ifdef LH_TEST_USB
 #include "transport/usb/raw_capture.hpp"
 #endif
 
 namespace lh::runtime {
+TEST(UsedLightHistory, MatchesFullScanAcrossWindowEdgesAndReorderedSweeps) {
+  UsedLightHistory history;
+  std::deque<std::pair<double, int>> frames;
+  const auto check = [&](double now) {
+    double last = -1e9;
+    for (const auto& [time, sensors] : frames)
+      if (sensors >= 4) last = time;
+    int count = 0, lit = 0;
+    double sum = 0;
+    for (const auto& [time, sensors] : frames) {
+      if (sensors >= 4 && last - time < 0.5) ++lit;
+      if (now - time < 0.5) { ++count; sum += sensors; }
+    }
+    EXPECT_DOUBLE_EQ(history.LastLit(), last);
+    EXPECT_EQ(history.WellLitCount(), lit);
+    const auto coverage = history.Coverage(123, now);
+    EXPECT_EQ(coverage.base, 123u);
+    EXPECT_EQ(coverage.frames, count);
+    EXPECT_DOUBLE_EQ(coverage.sensors, count ? sum / count : 0.0);
+  };
+  check(0);
+  for (int i = 0; i < 900; ++i) {
+    // Include duplicate sync times, a delayed frame and a device clock reset.
+    const double t = (i - (i >= 450 ? 350 : 0) - (i == 120 ? 1 : i == 240 ? 24 : 0)) / 128.0;
+    const int sensors = i > 600 ? 2 : i % 11;
+    history.Add(t, sensors);
+    frames.emplace_back(t, sensors);
+    while (!frames.empty() && frames.front().first < t - 2) frames.pop_front();
+    check(t);
+    check(t + 0.5);
+    check(t - 0.125);
+  }
+}
+
 namespace {
 SessionBase ChannelBase(uint32_t serial, int channel, bool seen = true, bool cached = false) {
   SessionBase base;

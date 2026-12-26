@@ -21,9 +21,25 @@ export type InlineRun =
 
 /**
  * Built-in release history for instant first-paint & offline fallback,
- * plus unreleased local build notes (e.g. current v1.3.7).
+ * plus unreleased local build notes.
  */
 export const BUILTIN_CHANGELOG_ENTRIES: ReadonlyArray<ChangelogEntry> = [
+  {
+    tag: 'v1.3.7.01',
+    releaseName: 'v1.3.7.01',
+    publishedAt: '2026-12-26',
+    releasePageUrl: `${RELEASE_TAG_BASE_URL}v1.3.7.01`,
+    notes: [
+      '### 本次更新亮点',
+      '- **设备列表支持一键关机**。可同时向在线手柄和追踪器发送关机指令，支持原装接收器和 Doorman。列表会显示目标数量，操作后提示未确认的设备。',
+      '- **无线升级期间保护设备**。设备列表通过接收器和槽位识别正在升级的设备。驱动在接收和发送普通关机请求时再次检查升级状态，保留固件升级所需的重启和关机流程。',
+      '- **降低多设备追踪开销**。减少姿态更新、基站可见性统计和遥测空闲轮询的重复工作。',
+      '- **改善 PICO Space Pro 眼动追踪**。保留眼睑的连续开合幅度，改善眼动数据的稳定性。',
+      '',
+      '### 使用提示',
+      '- 升级后请先在「驱动」页更新驱动，使驱动端的关机保护生效。刷写过程中请保持设备供电和连接，等待升级完成。',
+    ].join('\n'),
+  },
   {
     tag: 'v1.3.7',
     releaseName: 'v1.3.7',
