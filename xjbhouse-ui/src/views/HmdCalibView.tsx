@@ -1,4 +1,6 @@
 import { tr } from '../i18n';
+import { HeadsetProfiles } from '../components/HeadsetProfiles';
+import { canCalibrateHeadset, getHeadsetProfile } from '../types';
 import { ControlHelp } from '../components/ControlHelp';
 import { loadSharedBodyMap } from '../bodyMap';
 import {
@@ -20,7 +22,7 @@ import {
   writeCalibSoundPref,
   type CalibSpeed,
 } from '../calibration';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AdjustmentsHorizontalIcon,
   ArrowPathIcon,
@@ -195,6 +197,8 @@ export function HmdCalibView({
   onSetExternalEnabled?: (enable: boolean) => Promise<void>;
   onSavedSpaceEnabledChange?: (enabled: boolean) => void;
 }) {
+  const profile = getHeadsetProfile(telemetryConnected ? liveState : undefined);
+  const profileBlocked = !canCalibrateHeadset(profile);
   const soundRef = useRef<CalibSoundSynth | null>(null);
   if (!soundRef.current) {
     soundRef.current = new CalibSoundSynth();
@@ -250,7 +254,8 @@ export function HmdCalibView({
         if (
           cfgRes.status === 'fulfilled' &&
           cfgRes.value &&
-          typeof cfgRes.value.enabled === 'boolean'
+          typeof cfgRes.value.enabled === 'boolean' &&
+          (!profile || (!!profile.id && cfgRes.value.profileId === profile.id))
         ) {
           setSavedConfig(cfgRes.value);
           setSavedConfigLoaded(true);
@@ -272,7 +277,7 @@ export function HmdCalibView({
     })();
     extPollInFlightRef.current = task;
     return task;
-  }, [onSavedSpaceEnabledChange, useParentExternal]);
+  }, [onSavedSpaceEnabledChange, useParentExternal, profile?.id]);
 
   useEffect(() => {
     void refreshBridgeConfigs();
@@ -290,12 +295,14 @@ export function HmdCalibView({
   }, [refreshBridgeConfigs]);
 
   const persistSavedConfigPatch = useCallback(async (patch: Partial<SavedSpaceCalibConfig>) => {
-    const saved = await saveCalibration(telemetryConnected, patch);
+    if (!telemetryConnected && !savedConfigLoaded) throw new Error(tr('正在读取头显档案，请稍后再试。'));
+    const saved = await saveCalibration(telemetryConnected, patch, profile, savedConfig.profileId);
+    if (!mountedRef.current) return;
     setSavedConfig((prev) => ({ ...prev, ...saved }));
     if (typeof saved.enabled === 'boolean') {
       onSavedSpaceEnabledChange?.(saved.enabled);
     }
-  }, [onSavedSpaceEnabledChange, telemetryConnected]);
+  }, [onSavedSpaceEnabledChange, telemetryConnected, profile, savedConfigLoaded, savedConfig.profileId]);
 
   const effectiveExtStatus = useParentExternal ? externalStatus ?? null : extStatus;
   const effectiveTogglingExt = togglingExternal ?? togglingExt;
@@ -417,12 +424,12 @@ export function HmdCalibView({
     return { trackerPartBySerial: bySerial, trackerPartBySlotKey: bySlotKey };
   }, [sharedBodyMap, dongles, liveState?.receivers]);
 
-  const spaceCalib = telemetryConnected ? liveState?.spaceCalib : undefined;
+  const spaceCalib = telemetryConnected && !profileBlocked ? liveState?.spaceCalib : undefined;
 
   // 4. Unified calibration state & controls
   const [refSerial, setRefSerial] = useState('');
   const [selectedDeviceSerial, setSelectedDeviceSerial] = useState('');
-  const [speed, setSpeed] = useState<CalibSpeed>('normal');
+  const [speed, setSpeed] = useState<CalibSpeed>(spaceCalib?.speed ?? 'normal');
   const [countdownSec, setCountdownSec] = useState<number>(() => readCalibCountdownPref(3));
   const [prepCountdown, setPrepCountdown] = useState<number>(0);
   const [countdownStartMs, setCountdownStartMs] = useState<number>(0);
@@ -483,9 +490,6 @@ export function HmdCalibView({
 
   useEffect(() => {
     if (!spaceCalib) return;
-    if (spaceCalib.speed && (spaceCalib.state === 'sampling' || spaceCalib.state === 'computing')) {
-      setSpeed(spaceCalib.speed);
-    }
     if (!hideSyncInitializedRef.current || spaceCalib.continuous) {
       setHideHeadTrackerDraft(spaceCalib.hideHeadTracker);
       hideSyncInitializedRef.current = true;
@@ -509,6 +513,10 @@ export function HmdCalibView({
     });
   }, [spaceCalib]);
 
+  useEffect(() => {
+    if (spaceCalib?.speed) setSpeed(spaceCalib.speed);
+  }, [spaceCalib?.speed]);
+
   // Manual sliders state & drag/settle guard
   const [manualExpanded, setManualExpanded] = useState(false);
   const manualCardRef = useRef<HTMLDivElement | null>(null);
@@ -519,6 +527,12 @@ export function HmdCalibView({
   };
   const [draggingManual, setDraggingManual] = useState(false);
   const manualSettleUntilRef = useRef<number>(0);
+
+  useLayoutEffect(() => {
+    manualSettleUntilRef.current = 0;
+    setDraggingManual(false);
+    setManualDraft(spaceCalib?.manual ?? DEFAULT_MANUAL);
+  }, [spaceCalib?.roomId, spaceCalib?.continuous]);
 
   useEffect(() => {
     if (!draggingManual) return;
@@ -643,7 +657,7 @@ export function HmdCalibView({
       }
     }
 
-    const savedCont = spaceCalib?.contTrackerSerial || savedConfig.contTrackerSerial;
+    const savedCont = spaceCalib?.contTrackerSerial ?? savedConfig.contTrackerSerial;
     if (savedCont && !seen.has(savedCont)) {
       const remark = trackerPartBySerial[savedCont];
       opts.unshift({
@@ -667,7 +681,7 @@ export function HmdCalibView({
       return resolvedHmd ? resolvedHmd.serial || 'hmd' : 'hmd';
     }
     if (refOptions.some((o) => o.value === refSerial)) return refSerial;
-    const savedRef = spaceCalib?.refSerial || savedConfig.refSerial;
+    const savedRef = spaceCalib?.refSerial ?? savedConfig.refSerial;
     if (savedRef && refOptions.some((o) => o.value === savedRef)) {
       return savedRef;
     }
@@ -678,8 +692,8 @@ export function HmdCalibView({
     const nonSelf = deviceOptions.filter((o) => o.value !== effectiveRefSerial);
     const pool = nonSelf.length > 0 ? nonSelf : deviceOptions;
     if (pool.some((o) => o.value === selectedDeviceSerial)) return selectedDeviceSerial;
-    const savedCont = spaceCalib?.contTrackerSerial || savedConfig.contTrackerSerial;
-    const savedTarget = spaceCalib?.targetSerial || savedConfig.targetSerial;
+    const savedCont = spaceCalib?.contTrackerSerial ?? savedConfig.contTrackerSerial;
+    const savedTarget = spaceCalib?.targetSerial ?? savedConfig.targetSerial;
     if (isContinuousOn && savedCont && pool.some((o) => o.value === savedCont)) {
       return savedCont;
     }
@@ -704,7 +718,7 @@ export function HmdCalibView({
   const sendStartStatic = useCallback(
     async (rSer: string, tSer: string, spd: CalibSpeed) => {
       try {
-        await calibrationCommand('startStatic', { refSerial: rSer, targetSerial: tSer, speed: spd });
+        await calibrationCommand('startStatic', { refSerial: rSer, targetSerial: tSer, speed: spd }, profile);
         setSavedConfig((prev) => ({
           ...prev, enabled: true, continuous: false, refSerial: rSer, targetSerial: tSer, speed: spd,
         }));
@@ -712,7 +726,7 @@ export function HmdCalibView({
         toast(`启动校准失败: ${String(e)}`, true);
       }
     },
-    [toast],
+    [toast, profile?.token],
   );
 
   const pendingStartParamsRef = useRef<
@@ -729,6 +743,17 @@ export function HmdCalibView({
       }
     };
   }, []);
+
+  // A selection made in the VR overlay supersedes local drafts and a pending countdown.
+  useLayoutEffect(() => {
+    setSelectedDeviceSerial('');
+    setRefSerial('');
+    pendingStartParamsRef.current = null;
+    setPrepCountdown(0);
+  }, [
+    spaceCalib?.roomId, spaceCalib?.enabled, spaceCalib?.continuous,
+    spaceCalib?.refSerial, spaceCalib?.targetSerial, spaceCalib?.contTrackerSerial,
+  ]);
 
   const isCountdownActive = prepCountdown > 0;
 
@@ -751,7 +776,7 @@ export function HmdCalibView({
       setCalibMinimized(false);
       setCalibDoneBanner(null);
       if (pending.kind === 'continuous_reset') {
-        void calibrationCommand('resetMount').catch((e) => toast(String(e), true));
+        void calibrationCommand('resetMount', {}, profile).catch((e) => toast(String(e), true));
       } else {
         void sendStartStatic(pending.refSerial, pending.targetSerial, pending.speed);
       }
@@ -834,7 +859,9 @@ export function HmdCalibView({
   };
 
   const handleSetContinuous = async (nextOn: boolean) => {
-    if (nextOn && !effectiveDeviceSerial) {
+    const savedHeadTracker = spaceCalib?.contTrackerSerial ?? savedConfig.contTrackerSerial;
+    const headTracker = savedHeadTracker || effectiveDeviceSerial;
+    if (nextOn && !headTracker) {
       toast('请先选择目标设备', true);
       return;
     }
@@ -848,9 +875,10 @@ export function HmdCalibView({
     try {
       await persistSavedConfigPatch({
         continuous: nextOn,
-        contTrackerSerial: effectiveDeviceSerial || savedConfig.contTrackerSerial,
+        ...(nextOn && { contTrackerSerial: headTracker }),
         hideHeadTracker,
       });
+      setSelectedDeviceSerial('');
       toast(nextOn ? '连续校准开启' : '连续校准关闭');
     } catch (e) {
       setOptSwitches({});
@@ -886,7 +914,7 @@ export function HmdCalibView({
     if (countdownSec <= 0) {
       if (soundEnabled) soundRef.current?.play('start');
       try {
-        await calibrationCommand('resetMount');
+        await calibrationCommand('resetMount', {}, profile);
       } catch (e) {
         toast(String(e), true);
       }
@@ -950,7 +978,7 @@ export function HmdCalibView({
       return;
     }
     try {
-      await calibrationCommand('cancel');
+      await calibrationCommand('cancel', {}, profile);
       toast('已取消校准');
     } catch (e) {
       toast(String(e), true);
@@ -961,7 +989,7 @@ export function HmdCalibView({
     if (!telemetryConnected) return;
     manualSettleUntilRef.current = performance.now() + 650;
     try {
-      await calibrationCommand('setManual', { ...nextManual });
+      await calibrationCommand('setManual', { ...nextManual }, profile);
     } catch (e) {
       manualSettleUntilRef.current = 0;
       if (spaceCalib?.manual) setManualDraft(spaceCalib.manual);
@@ -974,7 +1002,7 @@ export function HmdCalibView({
     setManualDraft(DEFAULT_MANUAL);
     manualSettleUntilRef.current = performance.now() + 650;
     try {
-      await calibrationCommand('resetManual');
+      await calibrationCommand('resetManual', {}, profile);
       toast('已重置手动微调');
     } catch (e) {
       manualSettleUntilRef.current = 0;
@@ -1184,7 +1212,7 @@ export function HmdCalibView({
       ? ['左右转头', '抬头 / 低头', '左右歪头']
       : ['左右转腕', '上下俯仰', '拧腕翻滚'];
 
-  if (showCalibStage) {
+  if (showCalibStage && !profileBlocked) {
     return (
       <CalibrationStage
         variant="desktop"
@@ -1208,7 +1236,7 @@ export function HmdCalibView({
         }}
         onCancelStatic={() => void handleCancelStatic()}
         onResetMount={() =>
-          void calibrationCommand('resetMount').catch((e) => toast(String(e), true))
+          void calibrationCommand('resetMount', {}, profile).catch((e) => toast(String(e), true))
         }
         onStopContinuous={() => void handleStopContinuousLearning()}
         onMinimize={() => setCalibMinimized(true)}
@@ -1237,6 +1265,14 @@ export function HmdCalibView({
               {tr(!telemetryConnected ? '驱动未连接' : steamvrRunning ? '等待头显' : '未启动')}
             </HBadge>
           </div>
+          {!telemetryConnected && savedConfig.profileId && (
+            <div className="flex max-w-full items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300">
+              <span className="shrink-0">{tr('离线编辑上次档案')}</span>
+              <span className="truncate">{savedConfig.profileName}</span>
+              <span className="font-mono">{savedConfig.profileId}</span>
+            </div>
+          )}
+          {profile && !profileBlocked && <HeadsetProfiles live={liveState} toast={toast} />}
         </HCard>
       ) : (
         <HCard className="relative flex flex-col gap-3 overflow-hidden px-5 py-4">
@@ -1277,6 +1313,7 @@ export function HmdCalibView({
                 )}
               </div>
             </div>
+            {profile && !profileBlocked && <HeadsetProfiles live={liveState} toast={toast} />}
           </div>
 
           {/* 中央视觉主力：居中大尺寸头显实拍产品舞台 */}
@@ -1414,6 +1451,9 @@ export function HmdCalibView({
       )}
 
       {/* 第二层 + 第三层包裹：空间校准总开关切换时平滑展开/收起工作台与手动微调卡片 */}
+      {profileBlocked ? (
+        <HeadsetProfiles live={liveState} inline toast={toast} />
+      ) : (
       <div>
       <HCard className="p-4">
         {/* 工作台顶栏：标题 + 模式分段切换器 + 实时状态与总开关 */}
@@ -1932,6 +1972,7 @@ export function HmdCalibView({
       </div>
       </HCollapse>
       </div>
+      )}
     </div>
   );
 }

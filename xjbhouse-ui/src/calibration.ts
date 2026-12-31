@@ -1,7 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { callBridge, sendTelemetryCmd } from './backend';
 import { hasTauri } from './runtime';
-import type { ExternalSpaceCalibStatus, SavedSpaceCalibConfig, SpaceCalibManual } from './types';
+import { calibrationPayload, continuousPayload } from './lib/headsetProfiles';
+import type { ExternalSpaceCalibStatus, HeadsetProfile, SavedSpaceCalibConfig, SpaceCalibManual } from './types';
 
 export type CalibSpeed = 'fast' | 'normal' | 'slow';
 
@@ -363,34 +364,37 @@ export class CalibSoundSynth {
 }
 
 type Settings = Partial<SavedSpaceCalibConfig>;
-export const calibrationCommand = (action: string, params: Record<string, unknown> = {}) =>
-  sendTelemetryCmd({ cmd: 'spaceCalib', action, ...params }, true);
+export async function calibrationCommand(
+  action: string, params: Record<string, unknown> = {}, profile?: HeadsetProfile,
+) {
+  return sendTelemetryCmd(calibrationPayload(action, params, profile), true);
+}
 
 /** The connected driver owns its configuration. Offline edits go through the native settings store. */
-export async function saveCalibration(connected: boolean, patch: Settings): Promise<Settings> {
+export async function saveCalibration(
+  connected: boolean, patch: Settings, profile?: HeadsetProfile, offlineProfileId?: string,
+): Promise<Settings> {
   if (connected) {
     if (patch.continuous !== undefined) {
-      await calibrationCommand('setContinuous', {
-        enabled: patch.continuous,
-        trackerSerial: patch.contTrackerSerial,
-        hideTracker: patch.hideHeadTracker,
-        enableCalibration: patch.enabled,
-      });
+      await calibrationCommand('setContinuous', continuousPayload(patch), profile);
       return patch;
     }
     if (patch.enabled !== undefined || patch.autoApply !== undefined) {
-      await calibrationCommand('setEnabled', patch);
+      await calibrationCommand('setEnabled', patch, profile);
       return patch;
     }
     try {
-      await calibrationCommand('setPreferences', patch);
+      await calibrationCommand('setPreferences', patch, profile);
       return patch;
     } catch (e) {
       // Older drivers explicitly reject this action and reload settings saved through the bridge.
-      if (!/未知校准指令:\s*setPreferences|unknown (?:calibration )?action:?\s*setPreferences/i.test(String(e))) throw e;
+      if (profile || !/未知校准指令:\s*setPreferences|unknown (?:calibration )?action:?\s*setPreferences/i.test(String(e))) throw e;
     }
   }
-  const saved = await callBridge<SavedSpaceCalibConfig>('spacecalib.update_saved_config', patch);
+  const saved = await callBridge<SavedSpaceCalibConfig>('spacecalib.update_saved_config', {
+    ...patch,
+    ...(offlineProfileId !== undefined && { profileId: offlineProfileId }),
+  });
   if (!saved || typeof saved.enabled !== 'boolean') throw new Error('当前驱动桥未确认校准设置已保存');
   return saved;
 }

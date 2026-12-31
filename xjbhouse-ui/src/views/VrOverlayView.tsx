@@ -1,4 +1,6 @@
 import { useOverlayBases } from '../lib/useTrackingMonitor';
+import { HeadsetProfiles } from '../components/HeadsetProfiles';
+import { canCalibrateHeadset, getHeadsetProfile, sameHeadsetProfile } from '../types';
 import {
   CALIB_SPEED_SPECS,
   CalibSoundSynth,
@@ -48,7 +50,7 @@ import {
   snapTrackingPercent,
   type TrackingSliderKey,
 } from '../trackingParams';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AdjustmentsHorizontalIcon,
   ArrowPathIcon,
@@ -705,7 +707,7 @@ export function VrOverlayView({
   const lastRenderAtRef = useRef<number>(0);
   const renderTimerRef = useRef<number | null>(null);
 
-  const [savedConfig, setSavedConfig] = useState<SavedSpaceCalibConfig>(DEFAULT_SAVED_CALIB);
+  const [savedSnapshot, setSavedConfig] = useState<SavedSpaceCalibConfig>(DEFAULT_SAVED_CALIB);
   const [sharedBodyMap, setSharedBodyMap] = useState<SharedBodyMapPayload | null>(null);
   const bodyWriterRef = useRef<BodyBindingsWriter | null>(null);
   const bodyWritingRef = useRef(false);
@@ -926,6 +928,7 @@ export function VrOverlayView({
         const discreteChanged =
           !prev ||
           !next ||
+          !sameHeadsetProfile(getHeadsetProfile(prev), getHeadsetProfile(next)) ||
           (prev.devices?.length ?? 0) !== (next.devices?.length ?? 0) ||
           prev.spaceCalib?.state !== next.spaceCalib?.state ||
           prev.spaceCalib?.samplesCollected !== next.spaceCalib?.samplesCollected ||
@@ -1263,14 +1266,44 @@ export function VrOverlayView({
   }, [showNotice]);
 
   const state = telemetryConnected ? renderState : null;
-  const sc = state?.spaceCalib;
+  const profile = getHeadsetProfile(state);
+  const profileBlocked = !canCalibrateHeadset(profile);
+  const sc = profileBlocked ? undefined : state?.spaceCalib;
+  const savedConfig = profile && (profileBlocked || savedSnapshot.profileId !== profile.id)
+    ? DEFAULT_SAVED_CALIB : savedSnapshot;
+  const isCurrentProfile = () => mountedRef.current &&
+    sameHeadsetProfile(profile, getHeadsetProfile(liveStateRef.current));
 
-  const spaceEnabled = sc?.enabled ?? savedConfig.enabled;
+  const spaceEnabled = !profileBlocked && (sc?.enabled ?? savedConfig.enabled);
   const autoApply = sc?.autoApply ?? savedConfig.autoApply;
   const isContinuousOn = sc?.continuous ?? savedConfig.continuous;
   const hideHeadTracker = sc?.hideHeadTracker ?? savedConfig.hideHeadTracker;
   const activeContSerial = sc?.contTrackerSerial ?? savedConfig.contTrackerSerial;
   const effectiveSpeed: CalibSpeed = sc?.speed ?? savedConfig.speed ?? 'normal';
+
+  // Keep the HUD and tracking controls mounted, but retire the previous calibration session.
+  useLayoutEffect(() => {
+    prevCalibActiveRef.current = false;
+    calibStartRef.current = null;
+    if (doneBannerTimerRef.current !== null) window.clearTimeout(doneBannerTimerRef.current);
+    doneBannerTimerRef.current = null;
+    setCalibElapsedSec(0);
+    setCalibMinimized(false);
+    setCalibDoneBanner(null);
+  }, [telemetryConnected, profile?.token, profile?.connected, profile?.id]);
+
+  useLayoutEffect(() => {
+    pendingVrCalibRef.current = null;
+    setVrPrepCountdown(0);
+  }, [
+    telemetryConnected, profile?.token, profile?.connected, profile?.id,
+    sc?.roomId, sc?.enabled, sc?.continuous, sc?.refSerial, sc?.targetSerial, sc?.contTrackerSerial,
+  ]);
+
+  useLayoutEffect(() => {
+    manualSettleUntilRef.current = 0;
+    setManualDraft(sc?.manual ?? DEFAULT_MANUAL);
+  }, [telemetryConnected, profile?.token, profile?.connected, profile?.id, sc?.roomId, sc?.continuous]);
 
   useEffect(() => {
     const m = sc?.manual;
@@ -1297,9 +1330,19 @@ export function VrOverlayView({
     );
   }, [sc?.manual]);
 
+  const cacheCalibration = (patch: Partial<SavedSpaceCalibConfig>) => {
+    if (!isCurrentProfile()) return;
+    setSavedConfig(prev => ({
+      ...(!profile || prev.profileId === profile.id ? prev : DEFAULT_SAVED_CALIB),
+      ...patch,
+      ...(profile && { profileId: profile.id }),
+    }));
+  };
+
   const persistCalibration = async (patch: Partial<SavedSpaceCalibConfig>) => {
-    const saved = await saveCalibration(telemetryConnected, patch);
-    setSavedConfig((prev) => ({ ...prev, ...saved }));
+    if (!telemetryConnected) return;
+    const saved = await saveCalibration(telemetryConnected, patch, profile);
+    cacheCalibration(saved);
   };
 
   // Resolve HMD (streaming or native Lighthouse fallback)
@@ -1595,7 +1638,7 @@ export function VrOverlayView({
 
   // 单次校准配对解析：尊重用户已选/已保存的参考设备（含串流左右手柄），不再强行覆盖为头显
   const effectiveStaticRefSerial = useMemo(() => {
-    const preferred = sc?.refSerial || savedConfig.refSerial;
+    const preferred = sc?.refSerial ?? savedConfig.refSerial;
     if (preferred && preferred !== 'hmd') {
       if (resolvedHmd?.serial && preferred === resolvedHmd.serial) return preferred;
       const extMatch = extDevices.find((ed) => ed.connected && ed.serial === preferred);
@@ -1609,7 +1652,7 @@ export function VrOverlayView({
     (Boolean(resolvedHmd?.serial) && effectiveStaticRefSerial === resolvedHmd?.serial);
 
   const effectiveStaticTargetSerial = useMemo(() => {
-    const preferred = sc?.targetSerial || savedConfig.targetSerial;
+    const preferred = sc?.targetSerial ?? savedConfig.targetSerial;
     if (preferred && lhDevices.some((d) => d.connected && d.serial === preferred)) {
       return preferred;
     }
@@ -1705,7 +1748,7 @@ export function VrOverlayView({
         online: true,
       });
     }
-    for (const savedSer of [activeContSerial, sc?.targetSerial, savedConfig.targetSerial]) {
+    for (const savedSer of [activeContSerial, sc?.targetSerial ?? savedConfig.targetSerial]) {
       const ser = savedSer?.trim();
       if (!ser || seen.has(ser)) continue;
       seen.add(ser);
@@ -1761,7 +1804,8 @@ export function VrOverlayView({
         (isContinuousOn && !sc.mountLearned && sc.state === 'frozen_coasting')),
   );
   const isFullscreenCalib =
-    vrPrepCountdown > 0 || (isCalibActiveState && !calibMinimized) || calibDoneBanner !== null;
+    telemetryConnected && !profileBlocked &&
+    (vrPrepCountdown > 0 || (isCalibActiveState && !calibMinimized) || calibDoneBanner !== null);
 
   // Hold 33 FPS overlay capture while dragging (body slots or sliders) or running calibration animations
   useEffect(() => {
@@ -1784,21 +1828,24 @@ export function VrOverlayView({
     const triggerPendingCalibration = () => {
       if (cancelled) return;
       setVrPrepCountdown(0);
-      if (soundEnabledRef.current) {
-        soundRef.current?.play('start');
-      }
       const pending = pendingVrCalibRef.current;
       pendingVrCalibRef.current = null;
-      if (!pending) return;
+      // The overlay suspends telemetry renders while hidden. Recheck the latest driver state.
+      const latest = liveStateRef.current?.spaceCalib;
+      if (!pending || !isCurrentProfile() || sc?.enabled !== latest?.enabled ||
+          sc?.roomId !== latest?.roomId || sc?.continuous !== latest?.continuous ||
+          sc?.refSerial !== latest?.refSerial || sc?.targetSerial !== latest?.targetSerial ||
+          sc?.contTrackerSerial !== latest?.contTrackerSerial) return;
+      if (soundEnabledRef.current) soundRef.current?.play('start');
       setCalibMinimized(false);
       setCalibDoneBanner(null);
       if (pending.kind === 'continuous_reset') {
-        void calibrationCommand('resetMount').catch((e) => showNotice(String(e), true));
+        void calibrationCommand('resetMount', {}, profile).catch((e) => showNotice(String(e), true));
       } else {
         const { kind: _k, ...params } = pending;
-        void calibrationCommand('startStatic', params)
+        void calibrationCommand('startStatic', params, profile)
           .then(() => {
-            setSavedConfig((prev) => ({ ...prev, ...params, enabled: true, continuous: false }));
+            cacheCalibration({ ...params, enabled: true, continuous: false });
           })
           .catch((e) => showNotice(String(e), true));
       }
@@ -1901,7 +1948,7 @@ export function VrOverlayView({
         return;
       }
       if (isSampling) {
-        await calibrationCommand('cancel');
+        await calibrationCommand('cancel', {}, profile);
         return;
       }
       if (isContinuousOn) {
@@ -1909,7 +1956,7 @@ export function VrOverlayView({
         setCalibMinimized(false);
         if (countdownSec <= 0) {
           if (soundEnabledRef.current) soundRef.current?.play('start');
-          await calibrationCommand('resetMount');
+          await calibrationCommand('resetMount', {}, profile);
           return;
         }
         pendingVrCalibRef.current = { kind: 'continuous_reset' };
@@ -1936,8 +1983,8 @@ export function VrOverlayView({
       setCalibMinimized(false);
       if (countdownSec <= 0) {
         if (soundEnabledRef.current) soundRef.current?.play('start');
-        await calibrationCommand('startStatic', params);
-        setSavedConfig((prev) => ({ ...prev, ...params, enabled: true, continuous: false }));
+        await calibrationCommand('startStatic', params, profile);
+        cacheCalibration({ ...params, enabled: true, continuous: false });
         return;
       }
       pendingVrCalibRef.current = { kind: 'static', ...params };
@@ -1966,7 +2013,7 @@ export function VrOverlayView({
       setVrPrepCountdown(0);
       pendingVrCalibRef.current = null;
     }
-    const chosenSer = pickDefaultTrackerSerial();
+    const chosenSer = activeContSerial || pickDefaultTrackerSerial();
     if (nextCont && !chosenSer) {
       showNotice('未找到可绑定的在线追踪器', true);
       return;
@@ -1975,7 +2022,7 @@ export function VrOverlayView({
       await persistCalibration({
         enabled: true,
         continuous: nextCont,
-        contTrackerSerial: chosenSer || activeContSerial,
+        ...(nextCont && { contTrackerSerial: chosenSer }),
         hideHeadTracker,
       });
       showNotice(nextCont ? '已切换至连续校准' : '已切换至单次校准');
@@ -2079,8 +2126,9 @@ export function VrOverlayView({
     setManualDraft(nextManual);
     manualSettleUntilRef.current = performance.now() + 650;
     try {
-      await calibrationCommand('setManual', { ...nextManual });
+      await calibrationCommand('setManual', { ...nextManual }, profile);
     } catch (e) {
+      if (!isCurrentProfile()) return;
       manualSettleUntilRef.current = 0;
       if (sc?.manual) setManualDraft(sc.manual);
       showNotice(`保存微调失败：${String(e)}`, true);
@@ -2092,9 +2140,10 @@ export function VrOverlayView({
     setManualDraft(DEFAULT_MANUAL);
     manualSettleUntilRef.current = performance.now() + 650;
     try {
-      await calibrationCommand('resetManual');
+      await calibrationCommand('resetManual', {}, profile);
       showNotice('已重置手动微调');
     } catch (e) {
+      if (!isCurrentProfile()) return;
       manualSettleUntilRef.current = 0;
       if (sc?.manual) setManualDraft(sc.manual);
       showNotice(`重置微调失败：${String(e)}`, true);
@@ -2723,10 +2772,10 @@ export function VrOverlayView({
             pendingVrCalibRef.current = null;
           }}
           onCancelStatic={() =>
-            void calibrationCommand('cancel').catch((e) => showNotice(String(e), true))
+            void calibrationCommand('cancel', {}, profile).catch((e) => showNotice(String(e), true))
           }
           onResetMount={() =>
-            void calibrationCommand('resetMount').catch((e) => showNotice(String(e), true))
+            void calibrationCommand('resetMount', {}, profile).catch((e) => showNotice(String(e), true))
           }
           onStopContinuous={() => void handleStopContinuousLearning()}
           onMinimize={() => setCalibMinimized(true)}
@@ -2784,6 +2833,10 @@ export function VrOverlayView({
                 {!telemetryConnected ? (
                   <HBadge tone="amber" className="px-2 py-0.5 text-xs font-bold">
                     {tr('等待驱动')}
+                  </HBadge>
+                ) : profileBlocked ? (
+                  <HBadge tone="amber" className="px-2 py-0.5 text-xs font-bold">
+                    {tr(profile?.connected ? '选择头显档案' : '等待头显')}
                   </HBadge>
                 ) : !spaceEnabled ? (
                   <span className="font-mono text-[15px] font-bold text-zinc-300">{tr('校准已关闭')}</span>
@@ -2846,7 +2899,7 @@ export function VrOverlayView({
 
           {/* Right: Transient Action Notice */}
           <div className="flex min-w-0 items-center justify-end gap-2">
-            {hudNotice ? (
+            {hudNotice && (
               <div
                 className={`truncate rounded-xl px-3 py-1 text-xs font-bold ${
                   hudNotice.err ? 'bg-rose-600 text-white' : 'xjb-accent-pill xjb-accent-fg'
@@ -2854,7 +2907,10 @@ export function VrOverlayView({
               >
                 {tr(hudNotice.text)}
               </div>
-            ) : null}
+            )}
+            <div className={hudNotice ? 'hidden' : 'min-w-0'}>
+              <HeadsetProfiles live={state} vr toast={showNotice} />
+            </div>
           </div>
         </div>
 
@@ -2953,7 +3009,9 @@ export function VrOverlayView({
                 </button>
               </div>
 
-              {rightPanelTab === 'calib' ? (
+              {rightPanelTab === 'calib' && profileBlocked ? (
+                <HeadsetProfiles live={state} vr inline toast={showNotice} />
+              ) : rightPanelTab === 'calib' ? (
                 <>
               {/* Card 1: Neon Aurora Spatial Calibration Control Panel */}
               <section className="glass-card flex shrink-0 flex-col gap-2 rounded-2xl p-3">

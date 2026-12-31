@@ -32,6 +32,7 @@
 #include "model_scale.hpp"
 #include "room_map.hpp"
 #include "room_solver.hpp"
+#include "layout_motion.hpp"
 #include "sob_channels.hpp"
 #include "tracking/disambiguator_sob.hpp"
 #include "tracking/tracked_object.hpp"
@@ -223,6 +224,13 @@ class SessionImpl final : public Session, public InputSinkBase {
   }
   std::vector<SessionEvent> PollEvents() override;
   void ResetRoom() override;
+  bool SwitchRoomMap(const std::string& path, bool automatic, std::string* error) override;
+  bool ChangeLayoutLocked(const std::string& action, const std::string& expectedRoom, std::string* error);
+  void SetAutomaticRoomRelearn(bool automatic) override {
+    std::lock_guard lock(mutex_);
+    if (automatic != autoRelearn_) layoutMotion_.Reset();
+    autoRelearn_ = automatic;
+  }
   bool ChangeRoomLayout(const std::string& action, const std::string& expectedRoom,
                         std::string* error) override;
   void SetDeviceEnabled(const std::string& serial, bool enabled) override;
@@ -469,6 +477,11 @@ class SessionImpl final : public Session, public InputSinkBase {
   std::map<uint32_t, SessionBase> bases_;
   std::map<uint32_t, tdm::TdmDisambiguator::Identity> identities_;
   RoomMap room_;
+  LayoutMotion layoutMotion_;
+  bool autoRelearn_ = false;
+  uint64_t layoutRelearned_ = 0;
+  double lastAutoRelearn_ = -1e300;
+  std::string movedRoom_, layoutError_, profileSteamDb_;
   std::string roomPath_, settingsPath_, preinitDir_;
   std::map<std::string, std::string> preinitFiles_;
   uint64_t roomResets_ = 0;
@@ -524,6 +537,7 @@ bool SessionImpl::Start(std::string* error) {
   std::string err;
   // Room map: replays use an in-memory map unless a path is given explicitly.
   roomPath_ = options_.roomMapPath.empty() && !replay ? DefaultRoomMapPath() : options_.roomMapPath;
+  if (options_.deferRoomMap) roomPath_.clear();
   persist_ = options_.saveRoomMap && !roomPath_.empty();
   if (!roomPath_.empty() && !room_.Load(roomPath_, &err)) Emit(SessionEventType::Log, "", err);
   room_.SetFrozen(std::getenv("LH_EVALUATE_ROOM") != nullptr);
@@ -547,7 +561,8 @@ bool SessionImpl::Start(std::string* error) {
     }
     steamDb = FirstExisting(candidates);
   }
-  if (!steamDb.empty() && steamDb != "-") {
+  if (options_.deferRoomMap) profileSteamDb_ = steamDb;
+  else if (!steamDb.empty() && steamDb != "-") {
     if (!room_.ImportSteamDatabase(ReadFile(steamDb), &err)) Emit(SessionEventType::Log, "", err);
   }
   // The learned IMU values also when the room isn't taken from it (the driver passes "-"): live,
@@ -947,6 +962,7 @@ void SessionImpl::OnDeviceDetached(const DeviceId& id) {
   found->second.attached = false;
   FlushCoastingDiagnostics(id, found->second, true);
   found->second.coastingSince = -1;
+  layoutMotion_.Reset();
   Emit(SessionEventType::DeviceDisconnected, id, id + " disconnected");
 }
 
@@ -1306,7 +1322,30 @@ RoomSolveInput SessionImpl::SolveInput() {
 
 void SessionImpl::ApplySolve(const RoomSolveOutput& out) {
   Emit(SessionEventType::Log, "", "room solve: " + out.summary, LogLevel::Debug);
-  if (!out.ok || std::getenv("LH_EVALUATE_ROOM")) return;
+  if (!out.ok || std::getenv("LH_EVALUATE_ROOM")) {
+    layoutMotion_.Reset();
+    return;
+  }
+  // Use relative lighthouse measurements only. Neither HMD recenter nor temporary
+  // pose loss is evidence for replacing a learned layout. Never modify replays.
+  if (persist_ && options_.deferRoomMap && options_.replayPath.empty() && room_.Active()) {
+    const auto id = room_.Active()->id;
+    if (movedRoom_ != id) { movedRoom_.clear(); layoutError_.clear(); }
+    if (layoutMotion_.Observe(room_, out, now_) && movedRoom_ != id) {
+      movedRoom_ = id;
+      Emit(SessionEventType::Log, "", "Multiple base stations moved in " + id, LogLevel::Warn);
+      if (autoRelearn_ && now_ - lastAutoRelearn_ >= 300) {
+        std::string why;
+        if (ChangeLayoutLocked("current", id, &why)) {
+          lastAutoRelearn_ = now_;
+          ++layoutRelearned_;
+          return;
+        }
+        layoutError_ = why;
+        Emit(SessionEventType::Log, "", "Automatic room relearn cancelled: " + why, LogLevel::Warn);
+      }
+    }
+  }
   const uint32_t origin = room_.Origin();
   // A settled room: re-solving every second only burns CPU (up to 400 keyframes, two
   // passes). Back off while the solved bases agree with the room, up to 4 s (it also bounds how late a knocked base shows up); any real
@@ -1516,7 +1555,7 @@ void SessionImpl::SolverMain() {
       bool existsOk = false;
       if (!path.empty() && (doWatch || doSave)) {
         std::error_code ec;
-        exists = std::filesystem::exists(path, ec);
+        exists = std::filesystem::exists(platform::FsPath(path), ec);
         existsOk = !ec;
       }
       bool deleted = existsOk && !exists && hadSeen;
@@ -1664,6 +1703,9 @@ SessionSnapshot SessionImpl::Snapshot() const {
   snap.hostTime = now_;
   snap.roomRevision = room_.Revision();
   if (const Room* room = room_.Active()) snap.roomId = room->id;
+  snap.layoutMoved = !snap.roomId.empty() && movedRoom_ == snap.roomId;
+  snap.layoutRelearned = layoutRelearned_;
+  if (snap.layoutMoved) snap.layoutError = layoutError_;
   snap.originEpoch = room_.OriginEpoch();
   snap.levelSettled = room_.LevelSettled();
   for (const auto& [id, d] : devices_) {
@@ -2054,6 +2096,17 @@ void SessionImpl::ResetRoomLocked(const std::string& why) {
 bool SessionImpl::ChangeRoomLayout(const std::string& action, const std::string& expectedRoom,
                                    std::string* error) {
   std::lock_guard lock(mutex_);
+  if (action == "dismiss") {
+    if (expectedRoom.empty() || expectedRoom != movedRoom_) return false;
+    movedRoom_.clear();
+    layoutError_.clear();
+    return true;
+  }
+  return ChangeLayoutLocked(action, expectedRoom, error);
+}
+
+bool SessionImpl::ChangeLayoutLocked(const std::string& action, const std::string& expectedRoom,
+                                     std::string* error) {
   {
     std::lock_guard io(roomIoMutex_);
     if (!room_.ChangeLayout(action, expectedRoom, persist_ ? roomPath_ : "", error)) return false;
@@ -2063,7 +2116,82 @@ bool SessionImpl::ChangeRoomLayout(const std::string& action, const std::string&
   return true;
 }
 
+bool SessionImpl::SwitchRoomMap(const std::string& path, bool automatic, std::string* error) {
+  // Keep the live USB transport and pairing. Only the space-dependent state changes.
+  std::lock_guard lock(mutex_);
+  if (!options_.deferRoomMap) {
+    if (error) *error = "This session has a fixed layout";
+    return false;
+  }
+  if (path == roomPath_) {
+    autoRelearn_ = automatic;
+    return true;
+  }
+  RoomMap next;
+  std::error_code ec;
+  bool exists = false;
+  {
+    std::lock_guard io(roomIoMutex_);
+    if (!path.empty()) {
+      exists = std::filesystem::exists(platform::FsPath(path), ec);
+      if (ec || (exists && !std::filesystem::is_regular_file(platform::FsPath(path), ec))) {
+        if (error) *error = "Cannot access the headset room map";
+        return false;
+      }
+      if (!next.Load(path, error, true)) return false;
+      // Seed once. Importing an old SteamVR universe on every switch would
+      // resurrect a room the player explicitly cleared for this headset.
+      if (!exists && !profileSteamDb_.empty() && profileSteamDb_ != "-") {
+        std::string why;
+        if (!next.ImportSteamDatabase(ReadFile(profileSteamDb_), &why))
+          Emit(SessionEventType::Log, "", why, LogLevel::Warn);
+      }
+    }
+    if (persist_ && room_.Dirty() && !room_.Save(roomPath_, error)) return false;
+    for (const auto& [serial, link] : room_.BluetoothLinks())
+      if (!next.BluetoothLinks().count(serial)) next.SetBluetooth(serial, link.name, link.id);
+    next.SetFrozen(std::getenv("LH_EVALUATE_ROOM") != nullptr);
+    room_ = std::move(next);
+    roomPath_ = path;
+    persist_ = options_.saveRoomMap && !path.empty();
+    roomFileSeen_ = exists;
+    roomSaveDue_ = roomWatchDue_ = false;
+    lastSave_ = lastRoomFileCheck_ = -1e300;
+  }
+  autoRelearn_ = automatic;
+  layoutRelearned_ = 0;
+  lastAutoRelearn_ = -1e300;
+  roomMulti_ = false;
+  lastLh2Light_ = -1e300;
+  conflictedChannels_.reset();
+  bases_.clear();
+  identities_.clear();
+  for (const auto& [serial, c] : room_.KnownConfigs()) {
+    bases_[serial] = {c.first, c.second, false};
+    const auto it = room_.OotxFrames().find(serial);
+    if (it != room_.OotxFrames().end()) identities_[serial] = {c.first, c.second, it->second};
+  }
+  for (auto& [id, d] : devices_) {
+    d.everLh2 = false;
+    d.lastGoodLight = -1e300;
+    d.nextKeyframeCheck = 0;
+    d.lh1Keyframes = true;
+  }
+  ReacquireRoomLocked("headset changed");
+  if (error) error->clear();
+  return true;
+}
+
 void SessionImpl::ReacquireRoomLocked(const std::string& why) {
+  layoutMotion_.Reset();
+  movedRoom_.clear();
+  layoutError_.clear();
+  addedKeyframes_ = 0;
+  lightStrikes_.clear();
+  lightCooldown_.clear();
+  contradictions_.clear();
+  excludedFromRoom_.clear();
+  levelSettledRoom_.clear();
   keyframes_.Clear();
   lastSolved_.clear();
   solveInterval_ = 1.0;
@@ -2108,7 +2236,7 @@ void SessionImpl::WatchRoomFile(bool now) {
   if (!now && wall - lastRoomFileCheck_ < 1.0) return;
   lastRoomFileCheck_ = wall;
   std::error_code ec;
-  const bool exists = std::filesystem::exists(roomPath_, ec);
+  const bool exists = std::filesystem::exists(platform::FsPath(roomPath_), ec);
   if (ec) return;
   if (exists) roomFileSeen_ = true;
   else if (roomFileSeen_) { roomFileSeen_ = false; ResetRoomLocked("room map file deleted"); }

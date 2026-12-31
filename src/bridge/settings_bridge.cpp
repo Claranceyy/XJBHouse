@@ -2,6 +2,7 @@
 #include "bridge_runtime.hpp"
 #include "common/doorman_channel_settings.hpp"
 #include "common/driver_settings.hpp"
+#include "common/headset_profiles.hpp"
 #include "common/tracking_tuning_settings.hpp"
 #include "openvr/face_tracking_types.hpp"
 
@@ -31,6 +32,16 @@ json NormalizeSpaceCalibSavedJson(json sc) {
 
 json PatchSpaceCalib(json sc, const json& params) {
   sc = NormalizeSpaceCalibSavedJson(std::move(sc));
+  // Classify legacy rooms under their ORIGINAL mode before applying an offline mode switch.
+  if (!sc.contains("continuousRooms")) {
+    sc["continuousRooms"] = json::object();
+    if (sc.at("continuous").get<bool>() && sc.contains("rooms") && sc["rooms"].is_object()) {
+      sc["continuousRooms"].swap(sc["rooms"]);
+      for (auto& slot : sc["continuousRooms"]) {
+        if (slot.is_object() && !slot.contains("trackerSerial")) slot["trackerSerial"] = sc["contTrackerSerial"];
+      }
+    }
+  }
   for (const char* bKey : {"enabled", "autoApply", "continuous", "hideHeadTracker"}) {
     if (params.contains(bKey) && params[bKey].is_boolean()) {
       sc[bKey] = params[bKey].get<bool>();
@@ -169,17 +180,35 @@ char* SettingsCommand(const std::string& method, const json& params) {
     return Ok(std::move(result));
   }
   const bool face = method.starts_with("facetracking.");
-  const char* key = face ? "faceTracking" : "spaceCalibration";
+  auto readSection = [&](const json& root) -> json {
+    if (face) return GetJsonObject(root, "faceTracking");
+    return lh::headsets::Calibration(root, lh::headsets::LastId(root));
+  };
+  auto withProfile = [&](json value, const json& root) {
+    if (!face) {
+      auto id = lh::headsets::LastId(root);
+      value["profileId"] = id;
+      value["profileName"] = id.empty() ? "" : root.at("headsetProfiles").at("items").at(id).value("name", id);
+    }
+    return value;
+  };
   if (method.ends_with(".get_saved_config")) {
     const auto root = lh::settings::Read(path);
-    const json section = GetJsonObject(root, key);
-    return Ok(face ? lh::face::ConfigToJson(FaceConfig(section)) : NormalizeSpaceCalibSavedJson(section));
+    const json section = readSection(root);
+    return Ok(face ? lh::face::ConfigToJson(FaceConfig(section)) : withProfile(NormalizeSpaceCalibSavedJson(section), root));
   }
   json result;
   lh::settings::Update(path, [&](json& root) {
-    const json section = GetJsonObject(root, key);
+    const json section = readSection(root);
     result = face ? PatchFaceConfig(section, params) : PatchSpaceCalib(section, params);
-    root[key] = result;
+    if (face) root["faceTracking"] = result;
+    else {
+      const auto id = lh::headsets::LastId(root);
+      if (params.contains("profileId") && params.at("profileId") != id)
+        throw std::invalid_argument("Headset profile changed. Refresh and try again.");
+      lh::headsets::WritableCalibration(root, id) = result;
+      result = withProfile(result, root);
+    }
     return true;
   });
   return Ok(std::move(result));

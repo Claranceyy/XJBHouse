@@ -178,6 +178,9 @@ struct SessionSnapshot {
   uint64_t roomRevision = 0;
   std::string roomId;
   uint64_t originEpoch = 0;  // bumps when a knocked origin base was re-placed in the room
+  bool layoutMoved = false;
+  uint64_t layoutRelearned = 0;
+  std::string layoutError;
   bool levelSettled = false;  // the room's level (gravity) is known and applied (RoomMap::LevelSettled)
 };
 
@@ -247,6 +250,7 @@ struct SessionOptions {
   double replayTraceRate = 100;
   // Room map persistence. Empty = $XDG_CONFIG_HOME/lh/roommap.json.
   std::string roomMapPath;
+  bool deferRoomMap = false;  // SteamVR waits for a stable HMD identity before opening persistent geometry
   bool saveRoomMap = true;
   // SteamVR lighthousedb.json to import rooms from when our map has none for the
   // visible bases. Empty = auto-detect; "-" = disabled.
@@ -551,6 +555,13 @@ class Session {
     if (error) *error = "Room layout control is unavailable";
     return false;
   }
+  // An empty path parks the room in memory until the headset is identified.
+  virtual bool SwitchRoomMap(const std::string&, bool, std::string* error) {
+    if (error) *error = "Headset profiles unavailable";
+    return false;
+  }
+  virtual void SetAutomaticRoomRelearn(bool) {}
+
 };
 
 }  // namespace lh

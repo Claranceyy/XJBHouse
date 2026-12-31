@@ -907,6 +907,51 @@ void SpaceCalibrator::NotifyHostRecenter() {
   hostRecenterPending_ = true;
 }
 
+SpaceCalibrator::RoomSlots SpaceCalibrator::ReadSlots(const json& map, const std::string& tracker) {
+  RoomSlots slots;
+  if (!map.is_object()) return slots;
+  for (const auto& [roomKey, rj] : map.items()) {
+    if (!rj.is_object()) continue;
+    RoomSlot& slot = slots[roomKey];
+    slot.trackerSerial = JsonString(rj, "trackerSerial", tracker);
+    if (rj.contains("manual")) slot.manual = JsonToManual(rj["manual"]);
+    if (JsonBool(rj, "hasY", false) && JsonToIsometry(rj, &slot.y)) {
+      slot.hasY = true;
+      slot.rmsErrorMm = JsonDouble(rj, "rmsErrorMm", 0.0);
+      slot.axisCoveragePct = JsonInt(rj, "axisCoveragePct", -1);
+    }
+  }
+  return slots;
+}
+
+json SpaceCalibrator::WriteSlots(const RoomSlots& slots) {
+  json result = json::object();
+  for (const auto& [key, slot] : slots) {
+    json rj = slot.hasY ? IsometryToJson(slot.y) : json::object();
+    rj["hasY"] = slot.hasY;
+    if (slot.hasY) {
+      rj["rmsErrorMm"] = slot.rmsErrorMm;
+      if (slot.axisCoveragePct >= 0) rj["axisCoveragePct"] = slot.axisCoveragePct;
+    }
+    if (!slot.trackerSerial.empty()) rj["trackerSerial"] = slot.trackerSerial;
+    rj["manual"] = ManualToJson(slot.manual);
+    result[key] = std::move(rj);
+  }
+  return result;
+}
+
+void SpaceCalibrator::ResetCaptureState() {
+  instantAligned_ = false;
+  ResetContinuousRuntimeState();
+  ClearSamplingBuffers();
+  liveNeedsMultiAxis_ = false;
+  liveQualityHint_.clear();
+  lastError_.clear();
+  pendingStartBuzz_.clear();
+  pendingSuccessBuzz_.clear();
+  lastAutoSaveTime_ = -1e300;
+}
+
 void SpaceCalibrator::LoadFromJson(const json& j) {
   if (!j.is_object()) return;
   auto flag = [&](const char* k, bool def) {
@@ -938,7 +983,7 @@ void SpaceCalibrator::LoadFromJson(const json& j) {
     const bool learned = JsonBool(m, "learned", false);
     const std::string trk = JsonString(m, "trackerSerial");
     Eigen::Isometry3d c;
-    if (learned && JsonToIsometry(m, &c)) {
+    if (learned && !trk.empty() && JsonToIsometry(m, &c)) {
       mountC_ = c;
       mountTrackerSerial_ = trk;
       mountRmsErrorMm_ = JsonDouble(m, "rmsErrorMm", 0.0);
@@ -949,44 +994,20 @@ void SpaceCalibrator::LoadFromJson(const json& j) {
     }
   }
 
+  // 旧版 rooms 只保留了最后一个模式的结果。新配置始终同时写出两个字段，
+  // 即使某个模式没有记录，也不能把另一模式的结果借给它。
   rooms_.clear();
-  if (j.contains("rooms") && j["rooms"].is_object()) {
-    for (const auto& [roomKey, rj] : j["rooms"].items()) {
-      if (!rj.is_object()) continue;
-      RoomSlot slot;
-      if (rj.contains("manual")) slot.manual = JsonToManual(rj["manual"]);
-      if (JsonBool(rj, "hasY", false) && JsonToIsometry(rj, &slot.y)) {
-        slot.hasY = true;
-        slot.rmsErrorMm = JsonDouble(rj, "rmsErrorMm", 0.0);
-        slot.axisCoveragePct = JsonInt(rj, "axisCoveragePct", -1);
-      }
-      rooms_[roomKey] = slot;
-    }
+  continuousRooms_.clear();
+  const auto& tracker = mountTrackerSerial_.empty() ? contTrackerSerial_ : mountTrackerSerial_;
+  if (j.contains("rooms")) {
+    if (continuous_ && !j.contains("continuousRooms")) continuousRooms_ = ReadSlots(j["rooms"], tracker);
+    else rooms_ = ReadSlots(j["rooms"], {});
   }
-
-  instantAligned_ = false;
-  ResetContinuousRuntimeState();
-  ClearSamplingBuffers();
-  liveNeedsMultiAxis_ = false;
-  liveQualityHint_.clear();
-  lastError_.clear();
-
-  if (autoApply_) {
-    ApplyRoomSlot(CurrentSlotKey());
-  } else {
-    hasCalibration_ = false;
-    y_ = Eigen::Isometry3d::Identity();
-    rmsErrorMm_ = 0.0;
-    axisCoveragePct_ = -1;
-    manual_ = {};
-    state_ = (continuous_ && enabled_ && !contTrackerSerial_.empty())
-                 ? (mountLearned_ ? "idle" : "learning_mount")
-                 : "idle";
-  }
-  if (!enabled_) {
-    state_ = hasCalibration_ ? "aligned" : "idle";
-  }
+  if (j.contains("continuousRooms")) continuousRooms_ = ReadSlots(j["continuousRooms"], tracker);
   dirty_ = false;
+  BindInitialRoom();
+  ResetCaptureState();
+  ApplyRoomSlot(CurrentSlotKey());
 }
 
 void SpaceCalibrator::SyncExternalConfig(const json& j) {
@@ -1013,112 +1034,94 @@ void SpaceCalibrator::SyncExternalConfig(const json& j) {
     hideHeadTracker_ = *hide;
   }
 
-  // 检查绑头追踪器切换与外部支架数据同步（不破坏当前内存中刚学到的 mountC_）
-  const std::string prevContSerial = contTrackerSerial_;
-  if (const auto contSer = optStr("contTrackerSerial")) {
-    contTrackerSerial_ = *contSer;
-  }
-  const bool trackerChanged = (contTrackerSerial_ != prevContSerial);
+  const bool previousMode = continuous_;
+  const bool nextMode = optBool("continuous").value_or(continuous_);
+  const auto nextTracker = optStr("contTrackerSerial").value_or(contTrackerSerial_);
+  const bool trackerChanged = nextTracker != contTrackerSerial_;
+  const bool switching = nextMode != continuous_ || (continuous_ && trackerChanged);
+  if (switching) SaveLiveAlignment();
+
+  // 保留尚未重学的原追踪器支架，切换后只允许与当前序列号匹配的支架生效。
+  bool mountReset = false;
   if (j.contains("mount")) {
     const auto& m = j["mount"];
     if (m.is_null() || (m.is_object() && m.empty())) {
-      mountLearned_ = false;
       mountTrackerSerial_.clear();
       mountC_ = Eigen::Isometry3d::Identity();
       mountRmsErrorMm_ = 0.0;
       mountAxisCoveragePct_ = -1;
-      instantAligned_ = false;
-    } else if (m.is_object()) {
-      const bool extLearned = JsonBool(m, "learned", false);
-      const std::string extTrk = JsonString(m, "trackerSerial");
-      Eigen::Isometry3d extC;
-      if (!mountLearned_ && extLearned && JsonToIsometry(m, &extC)) {
-        mountC_ = extC;
-        mountTrackerSerial_ = extTrk;
+      mountReset = true;
+    } else if (m.is_object() && (!mountLearned_ || trackerChanged)) {
+      const auto serial = JsonString(m, "trackerSerial");
+      Eigen::Isometry3d c;
+      if (JsonBool(m, "learned", false) && !serial.empty() && serial == nextTracker && JsonToIsometry(m, &c)) {
+        mountC_ = c;
+        mountTrackerSerial_ = serial;
         mountRmsErrorMm_ = JsonDouble(m, "rmsErrorMm", 0.0);
         mountAxisCoveragePct_ = JsonInt(m, "axisCoveragePct", -1);
-        if (!contTrackerSerial_.empty() && extTrk == contTrackerSerial_) {
-          mountLearned_ = true;
-        }
-      }
-    }
-  }
-  if (trackerChanged) {
-    if (contTrackerSerial_.empty() || mountTrackerSerial_ != contTrackerSerial_) {
-      mountLearned_ = false;
-    } else {
-      mountLearned_ = true;
-    }
-    ClearSamplingBuffers();
-    liveNeedsMultiAxis_ = false;
-    liveQualityHint_.clear();
-    instantAligned_ = false;
-    ResetContinuousRuntimeState();
-  }
-
-  // 同步房间 manual 与外部清空操作，同时保留内存中已生效/实时平滑的 y_
-  if (j.contains("rooms") && j["rooms"].is_object()) {
-    const auto& rMap = j["rooms"];
-    const std::string curKey = CurrentSlotKey();
-    for (const auto& [roomKey, rj] : rMap.items()) {
-      if (!rj.is_object()) continue;
-      RoomSlot parsed;
-      if (rj.contains("manual")) parsed.manual = JsonToManual(rj["manual"]);
-      if (JsonBool(rj, "hasY", false) && JsonToIsometry(rj, &parsed.y)) {
-        parsed.hasY = true;
-        parsed.rmsErrorMm = JsonDouble(rj, "rmsErrorMm", 0.0);
-        parsed.axisCoveragePct = JsonInt(rj, "axisCoveragePct", -1);
-      }
-      if (roomKey == curKey) {
-        if (rj.contains("manual")) {
-          manual_ = parsed.manual;
-          rooms_[curKey].manual = manual_;
-        }
-        if (!hasCalibration_ && parsed.hasY && optBool("autoApply").value_or(autoApply_)) {
-          y_ = parsed.y;
-          lastSavedY_ = y_;
-          rmsErrorMm_ = parsed.rmsErrorMm;
-          axisCoveragePct_ = parsed.axisCoveragePct;
-          hasCalibration_ = true;
-          rooms_[curKey].hasY = true;
-          rooms_[curKey].y = y_;
-          rooms_[curKey].rmsErrorMm = rmsErrorMm_;
-          rooms_[curKey].axisCoveragePct = axisCoveragePct_;
-        }
-      } else {
-        rooms_[roomKey] = parsed;
-      }
-    }
-    // 若外部显式清空了当前房间槽位
-    if (rooms_.count(curKey) && !rMap.contains(curKey)) {
-      rooms_.erase(curKey);
-      hasCalibration_ = false;
-      y_ = Eigen::Isometry3d::Identity();
-      lastSavedY_ = y_;
-      rmsErrorMm_ = 0.0;
-      axisCoveragePct_ = -1;
-      manual_ = {};
-      instantAligned_ = false;
-      ResetContinuousRuntimeState();
-    }
-  }
-
-  if (const auto cont = optBool("continuous")) {
-    if (*cont != continuous_) {
-      continuous_ = *cont;
-      ResetContinuousRuntimeState();
-      ClearSamplingBuffers();
-      if (continuous_) {
-        instantAligned_ = false;
       }
     }
   }
 
-  const bool nextEnabled = optBool("enabled").value_or(enabled_);
-  const bool nextAutoApply = optBool("autoApply").value_or(autoApply_);
-  SetEnabled(nextEnabled, nextAutoApply);
+  const auto& key = CurrentSlotKey();
+  bool cleared = false;
+  const bool wasWaiting = waitingForRoom_;
+  const bool alreadyBound = waitingForRoom_ || !roomId_.empty();
+  auto syncSlots = [&](const json& map, bool continuous) {
+    if (!map.is_object()) return;
+    RoomSlots& slots = continuous ? continuousRooms_ : rooms_;
+    const auto& tracker = mountTrackerSerial_.empty() ? contTrackerSerial_ : mountTrackerSerial_;
+    auto disk = ReadSlots(map, continuous ? tracker : "");
+    // 磁盘上可能暂时仍是迁移前的通用槽。不能将它重复绑定到第二个房间。
+    if (alreadyBound && disk.erase("default") > 0 && disk.empty()) return;
+    auto current = slots.find(key);
+    auto incoming = disk.find(key);
+    if (incoming == disk.end() || !MatchesTracker(incoming->second, continuous)) {
+      if (continuous == previousMode && current != slots.end() && MatchesTracker(current->second, continuous))
+        cleared = true;
+    } else if (current != slots.end() && MatchesTracker(current->second, continuous)) {
+      // 同一份落后的设置快照可能连续切换两次模式。对这个房间的两套结果
+      // 都优先使用本地解算，仅接收外部微调。显式移除房间槽仍然生效。
+      if (current->second.hasY) {
+        const auto manual = incoming->second.manual;
+        incoming->second = current->second;
+        if (map.at(key).contains("manual")) incoming->second.manual = manual;
+      } else if (!map.at(key).contains("manual")) {
+        incoming->second.manual = current->second.manual;
+      }
+    }
+    slots = std::move(disk);
+  };
+  if (j.contains("rooms")) syncSlots(j["rooms"], nextMode && !j.contains("continuousRooms"));
+  if (j.contains("continuousRooms")) syncSlots(j["continuousRooms"], true);
 
-  if (enabled_) {
+  contTrackerSerial_ = nextTracker;
+  mountLearned_ = !contTrackerSerial_.empty() && mountTrackerSerial_ == contTrackerSerial_;
+  continuous_ = nextMode;
+  BindInitialRoom();
+  if (switching || cleared || (waitingForRoom_ != wasWaiting) || (continuous_ && mountReset)) {
+    ResetCaptureState();
+    autoApply_ = optBool("autoApply").value_or(autoApply_);
+    ApplyRoomSlot(key);
+  } else if (j.contains("rooms") || j.contains("continuousRooms")) {
+    // 热更新微调时保留实时对齐和进行中的采样。
+    const auto it = CurrentSlots().find(key);
+    if (!waitingForRoom_ && it != CurrentSlots().end() && MatchesTracker(it->second, continuous_)) {
+      if (hasCalibration_ || optBool("autoApply").value_or(autoApply_)) manual_ = it->second.manual;
+      if (!hasCalibration_ && it->second.hasY && optBool("autoApply").value_or(autoApply_)) {
+        y_ = lastSavedY_ = it->second.y;
+        hasCalibration_ = true;
+        rmsErrorMm_ = it->second.rmsErrorMm;
+        axisCoveragePct_ = it->second.axisCoveragePct;
+      }
+    }
+  }
+
+  const bool wasDirty = dirty_;
+  SetEnabled(optBool("enabled"), optBool("autoApply"));
+  dirty_ = wasDirty;
+
+  if (enabled_ && !waitingForRoom_) {
     if (continuous_ && !contTrackerSerial_.empty()) {
       if (state_ != "frozen_coasting") {
         state_ = mountLearned_ ? (hasCalibration_ ? "aligned" : "idle") : "learning_mount";
@@ -1127,29 +1130,14 @@ void SpaceCalibrator::SyncExternalConfig(const json& j) {
       state_ = hasCalibration_ ? "aligned" : "idle";
     }
   }
-  dirty_ = false;
 }
 
 json SpaceCalibrator::ToJson() const {
-  json roomsJson = json::object();
-  for (const auto& [key, slot] : rooms_) {
-    json rj = json::object();
-    rj["hasY"] = slot.hasY;
-    if (slot.hasY) {
-      const json iso = IsometryToJson(slot.y);
-      rj["p"] = iso["p"];
-      rj["q"] = iso["q"];
-      rj["rmsErrorMm"] = slot.rmsErrorMm;
-      if (slot.axisCoveragePct >= 0) rj["axisCoveragePct"] = slot.axisCoveragePct;
-    }
-    rj["manual"] = ManualToJson(slot.manual);
-    roomsJson[key] = std::move(rj);
-  }
-
+  // 即使临时选择了其他追踪器，原支架仍然保留自己的序列号。
   json mountJson = IsometryToJson(mountC_);
-  mountJson["learned"] = mountLearned_;
-  mountJson["trackerSerial"] = mountLearned_ ? contTrackerSerial_ : mountTrackerSerial_;
-  if (mountLearned_) {
+  mountJson["learned"] = !mountTrackerSerial_.empty();
+  mountJson["trackerSerial"] = mountTrackerSerial_;
+  if (!mountTrackerSerial_.empty()) {
     mountJson["rmsErrorMm"] = mountRmsErrorMm_;
     if (mountAxisCoveragePct_ >= 0) mountJson["axisCoveragePct"] = mountAxisCoveragePct_;
   }
@@ -1164,25 +1152,44 @@ json SpaceCalibrator::ToJson() const {
       {"contTrackerSerial", contTrackerSerial_},
       {"hideHeadTracker", hideHeadTracker_},
       {"mount", std::move(mountJson)},
-      {"rooms", std::move(roomsJson)},
+      {"rooms", WriteSlots(rooms_)},
+      {"continuousRooms", WriteSlots(continuousRooms_)},
   };
 }
 
 void SpaceCalibrator::SaveToCurrentSlot() {
-  const std::string key = CurrentSlotKey();
-  if (!hasCalibration_ && manual_.IsIdentity() && !rooms_.count(key)) return;
-  RoomSlot& slot = rooms_[key];
-  slot.hasY = hasCalibration_;
-  slot.y = y_;
-  slot.rmsErrorMm = rmsErrorMm_;
-  slot.axisCoveragePct = axisCoveragePct_;
+  if (waitingForRoom_) return;
+  auto& slots = CurrentSlots();
+  const auto& key = CurrentSlotKey();
+  if (!hasCalibration_ && manual_.IsIdentity() && !slots.count(key)) return;
+  RoomSlot& slot = slots[key];
+  if (continuous_ && slot.trackerSerial != contTrackerSerial_) {
+    slot = {};
+    slot.trackerSerial = contTrackerSerial_;
+  }
+  // 关闭自动应用时，编辑微调不能擦掉已存的校准。
+  if (hasCalibration_) {
+    slot.hasY = true;
+    slot.y = y_;
+    slot.rmsErrorMm = rmsErrorMm_;
+    slot.axisCoveragePct = axisCoveragePct_;
+  }
   slot.manual = manual_;
   lastSavedY_ = y_;
 }
 
+void SpaceCalibrator::SaveLiveAlignment() {
+  // 微调、单次校准和首次对齐已在命令/解算完成时写入。离开房间或模式前，
+  // 只补存尚未到定时落盘门限的连续纠偏，避免因浮点噪声反复写设置。
+  if (!continuous_ || !hasCalibration_ || y_.matrix().isApprox(lastSavedY_.matrix(), 1e-10)) return;
+  SaveToCurrentSlot();
+  dirty_ = true;
+}
+
 void SpaceCalibrator::ApplyRoomSlot(const std::string& key) {
-  const auto it = rooms_.find(key);
-  if (it != rooms_.end() && autoApply_) {
+  const auto& slots = CurrentSlots();
+  const auto it = slots.find(key);
+  if (!waitingForRoom_ && it != slots.end() && autoApply_ && MatchesTracker(it->second, continuous_)) {
     hasCalibration_ = it->second.hasY;
     y_ = it->second.hasY ? it->second.y : Eigen::Isometry3d::Identity();
     lastSavedY_ = y_;
@@ -1198,46 +1205,76 @@ void SpaceCalibrator::ApplyRoomSlot(const std::string& key) {
     manual_ = {};
   }
 
-  if (continuous_ && enabled_ && !contTrackerSerial_.empty()) {
+  if (!waitingForRoom_ && continuous_ && enabled_ && !contTrackerSerial_.empty()) {
     state_ = mountLearned_ ? (hasCalibration_ ? "aligned" : "idle") : "learning_mount";
   } else {
     state_ = hasCalibration_ ? "aligned" : "idle";
   }
 }
 
-void SpaceCalibrator::SetRoomId(const std::string& roomId) {
-  if (roomId == roomId_) return;
-  const std::string oldRoom = roomId_;
-  if (hasCalibration_ || !manual_.IsIdentity()) {
-    SaveToCurrentSlot();
-  }
-  roomId_ = roomId;
-
-  // 若此前 roomId 为空并在 default 通用槽中完成了校准，当真实 roomId 就绪且该房间尚无记录时自动关联过去
-  if (oldRoom.empty() && !roomId_.empty()) {
-    const auto itRoom = rooms_.find(roomId_);
-    const auto itDef = rooms_.find("default");
-    if (itRoom == rooms_.end() && itDef != rooms_.end() && (itDef->second.hasY || !itDef->second.manual.IsIdentity())) {
-      rooms_[roomId_] = itDef->second;
-      dirty_ = true;
-      return;
+void SpaceCalibrator::BindInitialRoom() {
+  // 旧版曾将 default 复制到首个房间并留下副本。只有还没有任何命名房间时
+  // 才允许迁移一次，显式重学或丢失已知 ID 时也不能再借用旧副本。
+  const auto hasNamedRoom = [](const RoomSlots& slots) {
+    return slots.size() > slots.count("default");
+  };
+  const bool canBind = !waitingForRoom_ && !hasNamedRoom(rooms_) && !hasNamedRoom(continuousRooms_);
+  waitingForRoom_ = roomId_.empty() && !canBind;
+  if (roomId_.empty() && canBind) return;
+  for (auto* slots : {&rooms_, &continuousRooms_}) {
+    auto first = slots->extract("default");
+    if (first.empty()) continue;
+    if (canBind) {
+      first.key() = roomId_;
+      slots->insert(std::move(first));
     }
-    if (state_ != "sampling" && state_ != "computing") {
-      ApplyRoomSlot(roomId_);
-    }
-    return;
+    dirty_ = true;
   }
+}
 
-  // 切换到新房间后，使用一段稳定的光学位姿重新确认对齐。
-  instantAligned_ = false;
-  ResetContinuousRuntimeState();
-  if (state_ != "sampling" && state_ != "computing") {
+void SpaceCalibrator::SelectMode(bool continuous, const std::string& tracker) {
+  const bool switching = continuous_ != continuous || (continuous && contTrackerSerial_ != tracker);
+  if (switching) SaveLiveAlignment();
+  continuous_ = continuous;
+  contTrackerSerial_ = tracker;
+  mountLearned_ = !contTrackerSerial_.empty() && mountTrackerSerial_ == contTrackerSerial_;
+  if (switching) {
+    ResetCaptureState();
     ApplyRoomSlot(CurrentSlotKey());
   }
 }
 
+void SpaceCalibrator::BeginRoomRelearn() {
+  if (!roomId_.empty()) SaveLiveAlignment();
+  roomId_.clear();
+  waitingForRoom_ = true;
+  BindInitialRoom();
+  ResetCaptureState();
+  ApplyRoomSlot(CurrentSlotKey());
+}
+
+void SpaceCalibrator::SetRoomId(const std::string& roomId) {
+  if (roomId == roomId_) return;
+  if (roomId.empty()) {
+    BeginRoomRelearn();
+    return;
+  }
+  const bool firstRoom = roomId_.empty() && !waitingForRoom_;
+  SaveLiveAlignment();
+  roomId_ = roomId;
+  BindInitialRoom();
+  // 首次识别 ID 只是给当前采样或结果命名，实际换房则必须丢弃半途采集的数据。
+  if (firstRoom) return;
+  ResetCaptureState();
+  ApplyRoomSlot(roomId_);
+}
+
 bool SpaceCalibrator::StartStatic(const std::string& refSerial, const std::string& targetSerial,
                                   const std::string& speed, std::string* error) {
+  if (waitingForRoom_) {
+    if (error) *error = "等待房间识别完成后再开始校准";
+    return false;
+  }
   if (targetSerial.empty()) {
     if (error) *error = "请选择目标 Lighthouse 设备";
     return false;
@@ -1249,16 +1286,12 @@ bool SpaceCalibrator::StartStatic(const std::string& refSerial, const std::strin
   }
 
   enabled_ = true;
-  continuous_ = false;
-  ResetContinuousRuntimeState();
+  if (continuous_) SelectMode(false, contTrackerSerial_);
+  else ResetCaptureState();
   speed_ = spd;
   refSerial_ = refSerial.empty() ? "hmd" : refSerial;
   targetSerial_ = targetSerial;
   staticRefIsHmd_ = (refSerial_.empty() || refSerial_ == "hmd");
-  ClearSamplingBuffers();
-  liveNeedsMultiAxis_ = false;
-  liveQualityHint_.clear();
-  lastError_.clear();
   state_ = "sampling";
   pendingStartBuzz_ = targetSerial_;
   dirty_ = true;
@@ -1271,7 +1304,7 @@ void SpaceCalibrator::Cancel() {
   liveQualityHint_.clear();
   lastError_.clear();
   coastingFrozen_ = false;
-  if (continuous_ && enabled_ && !contTrackerSerial_.empty()) {
+  if (!waitingForRoom_ && continuous_ && enabled_ && !contTrackerSerial_.empty()) {
     state_ = mountLearned_ ? (hasCalibration_ ? "aligned" : "idle") : "learning_mount";
   } else {
     state_ = hasCalibration_ ? "aligned" : "idle";
@@ -1280,41 +1313,14 @@ void SpaceCalibrator::Cancel() {
 
 bool SpaceCalibrator::SetContinuous(bool enabled, const std::optional<std::string>& trackerSerial,
                                     const std::optional<bool>& hideTracker, std::string* error) {
-  if (hideTracker.has_value()) {
-    hideHeadTracker_ = *hideTracker;
-  }
-  if (trackerSerial.has_value() && *trackerSerial != contTrackerSerial_) {
-    contTrackerSerial_ = *trackerSerial;
-    // 切换了不同的参考追踪器时，需重新学习支架偏移（除非与已记忆的追踪器一致）
-    if (mountTrackerSerial_ != contTrackerSerial_ || contTrackerSerial_.empty()) {
-      mountLearned_ = false;
-    } else {
-      mountLearned_ = true;
-    }
-    ClearSamplingBuffers();
-    liveNeedsMultiAxis_ = false;
-    liveQualityHint_.clear();
-    instantAligned_ = false;
-  }
-  if (enabled && contTrackerSerial_.empty()) {
+  const auto tracker = trackerSerial.value_or(contTrackerSerial_);
+  if (enabled && tracker.empty()) {
     if (error) *error = "请选择绑头参考追踪器";
     return false;
   }
-
-  continuous_ = enabled;
-  ResetContinuousRuntimeState();
-  lastError_.clear();
-  ClearSamplingBuffers();
-  liveNeedsMultiAxis_ = false;
-  liveQualityHint_.clear();
-
-  if (continuous_) {
-    enabled_ = true;
-    instantAligned_ = false;
-    state_ = mountLearned_ ? (hasCalibration_ ? "aligned" : "idle") : "learning_mount";
-  } else {
-    state_ = hasCalibration_ ? "aligned" : "idle";
-  }
+  if (hideTracker) hideHeadTracker_ = *hideTracker;
+  if (enabled && !enabled_) SetEnabled(true, std::nullopt);
+  SelectMode(enabled, tracker);
   dirty_ = true;
   return true;
 }
@@ -1331,13 +1337,14 @@ void SpaceCalibrator::ResetMount() {
   liveNeedsMultiAxis_ = false;
   liveQualityHint_.clear();
   lastError_.clear();
-  if (continuous_ && enabled_ && !contTrackerSerial_.empty()) {
+  if (!waitingForRoom_ && continuous_ && enabled_ && !contTrackerSerial_.empty()) {
     state_ = "learning_mount";
   }
   dirty_ = true;
 }
 
 void SpaceCalibrator::SetManual(const SpaceCalibManual& manual) {
+  if (waitingForRoom_) return;
   SpaceCalibManual clamped = manual;
   clamped.Clamp();
   if (clamped == manual_) return;
@@ -1385,7 +1392,7 @@ void SpaceCalibrator::SetEnabled(std::optional<bool> enabled, std::optional<bool
       if (!hasCalibration_ && autoApply_) {
         ApplyRoomSlot(CurrentSlotKey());
       }
-      if (continuous_ && !contTrackerSerial_.empty()) {
+      if (!waitingForRoom_ && continuous_ && !contTrackerSerial_.empty()) {
         instantAligned_ = false;
         state_ = mountLearned_ ? (hasCalibration_ ? "aligned" : "idle") : "learning_mount";
       } else {
@@ -1397,24 +1404,13 @@ void SpaceCalibrator::SetEnabled(std::optional<bool> enabled, std::optional<bool
 }
 
 void SpaceCalibrator::ClearCurrentRoom() {
-  rooms_.erase(CurrentSlotKey());
-  if (roomId_.empty()) {
-    rooms_.erase("default");
-  }
-  hasCalibration_ = false;
-  y_ = Eigen::Isometry3d::Identity();
-  lastSavedY_ = y_;
-  rmsErrorMm_ = 0.0;
-  axisCoveragePct_ = -1;
-  manual_ = {};
-  ClearSamplingBuffers();
-  liveNeedsMultiAxis_ = false;
-  liveQualityHint_.clear();
-  lastError_.clear();
-  instantAligned_ = false;
-  ResetContinuousRuntimeState();
+  if (waitingForRoom_) return;
+  const auto& key = CurrentSlotKey();
+  rooms_.erase(key);
+  continuousRooms_.erase(key);
   continuous_ = false;
-  state_ = "idle";
+  ResetCaptureState();
+  ApplyRoomSlot(key);
   dirty_ = true;
 }
 
@@ -1422,6 +1418,7 @@ void SpaceCalibrator::Step(double now,
                            const CalibRefPose* hmd,
                            const std::vector<CalibRefPose>& externalRefs,
                            const std::vector<CalibTargetPose>& targets) {
+  if (waitingForRoom_) return;
   if (!enabled_) {
     ResetContinuousRuntimeState();
     return;
@@ -1989,7 +1986,7 @@ void SpaceCalibrator::Step(double now,
 }
 
 bool SpaceCalibrator::Active() const {
-  return enabled_ && (hasCalibration_ || !manual_.IsIdentity());
+  return enabled_ && !waitingForRoom_ && (hasCalibration_ || !manual_.IsIdentity());
 }
 
 Eigen::Isometry3d SpaceCalibrator::ApplyManualTransform(const Eigen::Isometry3d& baseY, const SpaceCalibManual& m) {
@@ -2056,6 +2053,16 @@ SpaceCalibTelemetry SpaceCalibrator::Telemetry() const {
   t.contTrackerSerial = contTrackerSerial_;
   t.hideHeadTracker = hideHeadTracker_;
   t.mountLearned = mountLearned_;
+  if (!waitingForRoom_) {
+    const auto& key = CurrentSlotKey();
+    const auto saved = [&](const RoomSlots& slots, bool continuous) {
+      const auto it = slots.find(key);
+      return it != slots.end() && (it->second.hasY || !it->second.manual.IsIdentity()) &&
+             MatchesTracker(it->second, continuous);
+    };
+    t.staticSaved = saved(rooms_, false);
+    t.continuousSaved = saved(continuousRooms_, true);
+  }
   t.coastingFrozen = coastingFrozen_;
 
   if (!continuous_) {
@@ -2120,6 +2127,8 @@ json SpaceCalibrator::TelemetryToJson(const SpaceCalibTelemetry& t) {
       {"contTrackerSerial", t.contTrackerSerial},
       {"hideHeadTracker", t.hideHeadTracker},
       {"mountLearned", t.mountLearned},
+      {"staticSaved", t.staticSaved},
+      {"continuousSaved", t.continuousSaved},
       {"coastingFrozen", t.coastingFrozen},
       {"progress", t.progress},
       {"samplesCollected", t.samplesCollected},

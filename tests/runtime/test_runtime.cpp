@@ -11,6 +11,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include "platform/platform.hpp"
 #include <random>
@@ -26,6 +27,7 @@
 #include "runtime/device_role.hpp"
 #include "runtime/device_tracker.hpp"
 #include "runtime/index_input.hpp"
+#include "runtime/layout_motion.hpp"
 #include "runtime/mapped_input.hpp"
 #include "runtime/model_scale.hpp"
 #include "runtime/room_map.hpp"
@@ -1885,6 +1887,20 @@ TEST(RoomMap, ScopedResetPreservesOtherRoomsAndBacksUpBeforeCommit) {
   std::filesystem::remove(path);
 }
 
+TEST(RoomMap, ScopedResetDoesNotReuseACalibrationIdAtTheSameClockTime) {
+  struct RestoreClock { ~RestoreClock() { RoomMap::SetClockForTest(nullptr); } } restore;
+  RoomMap::SetClockForTest(&TestClock);
+  RoomMap map;
+  std::set<std::string> seen;
+  for (int i = 0; i < 5; ++i) {
+    map.OnBaseSeen(Config(17), {});
+    ASSERT_NE(map.Active(), nullptr);
+    const auto id = map.Active()->id;
+    EXPECT_TRUE(seen.insert(id).second);
+    ASSERT_TRUE(map.ChangeLayout("current", id, "", nullptr));
+  }
+}
+
 TEST(RoomMap, MovesToTheRoomWhoseBasesAreInView) {
   const auto dir = std::filesystem::temp_directory_path();
   const auto pid = std::to_string(lh::platform::ProcessId());
@@ -2575,3 +2591,203 @@ TEST(SessionDeviceOutputTuning, PerSerialOverrideAppliesIndependentlyAndFallsBac
   EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-FOOT0003").overshootLevel, 0.0);
   EXPECT_DOUBLE_EQ(session->EffectiveOutputTuning("LHR-FOOT0003").antiFlyLevel, 0.0);
 }
+
+namespace {
+class LayoutMotionTest : public ::testing::Test {
+ protected:
+  RoomMap room;
+  LayoutMotion motion;
+  RoomSolveOutput stable, changed;
+
+  void SetUp() override {
+    BaseDynamicState level;
+    level.accelDir = {0.f, 1.f, 0.f};
+    room.OnBaseSeen(Config(1), level);
+    ASSERT_TRUE(room.EstablishOrigin(1, {0., 0.}, 1e-6));
+    for (uint32_t id = 2; id <= 4; ++id) {
+      room.OnBaseSeen(Config(id), level);
+      room.ApplySolved(id, Pose(id == 3 ? 0 : 3, 0., id == 2 ? 0 : -3, 55. * id),
+                       1e-6, 1e-7, 150, 1e-4);
+      ASSERT_NE(room.Base(id), nullptr);
+      ASSERT_TRUE(RoomMap::Locked(*room.Base(id)));
+    }
+    stable.ok = true;
+    stable.keyframesUsed = 90;
+    stable.rms = 4e-4;
+    for (const auto& base : room.Bases()) {
+      auto& fit = stable.bases[base.serial];
+      fit.worldFromBase = base.worldFromBase;
+      fit.rms = stable.rms;
+      fit.fresh = 6;
+      fit.keyframes = fit.seen = 80;
+      fit.devices = fit.seeingDevices = 2;
+      if (!base.origin) {
+        fit.positionVariance = 1e-6;
+        fit.rotationVariance = 1e-7;
+        fit.checkedDevices = 2;
+      }
+    }
+    changed = stable;
+    changed.bases[2].worldFromBase.translation().x() += 0.40;
+    changed.bases[3].worldFromBase.translation().z() -= 0.50;
+    changed.bases[2].supportingDevices = changed.bases[3].supportingDevices = 2;
+  }
+
+  void ExpectQuiet(const RoomSolveOutput& solve) {
+    motion.Reset();
+    for (int i = 0; i < 10; ++i) EXPECT_FALSE(motion.Observe(room, solve, i));
+  }
+};
+
+TEST_F(LayoutMotionTest, DetectsPersistentChangeInThreeStationsOnceWithoutModifyingTheMap) {
+  const auto before = room.Serialize();
+  changed.bases.erase(4);
+  ASSERT_EQ(changed.bases.at(1).checkedDevices, 0);  // fixed gauge
+  EXPECT_FALSE(motion.Observe(room, changed, 0));
+  changed.bases.at(2).worldFromBase.translation().x() += .01;
+  EXPECT_FALSE(motion.Observe(room, changed, 1));
+  EXPECT_TRUE(motion.Observe(room, changed, 2));
+  for (int i = 3; i <= 120; ++i) EXPECT_FALSE(motion.Observe(room, changed, i));
+  EXPECT_EQ(room.Serialize(), before);
+}
+
+TEST_F(LayoutMotionTest, DistinguishesOneMovedStationIncludingTheOriginAndAChangeOfWorldFrame) {
+  auto one = changed;
+  one.bases[3] = stable.bases.at(3);
+  ExpectQuiet(one);
+  const auto transform = Pose(.4, .2, -.3, 12);
+  auto shifted = stable;
+  for (auto& [serial, fit] : shifted.bases) {
+    if (serial == 1) continue;
+    fit.worldFromBase = transform * fit.worldFromBase;
+    fit.supportingDevices = 2;
+  }
+  ExpectQuiet(shifted);  // only the origin moved
+  shifted.bases[1].worldFromBase = transform * shifted.bases.at(1).worldFromBase;
+  ExpectQuiet(shifted);  // the complete room moved rigidly
+  changed.bases.erase(3);
+  changed.bases.erase(4);
+  ExpectQuiet(changed);
+}
+
+TEST_F(LayoutMotionTest, TwoRotatedStationsConfirmedWithAStableThirdStation) {
+  auto rotated = stable;
+  for (uint32_t serial : {2, 3}) {
+    auto& fit = rotated.bases[serial];
+    fit.worldFromBase.rotate(Eigen::AngleAxisd(.20, Eigen::Vector3d::UnitY()));
+    fit.supportingDevices = 2;
+  }
+  EXPECT_FALSE(motion.Observe(room, rotated, 0));
+  EXPECT_FALSE(motion.Observe(room, rotated, 4));
+  EXPECT_TRUE(motion.Observe(room, rotated, 8));
+}
+
+TEST_F(LayoutMotionTest, RejectsStaleNoisyUnderconstrainedOrConflictingSolves) {
+  auto reject = [&](auto modify) {
+    auto solve = changed;
+    modify(solve);
+    ExpectQuiet(solve);
+  };
+  reject([](auto& s) { s.ok = false; });
+  reject([](auto& s) { s.excludedDevices.emplace_back("bad model", 4.0); });
+  reject([](auto& s) { s.rms = .01; });
+  reject([](auto& s) { s.bases.erase(1); });
+  reject([](auto& s) { s.bases[1].fresh = 0; });
+  reject([](auto& s) { s.bases[2].fresh = 0; });
+  reject([](auto& s) { s.bases[2].keyframes = 10; });
+  reject([](auto& s) { s.bases[2].keyframes = 30; s.bases[2].rejected = 50; });
+  reject([](auto& s) { s.bases[2].devices = 1; });
+  reject([](auto& s) { s.bases[2].supportingDevices = 1; });
+  reject([](auto& s) { s.bases[2].devices = s.bases[2].checkedDevices = 4; });
+  reject([](auto& s) { s.bases[2].rms = .01; });
+  reject([](auto& s) { s.bases[2].positionVariance = .02; });
+  reject([](auto& s) { s.bases[2].rotationVariance = .02; });
+  reject([](auto& s) { s.bases[2].worldFromBase.translation().x() = std::numeric_limits<double>::quiet_NaN(); });
+  room.SetConflictedBases({3});
+  ExpectQuiet(changed);
+  room.SetConflictedBases({});
+  room.Bump(2, "test");
+  ExpectQuiet(changed);
+}
+
+TEST_F(LayoutMotionTest, RejectsJitterAndDisagreeingSolutions) {
+  auto jitter = stable;
+  for (auto& [serial, fit] : jitter.bases) {
+    if (serial == 1) continue;
+    fit.worldFromBase.translation().z() += serial % 2 ? .03 : -.03;
+    fit.worldFromBase.rotate(Eigen::AngleAxisd(.02, Eigen::Vector3d::UnitY()));
+    fit.supportingDevices = 2;
+  }
+  ExpectQuiet(jitter);
+  auto other = changed;
+  other.bases[2].worldFromBase.translation().x() -= .8;
+  for (int i = 10; i < 40; ++i)
+    EXPECT_FALSE(motion.Observe(room, (i % 2) ? other : changed, i));
+}
+
+TEST_F(LayoutMotionTest, DoesNotJoinVotesAcrossMissingDataDisconnectsOrReset) {
+  for (int i = 0; i < 10; ++i) EXPECT_FALSE(motion.Observe(room, changed, i * .1));
+  EXPECT_FALSE(motion.Observe(room, {}, 1));
+  EXPECT_FALSE(motion.Observe(room, changed, 2));
+  EXPECT_FALSE(motion.Observe(room, changed, 3));
+  EXPECT_FALSE(motion.Observe(room, changed, 20));
+  EXPECT_FALSE(motion.Observe(room, changed, 21));
+  motion.Reset();  // headset profile switched
+  EXPECT_FALSE(motion.Observe(room, changed, 22));
+  EXPECT_FALSE(motion.Observe(room, changed, 23));
+  room.SetConflictedBases({4});
+  room.SetConflictedBases({});
+  EXPECT_FALSE(motion.Observe(room, changed, 24));
+  EXPECT_FALSE(motion.Observe(room, changed, 25));
+  EXPECT_TRUE(motion.Observe(room, changed, 26));
+}
+
+TEST_F(LayoutMotionTest, RealSolverDetectsTwoMovedLh2StationsFromNewSweeps) {
+  RoomSolveInput input;
+  input.origin = 1;
+  input.models["one"] = input.models["two"] = std::make_shared<TrackedObjectModel>();
+  for (uint32_t serial : {1, 2, 3}) {
+    input.known[serial] = room.Base(serial)->worldFromBase;
+    input.calibration[serial] = {};
+    input.baseModels[serial] = 2;
+  }
+  // Two trackers move through the overlap. Give each station a facing group of
+  // sensors and synthesize both sweep planes from the displaced station poses.
+  for (int batch = 0; batch < 3; ++batch) {
+    const int start = int(input.keyframes.size());
+    input.fresh = batch == 0 ? 30 : 8;
+    for (int i = start; i < start + input.fresh; ++i) {
+      auto frame = std::make_shared<Keyframe>();
+      frame->device = (i % 2) ? "one" : "two";
+      frame->time = i * .1;
+      frame->primary = 1;
+      frame->primaryFromDevice = Pose(1.5 + .45 * std::cos(i), .35 * std::sin(.3 * i),
+                                      -1.5 + .4 * std::sin(i), 0);
+      for (uint32_t serial : {1, 2, 3}) {
+        const auto& pose = changed.bases.at(serial).worldFromBase;
+        for (int j = 0; j < 8; ++j) {
+          KeySample s;
+          s.point = Eigen::Vector3d((j & 1) ? .06 : -.06, (j & 2) ? .04 : -.04, (j & 4) ? .05 : -.05);
+          s.sample.time = frame->time;
+          s.sample.sensor = 8 * (int(serial) - 1) + j;
+          s.normal = (pose.translation() - Eigen::Vector3d(1.5, 0., -1.5)).normalized();
+          const auto b = pose.inverse() * (frame->primaryFromDevice * s.point);
+          for (int plane = 0; plane < 2; ++plane) {
+            s.sample.axis = plane;
+            const auto* cal = input.calibration.at(serial).data() + plane * model::kCalPerAxis;
+            ASSERT_TRUE(model::Lh2Angle(plane, false, b.x(), b.y(), b.z(), cal, &s.sample.angle));
+            frame->samples[serial].push_back(s);
+          }
+        }
+      }
+      input.keyframes.push_back(frame);
+    }
+    const auto out = SolveRoom(input);
+    ASSERT_TRUE(out.ok) << out.summary;
+    ASSERT_EQ(out.bases.at(1).fresh, input.fresh);
+    ASSERT_EQ(out.bases.at(2).supportingDevices, 2);
+    ASSERT_EQ(out.bases.at(3).supportingDevices, 2);
+    EXPECT_EQ(motion.Observe(room, out, batch), batch == 2) << out.summary;
+  }
+}
+}  // namespace

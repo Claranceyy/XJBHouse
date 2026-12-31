@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
@@ -14,6 +15,19 @@
 namespace lh::runtime {
 namespace {
 using nlohmann::json;
+
+// SteamVR consumes the numeric suffix as a universe ID. The previous seconds
+// resolution could revive a stale calibration immediately after a reset.
+std::string NewRoomId(double now) {
+  static std::atomic<uint64_t> last{0};
+  auto prev = last.load(std::memory_order_relaxed);
+  const auto stamp = static_cast<uint64_t>(std::max(0., now) * 1e6);
+  uint64_t id;
+  do {
+    id = std::max(stamp, prev + 1);
+  } while (!last.compare_exchange_weak(prev, id, std::memory_order_relaxed));
+  return "room-" + std::to_string(id);
+}
 
 std::string Hex(uint32_t serial) {
   char text[16];
@@ -87,10 +101,17 @@ double RoomMap::Now() {
   return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-bool RoomMap::Load(const std::string& path, std::string* error) {
+bool RoomMap::Load(const std::string& path, std::string* error, bool preserveOnError) {
   try {
     std::ifstream in(platform::FsPath(path));
-    if (!in) { if (error) error->clear(); return true; }
+    if (!in) {
+      if (preserveOnError && std::filesystem::exists(platform::FsPath(path))) {
+        if (error) *error = "Room map cannot be read";
+        return false;
+      }
+      if (error) error->clear();
+      return true;
+    }
     const json j = json::parse(in);
     std::vector<Room> rooms;
     for (const auto& r : j.at("rooms")) {
@@ -175,6 +196,10 @@ bool RoomMap::Load(const std::string& path, std::string* error) {
     if (error) error->clear();
     return true;
   } catch (const std::exception& e) {
+    if (preserveOnError) {
+      if (error) *error = std::string("Cannot load headset layout: ") + e.what();
+      return false;
+    }
     // Moved aside, or the next save replaced it with an empty map and every stored
     // room was lost. Its rooms can still be taken back from that copy by hand.
     const std::string kept = path + ".bad-" + std::to_string(std::time(nullptr));
@@ -417,7 +442,7 @@ void RoomMap::OnBaseSeen(const BaseConfig& config, const BaseDynamicState& dynam
     } else if (active_ < 0) {
       Room room;
       room.source = "lh";
-      room.id = "room-" + std::to_string(int64_t(Now()));
+      room.id = NewRoomId(now);
       room.updated = Now();
       rooms_.push_back(room);
       active_ = int(rooms_.size()) - 1;
@@ -430,7 +455,7 @@ void RoomMap::OnBaseSeen(const BaseConfig& config, const BaseDynamicState& dynam
     if (found != room->bases.end() && found->second.origin && !frozen_ && LevelOrigin(*room, found->second, dynamic)) {
       Room fresh;
       fresh.source = "lh";
-      fresh.id = "room-" + std::to_string(int64_t(Now()));
+      fresh.id = NewRoomId(now);
       fresh.updated = Now();
       rooms_.push_back(fresh);
       active_ = int(rooms_.size()) - 1;
@@ -1105,7 +1130,7 @@ bool RoomMap::ChangeLayout(const std::string& action, const std::string& expecte
     if (path.empty() || !std::filesystem::is_regular_file(platform::FsPath(backup), ec))
       return fail("No room backup is available.");
     RoomMap saved;
-    if (!saved.Load(backup, error)) return false;
+    if (!saved.Load(backup, error, true)) return false;
     if (saved.rooms_.empty()) return fail("The backup has no rooms.");
     // Restore geometry only. Keep current Bluetooth links and factory calibration.
     next.rooms_ = std::move(saved.rooms_);

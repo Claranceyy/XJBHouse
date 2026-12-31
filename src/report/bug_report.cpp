@@ -17,6 +17,7 @@
 #include <nlohmann/json.hpp>
 
 #include "lh/version.hpp"
+#include "common/headset_profiles.hpp"
 #include "platform/platform.hpp"
 
 #ifdef _WIN32
@@ -239,8 +240,32 @@ std::string SaveBugReportOnce(const BugReportOptions& options, std::string* erro
   if (ec) return fail("cannot create " + Utf8(dir) + ": " + ec.message());
   // (name in the zip, source); a missing one is listed as such in info.txt.
   std::vector<std::pair<std::string, fs::path>> files;
-  const fs::path config = platform::ConfigDirectory();
-  for (const char* name : {"roommap.json", "hostframe.json", "settings.json", "overlay.json", "dongle.json", "ui.json", "viewer.json"})
+  const fs::path config = platform::FsPath(platform::ConfigDirectory());
+  fs::path roomDir = config;
+  std::string settings;
+  {
+    // A report only needs the last selected headset, not the other profiles'
+    // serial numbers, calibrations or layouts. Keep the replay config portable.
+    std::ifstream in(config / "settings.json", std::ios::binary);
+    auto saved = nlohmann::json::parse(in, nullptr, false);
+    if (saved.is_object()) {
+      if (saved.contains("headsetProfiles")) {
+        const auto id = headsets::LastId(saved);
+        if (!id.empty()) {
+          roomDir = config / "headsets" / id;
+          const auto calibration = headsets::Calibration(saved, id);
+          if (calibration.is_object()) saved["spaceCalibration"] = calibration;
+          else saved.erase("spaceCalibration");
+        }
+        saved.erase("headsetProfiles");
+      }
+      saved.erase("headsetCalibrations");
+      settings = saved.dump(2);
+    }
+  }
+  for (const char* name : {"roommap.json", "hostframe.json"})
+    files.push_back({std::string("config/") + name, roomDir / name});
+  for (const char* name : {"overlay.json", "dongle.json", "ui.json", "viewer.json"})
     files.push_back({std::string("config/") + name, config / name});
   // SteamVR's own: its base stations (calibration, 2.0 channels) and universes, without which a replay had to
   // be pieced together by hand, and the play areas set up.
@@ -295,6 +320,7 @@ std::string SaveBugReportOnce(const BugReportOptions& options, std::string* erro
   info << "openhouse " << kVersion << "\n"
        << "saved " << Timestamp("%Y-%m-%d %H:%M:%S") << "\n"
        << "system: " << SystemLine() << "\n";
+  if (settings.empty()) info << "missing or unreadable: settings.json\n";
   if (recording.empty()) info << "recording: none (turn on Record session in SteamVR's openhouse settings)\n";
   else info << "recording: " << Utf8(recording.filename()) << "\n";
   std::vector<std::pair<std::string, fs::path>> present;
@@ -329,6 +355,7 @@ std::string SaveBugReportOnce(const BugReportOptions& options, std::string* erro
     if (errno != EEXIST) return fail("cannot create " + Utf8(zip));
   }
   bool ok = writer.AddText("info.txt", info.str());
+  if (!settings.empty()) ok = ok && writer.AddText("config/settings.json", settings);
   if (!vrsettings.empty()) ok = ok && writer.AddText("steamvr/steamvr.vrsettings", vrsettings);
   if (!options.log.empty()) ok = ok && writer.AddText("openhouse-log.txt", options.log);
   for (const auto& [name, source] : present) ok = ok && writer.AddFile(name, source);

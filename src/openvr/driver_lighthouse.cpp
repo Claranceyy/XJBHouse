@@ -150,6 +150,7 @@ bool StartUpdaterApp(const std::vector<std::string>& args) {
 #include "face_tracking_engine.hpp"
 #include "space_calibrator.hpp"
 #include "calibration_settings.hpp"
+#include "headset_context.hpp"
 #include "snapshot_schedule.hpp"
 #include "telemetry_server.hpp"
 #include "base_station_service.hpp"
@@ -1674,12 +1675,16 @@ class Provider : public IServerTrackedDeviceProvider {
     // LH_HOST_FRAME=steamvr pins the host frame to lighthousedb.json's anchor in any room.
     const bool steamvrHost = HostName().rfind("vrserver", 0) == 0;
     steamvrHost_ = steamvrHost;
+    headset_ = {};
+    options.deferRoomMap = steamvrHost && options.replayPath.empty() && options.roomMapPath.empty();
+    if (options.deferRoomMap) headset_.Start(lh::platform::FsPath(SettingsPath()));
+    layoutResetCounter_ = 0;
     spaceCalib_ = {};
     calibrationSettings_.Reset(lh::platform::FsPath(SettingsPath()));
     lastFaceTrackingSettingsJson_ = nlohmann::json{};
     nlohmann::json initSettings = ReadSettings();
     if (steamvrHost) MigrateSteamVRSettings(initSettings);  // older versions' SteamVR settings page
-    if (initSettings.contains("spaceCalibration") && initSettings["spaceCalibration"].is_object()) {
+    if (!headset_.Enabled() && initSettings.contains("spaceCalibration") && initSettings["spaceCalibration"].is_object()) {
       const auto& calibration = initSettings["spaceCalibration"];
       calibrationSettings_.Observe(calibration);
       try {
@@ -1782,7 +1787,12 @@ class Provider : public IServerTrackedDeviceProvider {
       for (const auto& id : setUp) ids += (ids.empty() ? "" : ", ") + id;
       Log("SteamVR's rooms: on (" + reference + "; Room Setup done for " + (ids.empty() ? std::string("no universe") : ids) + ")");
     }
-    if (!steamFrame_) {
+    if (headset_.Enabled()) {
+      initialAlignment_ = alignment_;
+      initialSetUpAlignment_ = setUpAlignment_;
+    }
+    hostFrame_ = {};
+    if (!steamFrame_ && !headset_.Enabled()) {
       const std::string roomMap = options.roomMapPath.empty() ? lh::platform::ConfigDirectory() + "/roommap.json"
                                                               : options.roomMapPath;
       hostFrame_.Load(lh::platform::PathUtf8(lh::platform::FsPath(roomMap).parent_path()) + "/hostframe.json");
@@ -2029,6 +2039,11 @@ class Provider : public IServerTrackedDeviceProvider {
         snapshot_ = {};
         alignment_ = {};
         setUpAlignment_ = {};
+        initialAlignment_ = {};
+        initialSetUpAlignment_ = {};
+        hostFrame_ = {};
+        headset_ = {};
+        haveBlended_ = false;
         trimLogged_.clear();
         setUpUniverses_.clear();
         roomFrame_ = {};
@@ -2312,17 +2327,27 @@ class Provider : public IServerTrackedDeviceProvider {
           const bool queued = session_->PowerOff(serial);
           Log("power-off " + serial + (queued ? " queued" : " ignored (replay/offline/disabled)"));
         }
-        const auto updates = session_->Updates();
-        for (const auto& u : updates) latestDeviceUpdates_[u.serial] = u;
-
         // First-priority hot path: push fresh TK/controller/HMD poses to SteamVR BEFORE any
         // slow 250ms snapshot / 50ms telemetry JSON / 1s settings.json I/O work.
         // A single RunFrame sample spans many faster IMU passes. Keep a private
         // copy, including the external devices, until the host publishes again.
         if (steamvrHost_) {
-          std::lock_guard lock(hostPollMutex_);
-          if (hostSnap.sampleSeq != latestHostDevices_.sampleSeq) hostSnap = latestHostDevices_;
+          bool fresh = false;
+          {
+            std::lock_guard lock(hostPollMutex_);
+            if (hostSnap.sampleSeq != latestHostDevices_.sampleSeq) {
+              hostSnap = latestHostDevices_;
+              fresh = true;
+            }
+          }
+          if (fresh && headset_.Enabled()) {
+            const auto& h = hostSnap.hmd;
+            if (headset_.Observe(now, h.present && h.connected, h.serial, h.model, h.trackingSystem,
+                                 *session_, calibrationSettings_, spaceCalib_, hostFrame_)) HeadsetChanged();
+          }
         }
+        const auto updates = session_->Updates();
+        for (const auto& u : updates) latestDeviceUpdates_[u.serial] = u;
         if (!devices_.empty()) {
           const double poseSteadyNow = SteadyNowFor(now);
           StepSpaceCalibrationAndTransforms(now, poseSteadyNow, hostSnap);
@@ -2338,6 +2363,14 @@ class Provider : public IServerTrackedDeviceProvider {
         if (lh::openvr::SnapshotDue(now, lastSnapshot_, wasEmpty, updates, snapshot_)) {
           lastSnapshot_ = now;
           snapshot_ = session_->Snapshot();
+          const auto resets = session_->RoomResets();
+          if (layoutResetCounter_ != resets) {
+            layoutResetCounter_ = resets;
+            spaceCalib_.BeginRoomRelearn();
+            haveBlended_ = false;
+            roomFrame_ = {};
+            forceBaseRefresh_ = true;
+          }
           spaceCalib_.SetRoomId(snapshot_.roomId);
           for (const auto& d : snapshot_.devices) {
             if (!d.info.connected) {
@@ -2440,7 +2473,7 @@ class Provider : public IServerTrackedDeviceProvider {
           }
         }
         // Queue automatic writes only after submitting all fresh poses.
-        if (!devices_.empty()) TickCalibrationSave(now);
+        if (!devices_.empty() && headset_.Bound()) TickCalibrationSave(now);
         HandleCommands();
         if (now - lastTuning_ >= 1.0) {  // settings.json edits apply while playing
           lastTuning_ = now;
@@ -2474,7 +2507,7 @@ class Provider : public IServerTrackedDeviceProvider {
     // Both Cleanup and failed initialization join Main before tearing down the driver.
     // Finish the in-flight write and any newer coalesced change outside the pose loop.
     try {
-      calibrationSettings_.Stop(spaceCalib_);
+      if (headset_.Bound()) calibrationSettings_.Stop(spaceCalib_);
     } catch (const std::exception& e) {
       logLoopException(std::string("final calibration save failed: ") + e.what());
     } catch (...) {
@@ -2605,6 +2638,40 @@ class Provider : public IServerTrackedDeviceProvider {
   std::map<std::string, std::unique_ptr<Device>> devices_;
   lh::SessionSnapshot snapshot_;
   lh::openvr::RawAlignment alignment_;
+  lh::openvr::RawAlignment initialAlignment_, initialSetUpAlignment_;
+  lh::openvr::HeadsetContext headset_;
+  uint64_t layoutResetCounter_ = 0;
+
+  void HeadsetChanged() {
+    // The new session frame must never be smoothed against a different HMD.
+    layoutResetCounter_ = session_->RoomResets();
+    roomFrame_ = {};
+    alignment_ = initialAlignment_;
+    setUpAlignment_ = initialSetUpAlignment_;
+    trimLogged_.clear();
+    haveBlended_ = false;
+    baseRawFromWorld_.setIdentity();
+    lastEffectiveRaw_.setIdentity();
+    lastEffectiveScale_ = 1;
+    baseUniverse_ = 0;
+    secondBuzzSerial_.clear();
+    lastSnapshot_ = lastSettings_ = lastKnownBases_ = -1e300;
+    snapshot_ = {};
+    knownBases_.clear();
+    savedLinks_.clear();
+    baseConfigSent_.clear();
+    baseAutoOnSent_ = false;
+    latestDeviceUpdates_.clear();
+    session_->SetCalibrationExemptDevices({});
+    lastCalibExemptSerials_.clear();
+    writtenUniverse_.clear();
+    lastUniverseWrite_ = -1e300;
+    hostRecenterObserved_ = false;
+    CalibrationSaved();
+    PublishSettings();
+    Log("Headset profile: " + (headset_.Id().empty() ? std::string("waiting for identification") : headset_.Id()));
+  }
+
   bool steamFrame_ = false;
   // The host frame eases into a changed room frame (a base re-solved moves it a few mm or cm)
   // over ~0.3 s instead of every device and base jumping with it. A new room (universe) or a
@@ -2723,7 +2790,7 @@ class Provider : public IServerTrackedDeviceProvider {
   // them. Rewritten when a base is learned or moves 1 cm / 1 deg, at most every 30 s.
   void WriteOwnUniverse(double now, const Eigen::Isometry3d& rawFromWorld) {
     // A replay writes only into a file it was given (LH_REFERENCE_DB), never SteamVR's.
-    if ((replay_ && !std::getenv("LH_REFERENCE_DB")) || referencePath_.empty() || !hostFrame_.Anchored() || now - lastUniverseWrite_ < 30) return;
+    if (!headset_.Ready() || (replay_ && !std::getenv("LH_REFERENCE_DB")) || referencePath_.empty() || !hostFrame_.Anchored() || now - lastUniverseWrite_ < 30) return;
     std::vector<lh::openvr::UniverseBase> bases;
     std::string key = roomFrame_.room;
     for (const auto& b : snapshot_.bases) {
@@ -2868,7 +2935,8 @@ class Provider : public IServerTrackedDeviceProvider {
     j["live"] = !replay_;
     j["recording"] = !recording_.empty();
     j["recordingPath"] = recording_;
-    j["roomLayout"] = !replay_;
+    j["roomLayout"] = !replay_ && headset_.Ready();
+    if (headset_.Enabled()) j["headsetProfile"] = headset_.Status(snapshot_);
     j["reportBusy"] = !reportDone_.load();
     j["recentCapture"] = !replay_ && !std::getenv("LH_NO_RECENT_CAPTURE");
     {
@@ -2931,6 +2999,7 @@ class Provider : public IServerTrackedDeviceProvider {
   void TickBaseStations(double now) {
     if (!baseStations_ || replay_) return;
     baseStations_->Tick(now);
+    if (!headset_.Ready()) return;
     if (now - lastBaseSettingsRead_ >= 1.0) {
       lastBaseSettingsRead_ = now;
       baseSettings_ = ReadBaseSettings();
@@ -3150,13 +3219,27 @@ class Provider : public IServerTrackedDeviceProvider {
       SaveReport(dir + "/" + name);
       return true;
     }
+    if (cmd == "headsetProfile") {
+      if (headset_.Command(j, *session_, calibrationSettings_, spaceCalib_, hostFrame_)) HeadsetChanged();
+      PublishSettings();
+      return true;
+    }
+    if (headset_.Enabled() && (cmd == "roomLayout" || cmd == "resetRoom" || cmd == "calibrate" ||
+        (cmd == "spaceCalib" && text("action") != "setExternalDriver"))) {
+      if (!headset_.Ready() || (j.contains("profileToken") && text("profileToken") != headset_.Token())) {
+        *error = "Headset profile changed. Refresh and try again.";
+        return false;
+      }
+    }
     if (cmd == "calibrate") return Calibrate(j, error);
     if (cmd == "spaceCalib") return RunSpaceCalibCommand(j, error);
     if (cmd == "faceTracking") return RunFaceTrackingCommand(j, error);
     if (cmd == "roomLayout" || cmd == "resetRoom") {
       const std::string action = cmd == "resetRoom" ? "all" : text("action");
       if (replay_ && cmd == "roomLayout") { *error = "Room editing unavailable during replay"; return false; }
-      return session_->ChangeRoomLayout(action, text("room"), error);
+      const bool applied = session_->ChangeRoomLayout(action, text("room"), error);
+      if (applied) lastSnapshot_ = -1e300;
+      return applied;
     }
     if (cmd == "saveReport") {
       if (!reportDone_) { *error = "a bug report is still being saved"; return false; }
@@ -3438,10 +3521,11 @@ class Provider : public IServerTrackedDeviceProvider {
     if (channelPolicy != session_->DoormanChannelPolicyCurrent()) session_->SetDoormanChannelPolicy(channelPolicy);
     // 外部桥接或离线设置对 settings.json["spaceCalibration"] 的修改热同步（保留内存中已学支架与平滑矩阵）
     if (!first) {
-      if (const auto scIt = f.find("spaceCalibration"); scIt != f.end() && scIt->is_object()) {
-        if (calibrationSettings_.Changed(*scIt)) {
-          spaceCalib_.SyncExternalConfig(*scIt);
-          calibrationSettings_.Observe(*scIt);
+      const auto& sc = lh::headsets::Calibration(f, headset_.Id());
+      if (headset_.Bound() && sc.is_object()) {
+        if (calibrationSettings_.Changed(sc)) {
+          spaceCalib_.SyncExternalConfig(sc);
+          calibrationSettings_.Observe(sc);
           forceBaseRefresh_ = true;
         }
       }
@@ -3501,6 +3585,7 @@ class Provider : public IServerTrackedDeviceProvider {
     bool staticCached = false;
     bool wasConnected = false;
     double lastDynamicRead = -1e300;
+    double lastIdentityRead = -1e300;
     std::string serial;
     std::string model;
     std::string manufacturer;
@@ -3759,7 +3844,11 @@ class Provider : public IServerTrackedDeviceProvider {
       }
 
       const PropertyContainerHandle_t c = VRProperties()->TrackedDeviceToPropertyContainer(idx);
-      if (!slot.staticCached || !slot.wasConnected) {
+      // Streamers can replace the HMD without disconnecting slot 0.
+      const bool refreshHmd = (idx == 0 || slot.deviceClass == TrackedDeviceClass_HMD) &&
+                              now - slot.lastIdentityRead >= 1.0;
+      if (!slot.staticCached || !slot.wasConnected || refreshHmd) {
+        slot.lastIdentityRead = now;
         slot.serial = ReadContainerString(c, Prop_SerialNumber_String);
         slot.model = ReadContainerString(c, Prop_ModelNumber_String);
         slot.manufacturer = ReadContainerString(c, Prop_ManufacturerName_String);
@@ -4003,7 +4092,7 @@ class Provider : public IServerTrackedDeviceProvider {
     //  - 静态采样与支架学习按宿主头显采样节拍运行（最高 ~90Hz）；
     //  - 持续校准按 ~30Hz 检查位姿，SpaceCalibrator 在位姿稳定时降频修正；丢光/断连在主循环中立即触发冻结。
     bool shouldStepCalib = false;
-    if (spaceCalib_.Enabled()) {
+    if (headset_.Ready() && spaceCalib_.Enabled()) {
       const bool hostFresh = !steamvrHost_ || (hostSnap.sampleSeq != 0 && hostSnap.sampleSeq != lastCalibHostSeq_);
       if (spaceCalib_.IsSamplingOrLearning()) {
         shouldStepCalib = hostFresh && (now - lastContStepAt_ >= 0.011);
@@ -4104,18 +4193,20 @@ class Provider : public IServerTrackedDeviceProvider {
       }
     }
 
-    const bool calibActive = spaceCalib_.Active();
-    const Eigen::Isometry3d effectiveRaw = spaceCalib_.EffectiveRawFromWorld(baseRawFromWorld_);
-    const double effectiveScale = spaceCalib_.EffectiveScale();
+    const bool bound = headset_.CanApply();
+    const bool calibActive = bound && spaceCalib_.Active();
+    const Eigen::Isometry3d effectiveRaw = bound ? spaceCalib_.EffectiveRawFromWorld(baseRawFromWorld_)
+                                                 : Eigen::Isometry3d::Identity();
+    const double effectiveScale = bound ? spaceCalib_.EffectiveScale() : 1.;
     const uint64_t effectiveUniverse =
-        (calibActive && hostSnap.hmd.present && hostSnap.hmd.universeId != 0) ? hostSnap.hmd.universeId : baseUniverse_;
+        (calibActive && hostSnap.hmd.present && hostSnap.hmd.universeId != 0) ? hostSnap.hmd.universeId : (bound ? baseUniverse_ : 0);
 
     for (auto& [serial, d] : devices_) {
       d->SetRawTransform(effectiveRaw);
       d->SetScale(effectiveScale);
       d->SetUniverse(effectiveUniverse);
-      d->SetProtectedByCalib(spaceCalib_.IsProtectedHeadTracker(serial));
-      d->SetHiddenByCalib(spaceCalib_.ShouldHideTracker(serial), steadyNow);
+      d->SetProtectedByCalib(bound && spaceCalib_.IsProtectedHeadTracker(serial));
+      d->SetHiddenByCalib(bound && spaceCalib_.ShouldHideTracker(serial), steadyNow);
     }
 
     const double rawPosDiff = (effectiveRaw.translation() - lastEffectiveRaw_.translation()).norm();

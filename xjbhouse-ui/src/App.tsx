@@ -46,7 +46,9 @@ import {
   type VrInputEvent,
   type WindowHudMode,
   type WindowResizeDirection,
+  sendTelemetryCmd,
 } from './backend';
+import { getHeadsetProfile, sameHeadsetProfile } from './types';
 import { MiniTarkovWindow } from './components/MiniTarkovWindow';
 import { mergeDonglesWithTelemetry } from './lib/mergeDongleTelemetry';
 import { useDoormanPairing } from './components/DoormanPairing';
@@ -201,6 +203,12 @@ function hasDiscreteTelemetryChange(prev: TelemetryState | null, next: Telemetry
   ) {
     return true;
   }
+  const oldProfile = getHeadsetProfile(prev);
+  const newProfile = getHeadsetProfile(next);
+  if (!sameHeadsetProfile(oldProfile, newProfile) ||
+      oldProfile?.name !== newProfile?.name || oldProfile?.automatic !== newProfile?.automatic ||
+      oldProfile?.moved !== newProfile?.moved || oldProfile?.relearned !== newProfile?.relearned ||
+      oldProfile?.error !== newProfile?.error || oldProfile?.layoutError !== newProfile?.layoutError) return true;
   const ps = prev.spaceCalib;
   const ns = next.spaceCalib;
   if (
@@ -1036,6 +1044,18 @@ export function App() {
   selectedDongleSerialRef.current = selectedDongleSerial;
 
   useReportNotice(liveState?.settings, toast);
+  const headset = telemetryConnected ? getHeadsetProfile(liveState) : undefined;
+  const headsetKey = headset ? headset.token + '/' + headset.connected : 'unbound';
+  const notifiedRelearn = useRef('');
+  useEffect(() => {
+    if (headset?.connected && headset.relearned) {
+      const key = headset.token + '/' + headset.relearned;
+      if (key !== notifiedRelearn.current) {
+        notifiedRelearn.current = key;
+        toast(tr('已备份并开始重学当前房间。可从房间视图恢复上次备份。'));
+      }
+    }
+  }, [headset?.connected, headset?.token, headset?.relearned, toast]);
 
   const refreshDongles = useCallback(async (): Promise<void> => {
     if (isFlashingRef.current) {
@@ -1417,6 +1437,11 @@ export function App() {
         registerUnsub(
           await onEvent<TelemetryState>('xjb://telemetry-state', (st) => {
             if (disposed) return;
+            if (getHeadsetProfile(latestLiveStateRef.current)?.token !== getHeadsetProfile(st)?.token) {
+              survey.clear();
+              survey.recording = false;
+              survey.probe = '';
+            }
             latestLiveStateRef.current = st;
             // An explicitly started walk can continue with the window minimized.
             if (survey.recording) survey.sample(st, survey.probe, true);
@@ -2861,6 +2886,28 @@ export function App() {
             list.push(driverItem);
           }
 
+          if (headset?.connected && (headset.error || (!headset.id && headset.manual)) && activeTab !== 'calib') {
+            list.push({
+              id: 'headset-choice', tone: headset.error ? 'rose' : 'amber',
+              title: headset.error ? '无法加载头显档案' : '请先选择头显档案',
+              detail: headset.error || '无法自动区分头显，请选择本次使用的档案。',
+              primaryAction: { label: '选择头显档案', onClick: () => void switchTab('calib') },
+            });
+          } else if (headset?.connected && headset.id && headset.moved) {
+            list.push({
+              id: 'moved-bases', tone: headset.layoutError ? 'rose' : 'amber',
+              title: headset.layoutError ? '自动重学未完成，已保留原布局' : '检测到多座基站的相对位置发生变化',
+              detail: headset.layoutError || [headset.name, headset.id, liveState?.room?.id].filter(Boolean).join(' · '),
+              primaryAction: activeTab === 'room' ? undefined :
+                { label: '检查房间', onClick: () => void switchTab('room') },
+              secondaryAction: { label: '暂不处理', variant: 'ghost', onClick: () => {
+                void sendTelemetryCmd({ cmd: 'roomLayout', action: 'dismiss',
+                  room: liveState?.room?.id, profileToken: headset.token }, true)
+                  .catch(e => toast(String(e), true));
+              }},
+            });
+          }
+
           if (extConflictActive && !extConflictDismissed) {
             list.push({
               id: 'ext-spacecalib',
@@ -2960,6 +3007,7 @@ export function App() {
             <React.Suspense fallback={<div role="status" className="p-4 text-sm">{tr('正在加载页面…')}</div>}>
               {activeTab === 'room' && (
                 <RoomView
+                  key={headset?.token}
                   survey={survey}
                   visibleBases={visibleBases}
                   isDark={isDark}
@@ -2974,6 +3022,7 @@ export function App() {
               )}
               {activeTab === 'calib' && (
                 <HmdCalibView
+                  key={headsetKey}
                   telemetryConnected={telemetryConnected}
                   steamvrRunning={isSteamvrActive}
                   liveState={liveState}

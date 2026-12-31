@@ -68,7 +68,7 @@ class RoomMap {
   static void SetClockForTest(double (*clock)());
   static constexpr int kMinLocateKeyframes = 12;  // keyframes before the solver first places a base
   // Persistence (own format). Missing file = empty map, not an error.
-  bool Load(const std::string& path, std::string* error = nullptr);
+  bool Load(const std::string& path, std::string* error = nullptr, bool preserveOnError = false);
   std::string Serialize() const;
   static bool WriteSerialized(const std::string& path, const std::string& serialized, std::string* error = nullptr);
   bool Save(const std::string& path, std::string* error = nullptr) const;

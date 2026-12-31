@@ -1,5 +1,6 @@
 import { TrackingProfiles } from '../components/TrackingProfiles';
 import type { CoverageSurvey, BaseVisibility } from '../lib/trackingMonitor';
+import { HeadsetProfiles } from '../components/HeadsetProfiles';
 import { DriverReport, RoomReset } from '../components/TrackingTools';
 import { tr } from '../i18n';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -553,6 +554,7 @@ export function RoomView({
               <span className="text-[13.5px] font-bold text-zinc-900 dark:text-white">
                 {tr('房间视图')}
               </span>
+              <HeadsetProfiles live={telemetryConnected ? liveState : null} compact toast={toast} />
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">

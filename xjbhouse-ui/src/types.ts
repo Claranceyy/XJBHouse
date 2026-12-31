@@ -98,6 +98,8 @@ export interface SpaceCalibManual {
 }
 
 export interface SpaceCalibState {
+  staticSaved?: boolean;
+  continuousSaved?: boolean;
   enabled: boolean;
   active: boolean;
   mode: 'static' | 'continuous';
@@ -142,7 +144,36 @@ export interface ExternalSpaceCalibStatus {
   disabledByXjb: boolean;
 }
 
+export interface HeadsetProfile {
+  id: string;
+  name: string;
+  choices: { id: string; name: string }[];
+  manual: boolean;
+  automatic: boolean;
+  token: string;
+  connected: boolean;
+  error?: string;
+  layoutError?: string;
+  moved?: boolean;
+  relearned?: number;
+}
+
+export function getHeadsetProfile(live: TelemetryState | null | undefined): HeadsetProfile | undefined {
+  return live?.settings?.headsetProfile;
+}
+
+export function sameHeadsetProfile(left?: HeadsetProfile, right?: HeadsetProfile): boolean {
+  return left?.token === right?.token && left?.connected === right?.connected && left?.id === right?.id;
+}
+
+// Older drivers have no profile field. An explicit empty profile needs a user choice.
+export function canCalibrateHeadset(profile?: HeadsetProfile): boolean {
+  return !profile || !!(profile.connected && profile.id && profile.token);
+}
+
 export interface SavedSpaceCalibConfig {
+  profileId?: string;
+  profileName?: string;
   enabled: boolean;
   autoApply: boolean;
   speed: 'fast' | 'normal' | 'slow';
@@ -300,6 +331,7 @@ export interface TelemetryState {
   spaceCalib?: SpaceCalibState;
   faceTracking?: FaceTrackingState | null;
   settings?: {
+    headsetProfile?: HeadsetProfile;
     baseStations?: BaseStationBleStatus;
     deviceTuning?: Record<string, DeviceTuningEntry>;
     [key: string]: unknown;

@@ -1179,3 +1179,328 @@ TEST(SpaceCalibrator, StaticRecalibrationResetsStaleManualAndEmitsLiveMotionHint
   EXPECT_LT(PosErrorMm(estY.translation(), trueY.translation()), 1.0);
   EXPECT_LT(AngleErrorDeg(estY.linear(), trueY.linear()), 0.1);
 }
+
+namespace {
+
+nlohmann::json LegacyRoomCalibration(bool continuous) {
+  return {
+      {"continuous", continuous}, {"targetSerial", "LHR-HAND"}, {"contTrackerSerial", "LHR-HEAD"},
+      {"mount", {{"learned", true}, {"trackerSerial", "LHR-HEAD"}, {"p", {0, 0, 0}}, {"q", {1, 0, 0, 0}},
+                 {"rmsErrorMm", 2.0}, {"axisCoveragePct", 90}}},
+      {"rooms", {{"A", {{"hasY", true}, {"p", {1, 0, 0}}, {"q", {1, 0, 0, 0}},
+                        {"manual", {{"xCm", 4.0}, {"scalePct", 98.0}}},
+                        {"rmsErrorMm", 6.0}, {"axisCoveragePct", 70}}}}},
+  };
+}
+
+void FeedHeadPoses(SpaceCalibrator& cal, double x, int count) {
+  const auto y = MakeIso(Eigen::Vector3d(x, 0.0, 0.0), 0.0, 0.0, 0.0);
+  for (int i = 0; i < count; ++i) {
+    const auto b = FigureEightPose(i * 0.035);
+    CalibRefPose hmd{"HMD", true, true, 0.7, y * b};
+    CalibTargetPose tk{"LHR-HEAD", true, true, TrackingState::Tracking, 2, 0.7, b};
+    cal.Step(i * 0.03, &hmd, {}, {tk});
+  }
+}
+
+double MappedX(const SpaceCalibrator& cal) {
+  return cal.EffectiveRawFromWorld(Eigen::Isometry3d::Identity()).translation().x();
+}
+
+}  // namespace
+
+TEST(SpaceCalibrator, ProfileModeChangesAndRestartPreserveBothSolvesAndManualOffsets) {
+  SpaceCalibrator cal;
+  cal.LoadFromJson(LegacyRoomCalibration(false));
+  cal.SetRoomId("A");
+  ASSERT_TRUE(cal.Telemetry().staticSaved);
+  EXPECT_FALSE(cal.Telemetry().continuousSaved);
+  EXPECT_NEAR(MappedX(cal), 1.04, 1e-9);
+  ASSERT_TRUE(cal.SetContinuous(true, std::nullopt, false, nullptr));
+  EXPECT_FALSE(cal.Active());
+  EXPECT_TRUE(cal.Telemetry().manual.IsIdentity());
+  FeedHeadPoses(cal, 2.0, 10);
+  ASSERT_TRUE(cal.Active());
+  EXPECT_NEAR(MappedX(cal), 2.0, 1e-9);
+  SpaceCalibManual adjust;
+  adjust.xCm = -9.0;
+  adjust.scalePct = 105.0;
+  cal.SetManual(adjust);
+  const auto status = SpaceCalibrator::TelemetryToJson(cal.Telemetry());
+  EXPECT_EQ(status.at("staticSaved"), true);
+  EXPECT_EQ(status.at("continuousSaved"), true);
+
+  for (int cycle = 0; cycle < 5; ++cycle) {
+    const auto persisted = cal.ToJson();
+    EXPECT_NEAR(persisted.at("rooms").at("A").at("p").at(0).get<double>(), 1.0, 1e-9);
+    EXPECT_NEAR(persisted.at("continuousRooms").at("A").at("p").at(0).get<double>(), 2.0, 1e-9);
+    SpaceCalibrator saved;
+    saved.SetRoomId("A");
+    saved.LoadFromJson(persisted);
+    ASSERT_TRUE(saved.Telemetry().continuous);
+    EXPECT_NEAR(MappedX(saved), 1.91, 1e-9);
+    EXPECT_DOUBLE_EQ(saved.EffectiveScale(), 1.05);
+    EXPECT_DOUBLE_EQ(saved.Telemetry().rmsErrorMm, 2.0);
+    EXPECT_EQ(saved.Telemetry().axisCoveragePct, 90);
+    ASSERT_TRUE(saved.SetContinuous(false, std::nullopt, std::nullopt, nullptr));
+    EXPECT_NEAR(MappedX(saved), 1.04, 1e-9);
+    EXPECT_DOUBLE_EQ(saved.EffectiveScale(), 0.98);
+    EXPECT_DOUBLE_EQ(saved.Telemetry().rmsErrorMm, 6.0);
+    EXPECT_EQ(saved.Telemetry().axisCoveragePct, 70);
+    EXPECT_EQ(saved.Telemetry().targetSerial, "LHR-HAND");
+    EXPECT_EQ(saved.Telemetry().contTrackerSerial, "LHR-HEAD");
+    cal.LoadFromJson(saved.ToJson());
+    cal.SyncExternalConfig({{"continuous", true}});
+    EXPECT_NEAR(MappedX(cal), 1.91, 1e-9);
+  }
+
+  ASSERT_TRUE(cal.StartStatic("hmd", "LHR-HAND", "fast", nullptr));
+  EXPECT_NEAR(MappedX(cal), 1.04, 1e-9);
+  cal.Cancel();
+  ASSERT_TRUE(cal.SetContinuous(true, std::nullopt, std::nullopt, nullptr));
+  EXPECT_NEAR(MappedX(cal), 1.91, 1e-9);
+}
+
+TEST(SpaceCalibrator, ProfileLegacyContinuousOnlyRestoresForItsHeadTracker) {
+  SpaceCalibrator cal;
+  cal.SetRoomId("A");
+  cal.LoadFromJson(LegacyRoomCalibration(true));
+  ASSERT_TRUE(cal.Telemetry().continuousSaved);
+  EXPECT_TRUE(cal.ToJson().at("rooms").empty());
+  EXPECT_EQ(cal.ToJson().at("continuousRooms").at("A").at("trackerSerial"), "LHR-HEAD");
+  ASSERT_FALSE(cal.SetContinuous(true, "", true, nullptr));
+  EXPECT_EQ(cal.Telemetry().contTrackerSerial, "LHR-HEAD");
+  EXPECT_FALSE(cal.Telemetry().hideHeadTracker);
+  ASSERT_TRUE(cal.SetContinuous(false, std::nullopt, std::nullopt, nullptr));
+  EXPECT_FALSE(cal.Active());
+  ASSERT_TRUE(cal.SetContinuous(true, "LHR-OTHER", false, nullptr));
+  EXPECT_FALSE(cal.Active());
+  EXPECT_FALSE(cal.Telemetry().continuousSaved);
+  EXPECT_FALSE(cal.Telemetry().mountLearned);
+  EXPECT_TRUE(cal.Telemetry().manual.IsIdentity());
+  EXPECT_EQ(cal.Telemetry().state, "learning_mount");
+
+  SpaceCalibrator loaded;
+  loaded.LoadFromJson(cal.ToJson());
+  loaded.SetRoomId("A");
+  EXPECT_FALSE(loaded.Active());
+  EXPECT_FALSE(loaded.Telemetry().mountLearned);
+  loaded.SyncExternalConfig({{"contTrackerSerial", "LHR-HEAD"}});
+  ASSERT_TRUE(loaded.Telemetry().mountLearned);
+  EXPECT_NEAR(MappedX(loaded), 1.04, 1e-9);
+  loaded.SyncExternalConfig({{"contTrackerSerial", "LHR-OTHER"}});
+  EXPECT_FALSE(loaded.Active());
+  EXPECT_FALSE(loaded.Telemetry().mountLearned);
+}
+
+TEST(SpaceCalibrator, ProfileExternalModeChangeAppliesOnlyTheSelectedRoomAndMode) {
+  SpaceCalibrator cal;
+  cal.SetRoomId("A");
+  cal.LoadFromJson(LegacyRoomCalibration(false));
+  ASSERT_TRUE(cal.SetContinuous(true, "LHR-HEAD", false, nullptr));
+  FeedHeadPoses(cal, 2.0, 10);
+  auto disk = cal.ToJson();
+  disk["continuousRooms"]["A"]["p"] = {9, 0, 0};  // 已过期的连续结果
+  disk["rooms"]["A"]["manual"]["xCm"] = 12.0;
+  disk["continuous"] = false;
+  cal.SyncExternalConfig(disk);
+  EXPECT_NEAR(MappedX(cal), 1.12, 1e-9);
+  disk["continuous"] = true;  // 连续切换时桥接层可能仍持有同一份旧磁盘快照
+  cal.SyncExternalConfig(disk);
+  EXPECT_NEAR(MappedX(cal), 2.0, 1e-9);
+  disk = cal.ToJson();
+  disk["continuousRooms"]["A"]["manual"]["xCm"] = -8.0;
+  cal.SyncExternalConfig(disk);
+  EXPECT_NEAR(MappedX(cal), 1.92, 1e-9);
+  cal.SyncExternalConfig({{"continuous", false}});
+  EXPECT_NEAR(MappedX(cal), 1.12, 1e-9);
+  disk["rooms"].erase("A");
+  disk["continuousRooms"].erase("A");
+  disk["continuous"] = false;
+  cal.SyncExternalConfig(disk);
+  EXPECT_FALSE(cal.Active());
+  EXPECT_FALSE(cal.Telemetry().staticSaved);
+  EXPECT_FALSE(cal.Telemetry().continuousSaved);
+  EXPECT_TRUE(cal.Telemetry().mountLearned);
+}
+
+TEST(SpaceCalibrator, ProfileRoomLossRelearnAndClearKeepOtherRoomsAndMount) {
+  SpaceCalibrator cal;
+  cal.LoadFromJson(LegacyRoomCalibration(false));
+  cal.SetRoomId("A");
+  ASSERT_TRUE(cal.SetContinuous(true, "LHR-HEAD", false, nullptr));
+  FeedHeadPoses(cal, 2.0, 10);
+  ASSERT_TRUE(cal.Active());
+  const auto beforeLoss = cal.ToJson();
+  cal.SetRoomId("");
+  EXPECT_FALSE(cal.Active());
+  EXPECT_TRUE(cal.Telemetry().manual.IsIdentity());
+  SpaceCalibManual adjust;
+  adjust.xCm = 31.0;
+  cal.SetManual(adjust);
+  FeedHeadPoses(cal, 5.0, 30);
+  EXPECT_FALSE(cal.Active());
+  EXPECT_EQ(cal.ToJson(), beforeLoss);
+  cal.SetRoomId("A");
+  EXPECT_NEAR(MappedX(cal), 2.0, 1e-9);
+
+  cal.BeginRoomRelearn();
+  cal.SetRoomId("B");
+  EXPECT_TRUE(cal.Telemetry().mountLearned);
+  EXPECT_FALSE(cal.Active());
+  EXPECT_FALSE(cal.Telemetry().staticSaved);
+  EXPECT_FALSE(cal.Telemetry().continuousSaved);
+  cal.SetManual(adjust);
+  ASSERT_TRUE(cal.SetContinuous(false, std::nullopt, std::nullopt, nullptr));
+  EXPECT_FALSE(cal.Active());
+  adjust.xCm = 22.0;
+  cal.SetManual(adjust);
+  cal.SetRoomId("A");
+  EXPECT_NEAR(MappedX(cal), 1.04, 1e-9);
+  cal.ClearCurrentRoom();
+  EXPECT_FALSE(cal.Telemetry().staticSaved);
+  EXPECT_FALSE(cal.Telemetry().continuousSaved);
+  EXPECT_TRUE(cal.Telemetry().mountLearned);
+
+  SpaceCalibrator loaded;
+  loaded.LoadFromJson(cal.ToJson());
+  loaded.SetRoomId("B");
+  EXPECT_NEAR(MappedX(loaded), 0.22, 1e-9);
+  ASSERT_TRUE(loaded.SetContinuous(true, std::nullopt, std::nullopt, nullptr));
+  EXPECT_NEAR(MappedX(loaded), 0.31, 1e-9);
+  loaded.SetRoomId("A");
+  EXPECT_FALSE(loaded.Active());
+}
+
+TEST(SpaceCalibrator, ProfileDefaultIsBoundOnlyOnceAndLegacyCopiesDoNotLeak) {
+  SpaceCalibrator cal;
+  SpaceCalibManual adjust;
+  adjust.xCm = 12.0;
+  cal.SetManual(adjust);
+  ASSERT_TRUE(cal.SetContinuous(true, "LHR-HEAD", false, nullptr));
+  adjust.xCm = 24.0;
+  cal.SetManual(adjust);
+  const auto pending = cal.ToJson();
+  cal.SetRoomId("A");
+  const auto saved = cal.ToJson();
+  EXPECT_FALSE(saved.at("rooms").contains("default"));
+  EXPECT_FALSE(saved.at("continuousRooms").contains("default"));
+  EXPECT_NEAR(MappedX(cal), 0.24, 1e-9);
+  cal.SetRoomId("");
+  cal.SyncExternalConfig(pending);
+  cal.SetRoomId("B");
+  cal.SyncExternalConfig(pending);
+  EXPECT_FALSE(cal.Active());
+  ASSERT_TRUE(cal.SetContinuous(false, std::nullopt, std::nullopt, nullptr));
+  EXPECT_FALSE(cal.Active());
+  cal.SetRoomId("A");
+  EXPECT_NEAR(MappedX(cal), 0.12, 1e-9);
+
+  auto legacy = LegacyRoomCalibration(false);
+  legacy["rooms"]["default"] = legacy.at("rooms").at("A");
+  SpaceCalibrator loaded;
+  loaded.LoadFromJson(legacy);
+  EXPECT_FALSE(loaded.Active());
+  loaded.SetRoomId("B");
+  EXPECT_FALSE(loaded.Active());
+  EXPECT_FALSE(loaded.ToJson().at("rooms").contains("default"));
+  loaded.SetRoomId("A");
+  EXPECT_NEAR(MappedX(loaded), 1.04, 1e-9);
+}
+
+TEST(SpaceCalibrator, ProfileRoomChangesCancelIncompleteStaticAndMountSamples) {
+  SpaceCalibrator cal;
+  ASSERT_TRUE(cal.StartStatic("hmd", "LHR-HEAD", "fast", nullptr));
+  FeedHeadPoses(cal, 1.0, 15);
+  const int firstSamples = cal.Telemetry().samplesCollected;
+  ASSERT_GT(firstSamples, 0);
+  cal.SetRoomId("A");
+  EXPECT_EQ(cal.Telemetry().samplesCollected, firstSamples);
+  cal.SetRoomId("B");
+  EXPECT_EQ(cal.Telemetry().samplesCollected, 0);
+  EXPECT_EQ(cal.Telemetry().state, "idle");
+  EXPECT_TRUE(cal.TakeStartBuzzSerial().empty());
+  ASSERT_TRUE(cal.SetContinuous(true, "LHR-HEAD", false, nullptr));
+  FeedHeadPoses(cal, 2.0, 15);
+  ASSERT_GT(cal.Telemetry().samplesCollected, 0);
+  cal.BeginRoomRelearn();
+  EXPECT_EQ(cal.Telemetry().samplesCollected, 0);
+  EXPECT_FALSE(cal.StartStatic("hmd", "LHR-HEAD", "fast", nullptr));
+  FeedHeadPoses(cal, 2.0, 25);
+  EXPECT_EQ(cal.Telemetry().samplesCollected, 0);
+  cal.SetRoomId("C");
+  FeedHeadPoses(cal, 3.0, 15);
+  EXPECT_GT(cal.Telemetry().samplesCollected, 0);
+  cal.SetRoomId("B");
+  EXPECT_EQ(cal.Telemetry().samplesCollected, 0);
+}
+
+TEST(SpaceCalibrator, ProfileAutoApplyOffKeepsPreviouslySavedSolves) {
+  auto disk = LegacyRoomCalibration(false);
+  disk["autoApply"] = false;
+  SpaceCalibrator cal;
+  cal.SetRoomId("A");
+  cal.LoadFromJson(disk);
+  EXPECT_FALSE(cal.Active());
+  EXPECT_TRUE(cal.Telemetry().staticSaved);
+  SpaceCalibManual manual;
+  manual.xCm = -11.0;
+  cal.SetManual(manual);
+  ASSERT_TRUE(cal.SetContinuous(true, std::nullopt, std::nullopt, nullptr));
+  ASSERT_TRUE(cal.SetContinuous(false, std::nullopt, std::nullopt, nullptr));
+  EXPECT_FALSE(cal.Active());
+  cal.SetEnabled(std::nullopt, true);
+  EXPECT_NEAR(MappedX(cal), 0.89, 1e-9);
+}
+
+TEST(SpaceCalibrator, ProfileHotReloadRejectsMissingOrMismatchedHeadTracker) {
+  SpaceCalibrator cal;
+  cal.SetRoomId("A");
+  auto legacy = LegacyRoomCalibration(true);
+  legacy["contTrackerSerial"] = "";
+  legacy.erase("mount");
+  cal.LoadFromJson(legacy);
+  EXPECT_FALSE(cal.Active());
+  cal.SyncExternalConfig(legacy);
+  EXPECT_FALSE(cal.Active());
+  EXPECT_FALSE(cal.Telemetry().continuousSaved);
+  EXPECT_FALSE(cal.Telemetry().mountLearned);
+
+  cal.LoadFromJson(LegacyRoomCalibration(true));
+  ASSERT_TRUE(cal.Active());
+  auto foreign = cal.ToJson();
+  foreign["continuousRooms"]["A"]["trackerSerial"] = "LHR-FOREIGN";
+  cal.SyncExternalConfig(foreign);
+  EXPECT_FALSE(cal.Active());
+  EXPECT_FALSE(cal.Telemetry().continuousSaved);
+  EXPECT_TRUE(cal.Telemetry().mountLearned);
+  EXPECT_TRUE(cal.Telemetry().manual.IsIdentity());
+  EXPECT_EQ(cal.Telemetry().contTrackerSerial, "LHR-HEAD");
+}
+
+TEST(SpaceCalibrator, ProfilePreferenceChangesKeepPendingWorkAndUnsavedEdits) {
+  SpaceCalibrator cal;
+  cal.SetRoomId("A");
+  cal.SetManual({3.0});
+  cal.SyncExternalConfig({{"hideHeadTracker", true}});
+  EXPECT_TRUE(cal.TakeDirty());
+  cal.SyncExternalConfig({{"enabled", false}});
+  EXPECT_FALSE(cal.TakeDirty());
+  EXPECT_FALSE(cal.Active());
+  cal.SyncExternalConfig({{"enabled", true}});
+  EXPECT_FALSE(cal.TakeDirty());
+  EXPECT_NEAR(MappedX(cal), 0.03, 1e-9);
+
+  ASSERT_TRUE(cal.SetContinuous(true, "LHR-HEAD", false, nullptr));
+  FeedHeadPoses(cal, 1.0, 10);
+  const int samples = cal.Telemetry().samplesCollected;
+  ASSERT_GT(samples, 0);
+  ASSERT_TRUE(cal.SetContinuous(true, "LHR-HEAD", true, nullptr));
+  cal.SyncExternalConfig({{"hideHeadTracker", false}});
+  EXPECT_EQ(cal.Telemetry().samplesCollected, samples);
+  ASSERT_TRUE(cal.SetContinuous(true, "LHR-OTHER", false, nullptr));
+  EXPECT_EQ(cal.Telemetry().samplesCollected, 0);
+  EXPECT_FALSE(cal.Active());
+  ASSERT_TRUE(cal.SetContinuous(false, std::nullopt, std::nullopt, nullptr));
+  EXPECT_NEAR(MappedX(cal), 0.03, 1e-9);
+}

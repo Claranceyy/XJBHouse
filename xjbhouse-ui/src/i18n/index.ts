@@ -37,6 +37,7 @@ const loadCatalogs = async () => {
   const modules = await Promise.all([
     import('./bridge.json'), import('./native.json'), import('./diag.json'), import('./setup.json'),
     import('./tracking.json'), import('./core.json'),
+    import('./headsets.json'), import('./layoutAlerts.json'),
   ]);
   return modules.map(m => m.default);
 };

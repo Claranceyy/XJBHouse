@@ -758,6 +758,7 @@ export function getWebPreviewState(): WebPreviewState {
       disabledByXjb: !isConflictsMock,
     },
     savedSpaceCalib: {
+      profileId: 'H00001', profileName: 'Quest 3',
       enabled: true,
       autoApply: true,
       speed: 'normal',
@@ -1080,6 +1081,7 @@ export function getWebPreviewState(): WebPreviewState {
         },
       ],
       spaceCalib: {
+        staticSaved: false, continuousSaved: true,
         enabled: true,
         active: true,
         mode: 'continuous',
@@ -1160,6 +1162,11 @@ export function getWebPreviewState(): WebPreviewState {
         },
       },
       settings: {
+        headsetProfile: {
+          id: 'H00001', name: 'Quest 3', token: 'H00001/1', connected: true,
+          manual: false, automatic: false, choices: [{ id: 'H00001', name: 'Quest 3' }],
+          moved: false, relearned: 0,
+        },
         roomLayout:true, recentCapture:true, reportBusy:false, report:{count:0,path:'',error:''},
         overshootLevel: 0,
         antiJitterLevel: 50,

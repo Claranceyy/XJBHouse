@@ -44,6 +44,8 @@ struct SpaceCalibTelemetry {
   std::string contTrackerSerial;
   bool hideHeadTracker = false;
   bool mountLearned = false;
+  bool staticSaved = false;      // 当前房间有可恢复的单次校准或微调
+  bool continuousSaved = false;  // 当前房间和绑头追踪器有可恢复的连续校准或微调
   bool coastingFrozen = false;
   double progress = 0.0;
   int samplesCollected = 0;
@@ -130,8 +132,10 @@ class SpaceCalibrator {
   void SyncExternalConfig(const nlohmann::json& j);
   nlohmann::json ToJson() const;
 
-  // 更新当前房间 ID（若暂为空则使用通用槽，待 roomId 就绪时自动迁移/加载关联槽）
+  // 首次识别时接收通用槽。已知房间暂时失去 ID 时暂停应用，保留原槽等待恢复。
   void SetRoomId(const std::string& roomId);
+  // 暂停旧房间的变换和采样，等待重新学习后的房间 ID。保留已保存的房间供恢复。
+  void BeginRoomRelearn();
 
   // 命令接口
   bool StartStatic(const std::string& refSerial, const std::string& targetSerial,
@@ -191,6 +195,9 @@ class SpaceCalibrator {
     return out;
   }
 
+  // 切换头显或关闭驱动时，补存尚未到 30 秒写盘间隔的连续校准结果。
+  void SaveLiveAlignment();
+
   // 是否有待写入 settings.json 的持久化变更
   bool TakeDirty();
 
@@ -229,7 +236,18 @@ class SpaceCalibrator {
     double rmsErrorMm = 0.0;
     int axisCoveragePct = -1;
     SpaceCalibManual manual;
+    std::string trackerSerial;  // 记录连续校准时使用的绑头追踪器
   };
+  using RoomSlots = std::map<std::string, RoomSlot>;
+  static RoomSlots ReadSlots(const nlohmann::json& slots, const std::string& tracker);
+  static nlohmann::json WriteSlots(const RoomSlots& slots);
+  RoomSlots& CurrentSlots() { return continuous_ ? continuousRooms_ : rooms_; }
+  bool MatchesTracker(const RoomSlot& slot, bool continuous) const {
+    return !continuous || (!contTrackerSerial_.empty() && slot.trackerSerial == contTrackerSerial_);
+  }
+  void BindInitialRoom();
+  void ResetCaptureState();
+  void SelectMode(bool continuous, const std::string& tracker);
 
   struct ContinuousCorrection {
     Eigen::Isometry3d target;
@@ -238,7 +256,10 @@ class SpaceCalibrator {
     double weightedTime = 0.0;
   };
 
-  std::string CurrentSlotKey() const { return roomId_.empty() ? std::string("default") : roomId_; }
+  const std::string& CurrentSlotKey() const {
+    static const std::string fallback("default");
+    return roomId_.empty() ? fallback : roomId_;
+  }
   bool IsStaticRefHmd(const CalibRefPose* hmd) const;
   void ClearSamplingBuffers();
   void SaveToCurrentSlot();
@@ -308,7 +329,8 @@ class SpaceCalibrator {
   bool staticRefIsHmd_ = true;
 
   std::string roomId_;
-  std::map<std::string, RoomSlot> rooms_;
+  RoomSlots rooms_, continuousRooms_;
+  bool waitingForRoom_ = false;  // 已知房间丢失 ID 后，禁止采集进 default
   bool dirty_ = false;
 
   std::string pendingStartBuzz_;

@@ -6,7 +6,7 @@ export function opticalBases(d: TelemetryDevice): string[] | null {
   return Array.isArray(d.seeing) ? d.seeing.filter(Boolean) : null;
 }
 const tracked = (d: TelemetryDevice) => d.enabled && d.connected && d.role !== 'base';
-export const roomKey = (s: TelemetryState) => [s.room?.id, s.room?.resets, s.room?.epoch].join('/');
+export const roomKey = (s: TelemetryState) => [s.settings?.headsetProfile?.token, s.room?.id, s.room?.resets, s.room?.epoch].join('/');
 export type BaseVisibility = ReadonlySet<string> | null;
 export class BaseMonitor {
   private room = '';

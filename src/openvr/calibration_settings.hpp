@@ -2,6 +2,7 @@
 
 #include "common/driver_settings.hpp"
 #include "space_calibrator.hpp"
+#include "common/headset_profiles.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -21,7 +22,8 @@ class CalibrationSettings {
     Conflict() : std::runtime_error("spaceCalibration changed on disk; skipping stale write") {}
   };
 
-  void Reset(const std::filesystem::path& path) {
+  void Reset(const std::filesystem::path& path, std::string profile = {}) {
+    profile_ = std::move(profile);
     Observe(Json{});
     path_ = path;
   }
@@ -51,7 +53,7 @@ class CalibrationSettings {
     }
     if (now >= retryAt_ && (calibration.TakeDirty() || retryAt_ > 0)) {
       retryAt_ = now + 5.0;  // also retry if dispatch, file lock or replacement fails
-      write_ = std::async(std::launch::async, Write, path_, observed_, calibration.ToJson());
+      write_ = std::async(std::launch::async, Write, path_, profile_, observed_, calibration.ToJson());
     }
     return completing;
   }
@@ -59,13 +61,23 @@ class CalibrationSettings {
   // Manual command barrier. A rejected candidate is never queued for retry.
   void Save(const SpaceCalibrator& candidate) {
     Finish();
-    observed_ = Write(path_, observed_, candidate.ToJson());
+    observed_ = Write(path_, profile_, observed_, candidate.ToJson());
     retryAt_ = 0;
   }
 
   void Stop(SpaceCalibrator& calibration) {
     Finish();
-    if (calibration.TakeDirty() || retryAt_ > 0) Save(calibration);
+    calibration.SaveLiveAlignment();
+    if (calibration.TakeDirty() || retryAt_ > 0) {
+      // Keep the retiring profile dirty if disk I/O fails during a switch.
+      retryAt_ = 1;
+      try {
+        Save(calibration);
+      } catch (const Conflict&) {
+        retryAt_ = 0;
+        throw;
+      }
+    }
   }
 
  private:
@@ -80,18 +92,18 @@ class CalibrationSettings {
     }
   }
 
-  static Json Write(const std::filesystem::path& path, const Json& expected, Json value) {
+  static Json Write(const std::filesystem::path& path, const std::string& profile, const Json& expected, Json value) {
     lh::settings::Update(path, [&](Json& root) {
       // Check the section while holding the existing cross-process writer lock.
       // Edits to other sections survive the read-modify-replace transaction.
-      const auto current = root.find("spaceCalibration");
-      if (current == root.end() ? !expected.is_null() : *current != expected) throw Conflict{};
-      root["spaceCalibration"] = value;
+      if (lh::headsets::Calibration(root, profile) != expected) throw Conflict{};
+      lh::headsets::WritableCalibration(root, profile) = value;
       return true;
     });
     return value;
   }
   std::filesystem::path path_;
+  std::string profile_;
   Json observed_;
   std::future<Json> write_;
   double retryAt_ = 0;

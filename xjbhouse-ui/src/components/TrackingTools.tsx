@@ -3,7 +3,7 @@ import { Dialog, DialogBackdrop, DialogPanel, DialogTitle } from '@headlessui/re
 import { tr } from '../i18n';
 import { HBadge, HButton } from './ui';
 import { openDiagnosticBundle, sendTelemetryCmd } from '../backend';
-import type { TelemetryState } from '../types';
+import { getHeadsetProfile, canCalibrateHeadset, type TelemetryState } from '../types';
 import type { Health } from '../lib/trackingMonitor';
 import { ArrowPathIcon } from '@heroicons/react/20/solid';
 
@@ -33,19 +33,22 @@ export function ToolDialog({
 const operations = { current: '仅重学当前房间', all: '清除全部房间', restore: '恢复上次备份' };
 type Operation = keyof typeof operations;
 export function RoomReset({ live, toast }: { live: TelemetryState | null; toast: Toast }) {
-  const [dialog, setDialog] = useState<{ room: string; action: Operation } | null>(null);
+  const profile = getHeadsetProfile(live);
+  const bound = canCalibrateHeadset(profile);
+  const [dialog, setDialog] = useState<{ room: string; action: Operation; token?: string } | null>(null);
+  useEffect(() => { setDialog(null); }, [profile?.token, profile?.connected]);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState('');
   const room = live?.room?.id || '';
   const supported = live?.settings?.roomLayout === true;
   const ok =
-    !!dialog && supported && !busy && (dialog.action !== 'current' || (!!room && dialog.room === room));
+    !!dialog && bound && dialog.token === profile?.token && supported && !busy && (dialog.action !== 'current' || (!!room && dialog.room === room));
   async function commit() {
     if (!ok || !dialog) return;
     setFailure('');
     setBusy(true);
     try {
-      await sendTelemetryCmd({ cmd: 'roomLayout', action: dialog.action, room: dialog.room }, true);
+      await sendTelemetryCmd({ cmd: 'roomLayout', action: dialog.action, room: dialog.room, profileToken: dialog.token }, true);
       toast(dialog.action === 'restore' ? tr('已恢复房间布局') : tr('已重置基站布局'));
       setDialog(null);
     } catch (e) {
@@ -58,16 +61,16 @@ export function RoomReset({ live, toast }: { live: TelemetryState | null; toast:
   return (
     <>
       <HButton
-        variant="secondary"
+        variant={profile?.moved ? 'amber' : 'secondary'}
         size="sm"
-        disabled={!live || busy}
+        disabled={!live || !bound || busy}
         onClick={() => {
           setFailure('');
-          setDialog({ room, action: 'current' });
+          setDialog({ room, action: 'current', token: profile?.token });
         }}
       >
         <ArrowPathIcon className="size-3.5" />
-        {tr('重置基站布局')}
+        {tr(profile?.moved ? '检查并重学' : '重置基站布局')}
       </HButton>
       {dialog && (
         <ToolDialog title="重置基站布局" close={() => !busy && setDialog(null)}>
@@ -75,6 +78,9 @@ export function RoomReset({ live, toast }: { live: TelemetryState | null; toast:
             <p>{tr('当前驱动不支持安全重置。请先更新驱动并重启 SteamVR。')}</p>
           ) : (
             <>
+              {profile && <p className="break-words">
+                {tr('仅影响本头显')} · {profile.name} <span className="font-mono">{profile.id}</span>
+              </p>}
               <div className="space-y-2">
                 {(Object.keys(operations) as Operation[]).map((action) => (
                   <label
@@ -91,7 +97,7 @@ export function RoomReset({ live, toast }: { live: TelemetryState | null; toast:
                         setDialog({ ...dialog, action });
                       }}
                     />
-                    <span className={action === 'all' ? 'text-rose-500' : ''}>{tr(operations[action])}</span>
+                    <span className={action === 'all' ? 'text-rose-500' : ''}>{tr(action === 'all' && profile ? '清除此头显的全部房间' : operations[action])}</span>
                     {action === 'current' && (
                       <span className="ml-auto truncate font-mono text-xs">
                         {dialog.room || tr('暂无活动房间')}
@@ -124,7 +130,7 @@ export function RoomReset({ live, toast }: { live: TelemetryState | null; toast:
             </HButton>
             {supported && (
               <HButton variant="danger" disabled={!ok} onClick={commit}>
-                {tr(operations[dialog.action])}
+                {tr(dialog.action === 'all' && profile ? '清除此头显的全部房间' : operations[dialog.action])}
               </HButton>
             )}
           </div>
