@@ -374,6 +374,54 @@ bool RoomMap::Locked(const RoomBase& b) {
          b.positionVariance <= kLockVariance;
 }
 
+namespace {
+// A first, provisional guess needs to keep converging. A stored room may
+// also have only the origin (a single-station setup).
+bool Established(const RoomBase& b) {
+  if (b.origin) return b.storedObservations > 0 || b.levelSamples >= RoomMap::kSettledSamples;
+  return RoomMap::Locked(b) || (b.solved && !b.relearn && b.positionVariance <= 0.02 * 0.02 &&
+                                std::max(b.observations, b.storedObservations) >= 40);
+}
+}  // namespace
+
+bool RoomMap::LayoutHeld() const {
+  const auto* room = Active();
+  return notifyMovesOnly_ && room && room->movement.has_value();
+}
+
+bool RoomMap::MultipleMoved() const {
+  return LayoutHeld() && Active()->movement->multiple;
+}
+
+bool RoomMap::MovementDismissed() const {
+  return LayoutHeld() && Active()->movement->dismissed;
+}
+
+void RoomMap::MarkMoved(bool multiple) {
+  auto* room = ActiveRoom();
+  if (!notifyMovesOnly_ || frozen_ || !room || !Origin()) return;
+  if (!room->movement) {
+    if (room->source != "steamvr" && std::none_of(room->bases.begin(), room->bases.end(),
+        [](const auto& entry) { return Established(entry.second); })) return;
+    room->movement.emplace();
+    // Keep a saved pose paired with its pre-move gravity even if unrelated
+    // hardware updates write this map again before the user decides.
+    for (const auto& [serial, base] : room->bases) {
+      const auto accel = accel_.find(serial);
+      if (accel == accel_.end() || !accel->second.has) continue;
+      const auto& up = accel->second.ref;
+      keptGravity_.try_emplace(serial, std::array<float, 3>{float(up.x()), float(up.y()), float(up.z())});
+    }
+  }
+  room->movement->multiple |= multiple;
+}
+
+bool RoomMap::DismissMovement(const std::string& expectedRoom) {
+  if (!LayoutHeld() || expectedRoom.empty() || Active()->id != expectedRoom) return false;
+  ActiveRoom()->movement->dismissed = true;
+  return true;
+}
+
 void RoomMap::Suspect(RoomBase& b) {
   if (Locked(b)) return;  // asleep and woken (new reset count) is not moved: its accelerometer tells
   constexpr int kSuspectEvidence = 30;
@@ -410,7 +458,8 @@ void RoomMap::OnBaseSeen(const BaseConfig& config, const BaseDynamicState& dynam
   configs_[serial] = {config, dynamic};
   const int resetCount = dynamic.sysUnlockCount;
   seenResetCount_[serial] = resetCount;
-  CheckAccel(serial, dynamic, saved ? &*saved : nullptr);
+  if (!LayoutHeld() || !Active()->bases.contains(serial))
+    CheckAccel(serial, dynamic, saved ? &*saved : nullptr);
 
   const double now = Now();
   lastSeen_[serial] = now;
@@ -450,6 +499,7 @@ void RoomMap::OnBaseSeen(const BaseConfig& config, const BaseDynamicState& dynam
       Changed();
     }
   }
+  if (LayoutHeld()) return;
   if (auto* room = ActiveRoom()) {
     auto found = room->bases.find(serial);
     if (found != room->bases.end() && found->second.origin && !frozen_ && LevelOrigin(*room, found->second, dynamic)) {
@@ -473,7 +523,7 @@ void RoomMap::OnBaseSeen(const BaseConfig& config, const BaseDynamicState& dynam
     auto found = room->bases.find(serial);
     if (found != room->bases.end() && found->second.resetCount && *found->second.resetCount != resetCount &&
         !found->second.origin) {
-      Suspect(found->second);
+      if (!notifyMovesOnly_ || !Established(found->second)) Suspect(found->second);
       found->second.resetCount = resetCount;
       Changed();
     }
@@ -491,18 +541,23 @@ bool RoomMap::LevelOrigin(Room& room, RoomBase& origin, const BaseDynamicState& 
   // accelerometers are off by a few degrees (live: 2.6 deg, undone by the devices'
   // own gravity a second later, a 17 cm jump of every device). Gross moves only.
   constexpr double kStaleRad = 8.0 * 0.017453292519943295;
+  if (notifyMovesOnly_ && dynamic.cached) return false;
   const int resetCount = dynamic.sysUnlockCount;
   if (origin.resetCount && *origin.resetCount != resetCount) {  // power cycled: see OnBaseSeen
     for (auto& [s, b] : room.bases)
-      if (!b.origin) Suspect(b);
+      if (!b.origin && (!notifyMovesOnly_ || !Established(b))) Suspect(b);
     Changed();
   }
   origin.resetCount = resetCount;
   const Eigen::Vector3d up(dynamic.accelDir[0], dynamic.accelDir[1], dynamic.accelDir[2]);
-  if (up.norm() < 0.5) return false;  // no accelerometer reading
+  if (!up.allFinite() || up.norm() < 0.5) return false;  // no accelerometer reading
   const Eigen::Vector3d upWorld = origin.worldFromBase.rotation() * up.normalized();
   const double off = std::acos(std::clamp(upWorld.y(), -1.0, 1.0));
   if (off <= kStaleRad) return false;
+  if (notifyMovesOnly_) {
+    MarkMoved(false);
+    return false;  // a provisional origin still must not start a different room
+  }
   // Live, lhbs: A101B835 upright one day, tilted 50-60 deg on others. Re-levelling
   // kept the stale layout, and every device fought it (the headset reset every 4 s and
   // flew between bases). The stored room is kept, unused.
@@ -573,7 +628,7 @@ void RoomMap::Observe(const std::string& device, uint32_t primary, uint32_t alt,
                       const Eigen::Isometry3d& altFromPrimary, double positionVariance, double rotationVariance,
                       double time) {
   Room* room = ActiveRoom();
-  if (!room || primary == alt || frozen_ || Conflicted(primary) || Conflicted(alt)) return;
+  if (!room || primary == alt || frozen_ || LayoutHeld() || Conflicted(primary) || Conflicted(alt)) return;
   const std::string key = device + ":" + Hex(primary) + ":" + Hex(alt);
   auto last = lastObservation_.find(key);
   if (last != lastObservation_.end() && time - last->second < 0.5 && time >= last->second) return;
@@ -628,7 +683,7 @@ void RoomMap::Observe(const std::string& device, uint32_t primary, uint32_t alt,
   }
   // Relearning: the room solver re-places it from fresh keyframes; against the old pose meanwhile, every device's
   // view disagreed and loosened it over and over (a base 30 cm off, called knocked by the solver).
-  if (Locked(*target) || target->relearn) return;
+  if (Locked(*target) || target->relearn || (notifyMovesOnly_ && Established(*target))) return;
   const double dp = (measured.translation() - target->worldFromBase.translation()).norm();
   const double dr = Angle(measured.rotation(), target->worldFromBase.rotation());
   const bool uncertain = target->positionVariance > 0.01;
@@ -647,7 +702,7 @@ void RoomMap::Observe(const std::string& device, uint32_t primary, uint32_t alt,
       target->farSolves = 0;
       // Still the solver's: with solved cleared, the next observation from this same
       // device blended the base half way to its view.
-      relearned_.push_back(target->serial);
+      if (!notifyMovesOnly_) relearned_.push_back(target->serial);
       Changed();
     }
     return;
@@ -702,7 +757,7 @@ bool RoomMap::FarOff(uint32_t serial, const Eigen::Isometry3d& pose, double pv, 
 // frames, or two devices decoding one): knocked.
 void RoomMap::CheckAccel(uint32_t serial, const BaseDynamicState& dynamic, const Eigen::Vector3d* saved) {
   const Eigen::Vector3d up(dynamic.accelDir[0], dynamic.accelDir[1], dynamic.accelDir[2]);
-  if (dynamic.cached || up.norm() < 0.5) return;  // a recalled frame: an earlier session's gravity
+  if (dynamic.cached || !up.allFinite() || up.norm() < 0.5) return;  // recalled or missing gravity
   AccelTrack& a = accel_[serial];
   const Eigen::Vector3d u = up.normalized();
   auto deg = [](double rad) { return rad * 57.29577951308232; };
@@ -712,7 +767,16 @@ void RoomMap::CheckAccel(uint32_t serial, const BaseDynamicState& dynamic, const
     a.ref = saved ? *saved : u;
     a.has = true;
     a.fromSaved = saved != nullptr;
-    if (!saved) return;
+    // A cached OOTX can arrive before the first live frame. It consumed
+    // firstSighting, but did not provide a valid new gravity reference.
+    if (notifyMovesOnly_) {
+      if (const auto it = keptGravity_.find(serial); it != keptGravity_.end()) {
+        const auto& g = it->second;
+        a.ref = Eigen::Vector3d(g[0], g[1], g[2]).normalized();
+        a.fromSaved = true;
+      }
+    }
+    if (!a.fromSaved) return;
   }
   const double angle = std::acos(std::clamp(a.ref.dot(u), -1.0, 1.0));
   if (angle <= (a.fromSaved ? kBumpSavedRad : kBumpRad)) {
@@ -721,13 +785,16 @@ void RoomMap::CheckAccel(uint32_t serial, const BaseDynamicState& dynamic, const
       // base moved 35 mm turned 1.4 deg, and nothing else caught it). Not relearned for it: loosened, so
       // the room solver follows it if it moved, and its saved level is kept for the next session.
       if (angle > kBumpRad) {
-        char text[200];
-        std::snprintf(text, sizeof text, "Base %08X: level %.1f deg off the saved one (woken cold, or moved a little): loosened",
-                      serial, deg(angle));
-        Log(text);
-        if (Room* room = ActiveRoom()) {
-          auto found = room->bases.find(serial);
-          if (found != room->bases.end() && !found->second.origin) Loosen(found->second);
+        const auto* placed = notifyMovesOnly_ ? Base(serial) : nullptr;
+        if (!placed || !Established(*placed)) {
+          char text[200];
+          std::snprintf(text, sizeof text, "Base %08X: level %.1f deg off the saved one (woken cold, or moved a little): loosened",
+                        serial, deg(angle));
+          Log(text);
+          if (Room* room = ActiveRoom()) {
+            auto found = room->bases.find(serial);
+            if (found != room->bases.end() && !found->second.origin) Loosen(found->second);
+          }
         }
       } else {
         keptGravity_.erase(serial);   // where it was saved: this session's reading goes with the room
@@ -740,19 +807,23 @@ void RoomMap::CheckAccel(uint32_t serial, const BaseDynamicState& dynamic, const
     return;
   }
   if (++a.strikes < 2) return;
-  a.ref = u;
-  a.fromSaved = false;
-  a.strikes = 0;
   char text[160];
   std::snprintf(text, sizeof text, "its accelerometer turned %.1f deg", deg(angle));
   Bump(serial, text);
+  a.ref = u;
+  a.fromSaved = false;
+  a.strikes = 0;
 }
 
 void RoomMap::Refine(uint32_t serial, const std::string& why) {
   Room* room = ActiveRoom();
-  if (!room || frozen_) return;
+  if (!room || frozen_ || LayoutHeld()) return;
   auto found = room->bases.find(serial);
   if (found == room->bases.end() || found->second.origin || found->second.relearn) return;
+  if (notifyMovesOnly_ && Established(found->second)) {
+    MarkMoved(false);
+    return;
+  }
   Loosen(found->second);
   char text[200];
   std::snprintf(text, sizeof text, "Base %08X not placed well yet (%s): refining it", serial, why.c_str());
@@ -761,9 +832,13 @@ void RoomMap::Refine(uint32_t serial, const std::string& why) {
 
 void RoomMap::Bump(uint32_t serial, const std::string& why) {
   Room* room = ActiveRoom();
-  if (!room || frozen_) return;
+  if (!room || frozen_ || LayoutHeld()) return;
   auto found = room->bases.find(serial);
   if (found == room->bases.end()) return;
+  if (notifyMovesOnly_) {
+    if (found->second.origin || Established(found->second)) MarkMoved(false);
+    return;  // even a newly placed origin must keep tracking during initial learning
+  }
   ++bumps_;  // a solve already running was made from keyframes before this
   RoomBase& b = found->second;
   if (b.origin) {
@@ -803,7 +878,7 @@ uint32_t RoomMap::OriginGauge() const {
 
 void RoomMap::ApplyOriginSolved(const Eigen::Isometry3d& pose, double pv, int keyframes) {
   Room* room = ActiveRoom();
-  if (!room || !originRelearn_ || !pose.matrix().allFinite() || pv >= kRelearnVariance) return;
+  if (!room || LayoutHeld() || !originRelearn_ || !pose.matrix().allFinite() || pv >= kRelearnVariance) return;
   for (auto& [serial, b] : room->bases) {
     if (!b.origin) continue;
     const double dp = (b.worldFromBase.translation() - pose.translation()).norm();
@@ -829,7 +904,7 @@ void RoomMap::ApplySolved(uint32_t serial, const Eigen::Isometry3d& pose, double
   // base that really shifted a little (a 1 cm shift is half taken in a few minutes).
   constexpr double kFloorVariance = 3 * 0.001 * 0.001;
   Room* room = ActiveRoom();
-  if (!room || !pose.matrix().allFinite() || frozen_ || keyframes <= 0 || Conflicted(serial)) return;
+  if (!room || !pose.matrix().allFinite() || frozen_ || LayoutHeld() || keyframes <= 0 || Conflicted(serial)) return;
   auto found = room->bases.find(serial);
   if (found != room->bases.end() && found->second.origin) return;
   if (fresh < 0) fresh = keyframes;
@@ -915,11 +990,24 @@ void RoomMap::ApplySolved(uint32_t serial, const Eigen::Isometry3d& pose, double
   // Moved? Far outside what both the room and this solve allow, in place or in turn
   // (a knocked base mostly turns on its mount: 1 deg is 9 cm at 5 m).
   if (FarOff(serial, pose, pv, rv)) {
+    if (notifyMovesOnly_ && Established(b)) {
+      // The usual far-solve rule re-places even a still-unlocked station.
+      // Preserve learned poses. A weak solve may neither move nor warn.
+      if (fresh <= 0 || keyframes < 24 || !(rms >= 0 && rms <= 0.002) ||
+          !(pv >= 0 && pv <= kImportedPositionVariance) || !(rv >= 0 && rv <= kImportedRotationVariance) ||
+          (devices < 2 && !(devices == 1 && keyframes >= 80 && span >= 10)) ||
+          (dp <= 0.20 && dr <= 0.0523599)) {
+        b.farSolves = 0;
+      } else if (++b.farSolves >= (devices >= 2 ? 3 : 5)) {
+        MarkMoved(false);
+      }
+      return;
+    }
     if (++b.farSolves < 3) return;
     // A knock (20 cm, 3 deg) is taken at once: light against the old place is wrong.
     // Less (an imported room's error, a slow drift) glides there, as every other solve:
     // a step moves every device on this base at once (live: a 10 cm head shift).
-    const bool knock = dp > 0.20 || dr > 0.0523599;
+    const bool knock = !notifyMovesOnly_ && (dp > 0.20 || dr > 0.0523599);
     std::snprintf(text, sizeof text, "Room solver: base %08X moved by %.1f mm, %.2f deg (%d keyframes, rms %.0f urad, sigma %.1f mm)%s",
                   serial, dp * 1000, dr * 57.29577951308232, keyframes, rms * 1e6, std::sqrt(pv / 3) * 1000,
                   knock ? "" : "; gliding there");
@@ -936,8 +1024,10 @@ void RoomMap::ApplySolved(uint32_t serial, const Eigen::Isometry3d& pose, double
     b.observations = keyframes;
     b.storedObservations = 0;  // earlier sessions' evidence is for the old place, as after a bump
     b.farSolves = 0;
-    ++b.epoch;
-    relearned_.push_back(serial);  // keyframes from before the move are stale
+    if (!notifyMovesOnly_) {
+      ++b.epoch;
+      relearned_.push_back(serial);  // keyframes from before the move are stale
+    }
     Changed();
     return;
   }
@@ -981,7 +1071,7 @@ void RoomMap::Advance(double time) {
   const double dt = std::isfinite(time - advanceTime_) ? std::clamp(time - advanceTime_, 0.0, 0.1) : 0.0;  // first call: NaN
   advanceTime_ = time;
   Room* room = ActiveRoom();
-  if (!room || dt <= 0) return;
+  if (!room || LayoutHeld() || dt <= 0) return;
   for (auto it = solvedTarget_.begin(); it != solvedTarget_.end();) {
     auto found = room->bases.find(it->first);
     if (found == room->bases.end() || found->second.origin) { it = solvedTarget_.erase(it); continue; }
@@ -1015,7 +1105,7 @@ bool RoomMap::LevelSettled() const {
 bool RoomMap::RefineOriginTilt(uint32_t serial, const std::array<double, 2>& tilt, double tiltVariance, double time) {
   constexpr double kLevelSlew = 0.05 * 0.017453292519943295, kFirstLevelSlew = 2.0 * 0.017453292519943295;  // rad/s
   Room* room = ActiveRoom();
-  if (!room || frozen_ || Conflicted(serial)) return false;
+  if (!room || frozen_ || LayoutHeld() || Conflicted(serial)) return false;
   auto found = room->bases.find(serial);
   if (found == room->bases.end() || !found->second.origin) return false;
   RoomBase& origin = found->second;
@@ -1160,7 +1250,13 @@ void RoomMap::ClearLearning() {
   solvedTarget_.clear();
   levelled_ = false;
   accel_.clear();
-  keptGravity_.clear();
+  // A scoped reset must not pair a different held room's old pose with a
+  // displaced station's current gravity when the profile is written.
+  std::erase_if(keptGravity_, [&](const auto& entry) {
+    return std::none_of(rooms_.begin(), rooms_.end(), [&](const Room& room) {
+      return room.movement && room.bases.contains(entry.first);
+    });
+  });
   originRelearn_ = false;
   ++originEpoch_;
   Log("Room layout changed; reacquiring base stations");

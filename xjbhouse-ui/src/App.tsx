@@ -206,9 +206,9 @@ function hasDiscreteTelemetryChange(prev: TelemetryState | null, next: Telemetry
   const oldProfile = getHeadsetProfile(prev);
   const newProfile = getHeadsetProfile(next);
   if (!sameHeadsetProfile(oldProfile, newProfile) ||
-      oldProfile?.name !== newProfile?.name || oldProfile?.automatic !== newProfile?.automatic ||
-      oldProfile?.moved !== newProfile?.moved || oldProfile?.relearned !== newProfile?.relearned ||
-      oldProfile?.error !== newProfile?.error || oldProfile?.layoutError !== newProfile?.layoutError) return true;
+      oldProfile?.name !== newProfile?.name || oldProfile?.moved !== newProfile?.moved ||
+      oldProfile?.multiple !== newProfile?.multiple || oldProfile?.dismissed !== newProfile?.dismissed ||
+      oldProfile?.error !== newProfile?.error) return true;
   const ps = prev.spaceCalib;
   const ns = next.spaceCalib;
   if (
@@ -1045,17 +1045,10 @@ export function App() {
 
   useReportNotice(liveState?.settings, toast);
   const headset = telemetryConnected ? getHeadsetProfile(liveState) : undefined;
+  const movement = headset
+    ? (headset.connected && headset.id ? headset : undefined)
+    : (telemetryConnected ? liveState?.settings?.roomMovement : undefined);
   const headsetKey = headset ? headset.token + '/' + headset.connected : 'unbound';
-  const notifiedRelearn = useRef('');
-  useEffect(() => {
-    if (headset?.connected && headset.relearned) {
-      const key = headset.token + '/' + headset.relearned;
-      if (key !== notifiedRelearn.current) {
-        notifiedRelearn.current = key;
-        toast(tr('已备份并开始重学当前房间。可从房间视图恢复上次备份。'));
-      }
-    }
-  }, [headset?.connected, headset?.token, headset?.relearned, toast]);
 
   const refreshDongles = useCallback(async (): Promise<void> => {
     if (isFlashingRef.current) {
@@ -2893,16 +2886,16 @@ export function App() {
               detail: headset.error || '无法自动区分头显，请选择本次使用的档案。',
               primaryAction: { label: '选择头显档案', onClick: () => void switchTab('calib') },
             });
-          } else if (headset?.connected && headset.id && headset.moved) {
+          } else if (movement?.moved && !movement.dismissed) {
             list.push({
-              id: 'moved-bases', tone: headset.layoutError ? 'rose' : 'amber',
-              title: headset.layoutError ? '自动重学未完成，已保留原布局' : '检测到多座基站的相对位置发生变化',
-              detail: headset.layoutError || [headset.name, headset.id, liveState?.room?.id].filter(Boolean).join(' · '),
+              id: 'moved-bases', tone: 'amber',
+              title: movement.multiple ? '检测到多座基站的相对位置发生变化' : '检测到基站可能移位',
+              detail: '当前追踪继续。方便时可手动重学房间，无需重启 SteamVR。',
               primaryAction: activeTab === 'room' ? undefined :
                 { label: '检查房间', onClick: () => void switchTab('room') },
               secondaryAction: { label: '暂不处理', variant: 'ghost', onClick: () => {
                 void sendTelemetryCmd({ cmd: 'roomLayout', action: 'dismiss',
-                  room: liveState?.room?.id, profileToken: headset.token }, true)
+                  room: liveState?.room?.id, profileToken: headset?.token }, true)
                   .catch(e => toast(String(e), true));
               }},
             });

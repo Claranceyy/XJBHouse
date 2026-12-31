@@ -5,6 +5,10 @@ export function canManageHeadset(profile: HeadsetProfile) {
   return !!(profile.connected && profile.token && (profile.id || profile.manual || profile.choices?.length));
 }
 
+export function showHeadsetMoveHint(profile: HeadsetProfile) {
+  return !!(profile.connected && profile.id && profile.moved && !profile.dismissed);
+}
+
 const encoder = new TextEncoder();
 export function profileNameTooLong(name: string) {
   return encoder.encode(name.trim()).length > 120;
@@ -12,8 +16,7 @@ export function profileNameTooLong(name: string) {
 
 export type ProfileChange =
   | { action: 'choose'; profileId: string }
-  | { action: 'create'; name: string }
-  | { action: 'edit'; name: string; automatic: boolean };
+  | { action: 'create' | 'edit'; name: string };
 
 export function profileCommand(profile: HeadsetProfile, change: ProfileChange) {
   const { action } = change;
@@ -25,12 +28,7 @@ export function profileCommand(profile: HeadsetProfile, change: ProfileChange) {
     return { ...base, profileId: change.profileId };
   }
   if (change.action === 'edit' && !profile.id) throw new Error('请先选择头显档案');
-  return {
-    ...base,
-    profileId: profile.id,
-    name: change.name.trim(),
-    automatic: change.action === 'edit' && change.automatic,
-  };
+  return { ...base, profileId: profile.id, name: change.name.trim() };
 }
 
 export function calibrationPayload(action: string, params: Record<string, unknown>, profile?: HeadsetProfile) {

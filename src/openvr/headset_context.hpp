@@ -31,8 +31,8 @@ class HeadsetContext {
     result["connected"] = connected_;
     result["token"] = token_;
     result["moved"] = room.layoutMoved;
-    result["relearned"] = room.layoutRelearned;
-    if (!room.layoutError.empty()) result["layoutError"] = room.layoutError;
+    result["multiple"] = room.layoutMultiple;
+    result["dismissed"] = room.layoutDismissed;
     if (!failure_.empty()) result["error"] = failure_;
     return result;
   }
@@ -47,7 +47,6 @@ class HeadsetContext {
     if (!present) {
       if (connected_) {
         disconnectedAt_ = now;
-        runtime.SetAutomaticRoomRelearn(false);
       }
       connected_ = false;
       return false;
@@ -60,7 +59,6 @@ class HeadsetContext {
       system_ = system;
       auto next = headsets::Identity::From(serial, model, system);
       if (next.key != identity_.key || (again && now - disconnectedAt_ > 1.0 && status_.value("manual", false))) {
-        runtime.SetAutomaticRoomRelearn(false);
         identity_ = std::move(next);
         due_ = now + (identity_.reliable ? 0.30 : 1.5);
         ready_ = false;
@@ -68,8 +66,6 @@ class HeadsetContext {
         failure_.clear();
         status_ = Empty();
         BumpToken();
-      } else if (again && Ready()) {
-        runtime.SetAutomaticRoomRelearn(status_.value("automatic", false));
       }
     }
     if (ready_ || now < retryAt_) return false;
@@ -78,11 +74,11 @@ class HeadsetContext {
         // Retire the outgoing transform immediately, even if the next device
         // will require the player to choose between indistinguishable profiles.
         store.Stop(calibration);
-        Bind({}, false, {}, nullptr, runtime, store, calibration, host);
+        Bind({}, {}, nullptr, runtime, store, calibration, host);
         return true;
       }
       if (now < due_) return false;
-      return Select("detect", "", "", false, runtime, store, calibration, host);
+      return Select("detect", "", "", runtime, store, calibration, host);
     } catch (const std::exception& ex) {
       failure_ = ex.what();
       retryAt_ = now + 5;
@@ -100,19 +96,19 @@ class HeadsetContext {
     if ((action != "create" && action != "choose" && action != "edit") ||
         (action == "edit" && (id_.empty() || code != id_)))
       throw std::invalid_argument("Invalid headset selection");
-    return Select(action, code, cmd.value("name", ""), cmd.value("automatic", false),
+    return Select(action, code, cmd.value("name", ""),
                   runtime, store, calibration, host);
   }
 
  private:
   static Json Empty() {
-    return {{"id",""},{"name",""},{"choices", Json::array()},{"manual",false},{"automatic",false}};
+    return {{"id",""},{"name",""},{"choices", Json::array()},{"manual",false}};
   }
   void BumpToken() {
     token_ = id_ + "/" + std::to_string(++generation_);
   }
   template<class Runtime>
-  bool Select(const std::string& action, const std::string& code, const std::string& name, bool automatic,
+  bool Select(const std::string& action, const std::string& code, const std::string& name,
               Runtime& runtime, CalibrationSettings& store, SpaceCalibrator& calibration, HostFrame& host) {
     if (!id_.empty() && action != "edit") store.Stop(calibration);
     headsets::Choice choice;
@@ -121,7 +117,7 @@ class HeadsetContext {
     std::string last;
     settings::Update(path_, [&](Json& root) {
       last = headsets::LastId(root);
-      choice = headsets::Select(root, identity_, action, code, name, automatic);
+      choice = headsets::Select(root, identity_, action, code, name);
       if (!choice.id.empty() && choice.id != id_) {
         dir = headsets::Prepare(path_.parent_path(), choice);
         saved = headsets::Calibration(root, choice.id);
@@ -130,10 +126,9 @@ class HeadsetContext {
       return choice.created || action == "edit" || last != headsets::LastId(root);
     });
     const bool changed = choice.id != id_;
-    const bool enabled = choice.status.value("automatic", false);
     if (changed) {
       try {
-        Bind(choice.id, enabled, dir, saved, runtime, store, calibration, host);
+        Bind(choice.id, dir, saved, runtime, store, calibration, host);
       } catch (...) {
         // Loading a broken map must not point offline edits at a failed selection.
         if (last != choice.id) settings::Update(path_, [&](Json& root) {
@@ -143,7 +138,7 @@ class HeadsetContext {
         });
         throw;
       }
-    } else runtime.SetAutomaticRoomRelearn(enabled);
+    }
     status_ = std::move(choice.status);
     ready_ = true;
     failure_.clear();
@@ -152,7 +147,7 @@ class HeadsetContext {
   }
 
   template<class Runtime>
-  void Bind(const std::string& next, bool automatic, const std::filesystem::path& dir,
+  void Bind(const std::string& next, const std::filesystem::path& dir,
             const Json& saved, Runtime& runtime, CalibrationSettings& store,
             SpaceCalibrator& calibration, HostFrame& host) {
     HostFrame frame;
@@ -165,7 +160,7 @@ class HeadsetContext {
       writes.Observe(saved);
     }
     std::string why;
-    if (!runtime.SwitchRoomMap(next.empty() ? "" : platform::PathUtf8(dir / "roommap.json"), automatic, &why))
+    if (!runtime.SwitchRoomMap(next.empty() ? "" : platform::PathUtf8(dir / "roommap.json"), &why))
       throw std::runtime_error(why.empty() ? "Headset layout switch failed" : why);
     calibration = std::move(fresh);
     store = std::move(writes);

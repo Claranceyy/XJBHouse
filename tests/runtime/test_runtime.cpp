@@ -2790,4 +2790,164 @@ TEST_F(LayoutMotionTest, RealSolverDetectsTwoMovedLh2StationsFromNewSweeps) {
     EXPECT_EQ(motion.Observe(room, out, batch), batch == 2) << out.summary;
   }
 }
+
+TEST_F(LayoutMotionTest, ConfirmedKnockAndDismissalLeaveTheLiveTrackingSpaceIntact) {
+  room.SetNotifyMovesOnly(true);
+  const auto before = room.Serialize();
+  const auto id = room.Active()->id;
+  const auto revision = room.Revision();
+  BaseDynamicState turned;
+  turned.accelDir = {0.f, .94f, .34f};
+  room.OnBaseSeen(Config(2), turned);
+  EXPECT_FALSE(room.LayoutHeld());
+  room.OnBaseSeen(Config(2), turned);
+  ASSERT_TRUE(room.LayoutHeld());
+  EXPECT_FALSE(room.MultipleMoved());
+  EXPECT_FALSE(room.MovementDismissed());
+  EXPECT_FALSE(room.DismissMovement("another room"));
+  EXPECT_TRUE(room.DismissMovement(id));
+  EXPECT_TRUE(room.MovementDismissed());
+
+  for (int i = 0; i < 10; ++i) {
+    room.OnBaseSeen(Config(1), turned);
+    room.Bump(1, "knock");
+    room.Refine(2, "changed");
+    room.Observe("one", 1, 5, Pose(.5, 0., 0., 10), 1e-6, 1e-7, i);
+    room.ApplySolved(2, changed.bases.at(2).worldFromBase, 1e-6, 1e-7, 150, 1e-4);
+    room.ApplyOriginSolved(Pose(.5, 0., 0., 10), 1e-6, 40);
+    EXPECT_FALSE(room.RefineOriginTilt(1, {.2, .2}, 1e-8, i));
+    room.Advance(i);
+  }
+  EXPECT_TRUE(room.LayoutHeld());
+  EXPECT_EQ(room.Active()->id, id);
+  EXPECT_FALSE(room.OriginRelearning());
+  EXPECT_EQ(room.Bumps(), 0u);
+  EXPECT_EQ(room.OriginEpoch(), 0u);
+  EXPECT_TRUE(room.TakeRelearned().empty());
+  EXPECT_EQ(room.Revision(), revision);
+  EXPECT_EQ(room.Serialize(), before);
+}
+
+TEST_F(LayoutMotionTest, MultipleMovesStopPendingRefinementAndOnlyResetReleasesTheLayout) {
+  room.SetNotifyMovesOnly(true);
+  room.Advance(0);
+  auto target = room.Base(2)->worldFromBase;
+  target.translation().x() += .02;
+  room.ApplySolved(2, target, 1e-6, 1e-7, 100, 1e-4);
+  const auto before = room.Serialize();
+  const auto id = room.Active()->id;
+  room.MarkMoved(true);
+  ASSERT_TRUE(room.LayoutHeld());
+  EXPECT_TRUE(room.MultipleMoved());
+  room.Advance(.1);
+  room.MarkMoved(false);
+  EXPECT_TRUE(room.MultipleMoved());
+  EXPECT_EQ(room.Serialize(), before);
+  EXPECT_FALSE(room.ChangeLayout("current", "stale", "", nullptr));
+  EXPECT_TRUE(room.LayoutHeld());
+  ASSERT_TRUE(room.ChangeLayout("current", id, "", nullptr));
+  EXPECT_FALSE(room.LayoutHeld());
+  EXPECT_FALSE(room.MultipleMoved());
+  room.OnBaseSeen(Config(1), {});
+  EXPECT_TRUE(room.EstablishOrigin(1, {0., 0.}, 1e-6));
+  EXPECT_NE(room.Active()->id, id);
+}
+
+TEST_F(LayoutMotionTest, ProfilePolicyKeepsInitialLearningAndOnlyWarnsOnFreshReliableMotion) {
+  room.MarkMoved(true);
+  EXPECT_FALSE(room.LayoutHeld());  // default: offline and replay sessions
+  room.ForgetAll();
+  room.SetNotifyMovesOnly(true);
+  room.MarkMoved(true);
+  EXPECT_FALSE(room.LayoutHeld());
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0., 0.}, 1e-6));
+  room.OnBaseSeen(Config(2), {});
+  room.Bump(2, "not located");
+  room.ApplySolved(2, stable.bases.at(2).worldFromBase, 1e-6, 1e-7, 12, 1e-4);
+  room.Bump(1, "provisional origin");
+  EXPECT_FALSE(room.OriginRelearning());
+  EXPECT_EQ(room.Bumps(), 0u);
+  room.MarkMoved(false);
+  EXPECT_FALSE(room.LayoutHeld());
+  room.ApplySolved(2, stable.bases.at(2).worldFromBase, 1e-6, 1e-7, 60, 1e-4);
+  ASSERT_NE(room.Base(2), nullptr);
+  ASSERT_FALSE(RoomMap::Locked(*room.Base(2)));
+  const auto before = room.Serialize();
+  const auto away = changed.bases.at(2).worldFromBase;
+  for (int i = 0; i < 8; ++i) {
+    room.ApplySolved(2, away, 1e-6, 1e-7, 60, 0.02);
+    room.ApplySolved(2, away, 1e-6, 1e-7, 60, 1e-4, 0);
+  }
+  EXPECT_FALSE(room.LayoutHeld());
+  EXPECT_EQ(room.Serialize(), before);
+  for (int i = 0; i < 3; ++i) room.ApplySolved(2, away, 1e-6, 1e-7, 60, 1e-4, 2);
+  EXPECT_TRUE(room.LayoutHeld());
+  EXPECT_EQ(room.Serialize(), before);
+  EXPECT_TRUE(room.TakeRelearned().empty());
+}
+
+TEST_F(LayoutMotionTest, TurnedSavedOriginKeepsItsRoomAndNoticesFollowTheirOwnRoom) {
+  struct RestoreClock { ~RestoreClock() { RoomMap::SetClockForTest(nullptr); } } restore;
+  RoomMap::SetClockForTest(&TestClock);
+  const auto path = ::testing::TempDir() + "lh-movement-" + std::to_string(lh::platform::ProcessId()) + ".json";
+  auto data = nlohmann::json::parse(room.Serialize());
+  data["rooms"][0]["id"] = "A";
+  auto other = data["rooms"][0];
+  other["id"] = "B";
+  for (auto& station : other["bases"]) station["serial"] = station["serial"].get<uint32_t>() + 10;
+  data["rooms"].push_back(other);
+  std::ofstream(path) << data.dump();
+
+  RoomMap live;
+  live.SetNotifyMovesOnly(true);
+  ASSERT_TRUE(live.Load(path));
+  BaseDynamicState turned;
+  turned.accelDir = {0.f, .94f, .34f};
+  RoomMap cached;
+  cached.SetNotifyMovesOnly(true);
+  ASSERT_TRUE(cached.Load(path));
+  turned.cached = true;
+  cached.OnBaseSeen(Config(1), turned);
+  EXPECT_FALSE(cached.LayoutHeld());
+  turned.cached = false;
+  cached.OnBaseSeen(Config(1), turned);
+  EXPECT_FALSE(cached.LayoutHeld());
+  cached.OnBaseSeen(Config(1), turned);
+  EXPECT_TRUE(cached.LayoutHeld());
+
+  live.OnBaseSeen(Config(1), turned);
+  live.OnBaseSeen(Config(1), turned);
+  ASSERT_NE(live.Active(), nullptr);
+  EXPECT_EQ(live.Active()->id, "A");
+  ASSERT_TRUE(live.LayoutHeld());
+  ASSERT_TRUE(live.DismissMovement("A"));
+
+  testNow += 60;
+  live.OnBaseSeen(Config(11), {});
+  ASSERT_EQ(live.Active()->id, "B");
+  EXPECT_FALSE(live.LayoutHeld());
+  live.MarkMoved(true);
+  EXPECT_TRUE(live.MultipleMoved());
+  EXPECT_FALSE(live.MovementDismissed());
+  ASSERT_TRUE(live.ChangeLayout("current", "B", path, nullptr));
+  const auto retained = nlohmann::json::parse(live.Serialize());
+  ASSERT_EQ(retained.at("baseStations").at(0).at("serial"), 1);
+  EXPECT_EQ(retained.at("baseStations").at(0).at("gravity").at(1), 1.0);
+  live.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(live.LayoutHeld());
+  EXPECT_TRUE(live.MovementDismissed());
+  EXPECT_FALSE(live.MultipleMoved());
+
+  ASSERT_TRUE(live.ChangeLayout("restore", "", path, nullptr));
+  live.OnBaseSeen(Config(1), {});
+  EXPECT_FALSE(live.LayoutHeld());
+  EXPECT_FALSE(live.MovementDismissed());
+  testNow += 60;
+  live.OnBaseSeen(Config(11), {});
+  ASSERT_EQ(live.Active()->id, "B");
+  EXPECT_FALSE(live.LayoutHeld());
+  std::filesystem::remove(path + ".before-reset.json");
+  std::filesystem::remove(path);
+}
 }  // namespace

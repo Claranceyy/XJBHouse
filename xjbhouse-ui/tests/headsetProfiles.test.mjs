@@ -2,11 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canCalibrateHeadset, getHeadsetProfile, sameHeadsetProfile } from '../src/types.ts';
 import {
-  calibrationPayload, canManageHeadset, continuousPayload, profileCommand, profileNameTooLong,
+  calibrationPayload, canManageHeadset, continuousPayload, profileCommand, profileNameTooLong, showHeadsetMoveHint,
 } from '../src/lib/headsetProfiles.ts';
 
 const headset = {
-  id: 'H00001', name: 'A', token: 'H00001/8', connected: true, manual: true, automatic: true,
+  id: 'H00001', name: 'A', token: 'H00001/8', connected: true, manual: true,
   choices: [{ id: 'H00001', name: 'A' }, { id: 'H00002', name: 'B' }],
 };
 
@@ -38,16 +38,26 @@ test('profile selection stays within the matching SteamVR identity and preserves
     cmd: 'headsetProfile', action: 'choose', token: headset.token, profileId: 'H00002',
   });
   assert.throws(() => profileCommand(pending, { action: 'choose', profileId: 'H00100' }));
-  assert.throws(() => profileCommand(pending, { action: 'edit', name: 'X', automatic: true }));
+  assert.throws(() => profileCommand(pending, { action: 'edit', name: 'X' }));
 });
 
-test('a new headset starts with warning only even when the previous one used automatic relearning', () => {
-  const create = profileCommand(headset, { action: 'create', name: '  B  ' });
-  assert.equal(create.automatic, false);
-  assert.equal(create.name, 'B');
-  const edit = profileCommand(headset, { action: 'edit', name: 'Quest', automatic: true });
-  assert.equal(edit.profileId, headset.id);
-  assert.equal(edit.automatic, true);
+test('a movement notice is passive, scoped to the connected headset and respects dismissal', () => {
+  const moved = { ...headset, moved: true };
+  assert.equal(showHeadsetMoveHint(moved), true);
+  assert.equal(showHeadsetMoveHint({ ...moved, multiple: true }), true);
+  for (const p of [headset, { ...moved, connected: false }, { ...moved, id: '' }, { ...moved, dismissed: true }]) {
+    assert.equal(showHeadsetMoveHint(p), false);
+  }
+  assert.equal(sameHeadsetProfile(headset, moved), true);
+  assert.equal(canCalibrateHeadset(moved), true);
+});
+
+test('profile creation and renaming only write the name for the current headset', () => {
+  for (const action of ['create', 'edit']) {
+    assert.deepEqual(profileCommand(headset, { action, name: '  B  ' }), {
+      cmd: 'headsetProfile', action, token: headset.token, profileId: headset.id, name: 'B',
+    });
+  }
   assert.equal(profileNameTooLong('蓝'.repeat(40)), false);
   assert.equal(profileNameTooLong('蓝'.repeat(41)), true);
 });

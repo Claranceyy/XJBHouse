@@ -35,6 +35,7 @@ type Operation = keyof typeof operations;
 export function RoomReset({ live, toast }: { live: TelemetryState | null; toast: Toast }) {
   const profile = getHeadsetProfile(live);
   const bound = canCalibrateHeadset(profile);
+  const moved = profile?.moved ?? live?.settings?.roomMovement?.moved;
   const [dialog, setDialog] = useState<{ room: string; action: Operation; token?: string } | null>(null);
   useEffect(() => { setDialog(null); }, [profile?.token, profile?.connected]);
   const [busy, setBusy] = useState(false);
@@ -61,7 +62,7 @@ export function RoomReset({ live, toast }: { live: TelemetryState | null; toast:
   return (
     <>
       <HButton
-        variant={profile?.moved ? 'amber' : 'secondary'}
+        variant={moved ? 'amber' : 'secondary'}
         size="sm"
         disabled={!live || !bound || busy}
         onClick={() => {
@@ -70,7 +71,7 @@ export function RoomReset({ live, toast }: { live: TelemetryState | null; toast:
         }}
       >
         <ArrowPathIcon className="size-3.5" />
-        {tr(profile?.moved ? '检查并重学' : '重置基站布局')}
+        {tr(moved ? '检查并重学' : '重置基站布局')}
       </HButton>
       {dialog && (
         <ToolDialog title="重置基站布局" close={() => !busy && setDialog(null)}>
@@ -114,7 +115,9 @@ export function RoomReset({ live, toast }: { live: TelemetryState | null; toast:
                       ? '所有房间都需要重新定位。将备份现有布局并覆盖上次备份。'
                       : !ok && !busy
                         ? '当前房间不可用或已切换，请重新打开此窗口。'
-                        : '仅重学选中的房间，追踪将短暂中断。现有布局将自动备份。',
+                        : profile || moved
+                          ? '确认后先备份，再重学当前房间。追踪可能短暂中断，无需重启 SteamVR。'
+                          : '仅重学选中的房间，追踪将短暂中断。现有布局将自动备份。',
                 )}
               </p>
             </>

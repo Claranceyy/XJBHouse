@@ -71,7 +71,7 @@ struct Choice {
 // Only entries matching this SteamVR identity can be selected. When two headsets
 // present the same properties, the user must choose at the next connection.
 inline Choice Select(Json& root, const Identity& device, const std::string& action = "detect",
-                     std::string id = {}, const std::string& name = {}, bool automatic = false) {
+                     std::string id = {}, const std::string& name = {}) {
   if (device.key.empty()) throw std::invalid_argument("No headset");
   if (!root.contains("headsetProfiles")) root["headsetProfiles"] = Json::object();
   auto& index = root.at("headsetProfiles");
@@ -105,7 +105,7 @@ inline Choice Select(Json& root, const Identity& device, const std::string& acti
     id = code;
     result.created = true;
     result.migrate = items.empty();
-    items[id] = {{"key", device.key}, {"name", action == "create" ? name : device.model}, {"automatic", false}};
+    items[id] = {{"key", device.key}, {"name", action == "create" ? name : device.model}};
     matches.push_back(id);
     if (result.migrate && Calibration(root, "").is_object()) {
       const Json legacy = Calibration(root, "");
@@ -117,7 +117,7 @@ inline Choice Select(Json& root, const Identity& device, const std::string& acti
     throw std::invalid_argument("Headset profile does not match");
   if (action == "edit") {
     items[id]["name"] = name;
-    items[id]["automatic"] = automatic;
+    items[id].erase("automatic");  // ignore any opt-in stored by a preview build
   }
   Json options = Json::array();
   for (const auto& match : matches) {
@@ -127,7 +127,6 @@ inline Choice Select(Json& root, const Identity& device, const std::string& acti
   if (choose) index["last"] = id;
   result.id = id;
   result.status = {{"id", id}, {"name", choose ? items.at(id).value("name", id) : ""},
-                   {"automatic", choose && items.at(id).value("automatic", false)},
                    {"manual", !device.reliable || matches.size() > 1}, {"choices", std::move(options)}};
   return result;
 }

@@ -52,6 +52,10 @@ struct Room {
   // learned with: 0 = before openhouse applied them. kModelScale bumps when they change.
   static constexpr int kModelScale = 1;
   int modelScale = kModelScale;  // new rooms and SteamVR's (the stock driver applies them)
+  // Session-only. Erasing/restoring a room also removes its notice, without
+  // affecting any other room in this headset's map.
+  struct Movement { bool multiple = false, dismissed = false; };
+  std::optional<Movement> movement;
 };
 
 // Tilt in the stock representation: base-frame "up" = exp([pitch, 0, roll]) * +Y.
@@ -177,6 +181,14 @@ class RoomMap {
                     const std::string& path, std::string* error);
 
   std::vector<std::string> TakeLogs();
+  // In a live SteamVR profile, only an explicit user action may replace a
+  // displaced layout. Dismissing the notice keeps the current poses in use.
+  void SetNotifyMovesOnly(bool enabled) { notifyMovesOnly_ = enabled; }
+  bool LayoutHeld() const;
+  bool MultipleMoved() const;
+  bool MovementDismissed() const;
+  void MarkMoved(bool multiple);
+  bool DismissMovement(const std::string& expectedRoom);
   // Diagnostics: a frozen room is never learned from or refined.
   void SetFrozen(bool frozen) { frozen_ = frozen; }
 
@@ -207,6 +219,7 @@ class RoomMap {
   std::vector<std::string> logs_;
   std::vector<uint32_t> relearned_;
   bool frozen_ = false;
+  bool notifyMovesOnly_ = false;
   std::optional<Eigen::Matrix3d> levelTarget_;  // where RefineOriginTilt is turning the room
   double levelTargetAt_ = std::numeric_limits<double>::quiet_NaN();  // when it was last set
   double levelSampleAt_ = std::numeric_limits<double>::quiet_NaN();  // when an estimate was last averaged in

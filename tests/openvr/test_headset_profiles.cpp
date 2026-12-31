@@ -47,9 +47,8 @@ class HeadsetProfiles : public ::testing::Test {
     now += 2;
     Sample(serial, true, model);
   }
-  void Command(const std::string& action, const std::string& code = "", const std::string& name = "Desk",
-               bool automatic = false) {
-    ctx.Command(Json{{"action",action},{"token",ctx.Token()},{"profileId",code},{"name",name},{"automatic",automatic}},
+  void Command(const std::string& action, const std::string& code = "", const std::string& name = "Desk") {
+    ctx.Command(Json{{"action",action},{"token",ctx.Token()},{"profileId",code},{"name",name}},
                 *session, writes, cal, host);
   }
   std::string Station() {
@@ -88,7 +87,7 @@ TEST_F(HeadsetProfiles, SwitchAndRestartKeepLayoutsCalibrationsAndBackupsSeparat
   ASSERT_EQ(Station(), "LHB-00000011");
   cal.SetRoomId("same-room");
   EXPECT_DOUBLE_EQ(cal.Telemetry().manual.xCm, 1.5);
-  Command("edit", a, "Living room", true);
+  Command("edit", a, "Living room");
   EXPECT_EQ(first, ctx.Token());
   cal.SetManual({2.});
   writes.Tick(now, cal);
@@ -98,7 +97,7 @@ TEST_F(HeadsetProfiles, SwitchAndRestartKeepLayoutsCalibrationsAndBackupsSeparat
   EXPECT_NE(a, b);
   EXPECT_TRUE(ctx.Ready());
   EXPECT_TRUE(Station().empty());
-  EXPECT_FALSE(ctx.Status({}).at("automatic").get<bool>());
+  EXPECT_FALSE(ctx.Status({}).contains("automatic"));
   cal.SetRoomId("same-room");
   EXPECT_DOUBLE_EQ(cal.Telemetry().manual.xCm, 0);
   cal.SetManual({8.});
@@ -109,7 +108,7 @@ TEST_F(HeadsetProfiles, SwitchAndRestartKeepLayoutsCalibrationsAndBackupsSeparat
   Wear(" serial-A ");
   EXPECT_EQ(ctx.Id(), a);
   EXPECT_EQ(Station(), "LHB-00000011");
-  EXPECT_TRUE(ctx.Status({}).at("automatic").get<bool>());
+  EXPECT_EQ(ctx.Status({}).at("name"), "Living room");
   cal.SetRoomId("same-room");
   EXPECT_DOUBLE_EQ(cal.Telemetry().manual.xCm, 3.);
   Seed(dir / "headsets" / b, 34);

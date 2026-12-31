@@ -149,13 +149,12 @@ export interface HeadsetProfile {
   name: string;
   choices: { id: string; name: string }[];
   manual: boolean;
-  automatic: boolean;
   token: string;
   connected: boolean;
   error?: string;
-  layoutError?: string;
   moved?: boolean;
-  relearned?: number;
+  multiple?: boolean;
+  dismissed?: boolean;
 }
 
 export function getHeadsetProfile(live: TelemetryState | null | undefined): HeadsetProfile | undefined {
@@ -332,6 +331,7 @@ export interface TelemetryState {
   faceTracking?: FaceTrackingState | null;
   settings?: {
     headsetProfile?: HeadsetProfile;
+    roomMovement?: Pick<HeadsetProfile, 'moved' | 'multiple' | 'dismissed'>;
     baseStations?: BaseStationBleStatus;
     deviceTuning?: Record<string, DeviceTuningEntry>;
     [key: string]: unknown;

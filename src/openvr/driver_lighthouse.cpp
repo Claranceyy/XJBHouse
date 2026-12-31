@@ -1677,6 +1677,7 @@ class Provider : public IServerTrackedDeviceProvider {
     steamvrHost_ = steamvrHost;
     headset_ = {};
     options.deferRoomMap = steamvrHost && options.replayPath.empty() && options.roomMapPath.empty();
+    options.notifyMovesOnly = options.replayPath.empty();
     if (options.deferRoomMap) headset_.Start(lh::platform::FsPath(SettingsPath()));
     layoutResetCounter_ = 0;
     spaceCalib_ = {};
@@ -2937,6 +2938,11 @@ class Provider : public IServerTrackedDeviceProvider {
     j["recordingPath"] = recording_;
     j["roomLayout"] = !replay_ && headset_.Ready();
     if (headset_.Enabled()) j["headsetProfile"] = headset_.Status(snapshot_);
+    else if (snapshot_.layoutMoved) {
+      // A custom LH_ROOM_MAP or non-SteamVR host still gets the same manual-only notice.
+      j["roomMovement"] = {{"moved", true}, {"multiple", snapshot_.layoutMultiple},
+                            {"dismissed", snapshot_.layoutDismissed}};
+    }
     j["reportBusy"] = !reportDone_.load();
     j["recentCapture"] = !replay_ && !std::getenv("LH_NO_RECENT_CAPTURE");
     {

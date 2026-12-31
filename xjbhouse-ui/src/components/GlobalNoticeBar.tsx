@@ -122,6 +122,8 @@ export function GlobalNoticeBar({ items }: { items: GlobalNoticeItem[] }) {
   return (
     <div
       aria-live="polite"
+      aria-hidden={!hasItems}
+      inert={!hasItems}
       data-open={hasItems ? 'true' : 'false'}
       className={`xjb-collapse relative z-20 shrink-0 px-6 ${
         hasItems ? 'mt-2.5' : 'pointer-events-none mt-0'
@@ -130,7 +132,7 @@ export function GlobalNoticeBar({ items }: { items: GlobalNoticeItem[] }) {
       <div className="min-h-0 overflow-hidden">
         {top && (
           <div
-            role={top.tone === 'sky' ? 'status' : 'alert'}
+            role={top.tone === 'sky' || top.id === 'moved-bases' ? 'status' : 'alert'}
             className={`overflow-hidden rounded-xl text-xs ring-1 ring-inset transition-colors duration-200 ${containerToneClass(top.tone)}`}
           >
             {/* Primary Single-Line Row */}

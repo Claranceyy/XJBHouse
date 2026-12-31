@@ -190,6 +190,7 @@ class SessionImpl final : public Session, public InputSinkBase {
     Emit(SessionEventType::Log, "", text, level);
   }
   explicit SessionImpl(SessionOptions options) : options_(std::move(options)) {
+    options_.notifyMovesOnly = (options_.notifyMovesOnly || options_.deferRoomMap) && options_.replayPath.empty();
     air_ = AirExperiment::FromEnv({
         [this](const DeviceId& id, const ImuSample& s) { airForward_ = true; OnImu(id, s); airForward_ = false; },
         [this](const DeviceId& id, const Lh2BeamWord& w) { airForward_ = true; OnLh2BeamWord(id, w); airForward_ = false; },
@@ -224,13 +225,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   }
   std::vector<SessionEvent> PollEvents() override;
   void ResetRoom() override;
-  bool SwitchRoomMap(const std::string& path, bool automatic, std::string* error) override;
-  bool ChangeLayoutLocked(const std::string& action, const std::string& expectedRoom, std::string* error);
-  void SetAutomaticRoomRelearn(bool automatic) override {
-    std::lock_guard lock(mutex_);
-    if (automatic != autoRelearn_) layoutMotion_.Reset();
-    autoRelearn_ = automatic;
-  }
+  bool SwitchRoomMap(const std::string& path, std::string* error) override;
   bool ChangeRoomLayout(const std::string& action, const std::string& expectedRoom,
                         std::string* error) override;
   void SetDeviceEnabled(const std::string& serial, bool enabled) override;
@@ -478,10 +473,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   std::map<uint32_t, tdm::TdmDisambiguator::Identity> identities_;
   RoomMap room_;
   LayoutMotion layoutMotion_;
-  bool autoRelearn_ = false;
-  uint64_t layoutRelearned_ = 0;
-  double lastAutoRelearn_ = -1e300;
-  std::string movedRoom_, layoutError_, profileSteamDb_;
+  std::string profileSteamDb_;
   std::string roomPath_, settingsPath_, preinitDir_;
   std::map<std::string, std::string> preinitFiles_;
   uint64_t roomResets_ = 0;
@@ -541,6 +533,7 @@ bool SessionImpl::Start(std::string* error) {
   persist_ = options_.saveRoomMap && !roomPath_.empty();
   if (!roomPath_.empty() && !room_.Load(roomPath_, &err)) Emit(SessionEventType::Log, "", err);
   room_.SetFrozen(std::getenv("LH_EVALUATE_ROOM") != nullptr);
+  room_.SetNotifyMovesOnly(options_.notifyMovesOnly);
   settingsPath_ = options_.settingsPath.empty() && !replay ? DefaultSettingsPath() : options_.settingsPath;
   LoadSettings();
   for (const auto& serial : options_.disabledDevices) disabled_.insert(serial);
@@ -1235,6 +1228,7 @@ void SessionImpl::TakeContradictions(const DeviceId& id, Device& d) {
   constexpr double kWindow = 5, kCooldown = 60;  // s: in a burst (a wrong room), not now and then (fast motion)
   constexpr size_t kFromSeveral = 3, kFromOne = 6;
   for (const auto& [primary, alt] : d.tracker->TakeContradictions()) {
+    if (room_.LayoutHeld()) continue;
     const RoomBase* p = room_.Base(primary);
     const RoomBase* a = room_.Base(alt);
     if (!p || !a || p->relearn || a->relearn) continue;
@@ -1278,7 +1272,7 @@ void SessionImpl::TakeKeyframes(Device& d) {
 }
 
 bool SessionImpl::SolveDue() const {
-  if (!room_.Active() || !room_.Origin()) return false;
+  if (!room_.Active() || !room_.Origin() || room_.LayoutHeld()) return false;
   // Locating a seen base quickly matters most; refinement can be slower.
   bool missing = false;
   for (const auto& [serial, b] : bases_) missing |= b.seen && !room_.Conflicted(serial) && !room_.Base(serial);
@@ -1326,24 +1320,19 @@ void SessionImpl::ApplySolve(const RoomSolveOutput& out) {
     layoutMotion_.Reset();
     return;
   }
-  // Use relative lighthouse measurements only. Neither HMD recenter nor temporary
-  // pose loss is evidence for replacing a learned layout. Never modify replays.
-  if (persist_ && options_.deferRoomMap && options_.replayPath.empty() && room_.Active()) {
-    const auto id = room_.Active()->id;
-    if (movedRoom_ != id) { movedRoom_.clear(); layoutError_.clear(); }
-    if (layoutMotion_.Observe(room_, out, now_) && movedRoom_ != id) {
-      movedRoom_ = id;
-      Emit(SessionEventType::Log, "", "Multiple base stations moved in " + id, LogLevel::Warn);
-      if (autoRelearn_ && now_ - lastAutoRelearn_ >= 300) {
-        std::string why;
-        if (ChangeLayoutLocked("current", id, &why)) {
-          lastAutoRelearn_ = now_;
-          ++layoutRelearned_;
-          return;
-        }
-        layoutError_ = why;
-        Emit(SessionEventType::Log, "", "Automatic room relearn cancelled: " + why, LogLevel::Warn);
-      }
+  // Never tear down a live tracking space on motion evidence. A notification
+  // (including a dismissed one) protects this layout until the user resets it.
+  if (options_.notifyMovesOnly && room_.Active()) {
+    if (!room_.LayoutHeld() && layoutMotion_.Observe(room_, out, now_)) {
+      room_.MarkMoved(true);
+      Emit(SessionEventType::Log, "", "Base station layout changed; tracking continues until manual reset", LogLevel::Warn);
+    }
+    if (room_.LayoutHeld()) {
+      lightStrikes_.clear();
+      contradictions_.clear();
+      solveInterval_ = 4.;
+      CollectLogs(nullptr);
+      return;
     }
   }
   const uint32_t origin = room_.Origin();
@@ -1492,7 +1481,10 @@ bool SessionImpl::LightMovedLockedBase(const RoomSolveOutput& out) {
     // Turned far more than a solve ever wanders, and fitting well there: moved, rejections or
     // not. With two bases every keyframe sees both, so a wrong one misfits them all alike and
     // none stands out to be rejected (Taco 2026-11-15: 5 deg off, rms 35 mrad, 0 rejected).
-    else if (dr > kBigTurn && b.rms < kGoodFit && b.supportingDevices >= needDevices)
+    else if ((dr > kBigTurn ||
+              (options_.notifyMovesOnly && dp >= 0.20 && b.checkedDevices >= 2 && b.supportingDevices >= 2 &&
+               b.keyframes >= 24 && b.rejected < b.keyframes && b.supportingDevices * 2 > b.checkedDevices)) &&
+             b.rms < kGoodFit && b.supportingDevices >= needDevices)
       moved[serial] = {dp * 1e3, dr * 180 / M_PI, b.devices >= 2 ? kStrikes : kStrikesOneDevice};
   }
   // Every other base off at once (3+ bases): the origin moved, not all of them.
@@ -1572,7 +1564,7 @@ void SessionImpl::SolverMain() {
       if (existsOk && exists) roomFileSeen_ = true;
       if (deleted) {
         roomFileSeen_ = false;
-        ResetRoomLocked("room map file deleted");
+        if (!options_.notifyMovesOnly) ResetRoomLocked("room map file deleted");
       } else if (doSave) {
         if (wrote) {
           roomFileSeen_ = true;
@@ -1703,9 +1695,9 @@ SessionSnapshot SessionImpl::Snapshot() const {
   snap.hostTime = now_;
   snap.roomRevision = room_.Revision();
   if (const Room* room = room_.Active()) snap.roomId = room->id;
-  snap.layoutMoved = !snap.roomId.empty() && movedRoom_ == snap.roomId;
-  snap.layoutRelearned = layoutRelearned_;
-  if (snap.layoutMoved) snap.layoutError = layoutError_;
+  snap.layoutMoved = room_.LayoutHeld();
+  snap.layoutMultiple = room_.MultipleMoved();
+  snap.layoutDismissed = room_.MovementDismissed();
   snap.originEpoch = room_.OriginEpoch();
   snap.levelSettled = room_.LevelSettled();
   for (const auto& [id, d] : devices_) {
@@ -2097,16 +2089,10 @@ bool SessionImpl::ChangeRoomLayout(const std::string& action, const std::string&
                                    std::string* error) {
   std::lock_guard lock(mutex_);
   if (action == "dismiss") {
-    if (expectedRoom.empty() || expectedRoom != movedRoom_) return false;
-    movedRoom_.clear();
-    layoutError_.clear();
-    return true;
+    if (room_.DismissMovement(expectedRoom)) return true;
+    if (error) *error = "Active room changed. Check the room and try again.";
+    return false;
   }
-  return ChangeLayoutLocked(action, expectedRoom, error);
-}
-
-bool SessionImpl::ChangeLayoutLocked(const std::string& action, const std::string& expectedRoom,
-                                     std::string* error) {
   {
     std::lock_guard io(roomIoMutex_);
     if (!room_.ChangeLayout(action, expectedRoom, persist_ ? roomPath_ : "", error)) return false;
@@ -2116,17 +2102,14 @@ bool SessionImpl::ChangeLayoutLocked(const std::string& action, const std::strin
   return true;
 }
 
-bool SessionImpl::SwitchRoomMap(const std::string& path, bool automatic, std::string* error) {
+bool SessionImpl::SwitchRoomMap(const std::string& path, std::string* error) {
   // Keep the live USB transport and pairing. Only the space-dependent state changes.
   std::lock_guard lock(mutex_);
   if (!options_.deferRoomMap) {
     if (error) *error = "This session has a fixed layout";
     return false;
   }
-  if (path == roomPath_) {
-    autoRelearn_ = automatic;
-    return true;
-  }
+  if (path == roomPath_) return true;
   RoomMap next;
   std::error_code ec;
   bool exists = false;
@@ -2151,6 +2134,7 @@ bool SessionImpl::SwitchRoomMap(const std::string& path, bool automatic, std::st
     for (const auto& [serial, link] : room_.BluetoothLinks())
       if (!next.BluetoothLinks().count(serial)) next.SetBluetooth(serial, link.name, link.id);
     next.SetFrozen(std::getenv("LH_EVALUATE_ROOM") != nullptr);
+    next.SetNotifyMovesOnly(options_.notifyMovesOnly);
     room_ = std::move(next);
     roomPath_ = path;
     persist_ = options_.saveRoomMap && !path.empty();
@@ -2158,9 +2142,6 @@ bool SessionImpl::SwitchRoomMap(const std::string& path, bool automatic, std::st
     roomSaveDue_ = roomWatchDue_ = false;
     lastSave_ = lastRoomFileCheck_ = -1e300;
   }
-  autoRelearn_ = automatic;
-  layoutRelearned_ = 0;
-  lastAutoRelearn_ = -1e300;
   roomMulti_ = false;
   lastLh2Light_ = -1e300;
   conflictedChannels_.reset();
@@ -2184,8 +2165,6 @@ bool SessionImpl::SwitchRoomMap(const std::string& path, bool automatic, std::st
 
 void SessionImpl::ReacquireRoomLocked(const std::string& why) {
   layoutMotion_.Reset();
-  movedRoom_.clear();
-  layoutError_.clear();
   addedKeyframes_ = 0;
   lightStrikes_.clear();
   lightCooldown_.clear();
@@ -2239,7 +2218,10 @@ void SessionImpl::WatchRoomFile(bool now) {
   const bool exists = std::filesystem::exists(platform::FsPath(roomPath_), ec);
   if (ec) return;
   if (exists) roomFileSeen_ = true;
-  else if (roomFileSeen_) { roomFileSeen_ = false; ResetRoomLocked("room map file deleted"); }
+  else if (roomFileSeen_) {
+    roomFileSeen_ = false;
+    if (!options_.notifyMovesOnly) ResetRoomLocked("room map file deleted");
+  }
 }
 
 bool SessionImpl::SaveRoom(std::string* error) {

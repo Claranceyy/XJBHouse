@@ -1,11 +1,12 @@
 {
   "无法加载头显档案": ["Could not load the headset profile", "ヘッドセットプロファイルを読み込めませんでした", "헤드셋 프로필을 불러올 수 없습니다"],
-  "已备份并开始重学当前房间。可从房间视图恢复上次备份。": ["Backup saved. Relearning the current room. Restore the backup from Room View.", "バックアップを保存し、現在の部屋の再学習を開始しました。ルームビューから復元できます。", "백업을 저장하고 현재 방을 다시 학습합니다. 방 보기에서 백업을 복원할 수 있습니다."],
   "检测到多座基站的相对位置发生变化": ["The relative positions of several base stations have changed", "複数のベースステーションの相対位置が変わりました", "여러 베이스 스테이션의 상대 위치가 변경되었습니다"],
-  "自动重学未完成，已保留原布局": ["Automatic relearning failed. Original layout kept.", "自動再学習に失敗しました。元の配置を保持しています。", "자동 재학습에 실패했습니다. 기존 배치를 유지합니다."],
   "检查房间": ["Check room", "部屋を確認", "방 확인"],
   "暂不处理": ["Ignore for now", "今は無視", "나중에"],
   "检查并重学": ["Review and relearn", "確認して再学習", "확인 후 재학습"],
   "仅影响本头显": ["Applies only to this headset", "このヘッドセットにのみ適用", "이 헤드셋에만 적용"],
-  "清除此头显的全部房间": ["Clear all rooms for this headset", "このヘッドセットの全部屋を消去", "이 헤드셋의 모든 방 지우기"]
+  "清除此头显的全部房间": ["Clear all rooms for this headset", "このヘッドセットの全部屋を消去", "이 헤드셋의 모든 방 지우기"],
+  "检测到基站可能移位": ["A base station may have moved", "ベースステーションが移動した可能性があります", "베이스 스테이션이 이동했을 수 있습니다"],
+  "当前追踪继续。方便时可手动重学房间，无需重启 SteamVR。": ["Tracking continues. Relearn the room when ready without restarting SteamVR.", "追跡は続きます。都合のよいときに、SteamVR を再起動せずに部屋を再学習できます。", "추적은 계속됩니다. SteamVR을 재시작하지 않고 원할 때 방을 다시 학습할 수 있습니다."],
+  "确认后先备份，再重学当前房间。追踪可能短暂中断，无需重启 SteamVR。": ["Confirm to back up and relearn this room. Tracking may briefly pause. No SteamVR restart is needed.", "確認後にバックアップして現在の部屋を再学習します。追跡が一時的に途切れる場合があります。SteamVR の再起動は不要です。", "확인하면 현재 방을 백업하고 다시 학습합니다. 추적이 잠시 중단될 수 있으며 SteamVR을 재시작할 필요는 없습니다."]
 }

@@ -1457,7 +1457,9 @@ const mockHeadsets = new Map<string, {
   saved: WebPreviewState['savedSpaceCalib'];
   calibration: TelemetryState['spaceCalib'];
   room: TelemetryState['room'];
-  automatic: boolean;
+  moved?: boolean;
+  multiple?: boolean;
+  dismissed?: boolean;
 }>();
 let profileGeneration = 1;
 function mockHeadset(st: WebPreviewState, command: Record<string, unknown>) {
@@ -1468,7 +1470,7 @@ function mockHeadset(st: WebPreviewState, command: Record<string, unknown>) {
   if (command.action === 'edit') {
     if (current.id !== command.profileId || !name) throw new Error('Invalid headset');
     settings.headsetProfile = {
-      ...current, name, automatic: Boolean(command.automatic),
+      ...current, name,
       choices: current.choices.map(c => c.id === current.id ? { ...c, name } : c),
     };
     st.savedSpaceCalib.profileName = name;
@@ -1477,7 +1479,7 @@ function mockHeadset(st: WebPreviewState, command: Record<string, unknown>) {
   const choices = [...current.choices];
   if (current.id) mockHeadsets.set(current.id, structuredClone({
     saved: st.savedSpaceCalib, calibration: st.telemetry.spaceCalib, room: st.telemetry.room,
-    automatic: current.automatic,
+    moved: current.moved, multiple: current.multiple, dismissed: current.dismissed,
   }));
   let id = String(command.profileId);
   if (command.action === 'create' && name) {
@@ -1489,7 +1491,7 @@ function mockHeadset(st: WebPreviewState, command: Record<string, unknown>) {
     };
     const sc = st.telemetry.spaceCalib;
     mockHeadsets.set(id, {
-      saved, automatic: false, room: { ...st.telemetry.room, resets: 0, epoch: 0 },
+      saved, room: { ...st.telemetry.room, resets: 0, epoch: 0 },
       calibration: sc && { ...sc, state: 'idle', progress: 0, samplesCollected: 0, mountLearned: false,
         rmsErrorMm: 0, staticSaved: false, continuousSaved: false, qualityHint: '', liveOffsetMm: null,
         manual: { xCm: 0, yCm: 0, zCm: 0, yawDeg: 0, pitchDeg: 0, rollDeg: 0, scalePct: 100 } },
@@ -1504,7 +1506,7 @@ function mockHeadset(st: WebPreviewState, command: Record<string, unknown>) {
   st.savedSpaceCalib = data.saved;
   syncMockSpaceCalibFromSaved(st);
   settings.headsetProfile = { ...current, ...choice, choices, manual: choices.length > 1,
-    automatic: data.automatic, token: id + '/' + (++profileGeneration), moved: false, relearned: 0 };
+    token: id + '/' + (++profileGeneration), moved: data.moved, multiple: data.multiple, dismissed: data.dismissed };
 }
 
 export function mockHandleTelemetryCmd(command: Record<string, unknown>): number {
@@ -1823,12 +1825,16 @@ export function mockHandleTelemetryCmd(command: Record<string, unknown>): number
     });
     return 1;
   } else if (command.cmd === 'roomLayout' || command.cmd === 'resetRoom') {
-    if (profile) st.telemetry.settings!.headsetProfile = { ...profile, moved: false, layoutError: '' };
+    if ((command.action === 'current' || command.action === 'dismiss') && command.room !== st.telemetry.room.id) {
+      throw new Error('房间已切换');
+    }
     if (command.action === 'dismiss') {
+      if (!profile?.moved) throw new Error('房间已切换');
+      st.telemetry.settings!.headsetProfile = { ...profile, dismissed: true };
       emitWebEvent('xjb://telemetry-state', cloneMockTelemetry(st.telemetry));
       return 1;
     }
-    if (command.action === 'current' && command.room !== st.telemetry.room.id) throw new Error('房间已切换');
+    if (profile) st.telemetry.settings!.headsetProfile = { ...profile, moved: false, dismissed: false, multiple: false };
     st.telemetry.room.resets += 1;
     st.telemetry.room.epoch += 1;
     st.telemetry.room.settleSigma = 0.0011;

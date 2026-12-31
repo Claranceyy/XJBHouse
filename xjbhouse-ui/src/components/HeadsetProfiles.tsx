@@ -2,10 +2,10 @@ import { useRef, useState } from 'react';
 import { ChevronDownIcon, ChevronRightIcon, PlusIcon } from '@heroicons/react/20/solid';
 import { sendTelemetryCmd } from '../backend';
 import { msg, tr } from '../i18n';
-import { canManageHeadset, profileCommand, profileNameTooLong, type ProfileChange } from '../lib/headsetProfiles';
+import { canManageHeadset, profileCommand, profileNameTooLong, showHeadsetMoveHint, type ProfileChange } from '../lib/headsetProfiles';
 import { getHeadsetProfile, type HeadsetProfile, type TelemetryState } from '../types';
 import { ToolDialog } from './TrackingTools';
-import { HButton, HSwitch } from './ui';
+import { HButton } from './ui';
 
 interface Props {
   live?: TelemetryState | null;
@@ -57,7 +57,14 @@ function ProfileControl({ live, profile, compact, inline, vr, toast }: Props & {
       >
         {profile.connected && profile.id ? (
           <>
-            <span className={compact ? 'max-w-20 truncate' : 'max-w-36 truncate'}>{profile.name}</span>
+            <span className="flex min-w-0 flex-col items-start">
+              <span className={compact ? 'max-w-20 truncate' : 'max-w-36 truncate'}>{profile.name}</span>
+              {vr && showHeadsetMoveHint(profile) && (
+                <span className="max-w-full truncate text-[11px] font-medium text-amber-300">
+                  {tr('基站位置有变化')}
+                </span>
+              )}
+            </span>
             <span className="font-mono font-semibold text-[var(--xjb-accent)]">{profile.id}</span>
           </>
         ) : <span>{tr(title)}</span>}
@@ -82,14 +89,13 @@ function ProfilePanel({
   const [creating, setCreating] = useState(!profile.id && !choices.length);
   const [name, setName] = useState(profile.name);
   const [newName, setNewName] = useState(() => msg('头显 {0}', choices.length + 1));
-  const [automatic, setAutomatic] = useState(profile.automatic);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const pending = useRef(false);
   const draft = (creating ? newName : name).trim();
   const nameTooLong = profileNameTooLong(draft);
   const ready = canManageHeadset(profile);
-  const edited = draft !== profile.name || automatic !== profile.automatic;
+  const edited = draft !== profile.name;
 
   async function commit(change: ProfileChange) {
     if (!ready || pending.current) return;
@@ -170,15 +176,9 @@ function ProfilePanel({
         </label>
       )}
       {!creating && profile.id && (
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between gap-3 font-medium">
-            <span>{tr('自动备份并重学当前房间')}</span>
-            <HSwitch ariaLabel="自动备份并重学当前房间" checked={automatic} disabled={busy} onChange={setAutomatic} />
-          </div>
-          <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">
-            {tr('仅对这台头显生效。至少有三座基站且检测到多座移位时，默认只提醒。开启后会先备份再重学，追踪将短暂中断。')}
-          </p>
-        </div>
+        <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">
+          {tr('检测到基站移位时只提醒，不会中断追踪。方便时可到「房间定位」手动备份并重学当前房间，无需重启 SteamVR。')}
+        </p>
       )}
       {(error || profile.error) && <p role="alert" className="break-words text-rose-500">{tr(error || profile.error)}</p>}
       <div className="flex flex-wrap items-center justify-end gap-2">
@@ -193,9 +193,7 @@ function ProfilePanel({
         ) : close && <HButton disabled={busy} onClick={close}>{tr('关闭')}</HButton>}
         {(creating || profile.id) && (
           <HButton variant="primary" disabled={busy || !draft || nameTooLong || (!creating && !edited)}
-            onClick={() => void commit(creating
-              ? { action: 'create', name: draft }
-              : { action: 'edit', name: draft, automatic })}>
+            onClick={() => void commit({ action: creating ? 'create' : 'edit', name: draft })}>
             {tr(creating ? '创建并使用' : '保存')}
           </HButton>
         )}

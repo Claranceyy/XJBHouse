@@ -1164,8 +1164,8 @@ export function getWebPreviewState(): WebPreviewState {
       settings: {
         headsetProfile: {
           id: 'H00001', name: 'Quest 3', token: 'H00001/1', connected: true,
-          manual: false, automatic: false, choices: [{ id: 'H00001', name: 'Quest 3' }],
-          moved: false, relearned: 0,
+          manual: false, choices: [{ id: 'H00001', name: 'Quest 3' }],
+          moved: false, multiple: false, dismissed: false,
         },
         roomLayout:true, recentCapture:true, reportBusy:false, report:{count:0,path:'',error:''},
         overshootLevel: 0,
