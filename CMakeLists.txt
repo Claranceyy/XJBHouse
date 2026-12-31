@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(liblighthouse VERSION 1.3.7.1 LANGUAGES CXX)
+project(liblighthouse VERSION 1.3.8 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -105,7 +105,6 @@ add_library(lh_tracking
   src/tracking/tracked_object.cpp
   src/tracking/pose_solver.cpp
   src/tracking/tracking_source.cpp
-  src/tracking/pulse_sorter.cpp
   src/tracking/sample_history.cpp
   src/tracking/lighthouse_direct.cpp
   src/tracking/tracker.cpp
@@ -260,7 +259,7 @@ endif()
 
 # ---- liblh: the session runtime (shared room map, devices, input) -------------
 add_library(lh_runtime OBJECT
-  src/runtime/mixed_light.cpp
+  src/runtime/light_mode.cpp
   src/runtime/room_map.cpp
   src/runtime/index_input.cpp
   src/runtime/mapped_input.cpp
@@ -536,13 +535,10 @@ if(LH_BUILD_TESTS)
     tests/unit/test_direct_filter.cpp
     tests/unit/test_disable_imu.cpp
     tests/unit/test_disambiguator_sob.cpp
-    tests/unit/test_pulse_sorter.cpp
-    tests/unit/test_mixed_light.cpp
-    tests/unit/test_rotor_wobble.cpp
-    tests/unit/test_rotor_reference.cpp
+    tests/unit/test_light_mode.cpp
     tests/unit/test_dongle_manager_board.cpp
     tests/unit/test_slimevr_flash.cpp
-    src/runtime/mixed_light.cpp)
+    src/runtime/light_mode.cpp)
   target_include_directories(lh_unit_tests PRIVATE src)
   target_link_libraries(lh_unit_tests PRIVATE lh_tracking nlohmann_json::nlohmann_json GTest::gtest_main)
   if(WIN32)

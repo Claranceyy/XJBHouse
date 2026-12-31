@@ -12,6 +12,22 @@ namespace {
 using namespace std::chrono_literals;
 using FlashResult = std::pair<bool, std::string>;
 
+TEST(OtaBatchTest, RetryDistinguishesStagedFailedAndUnattemptedTargets) {
+  xjb::bridge::BackgroundJob job;
+  job.BeginStep(0, 5, "left");
+  job.OtaStepDone("verified");
+  job.BeginStep(1, 5, "right");
+  job.OtaStepDone("staged");
+  job.BeginStep(2, 5, "waist");
+  job.OtaStepDone("current");
+  job.BeginStep(3, 5, "repeater");
+  job.Fail("radio offline");
+  EXPECT_EQ(job.Snapshot().at("otaSteps"),
+            nlohmann::json::array({"verified", "staged", "current", "failed", "pending"}));
+  job.Reset();
+  EXPECT_FALSE(job.Snapshot().contains("otaSteps"));
+}
+
 TEST(OtaBatchTest, OrdersBothReceiversAfterTheirTrackersAndWirelessRepeaters) {
   using namespace xjb::bridge;
   const json a = {{"kind","tracker"},{"serial","A"},{"slot",1},{"pairId","tkA"}};

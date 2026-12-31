@@ -59,17 +59,6 @@ export const TRACKING_PRESETS = {
 export const STEAMVR_ROOMS_KEY = 'useSteamVRRooms';
 export const STEAMVR_ROOMS_LABEL = '使用 SteamVR 房间设置';
 
-export const MIXED_LIGHT_KEY = 'mixedLight';
-export const MIXED_LIGHT_LABEL = '混用 1.0 和 2.0 基站';
-
-export const MIXED_LIGHT_SUB_ITEMS = [
-  { key: 'mixedLightControllers', label: '手柄混用基站', help: '允许手柄同时使用 1.0 和 2.0 基站。关闭后，手柄只使用 2.0 基站。', defaultChecked: true },
-  { key: 'mixedLightTrackers', label: '追踪器混用基站', help: '允许追踪器同时使用 1.0 和 2.0 基站。关闭后，追踪器只使用 2.0 基站。', defaultChecked: true },
-  { key: 'mixedLightScout', label: '头显辅助计时', help: '头显能看到所有在用的 2.0 基站时，可帮其他设备计时，减少它们切换追踪模式的次数。', defaultChecked: true },
-  { key: 'mixedLightRotorReference', label: '基站计时修正', help: '利用头显等设备测到的 2.0 基站转速变化，修正其他设备的计时偏差。', defaultChecked: true },
-  { key: 'mixedLightPreferLh2', label: '优先使用 2.0 基站', help: '2.0 基站覆盖良好时只用它们追踪。覆盖不足时再使用 1.0 基站。', defaultChecked: false },
-] as const;
-
 export function snapTrackingPercent(raw: number, step = 5): number {
   return clampTrackingPercent(Math.round(raw / step) * step);
 }

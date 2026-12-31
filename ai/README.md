@@ -36,9 +36,8 @@ Goals and constraints (from the owner):
   controllers (`ControllerType::ViveWand`, libsurvive button map; untested on hardware).
 * Headsets: tracked by us; their display comes from SteamVR's stock driver loaded at
   runtime for the headset only (`src/openvr/stock_hmd.cpp`). Never ship Valve's files.
-* Lighthouse 1.0 and 2.0 both work (`driver/lh2_support.md`), and together in one room
-  behind an experimental switch (`driver/mixed_stations.md`). Making LH1 bases emit
-  LH2-style light was researched and set aside: `driver/lh1_as_lh2_research.md`.
+* See `driver/lh2_support.md` for Lighthouse 2.0 tracking. Research on making
+  LH1 bases emit LH2-style light is archived in `driver/lh1_as_lh2_research.md`.
 * Release hygiene: no Valve/HTC text or data in the repo (stock log wording, firmware
   descriptions), no stderr debug prints (use DEBUG-level log messages), the name is
   openhouse everywhere.
@@ -134,12 +133,8 @@ Version 1.0.3 (`include/lh/version.hpp`; v1.0.1 shipped still saying 1.0.0). Rec
   `Session::ResetRoom` / deleting `roommap.json` forgets every room.
 * SteamVR settings page (`packaging/settingsschema.vrsettings`, section `driver_openhouse`):
   smoothing, acceleration prediction, Record Session (turning it off saves the bug report zip,
-  `lh/bug_report.hpp`), Reset room, and 1.0 and 2.0 base stations together (off), whose switches
-  (controllers, trackers, the headset's timing and the tests, `driver/mixed_stations.md`) sit in its
-  `on_subsection`: SteamVR shows them under it while it's on. They're also listed in the page's own
-  `values`, with a type and no control: SteamVR saves a setting only if it finds it there
-  (`GetSettingSchema` doesn't look into subsections), and without that their toggles did nothing. A
-  schema can't make popups like Startup / Shutdown's list of overlay apps (that page is SteamVR's own code); its generic pages
+  `lh/bug_report.hpp`), and Reset room.
+  A schema can't make popups like Startup / Shutdown's list of overlay apps. Its generic pages
   take checkbox, toggle (with `on_subsection` / `off_subsection`), select, radio, segment, slider and
   label, and `requires` (shown only while another setting has a value).
 * Bug reports: replay `recording/*.lhraw` with `lhtool session ... --room COPY_OF config/roommap.json
@@ -204,7 +199,6 @@ Open:
 * Runtime and host: `lh_runtime.md`, `runtime.md`, `interfaces.md`, `openvr_driver.md`,
   `windows_build.md`.
 * LH2: `lh2_support.md` (pipeline, results, open items). Research: `lh1_as_lh2_research.md`.
-  Both kinds in one room: `mixed_stations.md`.
 
 `firmware/` (lhbs): `usage.md` (build, flash, console; end users: `basestation_firmware/installer`), `FIRMWARE_OVERVIEW.md`,
 `HARDWARE.md` (pin map, peripherals, verification log), `MULTISTATION.md` (TDM slots,

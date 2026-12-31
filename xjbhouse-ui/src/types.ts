@@ -491,7 +491,7 @@ export interface InstallerStatus {
 }
 
 export function formatVersionTag(ver: string | undefined): string {
-  const clean = (ver || '1.3.7.01').split('-')[0].replace(/^v/i, '');
+  const clean = (ver || '1.3.8').split('-')[0].replace(/^v/i, '');
   return `v${clean}`;
 }
 
@@ -558,6 +558,7 @@ export interface JobStatus {
   jobId?: number;
   /** First log index in a bridge response, zero for a complete snapshot. */
   logOffset?: number;
+  otaSteps?: import('./lib/otaBatch').OtaStep[];
   wiredChecks?: WiredCheck[];
   /** Derived in the UI from this invocation's complete, identity-checked result. */
   wiredOutcome?: WiredCheck['state'];

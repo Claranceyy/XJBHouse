@@ -252,7 +252,7 @@ class Dongle {
   void CheckWiredBindings(std::vector<std::string>& ids, Done done);
   // Automatic cleanup supplies the original pair ID. Manual actions can still clear all slots (-1).
   void Forget(int slot, Done done, const std::string& expectedPairId = {});
-  void PowerOff(int slot, Done done);           // host command 0x9f "off!" through the radio
+  void PowerOff(int slot, Done done, std::string expectedPairId = {});           // host command 0x9f "off!" through the radio
   void Identify(int slot, Done done);           // read its config over the radio for its name
   // Read unnamed devices' configs by itself (off while the driver runs: it names them).
   void SetAutoIdentify(bool on) { autoIdentify_ = on; }

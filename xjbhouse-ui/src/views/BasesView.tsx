@@ -81,9 +81,11 @@ function captureBaseGridSnapshot(
 }
 
 export function BasesView({
+  visibleBases,
   liveState,
   toast,
 }: {
+  visibleBases: ReadonlySet<string> | null;
   liveState: TelemetryState | null;
   toast: (msg: string, err?: boolean) => void;
 }) {
@@ -725,7 +727,7 @@ export function BasesView({
             const isEditing = editingSerial === item.serial;
             const canPowerBle = bleManageOn;
             const canChannelBle = item.lh2 && (bleServiceRunning ? bleManageOn : true);
-            const isOnline = Boolean(b && b.seen);
+            const isOnline = Boolean(b && visibleBases?.has(b.serial));
 
             return (
               <div key={item.key} data-base-id={item.key} className="flex flex-col">
@@ -841,10 +843,15 @@ export function BasesView({
                           : 'bg-zinc-500/10 text-zinc-400 ring-zinc-500/15 dark:bg-white/[0.04] dark:text-zinc-500 dark:ring-white/[0.08]'
                       }`}
                     >
-                      {tr(b ? `Ch ${b.channel || '?'}` : '休眠')}
+                      {tr(b ? `Ch ${b.channel || '?'}` : '蓝牙')}
                     </span>
                   </div>
 
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <HBadge tone={isOnline ? 'emerald' : 'zinc'}>{tr(isOnline ? '近期可见' : !visibleBases ? '暂无光学数据' : '近期未观测')}</HBadge>
+                    {b?.seen && <span>{tr('本次已发现')}</span>}
+                    {st && <span>{tr('蓝牙')} · {st.busy ? tr('处理中') : st.error || (st.action ? tr(st.action) : tr('已发现'))}</span>}
+                  </div>
                   {b ? (
                     <div className="glass-well grid grid-cols-3 gap-2 rounded-2xl p-3 font-mono text-xs tabular-nums">
                       <div>

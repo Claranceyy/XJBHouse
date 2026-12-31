@@ -28,11 +28,10 @@
 #include "index_input.hpp"
 #include "lh/input_sink.hpp"
 #include "runtime/air_experiment.hpp"
-#include "mixed_light.hpp"
+#include "light_mode.hpp"
 #include "model_scale.hpp"
 #include "room_map.hpp"
 #include "room_solver.hpp"
-#include "rotor_reference.hpp"
 #include "sob_channels.hpp"
 #include "tracking/disambiguator_sob.hpp"
 #include "tracking/tracked_object.hpp"
@@ -224,6 +223,8 @@ class SessionImpl final : public Session, public InputSinkBase {
   }
   std::vector<SessionEvent> PollEvents() override;
   void ResetRoom() override;
+  bool ChangeRoomLayout(const std::string& action, const std::string& expectedRoom,
+                        std::string* error) override;
   void SetDeviceEnabled(const std::string& serial, bool enabled) override;
   void SetDeviceImuDisabled(const std::string& serial, bool disabled) override;
 #ifdef LH_RUNTIME_USB
@@ -313,6 +314,7 @@ class SessionImpl final : public Session, public InputSinkBase {
     const uint32_t s = uint32_t(std::strtoul(serial.c_str() + 4, nullptr, 16));
     std::lock_guard lock(mutex_);
     if (room_.SetBluetooth(s, name, id) && persist_) {
+      std::lock_guard io(roomIoMutex_);
       std::string err;
       if (room_.Save(roomPath_, &err)) room_.ClearDirty();
     }
@@ -354,24 +356,7 @@ class SessionImpl final : public Session, public InputSinkBase {
     // Light mode (live only): 0 = LH1 pulses, 1 = LH2 words; -1 not set yet.
     int lightMode = -1;
     double modeSince = 0, lastGoodLight = -1e300;  // host time
-    // 1.0 and 2.0 stations together: see UpdateMixedLight.
-    double lastPulse = -1e300, lastBeam = -1e300, lastTracked = -1e300, modeSent = -1e300, nextLightCheck = 0;
-    double lastBeamDeviceTime = 0, lastPulseDeviceTime = 0;
     bool everLh2 = false;  // has sent a beam word this session
-    // MixedLightOptions::preferLh2: since when a 2.0 station has lit it well without a break, and when one
-    // last did.
-    double lh2CoveredSince = -1e300, lh2CoveredLast = -1e300;
-    bool lh2Covered = false;
-    bool lh1Only = false;  // can't do LH2 mode (runtime::LooksLh1Only): left out of 1.0 + 2.0
-    // The scout (UpdateScout): per channel, the line it follows and whose periods it follows.
-    struct Scouted {
-      int epoch = -1;  // the sorter's line for the rotor
-      DeviceId from;
-      runtime::RotorScout scout;
-      bool none = false;  // no device had the rotor's period when the line was learned
-    };
-    std::map<int, Scouted> scouted;
-    bool scoutCovered = false;  // ScoutCovers, as last logged
     // UpdateLh1Keyframes: as last set on the tracker, and when to look again.
     bool lh1Keyframes = true;
     bool multiLayout = false;   // what this device's source last said of the multi-station round
@@ -394,15 +379,10 @@ class SessionImpl final : public Session, public InputSinkBase {
   void ApplyBaseCalibration(const SessionBase& base);
 #ifdef LH_RUNTIME_USB
   void UpdateLightMode(const DeviceId& id, Device& d);
-  void UpdateMixedLight(const DeviceId& id, Device& d);
 #else
   void UpdateLightMode(const DeviceId&, Device&) {}
 #endif
   void UpdateLh1Keyframes(const DeviceId& id, Device& d);
-  void UpdateMixedRoom();
-  void StartMixedLight(Device& d);
-  void UpdateScout();
-  bool ScoutCovers(const Device& d) const;
   void PushIdentities();
   void TakeKeyframes(Device& d);
   // Devices' reacquisitions because one base's light kept contradicting the pose from another.
@@ -444,11 +424,6 @@ class SessionImpl final : public Session, public InputSinkBase {
     return it != deviceOutputTunings_.end() ? it->second : outputTuning_;
   }
   void SetCalibrationExemptDevices(const std::vector<std::string>& serials) override;
-  void SetMixedLight(const MixedLightOptions& options) override;
-  MixedLightOptions MixedLight() const override {
-    std::lock_guard lock(mutex_);
-    return mixed_;
-  }
   void SetDoormanChannelPolicy(const DoormanChannelPolicy& policy) override {
     std::lock_guard lock(mutex_);
     if (policy == channelPolicy_) return;
@@ -476,6 +451,7 @@ class SessionImpl final : public Session, public InputSinkBase {
     }
   }
   void ResetRoomLocked(const std::string& why);
+  void ReacquireRoomLocked(const std::string& why);
   bool LightMovedLockedBase(const RoomSolveOutput& out);
   std::map<uint32_t, int> lightStrikes_;  // LightMovedLockedBase: solves in a row that moved it
   std::map<uint32_t, double> lightCooldown_;  // and until when (now_) it doesn't again
@@ -488,6 +464,7 @@ class SessionImpl final : public Session, public InputSinkBase {
 
   SessionOptions options_;
   mutable std::mutex mutex_;
+  std::mutex roomIoMutex_;  // order: mutex_ then roomIoMutex_, never the reverse
   std::map<DeviceId, Device> devices_;
   std::map<uint32_t, SessionBase> bases_;
   std::map<uint32_t, tdm::TdmDisambiguator::Identity> identities_;
@@ -506,17 +483,9 @@ class SessionImpl final : public Session, public InputSinkBase {
   std::map<std::string, OutputTuning> deviceOutputTunings_;
   std::map<std::string, std::string> roles_;  // settings.json "roles": serial -> tracked_controller_role
   bool persist_ = false;
-  MixedLightOptions mixed_;  // SetMixedLight
   DoormanChannelPolicy channelPolicy_;  // settings.json "doormanChannels"
-  runtime::RotorReference rotorReference_;  // MixedLightOptions::rotorReference
   bool hideLost_ = false;    // settings.json "hideLostDevices"
-  bool mixedActive_ = false;  // mixed_.enabled, and a 2.0 station to sort (UpdateMixedRoom)
-  double mixedSince_ = 0;     // when mixedActive_ last changed
   double lastLh2Light_ = -1e300;  // the latest beam word from any device
-  std::string darkRoom_;      // a room whose 2.0 stations were found off (UpdateMixedRoom)
-  bool lh2Seen_ = false;      // a 2.0 station seen this session (UpdateMixedRoom)
-  bool lh2Placed_ = false;    // a 2.0 station in the room in use (UpdateMixedRoom)
-  double lastScout_ = -1e300;
   std::deque<SessionEvent> events_;
   mutable double now_ = 0;  // latest host time seen (live: steady clock)
   double lastSave_ = 0;
@@ -559,8 +528,7 @@ bool SessionImpl::Start(std::string* error) {
   if (!roomPath_.empty() && !room_.Load(roomPath_, &err)) Emit(SessionEventType::Log, "", err);
   room_.SetFrozen(std::getenv("LH_EVALUATE_ROOM") != nullptr);
   settingsPath_ = options_.settingsPath.empty() && !replay ? DefaultSettingsPath() : options_.settingsPath;
-  LoadSettings();  // settings.json "mixedLight" into mixed_
-  if (options_.mixedLight != MixedLightOptions{}) mixed_ = options_.mixedLight;  // lhtool --mixed-light
+  LoadSettings();
   for (const auto& serial : options_.disabledDevices) disabled_.insert(serial);
   for (const auto& serial : options_.disableImuDevices) disableImuDevices_.insert(serial);
   preinitDir_ = options_.preinitDirectory == "-" ? "" : options_.preinitDirectory.empty() && !replay ? DefaultPreinitDirectory()
@@ -594,7 +562,6 @@ bool SessionImpl::Start(std::string* error) {
       if (frame != room_.OotxFrames().end()) identities_[serial] = {c.first, c.second, frame->second};
     }
     for (auto& text : room_.TakeLogs()) Emit(SessionEventType::Log, "", text);
-    UpdateMixedRoom();
   }
   stop_ = false;
   finished_ = false;
@@ -724,7 +691,6 @@ void SessionImpl::ReplayMain() {
   std::set<uint16_t> skipped;  // endpoints of devices outside replayOnly
   std::FILE* trace = options_.replayTracePath.empty() ? nullptr : std::fopen(options_.replayTracePath.c_str(), "w");
   double nextTrace = 0;
-  size_t nextSwitch = 0;  // replayMixedSwitch
   const auto& only = options_.replayOnly;
   reader.ReadAll([&](const usb::EndpointInfo& e) {
                    if (!only.empty() && std::find(only.begin(), only.end(), e.serial) == only.end()) { skipped.insert(e.ep); return; }
@@ -747,16 +713,6 @@ void SessionImpl::ReplayMain() {
                    {
                      std::lock_guard lock(mutex_);
                      now_ = std::max(now_, r.hostTime);
-                   }
-                   if (nextSwitch < options_.replayMixedSwitch.size() && at >= options_.replayMixedSwitch[nextSwitch]) {
-                     ++nextSwitch;
-                     MixedLightOptions mixed;
-                     {
-                       std::lock_guard lock(mutex_);
-                       mixed = mixed_;
-                     }
-                     mixed.enabled = !mixed.enabled;
-                     SetMixedLight(mixed);
                    }
                    decoder.OnReport(r);
                    if (trace && !warming_ && r.hostTime >= nextTrace) {
@@ -898,7 +854,6 @@ bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
       d.tracker->SetImuDisabled(true);
       Emit(SessionEventType::Log, id, id + ": IMU disabled (optical-only mode via disableImuDevices)", LogLevel::Info);
     }
-    StartMixedLight(d);
     models_[id] = d.tracker->ImuModel();
     for (const auto& [serial, b] : bases_)
       if (!room_.Conflicted(serial)) d.tracker->OnBaseConfig(b.config, b.dynamic);
@@ -992,7 +947,6 @@ void SessionImpl::OnDeviceDetached(const DeviceId& id) {
   found->second.attached = false;
   FlushCoastingDiagnostics(id, found->second, true);
   found->second.coastingSince = -1;
-  if (mixedActive_) found->second.lightMode = -1;  // a device starts in LH1 mode: choose again
   Emit(SessionEventType::DeviceDisconnected, id, id + " disconnected");
 }
 
@@ -1020,8 +974,6 @@ void SessionImpl::OnImu(const DeviceId& id, const ImuSample& sample) {
   Touch(found->second, sample.time);
   found->second.tracker->OnImu(sample);
   Process(id, found->second);
-  UpdateMixedRoom();
-  UpdateScout();
   UpdateLightMode(id, found->second);
   UpdateLh1Keyframes(id, found->second);
 }
@@ -1033,28 +985,12 @@ void SessionImpl::OnImu(const DeviceId& id, const ImuSample& sample) {
 //  * Start from the room's known bases (SteamVR's database): LH2 if all are 2.0 bases.
 //  * Once bases of one kind only have been seen, keep every device in that mode (a device
 //    that sees nothing is occluded; re-send the mode now and then in case it was lost).
-//  * Otherwise (nothing seen yet, or a mixed room), a device without usable light for
+//  * Otherwise (nothing seen yet, or both models seen), a device without usable light for
 //    2.5 s tries the other mode.
 //  * Not stock: a device that has sent 2.0 light stays in LH2 mode while any device sees 2.0
 //    light (runtime::ChooseLightMode, which decides all of the above).
-// With 1.0 and 2.0 stations used together (MixedLightOptions), UpdateMixedLight decides instead.
 void SessionImpl::UpdateLightMode(const DeviceId& id, Device& d) {
   if (!usb_ || !d.attached) return;
-  if (mixedActive_ && !d.lh1Only) {
-    UpdateMixedLight(id, d);
-    return;
-  }
-  if (mixedActive_) {
-    // A 1.0-only device, its light ignored (OnLightPulse). Asked for LH2 mode again now and then, in case
-    // it can after all and the command was lost: a beam word from it lets it back in (OnLh2BeamWord).
-    constexpr double kAskAgain = 30.0;  // s
-    if (now_ - d.modeSent >= kAskAgain) {
-      usb_->SetOpticalSubProtocol(id, 1);
-      d.lightMode = 1;
-      d.modeSince = d.modeSent = now_;
-    }
-    return;
-  }
   runtime::LightModeView view;
   for (const auto& [serial, b] : bases_) {
     const bool lh2 = b.config.model != 1;
@@ -1066,7 +1002,7 @@ void SessionImpl::UpdateLightMode(const DeviceId& id, Device& d) {
   view.dark = now_ - d.lastGoodLight;
   view.everLh2 = d.everLh2;
   view.sinceLh2Light = now_ - lastLh2Light_;
-  const runtime::MixedLightStep step = runtime::ChooseLightMode(view);
+  const runtime::LightModeStep step = runtime::ChooseLightMode(view);
   if (step.mode < 0) return;
   usb_->SetOpticalSubProtocol(id, step.mode);
   if (step.mode != d.lightMode)
@@ -1076,176 +1012,20 @@ void SessionImpl::UpdateLightMode(const DeviceId& id, Device& d) {
 }
 #endif
 
-// runtime/mixed_light.hpp (Lh1KeyframesUsable): keeps LH1 frames that may hold unsorted 2.0 sweeps out of
-// the room map. Replays too: it decides from light, not from the light mode.
+// Stray 2.0 sweeps can corrupt a 1.0 room map. Apply the same guard during replay.
 void SessionImpl::UpdateLh1Keyframes(const DeviceId& id, Device& d) {
   constexpr double kEvery = 0.1;  // s
   if (!d.tracker || now_ < d.nextKeyframeCheck) return;
   d.nextKeyframeCheck = now_ + kEvery;
-  runtime::Lh1KeyframeView view;
-  view.sinceLh2Light = now_ - lastLh2Light_;
-  for (const auto& [serial, b] : bases_) view.lh2Stations += b.seen && b.config.model != 1;
-  view.sorting = d.tracker->Source().Sorting();
-  const double deviceNow = std::max(d.lastPulseDeviceTime, d.lastBeamDeviceTime);
-  for (const auto& rotor : d.tracker->Source().Rotors(deviceNow))
-    view.knownRotors += rotor.ready && deviceNow - rotor.lastWord < runtime::kRotorFresh;
-  const bool usable = runtime::Lh1KeyframesUsable(view);
-  d.tracker->SetLh1Keyframes(usable);
-  // runtime::ForeignSweeps (a 1.0-only device's light isn't used while 2.0 stations are lit).
-  d.tracker->SetLh1SweepCheck(view.sinceLh2Light < runtime::kLh2Lit && !d.lh1Only);
+  const double sinceLh2 = now_ - lastLh2Light_;
+  const bool usable = !runtime::Lh2LightPresent(sinceLh2);
+  d.tracker->SetLh2LightPresent(!usable);
   if (usable == d.lh1Keyframes) return;
   d.lh1Keyframes = usable;
   char text[160];
-  std::snprintf(text, sizeof text, "%s: 1.0 light %s the room map (2.0 light %.0f s ago, sorting %s, %d of %d 2.0 rotors known)",
-                id.c_str(), usable ? "goes into" : "kept out of", std::min(view.sinceLh2Light, 999.0), view.sorting ? "on" : "off",
-                view.knownRotors, view.lh2Stations);
+  std::snprintf(text, sizeof text, "%s: 1.0 light %s the room map (2.0 light %.0f s ago)",
+                id.c_str(), usable ? "goes into" : "kept out of", std::min(sinceLh2, 999.0));
   Emit(SessionEventType::Log, id, text, LogLevel::Debug);
-}
-
-#ifdef LH_RUNTIME_USB
-// runtime/mixed_light.hpp: LH1 mode once the rotors in view are known, LH2 mode now and then to
-// time them again, and LH2 mode throughout for the kinds of device left out.
-void SessionImpl::UpdateMixedLight(const DeviceId& id, Device& d) {
-  constexpr double kCheckEvery = 0.05;  // s
-  constexpr double kCalmSpeed = 0.5, kCalmTurn = 2.0;  // m/s, rad/s
-  if (now_ < d.nextLightCheck) return;
-  d.nextLightCheck = now_ + kCheckEvery;
-  const auto& out = d.tracker->Output();
-  if (out.state == TrackingState::Tracking) d.lastTracked = now_;
-  runtime::MixedLightView view;
-  view.mode = d.lightMode;
-  view.inMode = now_ - d.modeSince;
-  view.dark = now_ - std::max(d.lightMode == 1 ? d.lastBeam : d.lastPulse, d.modeSince);
-  view.sinceSent = now_ - d.modeSent;
-  view.stayLh2 = !runtime::MixesLight(d.info.role, mixed_);
-  for (const auto& rotor : d.tracker->Source().Rotors(d.lastBeamDeviceTime)) {
-    if (rotor.ready) ++view.readyRotors;
-    else if (rotor.hearing) ++view.learningRotors;
-    if (rotor.ready && rotor.hearing && d.tracker->Source().ChannelSerial(rotor.channel) == 0) ++view.unnamedRotors;
-  }
-  view.tracking = out.state == TrackingState::Tracking;
-  view.lost = now_ - d.lastTracked;
-  view.calm = !out.valid || (out.velocity.norm() < kCalmSpeed && out.angularVelocity.norm() < kCalmTurn);
-  view.lh1Pulses = now_ - d.lastPulse < 0.5;
-  view.everLh2 = d.everLh2;
-  view.lh2Unseen = !lh2Seen_;
-  view.lh2Unplaced = lh2Seen_ && !lh2Placed_;
-  std::vector<runtime::Lh2Light> lh2Light;
-  for (const auto& c : out.coverage) {
-    const auto base = bases_.find(c.base);
-    if (base != bases_.end() && base->second.config.model != 1) lh2Light.push_back({c.frames, c.sensors});
-  }
-  const bool covered = runtime::Lh2LightEnough(lh2Light);
-  if (covered && !d.lh2Covered) d.lh2CoveredSince = now_;
-  if (covered) d.lh2CoveredLast = now_;
-  d.lh2Covered = covered;
-  view.preferLh2 = mixed_.preferLh2;
-  view.lh2Covered = covered ? now_ - d.lh2CoveredSince : 0;
-  view.lh2Short = covered ? 0 : now_ - d.lh2CoveredLast;
-  if (runtime::LooksLh1Only(view)) {
-    d.lh1Only = true;
-    StartMixedLight(d);
-    Emit(SessionEventType::Log, id, id + ": still sending 1.0 light in LH2 mode, and never 2.0 light: a 1.0-only device. With 2.0 "
-                                         "stations lit its light can't be used, so it's ignored while 1.0 + 2.0 is on (to use "
-                                         "it, switch that off and the 2.0 stations off too)", LogLevel::Warn);
-    return;
-  }
-  const bool scouted = view.mode == 0 && ScoutCovers(d);
-  const auto step = runtime::ChooseMixedLight(view, scouted ? runtime::kScoutedVisitEvery : runtime::kVisitEvery);
-  if (step.mode < 0) return;
-  usb_->SetOpticalSubProtocol(id, step.mode);
-  d.modeSent = now_;
-  if (step.mode == d.lightMode) return;
-  char detail[192];
-  std::snprintf(detail, sizeof detail, " after %.1f s, dark %.1f, rotors ready %d learning %d unnamed %d, %s, lost %.1f, %s%s%s",
-                view.inMode, view.dark, view.readyRotors, view.learningRotors, view.unnamedRotors,
-                view.tracking ? "tracking" : "not tracking", std::min(view.lost, 999.0), view.calm ? "calm" : "moving",
-                scouted ? ", scouted" : "", view.lh2Unseen ? ", no 2.0 seen" : view.lh2Unplaced ? ", no 2.0 placed" : "");
-  Emit(SessionEventType::Log, id, id + ": light mode " + (step.mode ? "LH2" : "LH1") + " (" + step.why + ")" + (view.mode < 0 ? "" : detail));
-  d.lightMode = step.mode;
-  d.modeSince = now_;
-}
-#endif
-
-// The scout (runtime/mixed_light.hpp), live and in replays alike: which light a device is in comes from
-// what it sends, not from what was asked of it.
-void SessionImpl::UpdateScout() {
-  constexpr double kEvery = 0.25;  // s
-  if (now_ - lastScout_ < kEvery) return;
-  lastScout_ = now_;
-  auto inLh2 = [&](const Device& d) { return now_ - d.lastBeam < 0.3; };
-  auto inLh1 = [&](const Device& d) { return now_ - d.lastPulse < 0.3 && now_ - d.lastBeam > 0.5; };
-  for (auto& [id, d] : devices_) {
-    if (!d.tracker) continue;
-    if (!mixedActive_ || !mixed_.scout || !Enabled(id)) {
-      for (const auto& [ch, s] : d.scouted) d.tracker->Source().SetRotorDrift(ch, 0);
-      d.scouted.clear();
-      d.scoutCovered = false;
-      continue;
-    }
-    // In LH2 mode the device has real words; its lines start over at the first after a gap.
-    if (!inLh1(d)) continue;
-    std::set<int> seen;
-    for (const auto& rotor : d.tracker->Source().Rotors(d.lastBeamDeviceTime)) {
-      if (!rotor.ready) continue;
-      seen.insert(rotor.channel);
-      auto& s = d.scouted[rotor.channel];
-      if (s.epoch != rotor.epoch) {
-        // A new line, learned on the visit just over: follow a device that has the rotor's period now,
-        // the headset first (it's in LH2 mode throughout).
-        s = {};
-        s.epoch = rotor.epoch;
-        const DeviceId* from = nullptr;
-        double period = 0;
-        for (const auto& [eid, e] : devices_) {
-          double p = 0;
-          if (&e == &d || !e.tracker || !Enabled(eid) || !inLh2(e)) continue;
-          if (!e.tracker->Source().RecentPeriod(rotor.channel, e.lastBeamDeviceTime, &p)) continue;
-          if (!from || e.info.role == DeviceRole::Hmd) {
-            from = &eid;
-            period = p;
-          }
-        }
-        if (from) {
-          s.from = *from;
-          s.scout = runtime::StartRotorScout(now_, period);
-        } else {
-          s.none = true;
-        }
-        continue;
-      }
-      if (s.none) continue;
-      double p = 0;
-      const double* period = nullptr;
-      const auto e = devices_.find(s.from);
-      if (e != devices_.end() && e->second.tracker && Enabled(s.from) && inLh2(e->second) &&
-          e->second.tracker->Source().RecentPeriod(rotor.channel, e->second.lastBeamDeviceTime, &p))
-        period = &p;
-      d.tracker->Source().SetRotorDrift(rotor.channel, runtime::StepRotorScout(s.scout, now_, period));
-    }
-    for (auto it = d.scouted.begin(); it != d.scouted.end();) it = seen.count(it->first) ? std::next(it) : d.scouted.erase(it);
-    const bool covered = ScoutCovers(d);
-    if (covered != d.scoutCovered) {
-      d.scoutCovered = covered;
-      char text[160];
-      std::snprintf(text, sizeof text, "%s: the scout %s every station in use: visits every %.0f s", id.c_str(),
-                    covered ? "covers" : "no longer covers", covered ? runtime::kScoutedVisitEvery : runtime::kVisitEvery);
-      Emit(SessionEventType::Log, id, text, LogLevel::Info);
-    }
-  }
-}
-
-// Whether every rotor the device is using now has a scout, so it can visit LH2 mode less often.
-bool SessionImpl::ScoutCovers(const Device& d) const {
-  if (!mixedActive_ || !mixed_.scout || !d.tracker) return false;
-  int used = 0;
-  for (const auto& rotor : d.tracker->Source().Rotors(d.lastBeamDeviceTime)) {
-    if (!rotor.ready || d.lastPulseDeviceTime - rotor.lastClaim > 1.0) continue;  // not claiming hits now
-    ++used;
-    const auto s = d.scouted.find(rotor.channel);
-    if (s == d.scouted.end() || s->second.epoch != rotor.epoch || s->second.none || s->second.scout.lost) return false;
-  }
-  return used > 0;
 }
 
 void SessionImpl::OnLightPulse(const DeviceId& id, const LightPulse& pulse) {
@@ -1257,12 +1037,6 @@ void SessionImpl::OnLightPulse(const DeviceId& id, const LightPulse& pulse) {
   if (found == devices_.end() || !found->second.tracker) return;
   Touch(found->second, pulse.time);
   if (pulse.width >= 56e-6 && pulse.width <= 140e-6) found->second.lastGoodLight = now_;  // a sync flash
-  found->second.lastPulse = now_;
-  found->second.lastPulseDeviceTime = pulse.time;
-  // A 1.0-only device in a room with 2.0 stations lit (runtime::LooksLh1Only): its light is mostly 2.0 hits
-  // it can't tell apart, and making sense of it is costly enough, under this lock, that the other devices'
-  // USB reports were dropped and the headset lost tracking (mixed_stations.md).
-  if (mixedActive_ && found->second.lh1Only) return;
   found->second.tracker->OnPulse(pulse);
 }
 
@@ -1276,25 +1050,14 @@ void SessionImpl::OnLh2BeamWord(const DeviceId& id, const Lh2BeamWord& word) {
   if (found == devices_.end() || !found->second.tracker) return;
   Touch(found->second, word.time);
   found->second.lastGoodLight = now_;
-  found->second.lastBeam = lastLh2Light_ = now_;
-  found->second.lastBeamDeviceTime = word.time;
+  lastLh2Light_ = now_;
   found->second.everLh2 = true;
-  if (found->second.lh1Only) {  // it can do LH2 mode after all
-    found->second.lh1Only = false;
-    StartMixedLight(found->second);
-  }
   auto& tracker = *found->second.tracker;
   tracker.OnLh2BeamWord(word);
   // Associate direct OOTX with this beam word's host time, even if IMU delivery stalls.
   BaseConfig config;
   BaseDynamicState dynamic;
   while (tracker.Source().PopSobBaseConfig(&config, &dynamic)) ObserveBaseConfig(id, config, dynamic);
-  // MixedLightOptions::rotorReference: what the word says of its rotor's timing, for the devices in LH1 mode.
-  Device& d = found->second;
-  if (mixedActive_ && mixed_.rotorReference && d.haveClock && word.channel >= 0 && word.channel < sob::kChannels)
-    if (const uint32_t base = d.tracker->Source().ChannelSerial(word.channel))
-      rotorReference_.OnWord(id, base, word.time, HostTime(d, word.time),
-                             double(sob::kPeriodTicks[size_t(word.channel)]) * sob::kTickSeconds);
 }
 
 void SessionImpl::OnLh2SensorWord(const DeviceId& id, const Lh2SensorWord& word) {
@@ -1369,7 +1132,6 @@ void SessionImpl::Process(const DeviceId& id, Device& d) {
   }
   if (newIdentity) PushIdentities();
   for (const auto& [config, dynamic] : decoded) ObserveBaseConfig(id, config, dynamic);
-  room_.SetClock(now_);
   d.tracker->Process();
   ShareMultiLayout(id, d);
   TakeKeyframes(d);
@@ -1747,6 +1509,7 @@ void SessionImpl::SolverMain() {
       const uint64_t savedResets = roomResets_;
       std::string serialized;
       if (doSave) serialized = room_.Serialize();
+      std::unique_lock io(roomIoMutex_);
       lock.unlock();
 
       bool exists = true;
@@ -1763,8 +1526,10 @@ void SessionImpl::SolverMain() {
         wrote = RoomMap::WriteSerialized(path, serialized, &writeErr);
       }
 
+      io.unlock();
       lock.lock();
       if (stop_) break;
+      if (savedResets != roomResets_) continue;
       if (existsOk && exists) roomFileSeen_ = true;
       if (deleted) {
         roomFileSeen_ = false;
@@ -2085,32 +1850,6 @@ void SessionImpl::LoadSettings() {
     }
     for (const auto& serial : j.value("disabledDevices", std::vector<std::string>{})) disabled_.insert(serial);
     for (const auto& serial : j.value("disableImuDevices", std::vector<std::string>{})) disableImuDevices_.insert(serial);
-    if (j.contains("mixedLight")) {
-      // 1.0 and 2.0 base stations together: true/false, or
-      // {"enabled": true, "controllers": true, "trackers": true, "scout": true, "preferLh2": false,
-      // "rotorReference": true}. Under SteamVR the
-      // driver's settings page wins once it has values (this seeds them); Monado and WiVRn use this.
-      const auto& m = j.at("mixedLight");
-      MixedLightOptions o;
-      if (m.is_boolean()) {
-        o.enabled = m.get<bool>();
-      } else if (m.is_object()) {
-        auto get = [&](const char* key, bool fallback) {
-          if (!m.contains(key)) return fallback;
-          if (!m.at(key).is_boolean()) throw std::runtime_error(std::string("mixedLight.") + key + " must be true or false");
-          return m.at(key).get<bool>();
-        };
-        o.enabled = get("enabled", false);
-        o.controllers = get("controllers", true);
-        o.trackers = get("trackers", true);
-        o.scout = get("scout", true);
-        o.preferLh2 = get("preferLh2", false);
-        o.rotorReference = get("rotorReference", true);
-      } else {
-        throw std::runtime_error("mixedLight must be true, false or an object");
-      }
-      mixed_ = o;
-    }
     if (j.contains("hideLostDevices")) {
       if (!j.at("hideLostDevices").is_boolean()) throw std::runtime_error("hideLostDevices must be true or false");
       hideLost_ = j.at("hideLostDevices").get<bool>();
@@ -2227,107 +1966,6 @@ void SessionImpl::SetDeviceOutputTunings(const std::map<std::string, OutputTunin
   }
 }
 
-// A new tracker, or one whose room changed: sorting as the room needs, and in a room of both
-// kinds a fresh choice of light mode, since it knows no rotors yet.
-void SessionImpl::StartMixedLight(Device& d) {
-  if (!d.tracker) return;
-  const bool mixing = mixedActive_ && !d.lh1Only;
-  // With the switch on, rotors are learned from LH2 words even before it's in use, so they're ready
-  // when it is; in a 1.0-only room there are none.
-  d.tracker->Source().SetSorting(mixed_.enabled && !d.lh1Only, mixing);
-  d.tracker->SetMixedLightScatter(mixing ? runtime::kSortedHitScatter : 0, mixing ? runtime::kLh1HitScatter : 0,
-                                  mixing ? runtime::kRotorWobble : 0, runtime::kRotorWobbleMemory);
-  // MixedLightOptions::rotorReference (asked per frame, under the session's lock).
-  d.tracker->SetRotorReference([this, &d](uint32_t base, double deviceTime, double* radians) {
-    return mixedActive_ && mixed_.rotorReference && d.haveClock && rotorReference_.Offset(base, HostTime(d, deviceTime), radians);
-  });
-  if (mixing) d.lightMode = -1;
-}
-
-// Both kinds together only where there's a 2.0 station to sort: one in the room in use, or seen this
-// session. Before any base is seen no room is chosen yet, and it isn't in use: SteamVR's database often
-// has 2.0 stations of other rooms (the ms-a test capture's does), and in a 1.0-only room devices would
-// start in LH2 mode, where 1.0 stations can't be seen, waiting 30 s for 2.0 stations to wake. In use
-// there, it would also hold back lhbs multi-station detection.
-void SessionImpl::UpdateMixedRoom() {
-  const auto* room = room_.Active();
-  uint32_t seen = 0, inRoom = 0;
-  for (const auto& [serial, b] : bases_) {
-    if (b.config.model == 1) continue;
-    if (b.seen && !seen) seen = serial;
-    if (room && room->bases.count(serial) && !inRoom) inRoom = serial;
-  }
-  lh2Seen_ = seen != 0;
-  lh2Placed_ = inRoom != 0;
-  // The room's 2.0 stations alone can be off or asleep: devices only look for their light now and then
-  // (UpdateMixedLight), and with none for a while it stands down for that room (runtime::ChooseMixedRoom).
-  runtime::MixedRoomView view;
-  view.enabled = mixed_.enabled;
-  view.lh2Seen = lh2Seen_;
-  view.lh2InRoom = inRoom && room->id != darkRoom_;
-  view.inUse = mixedActive_ ? now_ - mixedSince_ : -1;
-  view.sinceLh2Light = now_ - lastLh2Light_;
-  const auto step = runtime::ChooseMixedRoom(view);
-  if (step == runtime::MixedRoomStep::RoomDark) darkRoom_ = room->id;
-  const bool active = step == runtime::MixedRoomStep::InUse;
-  if (active == mixedActive_) return;
-  mixedActive_ = active;
-  mixedSince_ = now_;
-  // Starting, every device chooses again (StartMixedLight). Switched off, every device that was mixing goes
-  // to LH2 mode, 2.0 light alone, and the usual choice goes on from there (a room without 2.0 stations,
-  // the other way to stop, is left to the usual choice as it is). Not choosing afresh: in a room of
-  // both kinds that's LH1 mode ("default"), the headset's too, which the stock driver, when it runs the
-  // headset's display, switches back after about 11 s, starting its own tracking over. And not staying in
-  // LH1 mode: unsorted, a device's light there is full of 2.0 hits it can't use, and the restarts it keeps
-  // making cost enough under the session's lock that the headset's USB reports were dropped (its IMU from
-  // 1011 to 444-867 samples/s). Live, either way, the headset lost tracking after every switch-off.
-  for (auto& [id, d] : devices_) {
-    [[maybe_unused]] const bool wasMixing = d.tracker && d.tracker->Source().Sorting();
-    StartMixedLight(d);
-#ifdef LH_RUNTIME_USB
-    if (active || mixed_.enabled || !wasMixing || d.lightMode != 0 || !usb_ || !d.attached) continue;
-    usb_->SetOpticalSubProtocol(id, 1);
-    d.lightMode = 1;
-    d.modeSince = d.modeSent = now_;
-    Emit(SessionEventType::Log, id, id + ": light mode LH2 (1.0 + 2.0 switched off)");
-#endif
-  }
-  char text[160];
-  if (active)
-    std::snprintf(text, sizeof text, "1.0 + 2.0 base stations together: in use (2.0 base %08X %s)", seen ? seen : inRoom,
-                  seen ? "seen" : "in the room");
-  else if (step == runtime::MixedRoomStep::RoomDark)
-    std::snprintf(text, sizeof text, "1.0 + 2.0 base stations together: not in use (no 2.0 light for %.0f s: the room's 2.0 stations look off)",
-                  runtime::kLh2RoomDark);
-  else
-    std::snprintf(text, sizeof text, "1.0 + 2.0 base stations together: not in use");
-  Emit(SessionEventType::Log, "", text, step == runtime::MixedRoomStep::RoomDark ? LogLevel::Warn : LogLevel::Info);
-}
-
-void SessionImpl::SetMixedLight(const MixedLightOptions& options) {
-  std::lock_guard lock(mutex_);
-  if (options == mixed_) return;
-  Tick();
-  for (auto& [id, d] : devices_) {
-    // Let in while in LH2 mode: as at the start of a visit, it waits for rotors still being
-    // learned or named, rather than leaving at once because it has been there long.
-    if (mixedActive_ && d.lightMode == 1 && runtime::MixesLight(d.info.role, options) && !runtime::MixesLight(d.info.role, mixed_))
-      d.modeSince = now_;
-  }
-  const bool switched = options.enabled != mixed_.enabled;
-  if (switched) darkRoom_.clear();  // turning it on again tries a dark room's 2.0 stations again
-  mixed_ = options;
-  auto onOff = [](bool on) { return on ? "on" : "off"; };
-  Emit(SessionEventType::Log, "", std::string("1.0 + 2.0 base stations together: switch ") + onOff(options.enabled) + " (controllers " +
-                                  onOff(options.controllers) + ", trackers " + onOff(options.trackers) + ", scout " +
-                                  onOff(options.scout) + ", LH2 mode preferred " + onOff(options.preferLh2) + ", rotor reference " +
-                                  onOff(options.rotorReference) + ")",
-                                  LogLevel::Info);
-  UpdateMixedRoom();
-  if (switched)  // learning rotors starts or stops, in use or not
-    for (auto& [id, d] : devices_) StartMixedLight(d);
-}
-
 void SessionImpl::SaveSettings() {
   if (settingsPath_.empty()) return;
   try {
@@ -2380,7 +2018,6 @@ void SessionImpl::SetDeviceEnabled(const std::string& serial, bool enabled) {
         d.tracker->SetImuDisabled(true);
         Emit(SessionEventType::Log, serial, serial + ": IMU disabled (optical-only mode via disableImuDevices)", LogLevel::Info);
       }
-      StartMixedLight(d);
       for (const auto& [base, b] : bases_)
         if (!room_.Conflicted(base)) d.tracker->OnBaseConfig(b.config, b.dynamic);
       d.tracker->Source().SetMultiLayout(roomMulti_);   // the room's layout, from the devices before it
@@ -2400,9 +2037,33 @@ void SessionImpl::ResetRoom() {
 }
 
 void SessionImpl::ResetRoomLocked(const std::string& why) {
-  // Every room goes, and with it everything learned against it: keyframes, solves in
-  // flight, and each device's filter (its base frames and alt-base relationships).
   room_.ForgetAll();
+  ReacquireRoomLocked(why);
+  if (persist_) {
+    std::string err;
+    std::lock_guard io(roomIoMutex_);
+    if (room_.Save(roomPath_, &err)) {
+      room_.ClearDirty();
+      roomFileSeen_ = true;
+    } else {
+      Emit(SessionEventType::Log, "", "saving the room map: " + err, LogLevel::Warn);
+    }
+  }
+}
+
+bool SessionImpl::ChangeRoomLayout(const std::string& action, const std::string& expectedRoom,
+                                   std::string* error) {
+  std::lock_guard lock(mutex_);
+  {
+    std::lock_guard io(roomIoMutex_);
+    if (!room_.ChangeLayout(action, expectedRoom, persist_ ? roomPath_ : "", error)) return false;
+    if (persist_) roomFileSeen_ = true;
+  }
+  ReacquireRoomLocked(action);
+  return true;
+}
+
+void SessionImpl::ReacquireRoomLocked(const std::string& why) {
   keyframes_.Clear();
   lastSolved_.clear();
   solveInterval_ = 1.0;
@@ -2423,7 +2084,6 @@ void SessionImpl::ResetRoomLocked(const std::string& why) {
       d.tracker->SetImuDisabled(true);
       Emit(SessionEventType::Log, id, id + ": IMU disabled (optical-only mode via disableImuDevices)", LogLevel::Info);
     }
-    StartMixedLight(d);
     for (const auto& [base, b] : bases_)
       if (!room_.Conflicted(base)) d.tracker->OnBaseConfig(b.config, b.dynamic);
     d.tracker->Source().SetMultiLayout(roomMulti_);   // the room's layout, from the devices before it
@@ -2437,18 +2097,7 @@ void SessionImpl::ResetRoomLocked(const std::string& why) {
   // calibration stays with the trackers above; each joins the room as its OOTX comes in again,
   // the first one as the origin.
   for (auto& [serial, b] : bases_) b.seen = false;
-  if (persist_) {
-    std::string err;
-    // Seen only once it's written: a failed write then looked like the file being
-    // deleted, and reset the room again every second.
-    if (room_.Save(roomPath_, &err)) {
-      room_.ClearDirty();
-      roomFileSeen_ = true;
-    } else {
-      Emit(SessionEventType::Log, "", "saving the room map: " + err, LogLevel::Warn);
-    }
-  }
-  Emit(SessionEventType::RoomChanged, "", "room reset (" + why + "): every base station is relearned");
+  Emit(SessionEventType::RoomChanged, "", "room layout changed (" + why + "); reacquiring bases");
   CollectLogs(nullptr);
 }
 
@@ -2471,6 +2120,7 @@ bool SessionImpl::SaveRoom(std::string* error) {
     if (error) *error = "no room map path (replay without --room)";
     return false;
   }
+  std::lock_guard io(roomIoMutex_);
   if (!room_.Save(roomPath_, error)) return false;
   room_.ClearDirty();
   return true;

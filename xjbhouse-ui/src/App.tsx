@@ -1,3 +1,6 @@
+import { CoverageSurvey } from './lib/trackingMonitor';
+import { useDesktopTelemetry } from './lib/useTrackingMonitor';
+import { useReportNotice } from './components/TrackingTools';
 import { syncDesktopLocale, useLocale, tr } from './i18n';
 import { guidePreference, rememberGuideExit, shouldOfferGuide, type GuideExit } from './lib/onboarding';
 import { buildDriverNoticeItem, useDriverMaintenance } from './driverMaintenance';
@@ -464,7 +467,8 @@ export function App() {
   const lastOtaCheckAtRef = useRef(0);
   const [telemetryConnected, setTelemetryConnected] = useState(false);
   const prevTelemetryConnectedRef = useRef(false);
-  const [liveState, setLiveState] = useState<TelemetryState | null>(null);
+  const [survey] = useState(() => new CoverageSurvey());
+  const { liveState, setLiveState, visibleBases, health } = useDesktopTelemetry();
   const latestLiveStateRef = useRef<TelemetryState | null>(null);
   const lastCommittedStateRef = useRef<TelemetryState | null>(null);
   const lastStateCommitAtRef = useRef<number>(0);
@@ -1031,6 +1035,8 @@ export function App() {
   const selectedDongleSerialRef = useRef(selectedDongleSerial);
   selectedDongleSerialRef.current = selectedDongleSerial;
 
+  useReportNotice(liveState?.settings, toast);
+
   const refreshDongles = useCallback(async (): Promise<void> => {
     if (isFlashingRef.current) {
       return;
@@ -1280,6 +1286,7 @@ export function App() {
               }
               latestLiveStateRef.current = null;
               lastCommittedStateRef.current = null;
+              survey.clear();
               setLiveState(null);
               telemetryListenersRef.current.forEach((cb) => cb());
               if (wasConnected) {
@@ -1411,6 +1418,8 @@ export function App() {
           await onEvent<TelemetryState>('xjb://telemetry-state', (st) => {
             if (disposed) return;
             latestLiveStateRef.current = st;
+            // An explicitly started walk can continue with the window minimized.
+            if (survey.recording) survey.sample(st, survey.probe, true);
             if (!prevTelemetryConnectedRef.current) {
               prevTelemetryConnectedRef.current = true;
               setTelemetryConnected(true);
@@ -2727,7 +2736,7 @@ export function App() {
               </span>
               <div className="flex items-center gap-1.5">
                 <span className="xjb-val-pill rounded-md px-2 py-0.5 font-mono text-[10.5px] font-semibold">
-                  v{(appInfo?.version || '1.3.7.01').split('-')[0]}
+                  v{(appInfo?.version || '1.3.8').split('-')[0]}
                 </span>
                 <button
                   type="button"
@@ -2781,7 +2790,7 @@ export function App() {
 
             <div className="flex shrink-0 flex-col gap-1">
               <span className="text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400">
-                {tr('在线基站')}
+                {tr('近期可见基站')}
               </span>
               <div className="flex items-center gap-1.5 whitespace-nowrap">
                 <span
@@ -2791,7 +2800,7 @@ export function App() {
                   └
                 </span>
                 <span className="font-mono text-[15px] font-bold tabular-nums text-zinc-900 dark:text-white">
-                  {(liveState?.bases ?? []).filter((b) => b?.seen).length} /{' '}
+                  {visibleBases?.size ?? '—'} /{' '}
                   {(liveState?.bases ?? []).length}
                 </span>
               </div>
@@ -2916,7 +2925,7 @@ export function App() {
               tone: 'sky',
               icon: 'update',
               title: `发现 XJBHouse 新版本 ${otaInfo.latestVersion}`,
-              detail: `当前 v${(appInfo?.version || '1.3.7.01').split('-')[0]} → ${otaInfo.latestVersion}${
+              detail: `当前 v${(appInfo?.version || '1.3.8').split('-')[0]} → ${otaInfo.latestVersion}${
                 otaInfo.releaseName && otaInfo.releaseName !== otaInfo.latestVersion
                   ? ` · ${otaInfo.releaseName}`
                   : ''
@@ -2951,6 +2960,8 @@ export function App() {
             <React.Suspense fallback={<div role="status" className="p-4 text-sm">{tr('正在加载页面…')}</div>}>
               {activeTab === 'room' && (
                 <RoomView
+                  survey={survey}
+                  visibleBases={visibleBases}
                   isDark={isDark}
                   accentRgb={activeHmdTheme.rgb}
                   telemetryConnected={telemetryConnected}
@@ -3001,6 +3012,7 @@ export function App() {
               )}
               {activeTab === 'devices' && (
                 <DevicesView
+                  health={health}
                   receiverListReady={dongles !== null}
                   pairing={pairing}
                   wiredPair={wiredPair}
@@ -3016,7 +3028,7 @@ export function App() {
                   installerStatus={installerStatus}
                   refreshInstallerStatus={driver.refreshFlashStatus}
                   steamvrRunning={isSteamvrActive}
-                  appVersion={appInfo?.version || '1.3.7.01'}
+                  appVersion={appInfo?.version || '1.3.8'}
                   pushLocalLog={pushLocalLog}
                   pushLocalLogsBatch={pushLocalLogsBatch}
                   guideOpen={guideOpen}
@@ -3025,7 +3037,7 @@ export function App() {
                   onFlashModalStateChange={handleFlashModalStateChange}
                 />
               )}
-              {activeTab === 'bases' && <BasesView liveState={liveState} toast={toast} />}
+              {activeTab === 'bases' && <BasesView visibleBases={visibleBases} liveState={liveState} toast={toast} />}
               {activeTab === 'firmware' && (
                 <MemoFirmwareView
                   installerStatus={driver.installerStatusFailed ? null : installerStatus}
@@ -3039,7 +3051,7 @@ export function App() {
                   onRouteHandled={consumeFirmwareRoute}
                   otaInfo={otaInfo}
                   onOtaInfoChange={setOtaInfo}
-                  appVersion={appInfo?.version || '1.3.7.01'}
+                  appVersion={appInfo?.version || '1.3.8'}
                   onOpenGuide={openGuide}
                   onFlashBusyChange={handleFirmwareFlashBusyChange}
                   onDeviceTypeBusyChange={handleDeviceTypeFlashBusyChange}
@@ -3047,6 +3059,7 @@ export function App() {
               )}
               {activeTab === 'logs' && (
                 <MemoLogsView
+                  settings={liveState?.settings}
                   logs={liveLogs}
                   onClearLogs={handleClearLogs}
                   toast={toast}
@@ -3073,7 +3086,7 @@ export function App() {
         refreshInstallerStatus={driver.refreshFlashStatus}
         steamvrRunning={isSteamvrActive}
         telemetryConnected={telemetryConnected}
-        appVersion={appInfo?.version || '1.3.7.01'}
+        appVersion={appInfo?.version || '1.3.8'}
         dongles={effectiveDongles}
         refreshDongles={refreshDongles}
         pushLocalLog={pushLocalLog}

@@ -31,7 +31,7 @@
 //             "main" (the main's serial when plugged in here, else ""),"following","mainRssi",
 //             "heard":[{"slot","perSec","rssi"}] (the main's slots it hears)
 //           "settings":{"positionSmoothingMs","rotationSmoothingMs","predictWithAcceleration",
-//                       "hideLostDevices","mixedLight","mixedLight...","host","steamvr",
+//                       "hideLostDevices","host","steamvr",
 //                       "recording","recordingPath","reportBusy","report":{"count","path","error"},"steamRooms",
 //                       "trackerNames":{"LHR-...":"..."}}}
 //
@@ -39,7 +39,10 @@
 //   {"type":"command","id":N,"cmd":"set","key":"<SteamVR settings key>","value":V}
 //   {"type":"command","id":N,"cmd":"record","on":B}       Record Session (off saves the report)
 //   {"type":"command","id":N,"cmd":"saveRecent"}          the last minutes as a recording, with a report
-//   {"type":"command","id":N,"cmd":"resetRoom"}           {"cmd":"saveReport"}
+//   {"type":"command","id":N,"cmd":"resetRoom"}           legacy, clears ALL rooms
+//   {"type":"command","id":N,"cmd":"roomLayout","action":"current","room":"ID"}  requires settings.roomLayout
+//       "all" and "restore" affect all layouts. Never fall back to resetRoom for a scoped request.
+//   {"type":"command","id":N,"cmd":"saveReport"}          settings.reportBusy and report.{count,path,error}
 //   {"type":"command","id":N,"cmd":"identify"|"powerOff","serial":"LHR-..."}
 //   {"type":"command","id":N,"cmd":"enable","serial":"LHR-...","enabled":B}
 //   {"type":"command","id":N,"cmd":"imu","serial":"LHR-...","enabled":B}   (false: optical-only tracking)

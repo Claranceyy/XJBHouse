@@ -1,3 +1,4 @@
+import { useOverlayBases } from '../lib/useTrackingMonitor';
 import {
   CALIB_SPEED_SPECS,
   CalibSoundSynth,
@@ -126,7 +127,7 @@ function normalizeBatteryPct(raw: number | null | undefined): number | null {
 
 function getDeviceSeeingBases(d: TelemetryDevice): Set<string> {
   const set = new Set<string>();
-  if (Array.isArray(d.coverage) && d.coverage.length > 0) {
+  if (Array.isArray(d.coverage)) {
     for (const c of d.coverage) {
       if (c && c.frames > 0 && c.base) set.add(c.base);
     }
@@ -135,9 +136,6 @@ function getDeviceSeeingBases(d: TelemetryDevice): Set<string> {
   if (Array.isArray(d.seeing) && d.seeing.length > 0) {
     for (const b of d.seeing) if (b) set.add(b);
     return set;
-  }
-  if (d.valid && d.state === 'tracking' && Array.isArray(d.bases)) {
-    for (const b of d.bases) if (b) set.add(b);
   }
   return set;
 }
@@ -685,7 +683,7 @@ export function VrOverlayView({
   initialVisible,
   isUrlPreview,
   accentRgb = null,
-  appVersion = '1.3.7.01',
+  appVersion = '1.3.8',
   liveStateRef,
   subscribeTelemetry,
 }: {
@@ -958,12 +956,6 @@ export function VrOverlayView({
           prev.settings?.antiFlyLevel !== next.settings?.antiFlyLevel ||
           !isSameDeviceTuningRecord(prev.settings?.deviceTuning, next.settings?.deviceTuning) ||
           prev.settings?.useSteamVRRooms !== next.settings?.useSteamVRRooms ||
-          prev.settings?.mixedLight !== next.settings?.mixedLight ||
-          prev.settings?.mixedLightControllers !== next.settings?.mixedLightControllers ||
-          prev.settings?.mixedLightTrackers !== next.settings?.mixedLightTrackers ||
-          prev.settings?.mixedLightScout !== next.settings?.mixedLightScout ||
-          prev.settings?.mixedLightRotorReference !== next.settings?.mixedLightRotorReference ||
-          prev.settings?.mixedLightPreferLh2 !== next.settings?.mixedLightPreferLh2 ||
           prev.faceTracking?.enabled !== next.faceTracking?.enabled ||
           prev.faceTracking?.paused !== next.faceTracking?.paused ||
           prev.faceTracking?.activeSource !== next.faceTracking?.activeSource ||
@@ -2674,7 +2666,7 @@ export function VrOverlayView({
     }
   }, [spaceEnabled, telemetryConnected, sc]);
 
-  const seenBasesCount = knownBases.filter((b) => b.seen).length;
+  const seenBasesCount = useOverlayBases(state)?.size ?? '—';
   const connectedDevicesCount = state ? (state.devices ?? []).filter((d) => d?.connected).length : 0;
   const equippedCount = Object.values(slotStatuses).filter((s) => s?.bound).length;
 
@@ -2771,7 +2763,7 @@ export function VrOverlayView({
           <div className="flex items-center justify-center gap-7">
             {/* Base Stations */}
             <div className="flex shrink-0 flex-col gap-0.5">
-              <span className="text-[11px] font-medium text-zinc-400">{tr('在线基站')}</span>
+              <span className="text-[11px] font-medium text-zinc-400">{tr('近期可见基站')}</span>
               <div className="flex items-center gap-2 whitespace-nowrap">
                 <span aria-hidden="true" className="font-mono text-sm leading-none text-zinc-500">
                   └

@@ -22,7 +22,7 @@ Settings are in `~/.config/lh/` on Linux and `%APPDATA%\lh\` on Windows.
 If you used the openhouse page in SteamVR's settings in an older version, your settings there are moved into `settings.json` the first time the new version starts.
 
 ## settings.json
-openhouse-overlay's Settings page changes it for you, but you can also edit it by hand. Smoothing, prediction and the mixed options apply within a second, the rest after a restart.
+The overlay's Settings page edits this file. Smoothing and prediction changes apply within a second. Restart the runtime after changing the room setup. Older files may still contain a `mixedLight` entry. The driver ignores it.
 
 ```json
 {
@@ -33,8 +33,7 @@ openhouse-overlay's Settings page changes it for you, but you can also edit it b
   "positionSmoothingMs": 60,
   "rotationSmoothingMs": 60,
   "predictWithAcceleration": true,
-  "useSteamVRRooms": true,
-  "mixedLight": { "enabled": true, "controllers": true, "trackers": true, "scout": true, "rotorReference": true, "preferLh2": false }
+  "useSteamVRRooms": true
 }
 ```
 
@@ -47,7 +46,6 @@ openhouse-overlay's Settings page changes it for you, but you can also edit it b
 | `positionSmoothingMs`, `rotationSmoothingMs` | How long a tracking correction takes to show up, 60 ms by default. Lower means less delay, but small corrections can show up as tiny jumps. 0 turns it off |
 | `predictWithAcceleration` | Helps SteamVR predict where your controllers will be during fast motion. On by default |
 | `useSteamVRRooms` | See [below](#use-steamvrs-rooms). On by default |
-| `mixedLight` | Mixed 1.0 and 2.0 base stations, off by default. `"mixedLight": true` is enough to turn it on. See [Base stations](basestations.md#mixed-10-and-20-base-stations-experimental) |
 
 ## Use SteamVR's rooms
 `useSteamVRRooms` (**Use SteamVR's rooms** in openhouse-overlay, SteamVR only) keeps openhouse in step with SteamVR's own room files, so Room Setup isn't asked for on every start.

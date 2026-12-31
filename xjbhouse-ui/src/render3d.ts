@@ -1,8 +1,11 @@
+import { CELL, type HeatCell, type BaseVisibility } from './lib/trackingMonitor';
 import { tr } from './i18n';
 import type { TelemetryHmd, TelemetryState } from './types';
 
 export interface RoomRenderOptions {
   showCones: boolean;
+  heat?: ReadonlyMap<number, HeatCell>;
+  visibleBases?: BaseVisibility;
   isDark: boolean;
   accentRgb?: [number, number, number] | null;
   baseNames?: Record<string, string>;
@@ -750,6 +753,17 @@ export class HolographicRoomRenderer {
           [101, 163, 13], // Deep Lime
         ];
 
+    // Project measured 25 cm floor cells through the exact same camera as the room.
+    if (opts.heat) {
+      const w = CELL - 0.012;
+      for (const {x,z,sum,samples} of opts.heat.values()) {
+        const quality = sum / samples;
+        ctx.fillStyle = quality >= 1.5 ? 'rgba(16,185,129,.59)' :
+          quality >= .65 ? 'rgba(245,158,11,.64)' : 'rgba(244,63,94,.74)';
+        this.fillPoly3([[x,floorY,z],[x+w,floorY,z],[x+w,floorY,z+w],[x,floorY,z+w]],cam);
+      }
+    }
+    const visible = (b: {serial:string}) => opts.visibleBases?.has(b.serial) === true;
     const bases = liveState.bases.filter((b) => b.placed || b.seen);
     const activeHmd =
       liveState.hmd && liveState.hmd.connected && liveState.hmd.valid ? liveState.hmd : null;
@@ -768,7 +782,7 @@ export class HolographicRoomRenderer {
         if (!b.placed) return;
         const rgb = paletteRgb[idx % paletteRgb.length];
         const q = normalizeQuat(b.q);
-        this.drawBaseOpticalFov(b.p, q, Boolean(b.lh2), b.seen, floorY, rgb, dark, dpr, cam);
+        this.drawBaseOpticalFov(b.p, q, Boolean(b.lh2), visible(b), floorY, rgb, dark, dpr, cam);
       });
     }
 
@@ -814,7 +828,7 @@ export class HolographicRoomRenderer {
     bases.forEach((b, idx) => {
       const rgb = paletteRgb[idx % paletteRgb.length];
       const col = rgbCss(rgb);
-      const dim = b.seen ? 1 : 0.55;
+      const dim = visible(b) ? 1 : 0.55;
       const tip: V3 = b.p;
       const q = normalizeQuat(b.q);
 
@@ -887,7 +901,7 @@ export class HolographicRoomRenderer {
         const textX = placed.x + prefixW;
         ctx.fillStyle = dark ? '#e4e4e7' : '#18181b';
         ctx.fillText(serialPart, textX, placed.y);
-        ctx.fillStyle = b.seen ? col : rgba(rgb, 0.7);
+        ctx.fillStyle = visible(b) ? col : rgba(rgb, 0.7);
         ctx.fillText(chPart, textX + serialW, placed.y);
       }
     });

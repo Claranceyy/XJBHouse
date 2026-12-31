@@ -192,13 +192,11 @@ On session-ms-01 the room settles about 27 s in, from the stored room as from no
 the solver still moves the second base about 3 cm over 20 s (a second epoch at 45 s):
 the room solver is the next thing to steady.
 
-## 1.0 and 2.0 stations together (`PulseSorter`, `runtime/mixed_light.hpp`)
+## Base station generation
 
-Off by default, a SteamVR switch: devices in LH1 mode, where they see both kinds, with each 2.0
-station's hits picked out of the LH1 pulses and sent down the LH2 path, the pose helping to decide;
-visits to LH2 mode to time the rotors again; light in LH1 mode weighted by how much it scatters
-(`LighthouseDirect::SetMixedLightScatter`, the only change to what the filter does, 0 unless in use). Off,
-replays are byte for byte as before. `mixed_stations.md` has the design and the numbers.
+The runtime chooses one optical protocol per device. See `runtime/light_mode.cpp`
+for discovery and interference handling. The retired experiment is documented
+in `mixed_stations.md`.
 
 ## A/B switches (environment)
 
@@ -336,7 +334,7 @@ against a copy of the room; the windowed scorer learns each window's room from s
 * **Refused light**: 0.5 s of well-lit frames all refused -> reacquire with the calm
   calibration (`kRefusedLightReset`), instead of the 2 s timeout / running out of bounds.
   Light the filter skips for being late (behind the time the IMU has carried it to) isn't counted:
-  it says nothing about the pose (1.0 + 2.0 light-mode switches, mixed_stations.md).
+  it says nothing about the pose.
 * **Room**: a base is first placed from >= 12 keyframes (`kMinLocateKeyframes`); from one,
   mid-swing, it was 1.3 m off.
 * **Output glide** across a deliberate base switch: the glide clock advances while the

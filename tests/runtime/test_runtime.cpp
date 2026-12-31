@@ -1839,6 +1839,52 @@ double TestClock() { return testNow; }
 
 // Two rooms, a base in each: walking from one into the other moves to it once the first room's
 // base is out of sight, and back again (it stayed in the first room for good).
+TEST(RoomMap, ScopedResetPreservesOtherRoomsAndBacksUpBeforeCommit) {
+  const auto path = ::testing::TempDir() + "lh-layout-" + std::to_string(lh::platform::ProcessId()) + ".json";
+  RoomMap room;
+  room.OnBaseSeen(Config(17), {});
+  room.EstablishOrigin(17, {0., 0.}, 1e-6);
+  auto data = nlohmann::json::parse(room.Serialize());
+  data["rooms"][0]["id"] = "A";
+  auto other = data["rooms"][0];
+  other["id"] = "B";
+  other["bases"][0]["serial"] = 34;
+  data["rooms"].push_back(other);
+  std::ofstream(path) << data.dump();
+  room = RoomMap{};
+  ASSERT_TRUE(room.Load(path));
+  room.OnBaseSeen(Config(17), {});
+  std::string error;
+  const auto before = room.Serialize();
+  EXPECT_FALSE(room.ChangeLayout("current", "B", path, &error));
+  EXPECT_FALSE(room.ChangeLayout("invalid", "A", path, &error));
+  EXPECT_FALSE(room.ChangeLayout("current", "A", path + "/fail", &error));
+  const auto originalFile = ReadFile(path);
+  std::filesystem::create_directory(path + ".tmp");  // backup succeeds, replacement file cannot be opened
+  EXPECT_FALSE(room.ChangeLayout("current", "A", path, &error));
+  EXPECT_EQ(ReadFile(path), originalFile);
+  std::filesystem::remove(path + ".tmp");
+  EXPECT_EQ(room.Serialize(), before);
+  ASSERT_TRUE(room.ChangeLayout("current", "A", path, &error)) << error;
+  RoomMap restart;
+  ASSERT_TRUE(restart.Load(path));
+  auto saved = nlohmann::json::parse(restart.Serialize())["rooms"];
+  ASSERT_EQ(saved.size(), 1u);
+  EXPECT_EQ(saved[0]["id"], "B");
+  restart.OnBaseSeen(Config(34), {});
+  ASSERT_NE(restart.Active(), nullptr);
+  EXPECT_EQ(restart.Active()->id, "B");
+  ASSERT_TRUE(restart.ChangeLayout("restore", "", path, &error)) << error;
+  EXPECT_EQ(nlohmann::json::parse(restart.Serialize())["rooms"].size(), 2u);
+  ASSERT_TRUE(restart.ChangeLayout("all", "", path, &error));
+  EXPECT_TRUE(nlohmann::json::parse(restart.Serialize())["rooms"].empty());
+  ASSERT_TRUE(restart.ChangeLayout("restore", "", path, &error));
+  std::filesystem::remove(path + ".before-reset.json");
+  EXPECT_FALSE(restart.ChangeLayout("restore", "", path, &error));
+  EXPECT_EQ(nlohmann::json::parse(restart.Serialize())["rooms"].size(), 2u);
+  std::filesystem::remove(path);
+}
+
 TEST(RoomMap, MovesToTheRoomWhoseBasesAreInView) {
   const auto dir = std::filesystem::temp_directory_path();
   const auto pid = std::to_string(lh::platform::ProcessId());
@@ -2205,13 +2251,16 @@ struct MsReplay {
   SessionSnapshot snapshot;
   std::vector<std::pair<double, bool>> valid;  // (t, valid) of one device, 100 Hz
 };
-MsReplay MsRun(const std::string& capture, const std::string& only, double to, bool mixedLight = false) {
+MsReplay MsRun(const std::string& capture, const std::string& only, double to, bool legacyOptions = false) {
   const auto trace = (std::filesystem::temp_directory_path() / ("lh-test-ms-" + std::to_string(lh::platform::ProcessId()) + ".jsonl")).string();
   SessionOptions options;
   options.replayPath = capture;
   options.replayRealtime = false;
   options.replayTo = to;
-  options.mixedLight.enabled = mixedLight;
+  if (legacyOptions) {
+    options.mixedLight.enabled = true;
+    options.replayMixedSwitch = {0.1, 0.2};
+  }
   if (!only.empty()) options.replayOnly = {only};
   options.saveRoomMap = false;
   options.roomMapPath = (std::filesystem::temp_directory_path() / ("lh-test-ms-room-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
@@ -2266,10 +2315,9 @@ TEST(MultiStation, DetectsDecodesAndTracks) {
   EXPECT_GT(ok, 0.95 * n) << ok << "/" << n;
 }
 
-// The 1.0 + 2.0 switch on in a room with no 2.0 station (lhbs multi-station, whose SteamVR
-// database has a 2.0 station of another room): never in use, not even before the room is known,
-// so multi-station detection and tracking are as with it off (DetectsDecodesAndTracks).
-TEST(MixedLight, NeverInUseInARoomWithout2Point0Stations) {
+// An older client may still request the removed experiment. LH1 multi-station
+// detection must work even when the saved database contains a 2.0 station.
+TEST(LightMode, LegacyClientDoesNotDisruptLh1MultiStation) {
   const std::string capture = TestCapture("ms-a/input.lhraw");
   if (!std::filesystem::exists(capture)) GTEST_SKIP();
   const auto r = MsRun(capture, "LHR-13DA81D1", 40, true);
@@ -2282,12 +2330,11 @@ TEST(MixedLight, NeverInUseInARoomWithout2Point0Stations) {
   EXPECT_GT(ok, 0.95 * n) << ok << "/" << n;
 }
 
-// In a 2.0 room it's in use, and LH2 light alone (the recording's mode) tracks as before.
-TEST(MixedLight, InUseWith2Point0StationsAndLh2LightStillTracks) {
+TEST(LightMode, LegacyClientDoesNotEnableMixingInLh2Room) {
   const std::string capture = TestCapture("lh2-one-controller/input.lhraw");
   if (!std::filesystem::exists(capture)) GTEST_SKIP();
   const auto r = MsRun(capture, "", 0, true);
-  EXPECT_TRUE(MsHasEvent(r, "1.0 + 2.0 base stations together: in use"));
+  EXPECT_FALSE(MsHasEvent(r, "1.0 + 2.0 base stations together: in use"));
   ASSERT_FALSE(r.valid.empty());
   const double start = r.valid.front().first;
   int n = 0, ok = 0;
@@ -2400,49 +2447,29 @@ TEST_P(Lh2Regression, TracksEveryDeviceWithoutJumps) {
 INSTANTIATE_TEST_SUITE_P(Bundled, Lh2Regression, ::testing::Values("lh2-one-controller", "lh2-five-devices"));
 #endif  // LH_TEST_USB
 
-namespace {
-lh::MixedLightOptions MixedFromSettings(const std::string& text, bool cliOn = false) {
+TEST(LightMode, LegacySettingsAndClientRequestsAreIgnored) {
   const auto path = (std::filesystem::temp_directory_path() /
-                     ("lh-test-mixed-settings-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
-  { std::ofstream(path) << text; }
-  SessionOptions options;
-  options.replayPath = "no-such-capture.lhraw";  // Start reads the settings, then fails to open it
-  options.settingsPath = path;
-  options.mixedLight.enabled = cliOn;
-  auto session = Session::Create(options);
-  std::string error;
-  session->Start(&error);
-  const auto mixed = session->MixedLight();
-  session->Stop();
-  session.reset();
+                     ("lh-test-light-settings-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  for (const char* value : {"true", R"({"enabled":true,"preferLh2":true,"scout":true})",
+                            R"({"enabled":"invalid"})", "1"}) {
+    SCOPED_TRACE(value);
+    const std::string text = std::string(R"({"mixedLight":)") + value + R"(,"hideLostDevices":true})";
+    { std::ofstream(path) << text; }
+    SessionOptions options;
+    options.replayPath = "no-such-capture.lhraw";  // Start reads settings before opening the replay.
+    options.settingsPath = path;
+    auto session = Session::Create(options);
+    std::string error;
+    session->Start(&error);
+    EXPECT_TRUE(session->HideLostDevices()) << "Legacy settings must not interrupt other settings";
+    EXPECT_FALSE(session->MixedLight().enabled);
+    lh::MixedLightOptions legacy;
+    legacy.enabled = true;
+    session->SetMixedLight(legacy);
+    EXPECT_FALSE(session->MixedLight().enabled);
+    session->Stop();
+  }
   std::filesystem::remove(path);
-  return mixed;
-}
-}  // namespace
-
-TEST(MixedLight, SettingsFileTurnsItOnWithItsOptions) {
-  const auto m = MixedFromSettings(R"({"mixedLight": {"enabled": true, "trackers": false, "scout": false}})");
-  EXPECT_TRUE(m.enabled);
-  EXPECT_TRUE(m.controllers);
-  EXPECT_FALSE(m.trackers);
-  EXPECT_FALSE(m.scout);
-  EXPECT_FALSE(m.preferLh2) << "LH1 mode once the rotors are known, unless asked";
-  EXPECT_TRUE(MixedFromSettings(R"({"mixedLight": {"enabled": true, "preferLh2": true}})").preferLh2);
-}
-
-TEST(MixedLight, SettingsFileAcceptsABool) {
-  EXPECT_TRUE(MixedFromSettings(R"({"mixedLight": true})").enabled);
-  EXPECT_FALSE(MixedFromSettings(R"({"mixedLight": false})").enabled);
-  EXPECT_FALSE(MixedFromSettings(R"({})").enabled);
-}
-
-TEST(MixedLight, ABadValueLeavesItOff) {
-  EXPECT_FALSE(MixedFromSettings(R"({"mixedLight": {"enabled": "yes"}})").enabled);
-  EXPECT_FALSE(MixedFromSettings(R"({"mixedLight": 1})").enabled);
-}
-
-TEST(MixedLight, TheCommandLineWins) {
-  EXPECT_TRUE(MixedFromSettings(R"({"mixedLight": false})", true).enabled);
 }
 
 // A room learned before device model scales were applied (no "modelScale") keeps its

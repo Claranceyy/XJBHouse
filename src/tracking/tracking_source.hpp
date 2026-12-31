@@ -4,14 +4,12 @@
 #pragma once
 
 #include <deque>
-#include <memory>
 #include <mutex>
 
 #include "lh/types.hpp"
 #include "tracking/disambiguator_multi.hpp"
 #include "tracking/disambiguator_sob.hpp"
 #include "tracking/disambiguator_tdm.hpp"
-#include "tracking/pulse_sorter.hpp"
 
 namespace lh {
 
@@ -45,21 +43,6 @@ class TrackingSource {
   void SetKnownSobChannels(const std::map<int, std::pair<BaseConfig, BaseDynamicState>>& channels,
                            std::bitset<sob::kChannels> blocked = {});
 
-  // Not stock, for rooms with both kinds of base station (ai/driver/mixed_stations.md): LH1
-  // pulses from 2.0 stations go down the LH2 path (PulseSorter), the rest down the LH1 path as
-  // usual. Off by default. learn: the sorter learns rotors from LH2 words, sorting nothing yet, so
-  // it's ready when sorting starts. sort: LH1 pulses are sorted too (and it learns), and lhbs
-  // multi-station detection waits (LH_MULTISTATION=on still forces it).
-  void SetSorting(bool learn, bool sort);
-  bool Sorting() const;  // sort
-  // Lets the tracker's pose help decide whose each pulse is, while sorting.
-  void SetPoseView(PulseSorter::PoseView view);
-  // The sorter's rotors; none without a sorter.
-  std::vector<PulseSorter::RotorState> Rotors(double now) const;
-  // The scout (runtime/mixed_light.hpp), under the source's lock: PulseSorter::RecentPeriod and
-  // SetDrift. Without a sorter, no period and nothing to set.
-  bool RecentPeriod(int channel, double now, double* period) const;
-  void SetRotorDrift(int channel, double drift);
   // The base on an LH2 channel, 0 while it isn't known.
   uint32_t ChannelSerial(int channel) const;
 
@@ -73,18 +56,11 @@ class TrackingSource {
   mutable std::mutex mutex_;
   bool inferSensorType_ = true;
   tdm::TdmDisambiguator tdm_;
-  const tdm::MultiDisambiguator::Mode multiMode_;  // LH_MULTISTATION
   // Runs beside the stock disambiguator; takes over once it detects lhbs multi mode.
   tdm::MultiDisambiguator multi_;
   // LH2 light; a device reports either LH1 pulses or LH2 words (its light mode).
   sob::SobDisambiguator sob_;
-  // SetSorting. While it sorts, multi_ waits, as it was off for every test of this: a lone stock
-  // 1.0 station passed for an lhbs multi-station layout there (ai/driver/mixed_stations.md).
-  std::unique_ptr<PulseSorter> sorter_;  // learning, and sorting if sorting_
-  bool sorting_ = false;
-  PulseSorter::PoseView poseView_;
-  std::deque<OpticalFrame> pendingLh1_;  // LH1 frames waiting for older LH2 frames
-  bool UseMulti() const { return multi_.Active() && (!sorting_ || multiMode_ == tdm::MultiDisambiguator::Mode::On); }
+  bool UseMulti() const { return multi_.Active(); }
   std::deque<QueuedImu> imu_;
   double latestImuTime_ = 0;
   double lastPulseImuTime_ = 0;

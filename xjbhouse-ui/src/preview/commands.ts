@@ -323,6 +323,7 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
       const target = [d, ...st.extraDongles].find(x => x.serial === params.serial);
       const slot = target?.slots.find(s => s.slot === params.slot);
       if (!target || !slot?.active) throw new Error('Slot is offline');
+      if (params.expectedPairId && params.expectedPairId !== slot.pairId) throw new Error('Binding changed');
       if (slot.serial) mockPowerOff(st, slot.serial);
       else {
         slot.active = false;
@@ -637,7 +638,7 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
 
     case 'installer.install': {
       st.installer.installed = true;
-      st.installer.installedVersion = '1.3.7.01';
+      st.installer.installedVersion = '1.3.8';
       st.installer.driverOutdated = false;
       st.installer.replaced = false;
       st.installer.driverRepairRequired = false;
@@ -650,7 +651,7 @@ export function mockBridgeInvoke<T>(method: string, params: Record<string, unkno
         logs: [
           `目标目录: ${st.installer.steamvrRoot}`,
           '已校验原厂驱动备份 (driver_lighthouse.stock.dll)',
-          '已写入 XJBHouse 驱动 v1.3.7.01 并同步配置文件',
+          '已写入 XJBHouse 驱动 v1.3.8 并同步配置文件',
         ],
         status,
       } as unknown as T;
@@ -1759,7 +1760,8 @@ export function mockHandleTelemetryCmd(command: Record<string, unknown>): number
       text: `已执行校准指令 (${String(command.action ?? 'floorControllers')})`,
     });
     return 1;
-  } else if (command.cmd === 'resetRoom') {
+  } else if (command.cmd === 'roomLayout' || command.cmd === 'resetRoom') {
+    if (command.action === 'current' && command.room !== st.telemetry.room.id) throw new Error('房间已切换');
     st.telemetry.room.resets += 1;
     st.telemetry.room.epoch += 1;
     st.telemetry.room.settleSigma = 0.0011;
@@ -1770,24 +1772,16 @@ export function mockHandleTelemetryCmd(command: Record<string, unknown>): number
       serial: st.telemetry.room.id,
       text: `已重置房间几何（当前 epoch #${st.telemetry.room.epoch}）`,
     });
-  } else if (command.cmd === 'saveRecent') {
-    emitWebEvent('xjb://telemetry-log', {
-      type: 'log',
-      t: Date.now() / 1000,
-      level: 'info',
-      serial: 'Recorder',
-      text: '已导出模拟追踪回放至 C:\\Users\\demo\\AppData\\Local\\XJBHouse\\captures\\recent.lhc',
-    });
-    return 1;
-  } else if (command.cmd === 'saveReport') {
-    emitWebEvent('xjb://telemetry-log', {
-      type: 'log',
-      t: Date.now() / 1000,
-      level: 'info',
-      serial: 'Diagnostics',
-      text: '已生成模拟诊断包 C:\\Users\\demo\\AppData\\Local\\XJBHouse\\reports\\xjb-diag-preview.zip',
-    });
-    return 1;
+  } else if (command.cmd === 'saveRecent' || command.cmd === 'saveReport') {
+    const settings = st.telemetry.settings!;
+    if (settings.reportBusy) throw new Error('正在生成报告…');
+    settings.reportBusy = true;
+    window.setTimeout(() => {
+      settings.reportBusy = false;
+      const count = Number((settings.report as {count:number})?.count ?? 0) + 1;
+      settings.report = {count, path:'openhouse-report-preview-'+count+'.zip',error:''};
+      emitWebEvent('xjb://telemetry-state', cloneMockTelemetry(st.telemetry));
+    },700);
   } else if (command.cmd === 'powerOff') {
     const device = st.telemetry.devices.find(d => d.serial === command.serial);
     if (!device?.connected || !device.enabled || !['tracker', 'controller'].includes(device.role)) {

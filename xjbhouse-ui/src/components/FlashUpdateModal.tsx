@@ -48,7 +48,7 @@ import {
 } from './BoardBootloaderGuide';
 import { HBadge, HButton, HCollapse, HSegmented, HSelect, HSwitchRow } from './ui';
 
-import { otaCommandTarget, type OtaItem } from '../lib/otaBatch';
+import { otaCommandTarget, retryOtaItems, type OtaItem, type RetryNote } from '../lib/otaBatch';
 import { OtaBatchList } from './OtaBatchList';
 
 export type FlashTarget =
@@ -292,7 +292,7 @@ function buildSuccessSummary(
 }
 
 export function FlashUpdateModal({
-  target,
+  target: original,
   installerStatus,
   refreshInstallerStatus,
   steamvrRunning,
@@ -307,6 +307,10 @@ export function FlashUpdateModal({
   onJobComplete,
   onClose,
 }: FlashUpdateModalProps) {
+  const [retry, setRetry] = useState<{ source:FlashTarget; next:FlashTarget; notes:RetryNote[] } | null>(null);
+  const target = retry && retry.source === original ? retry.next : original;
+  const [refreshing, setRefreshing] = useState(false);
+  const otaSteps = useRef<JobStatus['otaSteps']>(undefined);
   const open = target !== null;
 
   const [phase, setPhase] = useState<ModalPhase>('preflight');
@@ -363,7 +367,7 @@ export function FlashUpdateModal({
   const effectiveSteamvrRoot = effectiveStatus?.steamvrRoot ?? '';
   const effectiveSteamvrRootRef = useRef(effectiveSteamvrRoot);
   effectiveSteamvrRootRef.current = effectiveSteamvrRoot;
-  const effectiveAppVersion = appVersion || effectiveStatus?.version || '1.3.7.01';
+  const effectiveAppVersion = appVersion || effectiveStatus?.version || '1.3.8';
   const effectiveAppVersionRef = useRef(effectiveAppVersion);
   effectiveAppVersionRef.current = effectiveAppVersion;
 
@@ -432,6 +436,10 @@ export function FlashUpdateModal({
   useEffect(() => {
     if (!target) {
       prevTargetKeyRef.current = '';
+      activeRunIdRef.current++;
+      setRetry(null);
+      setRefreshing(false);
+      otaSteps.current = undefined;
       startInFlightRef.current = false;
       onBusyChangeRef.current?.(false);
       return;
@@ -744,7 +752,7 @@ export function FlashUpdateModal({
       return { ok: true, steamvrRoot: baseRoot };
     }
 
-    const curAppVer = effectiveAppVersionRef.current || st.version || '1.3.7.01';
+    const curAppVer = effectiveAppVersionRef.current || st.version || '1.3.8';
     if (!isInstalledDriverOutdated(st, curAppVer)) {
       return { ok: true, steamvrRoot: baseRoot };
     }
@@ -847,6 +855,7 @@ export function FlashUpdateModal({
       const result = await hardwareJobs.run(() => callBridge<JobStatus>(method, params), showJob);
       if (!mountedRef.current || activeRunIdRef.current !== runId) return;
       const snap = method === 'firmware.flash_wired' ? wiredResult(result, params) : result;
+      if (method === 'firmware.flash_ota_batch') otaSteps.current = snap.otaSteps;
       showJob(snap);
       appendLocalLogs(snap.ok ? 'info' : 'error', snap.logs);
       const curTarget = target;
@@ -1031,7 +1040,30 @@ export function FlashUpdateModal({
     }
   };
 
-  const handleRetry = () => {
+  const handleRetry = async () => {
+    if (refreshing || !target || !original) return;
+    if (target.kind === 'otaBatch') {
+      const token = activeRunIdRef.current;
+      setRefreshing(true);
+      try {
+        if (hardwareJobs.busy) throw new Error(JOB_BUSY);
+        const live = await callBridge<{ dongles: BridgeDongle[]; wiredPair: string[]; paused?: boolean }>(
+          'dongles.snapshot',
+          { ensureActive: true, driverOnline: telemetryConnected },
+        );
+        if (!mountedRef.current || token !== activeRunIdRef.current) return;
+        if (live.paused || !Array.isArray(live.dongles) || !Array.isArray(live.wiredPair))
+          throw new Error(tr('无法刷新接收器，请稍后重试'));
+        const { items, notes } = retryOtaItems(target.items, otaSteps.current, live.dongles, live.wiredPair);
+        otaSteps.current = undefined;
+        setRetry({ source: original, next: { kind: 'otaBatch', items }, notes });
+      } catch (e) {
+        if (mountedRef.current && token === activeRunIdRef.current) setErrorText(formatBridgeError(e));
+        return;
+      } finally {
+        if (mountedRef.current && token === activeRunIdRef.current) setRefreshing(false);
+      }
+    }
     setPhase('preflight');
     setProgress(0);
     setStageText('');
@@ -1538,7 +1570,15 @@ export function FlashUpdateModal({
                 )}
 
                 {/* Kind-Specific Preflight Controls */}
-                {target.kind === 'otaBatch' && <OtaBatchList items={target.items} />}
+                {target.kind === 'otaBatch' && <>
+                  {retry && retry.source === original && retry.notes.length > 0 && (
+                    <div className="glass-well space-y-1 rounded-lg p-3 text-xs text-zinc-800 dark:text-zinc-200">
+                      <strong>{tr('重新核对结果')}</strong>
+                      {retry.notes.map(({label,reason},i) => <div key={i}>{label} · {tr(reason)}</div>)}
+                    </div>
+                  )}
+                  <OtaBatchList items={target.items} />
+                </>}
 
                 {target.kind === 'dongle' && (
                   <div className="glass-well space-y-2.5 rounded-xl p-3.5">
@@ -2014,7 +2054,7 @@ export function FlashUpdateModal({
                   <HButton variant="secondary" size="sm" onClick={onClose}>
                     {tr('关闭')}
                   </HButton>
-                  <HButton variant="primary" size="sm" onClick={handleRetry}>
+                  <HButton variant="primary" size="sm" disabled={refreshing} onClick={handleRetry}>
                     <ArrowPathIcon className="size-3.5" />
                     {tr('重试')}
                   </HButton>

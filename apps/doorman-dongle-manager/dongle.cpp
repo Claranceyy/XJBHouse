@@ -1439,12 +1439,25 @@ void Dongle::Forget(int slot, Done done, const std::string& expectedPairId) {
   }, done);
 }
 
-void Dongle::PowerOff(int slot, Done done) {
+void Dongle::PowerOff(int slot, Done done, std::string expectedPairId) {
   if (slot < 0 || slot >= kSlots) {
     if (done) done(false, "invalid slot index");
     return;
   }
   Queue([=, this] {
+    if (!expectedPairId.empty()) {
+      const uint8_t first = uint8_t(slot / 6 * 6);
+      Reply reply;
+      if (!Command(kSlotsCmd, &first, 1, &reply) || (reply.data[60] & 1)) {
+        if (done) done(false, "无法确认接收器槽位，已取消关机");
+        return;
+      }
+      const uint8_t* entry = reply.data.data() + 10 * (slot - first);
+      if (!entry[0] || Hex(entry + 2, 8) != expectedPairId) {
+        if (done) done(false, "接收器绑定已变化，已取消关机");
+        return;
+      }
+    }
     const uint8_t a[2 + 7] = {uint8_t(slot), 7, 'P', 0x9f, 4, 'o', 'f', 'f', '!'};
     const bool ok = Command(kDown, a, sizeof a, nullptr);
     if (done) done(ok, ok ? "Power off sent to slot " + std::to_string(slot) : "the dongle didn't answer");

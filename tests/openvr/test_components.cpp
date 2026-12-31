@@ -1121,7 +1121,6 @@ struct PairingSession : lh::Session {
   void SetDeviceEnabled(const std::string&, bool) override {}
   void SetDeviceImuDisabled(const std::string&, bool) override {}
   void SetOutputTuning(double, double, bool) override {}
-  void SetMixedLight(const lh::MixedLightOptions&) override {}
   std::vector<Receiver> Receivers() const override { return receivers; }
   bool SetReceiverName(const std::string&, const std::string&) override { return false; }
   bool SetPairing(const std::string& receiver, double seconds) override {

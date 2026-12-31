@@ -42,8 +42,7 @@ constexpr double kTickSeconds = 1.0 / 48e6;  // 0x1a96f0
 class SobDisambiguator {
  public:
   void OnBeamWord(double t, int channel, int ootxBit, int generation);
-  // sorted: a hit PulseSorter picked out of LH1 pulses; its samples get kSampleSorted.
-  void OnSensorWord(double t, int channel, int sensor, bool sorted = false);
+  void OnSensorWord(double t, int channel, int sensor);
   // Emits revolutions whose next beam word is overdue (call with the latest device time).
   void Advance(double t);
   void Reset();
@@ -61,10 +60,6 @@ class SobDisambiguator {
     return channel >= 0 && channel < kChannels && !blocked_[size_t(channel)] ? channels_[size_t(channel)].serial : 0;
   }
   bool PopFrame(OpticalFrame* out);
-  // For merging with LH1 frames, since the filter drops a frame older than the last it used:
-  // the oldest queued frame's first hit, and the time no older frame can still be built before.
-  bool OldestFrameTime(double* t) const;
-  double SettledUpTo() const;
   bool PopBaseConfig(BaseConfig* cfg, BaseDynamicState* dyn);
   bool PopLog(std::string* out);
 
@@ -72,7 +67,6 @@ class SobDisambiguator {
   struct Hit {
     double time;
     int sensor;
-    bool sorted = false;
   };
   struct Channel {
     bool seen = false;

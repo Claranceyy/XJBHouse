@@ -1,5 +1,5 @@
 #include "device_tracker.hpp"
-#include "mixed_light.hpp"
+#include "light_mode.hpp"
 
 #include "tracking/lighthouse_model.hpp"
 
@@ -88,8 +88,6 @@ DeviceTracker::DeviceTracker(std::string id, TrackedObjectModel model, RoomMap* 
     : id_(std::move(id)), model_(std::move(model)), room_(room), role_(role), source_(model_.sensorType, {}, !model_.sensorTypeKnown) {
   imuModel_ = std::make_shared<const TrackedObjectModel>(model_.InImuFrame());
   ResetFilter();
-  // While LH1 pulses are being sorted (1.0 and 2.0 stations together), the pose helps.
-  source_.SetPoseView([this](int sensor, double t, ExpectedHit* out) { return filter_->ExpectedHits(sensor, t, out); });
 }
 
 void DeviceTracker::SetImuDisabled(bool on) {
@@ -148,7 +146,6 @@ void DeviceTracker::ResetFilter() {
   calibratedAt_ = 0;
   ApplyFilterMode();
   filter_->SetImuDisabled(imuDisabled_);
-  filter_->SetMixedLightScatter(mixedScatter_[0], mixedScatter_[1], mixedScatter_[2], mixedScatter_[3]);
   for (const auto& [serial, base] : bases_) filter_->OnBaseConfig(base.first, base.second);
   roomRevision_ = ~uint64_t{0};
   calibratedLogged_ = false;
@@ -262,13 +259,10 @@ void DeviceTracker::DropForeignSweeps(OpticalFrame* f) {
     const OpticalSample& s = f->samples[i];
     runtime::SweepSample x;
     x.time = s.time;
-    ExpectedHit expected[PulseSorter::kMaxExpected];
-    const int n = filter_->ExpectedHits(s.sensor, s.time + 0.5 * s.width, expected);
-    for (int k = 0; k < n; ++k)
-      if (!expected[k].lh2 && expected[k].base == f->baseSerial && expected[k].axis == f->axis) {
-        x.residual = std::remainder(s.angle - expected[k].angle, kTwoPi);
-        x.judged = true;
-      }
+    if (const auto angle = filter_->ExpectedLh1Angle(f->baseSerial, f->axis, s.sensor, s.time + 0.5 * s.width)) {
+      x.residual = std::remainder(s.angle - *angle, kTwoPi);
+      x.judged = true;
+    }
     sweep.push_back(x);
   }
   const std::vector<bool> drop = runtime::ForeignSweeps(sweep);
@@ -282,44 +276,15 @@ void DeviceTracker::DropForeignSweeps(OpticalFrame* f) {
   for (size_t i = 0; i < f->samples.size(); ++i)
     if (!dropSample[i]) kept.push_back(f->samples[i]);
   f->samples = std::move(kept);
-  foreignSweepSamples_ += dropped;
 }
 
-void DeviceTracker::HandleFrame(const OpticalFrame& incoming) {
-  if (room_->Conflicted(incoming.baseSerial)) return;
-  // Not stock (runtime/rotor_reference.hpp): sorted 2.0 hits less their rotor's offset, where a device in
-  // LH2 mode measures it at that moment.
-  OpticalFrame referenced;
-  const OpticalFrame* in = &incoming;
-  if (incoming.baseSerial &&
-      std::any_of(incoming.samples.begin(), incoming.samples.end(), [](const OpticalSample& s) { return (s.flags2 & kSampleSorted) != 0; })) {
-    ++sortedFrames_;
-    double time = std::numeric_limits<double>::infinity();
-    for (const auto& s : incoming.samples) time = std::min(time, s.time + 0.5 * s.width);
-    double radians = 0;
-    if (rotorOffset_ && rotorOffset_(incoming.baseSerial, time, &radians)) {
-      referenced = incoming;
-      for (auto& s : referenced.samples)
-        if (s.flags2 & kSampleSorted) {
-          s.angle -= radians;
-          s.flags2 |= kSampleReferenced;
-        }
-      in = &referenced;
-      ++referencedFrames_;
-    }
-    if (sortedFrames_ % 6000 == 0 && referencedFrames_ > 0) {
-      char text[112];
-      std::snprintf(text, sizeof text, "rotor reference: %.0f %% of %llu frames of sorted hits corrected so far",
-                    100.0 * double(referencedFrames_) / double(sortedFrames_), static_cast<unsigned long long>(sortedFrames_));
-      Log(text);
-    }
-  }
-  const OpticalFrame& original = *in;
+void DeviceTracker::HandleFrame(const OpticalFrame& original) {
+  if (room_->Conflicted(original.baseSerial)) return;
   // A 1.0 frame (only those have a sync width class) while 2.0 light is about: 2.0 sweeps out first, while
   // the device turns slowly enough for its pose to judge them (runtime::kSweepMaxTurn).
   OpticalFrame checked;
   const auto& x = filter_->Filter().x;
-  const bool check = lh1SweepCheck_ && original.nominalSyncWidth > 0 && filter_->Bootstrapped() &&
+  const bool check = lh2LightPresent_ && original.nominalSyncWidth > 0 && filter_->Bootstrapped() &&
                      Eigen::Vector3d(x[13], x[14], x[15]).norm() < runtime::kSweepMaxTurn;
   if (check) {
     checked = original;
@@ -468,20 +433,15 @@ void DeviceTracker::HandleFrame(const OpticalFrame& incoming) {
 
 void DeviceTracker::CollectKeyframe(const OpticalFrame& frame) {
   if (imuDisabled_ || !filter_->Bootstrapped() || frame.baseSerial == 0) { frameBuffer_.clear(); return; }
-  // An LH1 frame (only those have a sync width class) whose light may hold unsorted 2.0 sweeps.
-  if (frame.nominalSyncWidth > 0 && !lh1Keyframes_) { frameBuffer_.clear(); return; }
+  // A 1.0 frame can include stray 2.0 sweeps, even from an unidentified station.
+  if (frame.nominalSyncWidth > 0 && lh2LightPresent_) { frameBuffer_.clear(); return; }
   const auto& f = filter_->Filter();
   const uint32_t primary = filter_->BaseSerial(0);
-  // Light in the filter lately. Mixing light (both kinds together), measured from this frame's own time, not
-  // the newest IMU sample's: the sorted light comes ~65 ms behind the IMU (held back for the 2.0 stations'
-  // batched reports), so no keyframe was ever taken of it, and a 1.0 station too weakly seen to bootstrap on,
-  // which only the room solver could place, never was (four 2.0 stations and two 1.0: the second 1.0 one).
-  // 2.0 light alone comes as late: measured the same way, or a 2.0 room's solver never got a keyframe, its bases
-  // were placed only by one device's filter at a time (live: one locked 25 cm off, its light refused by every
-  // device; bases called off stuck at 141 mm for good, waiting on solves that never came).
+  // Batched LH2 reports can arrive well behind the IMU. Judge freshness at
+  // the frame's own time so the room solver still gets keyframes.
   double frameAt = frame.syncTime;
   for (const auto& s : frame.samples) frameAt = std::min(frameAt > 0 ? frameAt : s.time, s.time);
-  const bool late = mixedScatter_[0] > 0 || (frame.nominalSyncWidth == 0 && !lh2KeyframesOff_);
+  const bool late = frame.nominalSyncWidth == 0 && !lh2KeyframesOff_;
   const double lightAt = late ? frameAt : Now();
   if (f.updateCount < 110 || std::abs(lightAt - filter_->LastOpticalTime()) > 0.05) { frameBuffer_.clear(); return; }
   if (!frameBuffer_.empty() && frameBuffer_.back().primary != primary) frameBuffer_.clear();
@@ -525,16 +485,6 @@ void DeviceTracker::CollectKeyframe(const OpticalFrame& frame) {
   int complete = 0;
   for (const auto& [base, h] : hits) complete += h[0] >= 4 && h[1] >= 4;
   if (complete < 2) return;
-  // Mixing, only to place a base the room hasn't yet: refining placed ones on this light moved a well-placed
-  // 1.0 station 7 cm and called it knocked (its light then refused by every device, 24 cm off).
-  if (mixedScatter_[0] > 0) {
-    bool unplaced = false;
-    // Or one the room has stopped trusting for a while (RoomMap::Stuck: relearning, or called off at 141 mm): only
-    // a solve places it again, and without one it stayed unlearned for good (a user's 2.0 station, every session).
-    for (const auto& [base, h] : hits)
-      unplaced |= h[0] >= 4 && h[1] >= 4 && (!room_->Base(base) || room_->Stuck(base));
-    if (!unplaced) return;
-  }
   const Eigen::Vector3d v(f.x[3], f.x[4], f.x[5]), w(f.x[13], f.x[14], f.x[15]);
   // Very fast motion makes the per-sample poses less certain than the samples.
   if (filter_->Time() - lastKeyframe_ < 0.1 || v.norm() > 2.0 || w.norm() > 6.0) return;

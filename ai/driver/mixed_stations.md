@@ -1,9 +1,8 @@
-# 1.0 and 2.0 base stations together
+# Retired experiment with 1.0 and 2.0 base stations
 
-Not stock. Off by default: "Enable Mixed Basestations (1.0 and 2.0 together, EXPERIMENTAL, might change the room map)", at the end of the SteamVR
-settings page (`driver_openhouse/mixedLight`), `MixedLightOptions` in `lh/session.hpp`, `lhtool session
-... --mixed-light` for replays. Off, or with no 2.0 station known, every device is on the usual
-light-mode choice (`Session::UpdateLightMode`) with no sorter: the output is the same as without this code.
+> These are historical measurements and design notes. The driver no longer
+> combines generations. Old settings and API requests have no effect.
+> See `src/runtime/light_mode.cpp` for current protocol selection.
 
 Built and tested in one room: one stock 1.0 station (channel A, no sync cable), three 2.0 stations, a
 Bigscreen Beyond (wired) and two Index controllers. One person's hands, so treat numbers as first readings.

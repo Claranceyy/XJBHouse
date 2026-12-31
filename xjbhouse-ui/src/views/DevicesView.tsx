@@ -1,9 +1,10 @@
+import { TrackerHealth } from '../components/TrackingTools';
 import { tr, msg, joinNames } from '../i18n';
 import { ControlHelp } from '../components/ControlHelp';
 import { DoormanPairButton, pairingLabel, type PairingControls } from '../components/DoormanPairing';
 import { StockPairControl } from '../components/StockPairControl';
 import { collectOtaItems } from '../lib/otaBatch';
-import { collectPowerOffTargets, powerOffDevices } from '../lib/devicePower';
+import { collectPowerOffTargets, powerOffDevices, identifyTargets, powerResults, type PowerTicket } from '../lib/devicePower';
 import { BodyBindingsWriter, loadSharedBodyMap } from '../bodyMap';
 import { WiredRelayControls } from '../components/WiredRelayControls';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -24,6 +25,7 @@ import {
 } from '@heroicons/react/20/solid';
 import {
   callBridge,
+  getTelemetrySnapshot,
   detectRunningStreamers,
   hardwareJobs,
   sendTelemetryCmd,
@@ -408,6 +410,7 @@ interface DragPayload {
 }
 
 export function DevicesView({
+  health,
   receiverListReady,
   pairing,
   wiredPair,
@@ -432,6 +435,7 @@ export function DevicesView({
   onFlashModalStateChange,
 }: {
   isDark: boolean;
+  health: import('../lib/trackingMonitor').Health[];
   dongles: BridgeDongle[];
   wiredPair: string[];
   receiverListReady: boolean;
@@ -1219,24 +1223,113 @@ export function DevicesView({
     );
   }, [dongles, liveState?.devices, liveState?.receivers]);
 
+  const trackerLabels = useMemo(() => {
+    const labels = new Map<string, string>();
+    for (const [id, name] of Object.entries(liveState?.settings?.trackerNames ?? {})) {
+      if (typeof name === 'string' && name.trim()) labels.set(id, name);
+    }
+    for (const d of viewDongles)
+      for (const s of d.slots) {
+        if (s.used && s.serial && s.nickname) labels.set(s.serial, s.nickname);
+      }
+    return labels;
+  }, [viewDongles, liveState?.settings?.trackerNames]);
   const [poweringOff, setPoweringOff] = useState(false);
   const powerTargets = useMemo(
     () => collectPowerOffTargets(viewDongles, telemetryConnected ? liveState : null),
     [viewDongles, telemetryConnected, liveState],
   );
   const powerBlocked = poweringOff || flashRunning || pairing.snapshot.blocked || hardwareJobs.busy;
-  const powerOffAll = async () => {
-    if (powerBlocked || hardwareJobs.busy || !powerTargets.length) return;
+  const [powerSummary, setPowerSummary] = useState<ReturnType<typeof powerResults> | null>(null);
+  const [checkingPower, setCheckingPower] = useState(false);
+  const powerRun = useRef(0);
+  const sendLock = useRef(false);
+  const latestPower = useRef({ flashRunning, pairing, viewDongles, telemetryConnected });
+  latestPower.current = { flashRunning, pairing, viewDongles, telemetryConnected };
+  const powerTimer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      powerRun.current++;
+      if (powerTimer.current !== null) window.clearTimeout(powerTimer.current);
+    },
+    [],
+  );
+  const verifyPower = async (tickets: PowerTicket[], after: number | undefined) => {
+    const direct = tickets.some((t) => 'receiver' in t.target);
+    const [snap, usb] = await Promise.all([
+      getTelemetrySnapshot().catch(() => null),
+      direct && !hardwareJobs.busy && !latestPower.current.flashRunning
+        ? callBridge<{ dongles: BridgeDongle[]; paused?: boolean }>('dongles.snapshot', {
+            driverOnline: latestPower.current.telemetryConnected,
+            ensureActive: true,
+          }).catch(() => null)
+        : null,
+    ]);
+    const fresh =
+      snap?.connected && snap.state && (after === undefined || snap.state.t > after) ? snap.state : null;
+    const directData =
+      usb && !usb.paused && (!latestPower.current.telemetryConnected || fresh) ? usb.dongles : null;
+    return powerResults(tickets, direct ? directData : latestPower.current.viewDongles, fresh);
+  };
+  const powerOffAll = async (retry?: PowerTicket[]) => {
+    if (sendLock.current || powerBlocked || hardwareJobs.busy || (!retry && !powerTargets.length)) return;
+    const run = ++powerRun.current;
+    sendLock.current = true;
     setPoweringOff(true);
+    setCheckingPower(false);
+    setPowerSummary(null);
+    const initial = telemetryConnected ? liveState : null;
+    const names = Object.fromEntries(trackerLabels);
+    const updating = (initial?.receivers ?? [])
+      .filter((r) => r.update && !['none', 'done', 'failed'].includes(r.update))
+      .map((r) =>
+        typeof r.connected === 'string' && r.connected ? names[r.connected] || r.connected : r.serial,
+      );
     try {
-      const { sent, failed } = await powerOffDevices(powerTargets, sendTelemetryCmd, callBridge);
+      const check = retry && (await verifyPower(retry, undefined));
+      if (
+        !mountedRef.current ||
+        run !== powerRun.current ||
+        latestPower.current.flashRunning ||
+        latestPower.current.pairing.snapshot.blocked ||
+        hardwareJobs.busy
+      )
+        return;
+      const tickets = check ? check.online : identifyTargets(powerTargets, viewDongles, names);
+      if (!tickets.length) {
+        if (check) setPowerSummary(check);
+        return;
+      }
+      const { sent, failed } = await powerOffDevices(
+        tickets.map((t) => t.target),
+        sendTelemetryCmd,
+        callBridge,
+      );
+      if (!mountedRef.current || run !== powerRun.current) return;
       if (failed.length) {
-        toast(msg('已向 {0} 台设备发送关机指令，{1} 台未确认（{2}）', sent, failed.length, joinNames(failed)), true);
+        toast(
+          msg('已向 {0} 台设备发送关机指令，{1} 台未确认（{2}）', sent, failed.length, joinNames(failed)),
+          true,
+        );
       } else {
         toast(msg('已向 {0} 台设备发送关机指令', sent));
       }
-      if (powerTargets.some(t => 'receiver' in t)) void refreshDongles();
+      if (tickets.some((t) => 'receiver' in t.target)) void refreshDongles();
+      setCheckingPower(true);
+      if (powerTimer.current !== null) window.clearTimeout(powerTimer.current);
+      powerTimer.current = window.setTimeout(async () => {
+        const result = await verifyPower(tickets, initial?.t);
+        if (!mountedRef.current || run !== powerRun.current) return;
+        if (check) {
+          result.offline.push(...check.offline);
+          result.unknown.push(...check.unknown);
+          result.skipped.push(...check.skipped);
+        } else result.skipped.push(...updating);
+        setPowerSummary(result);
+        setCheckingPower(false);
+      }, 3500);
     } finally {
+      sendLock.current = false;
       if (mountedRef.current) setPoweringOff(false);
     }
   };
@@ -2431,13 +2524,14 @@ export function DevicesView({
                 {tr('拖到左侧人形图，绑定身体部位')}
               </span>
             </div>
+            <TrackerHealth rows={health} names={trackerLabels} />
             <HButton
               variant="danger"
               size="sm"
               className="shrink-0 whitespace-nowrap"
               title={tr('关闭所有接收器上的在线手柄和追踪器，不影响头显和基站')}
               disabled={powerBlocked || !powerTargets.length}
-              onClick={powerOffAll}
+              onClick={() => void powerOffAll()}
             >
               {poweringOff ? <ArrowPathIcon className="size-3.5 animate-spin" /> : <PowerIcon className="size-3.5" />}
               {poweringOff ? tr('正在发送关机指令…') : tr('关闭所有设备')}
@@ -2445,6 +2539,18 @@ export function DevicesView({
             </HButton>
           </div>
 
+          {checkingPower && <div className="mb-2 text-xs text-zinc-600 dark:text-zinc-300" role="status">{tr('正在核对关机结果…')}</div>}
+          {powerSummary && <div role="status" className="glass-well mb-2 space-y-1 rounded-xl p-2 text-xs break-words text-zinc-800 dark:text-zinc-200">
+            <div className="flex flex-wrap items-center gap-2">
+              <span>{tr('已离线')} {powerSummary.offline.length}</span>
+              {powerSummary.online.length > 0 && <HButton size="xs" variant="secondary"
+                disabled={powerBlocked} onClick={()=>void powerOffAll(powerSummary.online)}>{tr('仅重试仍在线设备')}</HButton>}
+              <button className="ml-auto cursor-pointer" aria-label={tr('关闭')} onClick={()=>setPowerSummary(null)}><XMarkIcon className="size-4" /></button>
+            </div>
+            {powerSummary.online.length > 0 && <div className="text-amber-600 dark:text-amber-300">{tr('仍在线')} · {joinNames(powerSummary.online.map(t=>t.label))}</div>}
+            {powerSummary.unknown.length > 0 && <div>{tr('无法确认')} · {joinNames(powerSummary.unknown)}</div>}
+            {powerSummary.skipped.length > 0 && <div>{tr('已跳过')} · {joinNames(powerSummary.skipped)}</div>}
+          </div>}
           <div className="flex flex-1 flex-col gap-1.5">
             {dongle ? (
               <>
@@ -2691,17 +2797,18 @@ export function DevicesView({
                             <HButton
                               variant="secondary"
                               size="xs"
-                              disabled={poweringOff}
+                              disabled={powerBlocked || rxUpdating}
                               onClick={() => {
                                 if (telemetryConnected && liveSlotSerial) {
                                   void sendTelemetryCmd({
                                     cmd: 'powerOff',
                                     serial: liveSlotSerial,
-                                  }).catch((e) => toast(String(e), true));
+                                  }, true).catch((e) => toast(String(e), true));
                                   return;
                                 }
                                 void callBridge('dongles.power_off', {
                                   serial: dongle.serial,
+                                  ...(/^[0-9a-f]{16}$/i.test(sl.pairId) ? {expectedPairId:sl.pairId} : {}),
                                   slot: sl.slot,
                                 }).catch((e) => toast(String(e), true));
                               }}
@@ -2835,9 +2942,9 @@ export function DevicesView({
                               <HButton
                                 variant="danger"
                                 size="xs"
-                                disabled={poweringOff || !dv.connected}
+                                disabled={powerBlocked || !powerTargets.some(t=>'device' in t && t.device===dv.serial)}
                                 onClick={() =>
-                                  void sendTelemetryCmd({ cmd: 'powerOff', serial: dv.serial }).catch(
+                                  void sendTelemetryCmd({ cmd: 'powerOff', serial: dv.serial }, true).catch(
                                     (e) => toast(String(e), true),
                                   )
                                 }
@@ -2968,9 +3075,9 @@ export function DevicesView({
                       <HButton
                         variant="secondary"
                         size="xs"
-                        disabled={poweringOff || !dv.connected}
+                        disabled={powerBlocked || !powerTargets.some(t=>'device' in t && t.device===dv.serial)}
                         onClick={() =>
-                          void sendTelemetryCmd({ cmd: 'powerOff', serial: dv.serial }).catch((e) =>
+                          void sendTelemetryCmd({ cmd: 'powerOff', serial: dv.serial }, true).catch((e) =>
                             toast(String(e), true),
                           )
                         }

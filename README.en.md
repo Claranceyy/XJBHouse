@@ -44,9 +44,9 @@ Choose a language in the setup wizard on first launch. To change it later, go to
 
 ## Features
 
-- **Room** shows base station coverage and device positions in 3D. Record tracking data and adjust overshoot control, pose smoothing and tracking protection globally or for individual trackers. Support for mixing 1.0 and 2.0 base stations is in beta.
+- **Room** shows base station coverage and device positions in 3D. Record tracking data and adjust overshoot control, pose smoothing and tracking protection globally or for individual trackers. Walk around with **Coverage map** enabled to see where optical tracking weakens. Use **Profiles** to save, switch, import or export the three settings for the selected target.
 - **Headset** shows refresh rate, resolution and battery level. Use one-time or continuous calibration to align your headset’s tracking space with Lighthouse. **Face** previews eye and facial movements and lets you configure OSC output. Both tabs are in beta.
-- **Devices** lets you pair controllers and trackers, assign trackers to body parts, check battery levels and manage Doorman receivers and relays. You can also turn off all connected controllers and trackers at once.
+- **Devices** lets you pair controllers and trackers, assign trackers to body parts, check battery levels and manage Doorman receivers and relays. You can also turn off all connected controllers and trackers at once. **Health** scores trackers using optical visibility, packet loss, interruptions and battery readings from the last 60 seconds.
 - **Channels** scans the 2.4 GHz band. Use the spectrum, waterfall and packet loss charts to spot interference. Choose from 16 channels for your Doorman receiver or let XJBHouse select them automatically.
 - **Bases** uses Bluetooth to wake Lighthouse 2.0 base stations, put them in standby and resolve channel conflicts.
 - **Logs** lets you review live messages, analyze SteamVR sessions and export a diagnostic bundle.
@@ -59,7 +59,7 @@ Choose a language in the setup wizard on first launch. To change it later, go to
 1. Download `xjbhouse-windows-x64.zip` from [Releases](https://github.com/Claranceyy/XJBHouse/releases). Extract the entire archive into a folder with a simple path such as `C:\XJBHouse`. Run `xjbhouse.exe`. The wizard opens on first launch. To reopen it, select **Setup** in the upper right.
 2. Check the SteamVR folder in **Driver installation**. If the driver needs to be installed or updated, save your game and exit Steam and SteamVR before selecting **Install driver** or **Update driver**. If the status is **Ready**, continue to the next step. The first installation backs up the original driver. To restore it, use **Driver → Restore stock driver**.
 3. Under **Wireless options**, choose **Original receiver** for a Valve Index headset’s built-in receiver or an original VIVE receiver. Neither requires a firmware flash. For **Doorman setup**, go straight to **Pairing** if the firmware is already installed. If you need to flash firmware, check the hardware model first. Keep the device connected and powered throughout the update. Wait until it finishes before starting SteamVR.
-4. Complete **Setup check** and start SteamVR. In **Room**, confirm that SteamVR shows **Running**, then check the number of online base stations and the positions of your devices.
+4. Complete **Setup check** and start SteamVR. In **Room**, confirm that SteamVR shows **Running**, then check the number of base stations recently in view and the positions of your devices.
 
 > If your Doorman connection is unstable, exit SteamVR and select the receiver under **Channels**. Click **Scan once**, then **Pick best channels** and follow the prompt to save the settings.
 

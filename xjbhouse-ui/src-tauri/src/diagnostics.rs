@@ -1463,7 +1463,7 @@ pub(crate) fn open_report(file_name: Option<String>) -> Result<String, String> {
     let dir = reports_dir();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = if let Some(name) = file_name {
-        if !name.starts_with("xjbhouse-report-")
+        if !(name.starts_with("xjbhouse-report-") || name.starts_with("openhouse-report-"))
             || !name.ends_with(".zip")
             || name.contains(['/', '\\', ':'])
         {

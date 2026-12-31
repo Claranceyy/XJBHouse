@@ -493,10 +493,12 @@ void Ui::RoomActions() {
   if (recording) ImGui::PopStyleColor(2);
   Tip(recording ? "Stops and saves a bug report with the recording" : "Records the raw tracking data for a bug report");
   ImGui::EndDisabled();
+  constexpr const char* resetTitle = "Reset ALL rooms?";
   ImGui::BeginDisabled(!connected);
-  if (BigButton("Reset room", -1)) ImGui::OpenPopup("Reset the room?");
+  if (BigButton("Reset all rooms", -1)) ImGui::OpenPopup(resetTitle);
   ImGui::EndDisabled();
-  if (Confirm("Reset the room?", "All base stations will be learned again.")) Send(R"({"cmd":"resetRoom"})", "Reset room");
+  if (Confirm(resetTitle, "All saved layouts will be cleared. Use the desktop app for just this room.") && connected)
+    Send(R"({"cmd":"resetRoom"})", "Reset all rooms");
 }
 
 void Ui::CopyServerLog() {
@@ -1529,17 +1531,6 @@ void Ui::SettingsPage() {
   ImGui::EndDisabled();
   ImGui::TextWrapped("HMD, controllers and calibration references bypass damping and smoothing; anomaly protection still applies. Prediction is left to the runtime/application.");
   if (!independent) ImGui::TextDisabled("Update the driver to edit independent sliders.");
-  ImGui::SeparatorText("Mixed basestations (experimental)");
-  toggle("mixedLight", "Enabled");
-  ImGui::BeginDisabled(!st.value("mixedLight", false));
-  ImGui::Indent();
-  toggle("mixedLightControllers", "Controllers use both kinds");
-  toggle("mixedLightTrackers", "Trackers use both kinds");
-  toggle("mixedLightScout", "Headset times the 2.0 stations");
-  toggle("mixedLightRotorReference", "Rotor reference");
-  toggle("mixedLightPreferLh2", "1.0 as fallback only");
-  ImGui::Unindent();
-  ImGui::EndDisabled();
   ImGui::SeparatorText("Room");
   ImGui::BeginDisabled(!steamvr);
   toggle("useSteamVRRooms", "SteamVR room calibration (PCVR headsets only)", "Restart SteamVR after changing it");

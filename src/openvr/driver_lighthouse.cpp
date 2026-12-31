@@ -2791,9 +2791,6 @@ class Provider : public IServerTrackedDeviceProvider {
         {"antiOvershootPosSmoothingMs", SettingType::Number}, {"antiOvershootRotSmoothingMs", SettingType::Number},
         {"antiOvershootRecoveryMs", SettingType::Number}, {"antiOvershootStrength", SettingType::Number},
         {"stockFilter", SettingType::Bool},
-        {"mixedLight", SettingType::Bool}, {"mixedLightControllers", SettingType::Bool},
-        {"mixedLightTrackers", SettingType::Bool}, {"mixedLightScout", SettingType::Bool},
-        {"mixedLightPreferLh2", SettingType::Bool}, {"mixedLightRotorReference", SettingType::Bool},
         {"useSteamVRRooms", SettingType::Bool}};  // takes effect when the runtime restarts
     const auto it = keys.find(key);
     return it == keys.end() ? std::nullopt : std::optional<SettingType>(it->second);
@@ -2871,6 +2868,7 @@ class Provider : public IServerTrackedDeviceProvider {
     j["live"] = !replay_;
     j["recording"] = !recording_.empty();
     j["recordingPath"] = recording_;
+    j["roomLayout"] = !replay_;
     j["reportBusy"] = !reportDone_.load();
     j["recentCapture"] = !replay_ && !std::getenv("LH_NO_RECENT_CAPTURE");
     {
@@ -3072,7 +3070,7 @@ class Provider : public IServerTrackedDeviceProvider {
       if (!UpdateSettings([&](nlohmann::json& s) {
             if (lh::tracking_settings::IsKey(key))
               return lh::tracking_settings::PatchGlobal(s, nlohmann::json::object(), key, *value);
-            SetSetting(s, key, *value);
+            s[key] = *value;
             return true;
           })) {
         *error = "couldn't save " + SettingsPath();
@@ -3155,10 +3153,10 @@ class Provider : public IServerTrackedDeviceProvider {
     if (cmd == "calibrate") return Calibrate(j, error);
     if (cmd == "spaceCalib") return RunSpaceCalibCommand(j, error);
     if (cmd == "faceTracking") return RunFaceTrackingCommand(j, error);
-    if (cmd == "resetRoom") {
-      Log("room reset from openhouse-overlay");
-      session_->ResetRoom();
-      return true;
+    if (cmd == "roomLayout" || cmd == "resetRoom") {
+      const std::string action = cmd == "resetRoom" ? "all" : text("action");
+      if (replay_ && cmd == "roomLayout") { *error = "Room editing unavailable during replay"; return false; }
+      return session_->ChangeRoomLayout(action, text("room"), error);
     }
     if (cmd == "saveReport") {
       if (!reportDone_) { *error = "a bug report is still being saved"; return false; }
@@ -3278,18 +3276,22 @@ class Provider : public IServerTrackedDeviceProvider {
       std::this_thread::sleep_for(std::chrono::milliseconds(500));
       // Nothing thrown here may leave the thread: that is std::terminate, and it took
       // vrserver down with the report unwritten.
+      std::string path, error;
       try {
-        std::string error;
-        const std::string path = lh::SaveBugReport(options, &error);
-        Log(path.empty() ? "bug report failed: " + error : "bug report saved: " + path);
-        std::lock_guard lock(reportMutex_);
-        lastReport_ = path;
-        lastReportError_ = path.empty() ? error : "";
-        ++reportCount_;
+        path = lh::SaveBugReport(options, &error);
       } catch (const std::exception& e) {
-        Log(std::string("bug report failed: ") + e.what() + "; the recording stays in " + options.recording);
+        error = e.what();
       } catch (...) {
-        Log("bug report failed; the recording stays in " + options.recording);
+        error = "Could not create report";
+      }
+      if (path.empty() && error.empty()) error = "Could not save report";
+      Log(path.empty() ? "bug report failed: " + error + "; recording: " + options.recording
+                       : "bug report saved: " + path);
+      {
+        std::lock_guard lock(reportMutex_);
+        lastReport_ = std::move(path);
+        lastReportError_ = lastReport_.empty() ? std::move(error) : "";
+        ++reportCount_;
       }
       reportDone_ = true;
     });
@@ -3341,7 +3343,7 @@ class Provider : public IServerTrackedDeviceProvider {
   std::set<std::string> updaterFor_;
 
   // openhouse's settings: settings.json in its config folder, the same file the session
-  // reads (mixedLight, hideLostDevices, disabledDevices...). openhouse-overlay changes them
+  // reads (hideLostDevices, disabledDevices...). openhouse-overlay changes them
   // with "set"; a hand edit is picked up within a second (ApplyTuning runs every second).
   static std::string SettingsPath() { return lh::platform::ConfigDirectory() + "/settings.json"; }
   static nlohmann::json ReadSettings() {
@@ -3360,24 +3362,6 @@ class Provider : public IServerTrackedDeviceProvider {
       return false;
     }
   }
-  // The overlay's names for the mixedLight object's fields.
-  static const char* MixedField(const std::string& key) {
-    static const std::map<std::string, const char*> fields = {
-        {"mixedLight", "enabled"}, {"mixedLightControllers", "controllers"}, {"mixedLightTrackers", "trackers"},
-        {"mixedLightScout", "scout"}, {"mixedLightPreferLh2", "preferLh2"}, {"mixedLightRotorReference", "rotorReference"}};
-    const auto it = fields.find(key);
-    return it == fields.end() ? nullptr : it->second;
-  }
-  static void SetSetting(nlohmann::json& j, const std::string& key, const nlohmann::json& value) {
-    if (const char* field = MixedField(key)) {
-      if (!j.contains("mixedLight") || !j["mixedLight"].is_object())
-        j["mixedLight"] = {{"enabled", j.contains("mixedLight") && j["mixedLight"].is_boolean() && j["mixedLight"].get<bool>()}};
-      j["mixedLight"][field] = value;
-    } else {
-      j[key] = value;
-    }
-  }
-
   // Older versions kept these on a page in SteamVR's settings (steamvr.vrsettings, section
   // driver_openhouse). Each value set there that settings.json doesn't have yet moves over,
   // once. Read from the file itself: SteamVR's GetBool answers false with no error for a key
@@ -3391,26 +3375,20 @@ class Provider : public IServerTrackedDeviceProvider {
     if (!vr.is_object() || !vr.contains("driver_openhouse") || !vr["driver_openhouse"].is_object()) return;
     const nlohmann::json& old = vr["driver_openhouse"];
     if (!current.is_object()) current = nlohmann::json::object();
-    auto has = [&](const std::string& key) {
-      if (const char* field = MixedField(key))
-        return current.contains("mixedLight") && (current["mixedLight"].is_object() ? current["mixedLight"].contains(field) : std::string(field) == "enabled");
-      return current.contains(key);
-    };
     std::vector<std::string> moved;
     nlohmann::json values = nlohmann::json::object();
     for (const char* key : {"positionSmoothingMs", "rotationSmoothingMs", "predictWithAcceleration", "hideLostDevices",
-                            "useSteamVRRooms", "mixedLight", "mixedLightControllers", "mixedLightTrackers",
-                            "mixedLightScout", "mixedLightPreferLh2", "mixedLightRotorReference"}) {
-      if (!old.contains(key) || has(key)) continue;
+                            "useSteamVRRooms"}) {
+      if (!old.contains(key) || current.contains(key)) continue;
       const auto& v = old[key];
       if (!v.is_boolean() && !v.is_number()) continue;
       values[key] = v;
-      SetSetting(current, key, v);
+      current[key] = v;
       moved.push_back(key);
     }
     if (moved.empty()) return;
     if (UpdateSettings([&](nlohmann::json& j) {
-          for (const auto& [k, v] : values.items()) SetSetting(j, k, v);
+          for (const auto& [k, v] : values.items()) j[k] = v;
           return true;
         }))
       Log("moved " + std::to_string(moved.size()) + " settings from SteamVR's settings to " + SettingsPath());
@@ -3455,31 +3433,6 @@ class Provider : public IServerTrackedDeviceProvider {
     applied_["useSteamVRRooms"] = flag(f, "useSteamVRRooms", true);
     if (const auto names = f.find("trackerNames"); names != f.end() && names->is_object())
       applied_["trackerNames"] = *names;
-    // 1.0 and 2.0 base stations together (ai/driver/mixed_stations.md): settings.json
-    // "mixedLight", true/false or an object (session.cpp LoadSettings has the fields).
-    lh::MixedLightOptions mixed = session_->MixedLight();
-    if (const auto m = f.find("mixedLight"); m != f.end()) {
-      if (m->is_boolean()) {
-        mixed.enabled = m->get<bool>();
-      } else if (m->is_object()) {
-        mixed.enabled = flag(*m, "enabled", false);
-        mixed.controllers = flag(*m, "controllers", true);
-        mixed.trackers = flag(*m, "trackers", true);
-        mixed.scout = flag(*m, "scout", true);
-        mixed.preferLh2 = flag(*m, "preferLh2", false);
-        mixed.rotorReference = flag(*m, "rotorReference", true);
-      }
-    }
-    const lh::MixedLightOptions now = session_->MixedLight();
-    if (mixed.enabled != now.enabled || mixed.controllers != now.controllers || mixed.trackers != now.trackers ||
-        mixed.scout != now.scout || mixed.preferLh2 != now.preferLh2 || mixed.rotorReference != now.rotorReference)
-      session_->SetMixedLight(mixed);
-    applied_["mixedLight"] = mixed.enabled;
-    applied_["mixedLightControllers"] = mixed.controllers;
-    applied_["mixedLightTrackers"] = mixed.trackers;
-    applied_["mixedLightScout"] = mixed.scout;
-    applied_["mixedLightPreferLh2"] = mixed.preferLh2;
-    applied_["mixedLightRotorReference"] = mixed.rotorReference;
     // Doorman Dongle channel blacklist / whitelist (settings.json "doormanChannels"): picked up within a second.
     const lh::DoormanChannelPolicy channelPolicy = lh::doorman_channels::ParsePolicy(f);
     if (channelPolicy != session_->DoormanChannelPolicyCurrent()) session_->SetDoormanChannelPolicy(channelPolicy);

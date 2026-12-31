@@ -221,7 +221,7 @@ std::string RoomMap::Serialize() const {
 
 bool RoomMap::WriteSerialized(const std::string& path, const std::string& serialized, std::string* error) {
   try {
-    const std::filesystem::path target(path);
+    const auto target = platform::FsPath(path);
     if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path());
     const std::string temp = path + ".tmp";
     {
@@ -230,7 +230,7 @@ bool RoomMap::WriteSerialized(const std::string& path, const std::string& serial
       out.close();  // a write error can show only when the buffer goes out
       if (!out) throw std::runtime_error("write failed");
     }
-    platform::ReplaceFile(temp, target);
+    platform::ReplaceFile(platform::FsPath(temp), target);
     if (error) error->clear();
     return true;
   } catch (const std::exception& e) {
@@ -639,19 +639,6 @@ void RoomMap::Observe(const std::string& device, uint32_t primary, uint32_t alt,
   ++target->observations;
   if (seenResetCount_.count(target->serial)) target->resetCount = seenResetCount_[target->serial];
   Changed();
-}
-
-bool RoomMap::Stuck(uint32_t serial) {
-  const double now = clock_;
-  // A device's filter calling a base off (Observe) loosens it at once; the room solver takes it from there.
-  // Taking mixed keyframes for every such base had the solver nudging it from one keyframe at a time, and the
-  // next device calling it off again, over and over (mixed-1127 from scratch: 2 relearns -> 15).
-  constexpr double kStuckFor = 20;
-  const RoomBase* b = Base(serial);
-  if (!b || b->origin || (!b->relearn && b->positionVariance < 0.01)) { untrustedSince_.erase(serial); return false; }
-  const auto since = untrustedSince_.emplace(serial, now).first->second;
-  if (now < since) untrustedSince_[serial] = now;
-  return now - since >= kStuckFor;
 }
 
 uint32_t RoomMap::Origin() const {
@@ -1090,15 +1077,52 @@ bool RoomMap::RefineOriginTilt(uint32_t serial, const std::array<double, 2>& til
 }
 
 void RoomMap::ResetActive() {
-  if (Room* room = ActiveRoom()) {
-    room->bases.clear();
-    Log("Room " + room->id + " reset; relearning base stations");
-    Changed();
-  }
+  if (active_ < 0) return;
+  rooms_.erase(rooms_.begin() + active_);
+  ClearLearning();
 }
 
 void RoomMap::ForgetAll() {
   rooms_.clear();
+  ClearLearning();
+}
+
+// Stage the replacement separately. A failed backup or atomic write must leave
+// the live map, all filters and the session reset counter untouched.
+bool RoomMap::ChangeLayout(const std::string& action, const std::string& expectedRoom,
+                           const std::string& path, std::string* error) {
+  auto fail = [&](const char* why) { if (error) *error = why; return false; };
+  RoomMap next = *this;
+  const std::string backup = path + ".before-reset.json";
+  if (action == "current") {
+    if (!Active() || expectedRoom.empty() || Active()->id != expectedRoom)
+      return fail("Active room changed. Check the room and try again.");
+    next.ResetActive();
+  } else if (action == "all") {
+    next.ForgetAll();
+  } else if (action == "restore") {
+    std::error_code ec;
+    if (path.empty() || !std::filesystem::is_regular_file(platform::FsPath(backup), ec))
+      return fail("No room backup is available.");
+    RoomMap saved;
+    if (!saved.Load(backup, error)) return false;
+    if (saved.rooms_.empty()) return fail("The backup has no rooms.");
+    // Restore geometry only. Keep current Bluetooth links and factory calibration.
+    next.rooms_ = std::move(saved.rooms_);
+    next.ClearLearning();
+  } else {
+    return fail("Unknown room operation.");
+  }
+  if (!path.empty()) {
+    if (action != "restore" && !rooms_.empty() && !Save(backup, error)) return false;
+    if (!next.Save(path, error)) return false;
+    next.ClearDirty();
+  }
+  *this = std::move(next);
+  return true;
+}
+
+void RoomMap::ClearLearning() {
   active_ = -1;
   seenResetCount_.clear();
   lastSeen_.clear();
@@ -1114,7 +1138,7 @@ void RoomMap::ForgetAll() {
   keptGravity_.clear();
   originRelearn_ = false;
   ++originEpoch_;
-  Log("Room map forgotten; learning a new room");
+  Log("Room layout changed; reacquiring base stations");
   ++revision_;
   dirty_ = true;
 }

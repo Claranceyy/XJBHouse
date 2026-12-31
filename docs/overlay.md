@@ -38,8 +38,7 @@ off each time you open the overlay.
 OpenHouse pauses tracking and room learning from both stations on a shared
 channel. Devices that can only see those stations lose optical tracking until
 the conflict clears. Keep the station visible after the move so the driver can
-confirm its new channel. If the room map is wrong, use **Reset room** after
-giving the stations distinct channels.
+confirm its new channel. If the layout is wrong after assigning distinct channels, use the desktop Room tab to relearn the current room.
 
 Channel changes require a Bluetooth LE adapter and the optional Lighthouse BLE
 library. Follow the [installation instructions](../ai/driver/lh2_channels.md)
@@ -57,14 +56,10 @@ Under Monado/WiVRn you can also set the floor level from here with **Calibrate f
 
 ### Settings
 
-<img src="../images/overlay-settings.png" alt="Settings" width="640">
+- **Overshoot damping**, **Pose smoothing** and **Tracking anomaly protection** control tracking output. Use the presets or adjust each slider independently.
+- **SteamVR room calibration (PCVR headsets only)** uses SteamVR's existing room files. See [Configuration](configuration.md#use-steamvrs-rooms)
 
-- **Position / Rotation smoothing**: how long a tracking correction takes to show up, 60 ms by default. Lower means less delay, but small corrections can show up as tiny jumps. 0 turns it off
-- **Acceleration prediction**: helps SteamVR predict where your controllers will be during fast motion. On by default
-- **Mixed basestations**: using 1.0 and 2.0 base stations in one room. Experimental and off by default, see [Base stations](basestations.md#mixed-10-and-20-base-stations-experimental)
-- **Use SteamVR's rooms**: keeps openhouse in step with SteamVR's own room files, so Room Setup isn't asked for on every start. See [Configuration](configuration.md#use-steamvrs-rooms)
-
-They're saved to `settings.json` and apply while you play.
+Settings are saved to `settings.json`. Restart SteamVR after changing room calibration.
 
 ### Debug
 Detailed information about the tracking and the driver's log. Mostly useful when something goes wrong.
@@ -75,7 +70,7 @@ The overlay's and the driver's versions.
 ## Buttons on every page
 - **Save last 5 minutes**: saves a bug report with the last 5 minutes of tracking data, which openhouse always keeps. Use it right after something goes wrong. It says **Saving recording...** until the report is saved
 - **Record session**: records a session for a bug report. See [Reporting a bug](../README.md#reporting-a-bug)
-- **Reset room**: forgets the learned room and starts learning it again (you need to do Room Setup again if you've done it)
+- **Reset room** in this overlay clears **all** learned layouts after confirmation. In the desktop Room tab, select **Relearn current room** to keep other rooms. The driver saves one backup beside the room map as `roommap.json.before-reset.json`. **Restore last backup** replaces all current layouts with that backup. Check Room Setup after relearning.
 - **Copy vrserver logs** (on Overview): copies SteamVR's `vrserver.txt` to your clipboard, so you can paste it into a bug report or a message
 
 ## Updates and broken installs

@@ -1,8 +1,10 @@
+import { TrackingProfiles } from '../components/TrackingProfiles';
+import type { CoverageSurvey, BaseVisibility } from '../lib/trackingMonitor';
+import { DriverReport, RoomReset } from '../components/TrackingTools';
 import { tr } from '../i18n';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownTrayIcon,
-  ArrowPathIcon,
   ArrowUturnLeftIcon,
   StopIcon,
   VideoCameraIcon,
@@ -12,7 +14,6 @@ import { loadSharedBodyMap } from '../bodyMap';
 import { TARKOV_BODY_SLOTS } from '../components/TarkovBodyHud';
 import {
   HBadge,
-  HBetaBadge,
   HButton,
   HCard,
   HSelect,
@@ -23,9 +24,6 @@ import {
 import { useBaseNames } from '../lib/baseNames';
 import { HolographicRoomRenderer } from '../render3d';
 import {
-  MIXED_LIGHT_KEY,
-  MIXED_LIGHT_LABEL,
-  MIXED_LIGHT_SUB_ITEMS,
   STEAMVR_ROOMS_KEY,
   STEAMVR_ROOMS_LABEL,
   TRACKING_DIMENSIONS,
@@ -46,7 +44,7 @@ import {
   setDriverTrackingSetting,
   type TrackingDimensionSpec,
 } from '../trackingParams';
-import type { BridgeDongle, SavedTrackingConfig, SharedBodyMapPayload, TelemetryState } from '../types';
+import type { DeviceTuningEntry, BridgeDongle, SavedTrackingConfig, SharedBodyMapPayload, TelemetryState } from '../types';
 
 function DimensionSliderRow({
   spec,
@@ -109,6 +107,8 @@ function DimensionSliderRow({
 }
 
 export function RoomView({
+  survey,
+  visibleBases,
   isDark,
   accentRgb = null,
   telemetryConnected,
@@ -117,6 +117,8 @@ export function RoomView({
   subscribeTelemetry,
   toast,
 }: {
+  survey: CoverageSurvey;
+  visibleBases: BaseVisibility;
   isDark: boolean;
   accentRgb?: [number, number, number] | null;
   telemetryConnected: boolean;
@@ -127,6 +129,15 @@ export function RoomView({
   steamvrRunning?: boolean;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [heat, setHeat] = useState<'off' | 'record' | 'pause'>(survey.cells.size ? 'pause' : 'off');
+  const [probe, setProbe] = useState(survey.probe);
+  useEffect(() => {
+    survey.probe = probe;
+    survey.recording = heat === 'record' && telemetryConnected;
+    return () => {
+      survey.recording = false;
+    };
+  }, [survey, probe, heat, telemetryConnected]);
   const [showCones, setShowCones] = useState(true);
 
   const [presetBusy, setPresetBusy] = useState(false);
@@ -199,7 +210,7 @@ export function RoomView({
     telemetryConnected,
     liveState,
     liveStateRef,
-    showCones,
+    showCones, heat, survey, probe, visibleBases,
     baseNames,
   });
   stateRef.current = {
@@ -208,7 +219,7 @@ export function RoomView({
     telemetryConnected,
     liveState,
     liveStateRef,
-    showCones,
+    showCones, heat, survey, probe, visibleBases,
     baseNames,
   };
   const requestDrawRef = useRef<(() => void) | null>(null);
@@ -227,8 +238,11 @@ export function RoomView({
       if (disposed || document.hidden || !renderer) return;
       const cur = stateRef.current;
       const latest = cur.liveStateRef ? cur.liveStateRef.current : cur.liveState;
+      cur.survey.sample(cur.telemetryConnected ? latest : null, cur.probe, cur.heat === 'record');
       renderer.draw(nowMs * 0.001, cur.telemetryConnected ? latest : null, {
-        showCones: cur.showCones,
+        showCones: cur.showCones && cur.heat === 'off',
+        heat: cur.heat === 'off' ? undefined : cur.survey.cells,
+        visibleBases: cur.visibleBases,
         isDark: cur.isDark,
         accentRgb: cur.accentRgb,
         baseNames: cur.baseNames,
@@ -280,7 +294,7 @@ export function RoomView({
     accentRgbKey,
     telemetryConnected,
     liveState,
-    showCones,
+    showCones, heat, survey, probe, visibleBases,
     baseNames,
   ]);
 
@@ -327,7 +341,6 @@ export function RoomView({
   };
   const isRecording = Boolean(settings.recording);
   const isSteamvrHost = Boolean(settings.steamvr);
-  const mixedLightOn = boolVal(MIXED_LIGHT_KEY, false);
   const tuningSource = (
     telemetryConnected
       ? liveState?.settings
@@ -494,8 +507,8 @@ export function RoomView({
     }
   };
 
-  const applyTrackingPreset = async (preset: (typeof TRACKING_PRESETS)[keyof typeof TRACKING_PRESETS]) => {
-    if (!canEditSliders || isTargetOutputExempt) return;
+  const applyTrackingPreset = async (preset: DeviceTuningEntry) => {
+    if (!canEditSliders || isTargetOutputExempt) return false;
     setPresetBusy(true);
     try {
       const updated = await saveTrackingPreset({
@@ -504,8 +517,10 @@ export function RoomView({
         preset,
       });
       if (updated) setSavedTracking(updated);
+      return true;
     } catch (e) {
       toast(`应用预设失败: ${String(e)}`, true);
+      return false;
     } finally {
       setPresetBusy(false);
     }
@@ -544,11 +559,11 @@ export function RoomView({
               <div className="glass-well flex items-center rounded-lg p-0.5">
                 <button
                   type="button"
-                  onClick={() => setShowCones((v) => !v)}
-                  aria-pressed={showCones}
+                  onClick={() => { if (heat !== 'off') {setHeat('off'); setShowCones(true);} else setShowCones(v => !v); }}
+                  aria-pressed={showCones && heat === 'off'}
                   title={tr('显示或隐藏基站的覆盖范围')}
                   className={`cursor-pointer rounded-md border px-2.5 py-1 text-xs font-semibold transition-all duration-150 ${
-                    showCones
+                    showCones && heat === 'off'
                       ? 'xjb-chip-active'
                       : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
                   }`}
@@ -557,28 +572,15 @@ export function RoomView({
                 </button>
               </div>
 
-              <HButton
-                variant="secondary"
-                size="sm"
-                disabled={!telemetryConnected}
-                title={tr('移动过基站，或切换基站时位置突然跳动，可重新计算基站之间的相对位置。')}
-                onClick={async () => {
-                  try {
-                    await sendTelemetryCmd({ cmd: 'resetRoom' }, true);
-                    toast('已重置基站布局');
-                  } catch (e) {
-                    toast(String(e), true);
-                  }
-                }}
-              >
-                <ArrowPathIcon className="size-3.5 text-zinc-500 dark:text-zinc-400" />
-                {tr('重置基站布局')}
-              </HButton>
+              <HButton size="sm" variant={heat !== 'off' ? 'primary' : 'secondary'}
+                disabled={!telemetryConnected && heat === 'off'}
+                onClick={() => setHeat(heat === 'off' ? 'record' : 'off')}>{tr('覆盖热力图')}</HButton>
+              <RoomReset live={telemetryConnected ? liveState : null} toast={toast} />
 
               <HButton
                 variant={isRecording ? 'danger' : 'secondary'}
                 size="sm"
-                disabled={!telemetryConnected}
+                disabled={!telemetryConnected || (!isRecording && settings.reportBusy === true)}
                 onClick={async () => {
                   try {
                     const next = !isRecording;
@@ -600,8 +602,8 @@ export function RoomView({
               <HButton
                 variant="secondary"
                 size="sm"
-                disabled={!telemetryConnected}
-                title={tr('保存最近几分钟的追踪数据，并生成诊断报告')}
+                disabled={!telemetryConnected || settings.reportBusy === true || settings.recentCapture === false}
+                title={tr(settings.recentCapture === false ? '近期录制未启用' : '保存最近几分钟的追踪数据，并生成诊断报告')}
                 onClick={async () => {
                   try {
                     await sendTelemetryCmd({ cmd: 'saveRecent' }, true);
@@ -617,13 +619,32 @@ export function RoomView({
             </div>
           </div>
 
+          {(settings.reportBusy || settings.report) ? <div className="px-4 text-xs text-zinc-500 dark:text-zinc-300">
+            <DriverReport settings={settings} toast={toast} />
+          </div> : null}
+          {heat !== 'off' && <div className="glass-well mx-3 mt-2 flex flex-wrap items-center gap-2 rounded-xl px-3 py-2 text-xs text-zinc-800 dark:text-zinc-200">
+            <select aria-label={tr('采样设备')} className="max-w-48 rounded-md bg-white px-2 py-1 dark:bg-zinc-800"
+              value={probe} onChange={e => {survey.clear();survey.probe=e.target.value;setProbe(e.target.value);setHeat('record');}}>
+              <option value="">{tr('全部追踪设备')}</option>
+              {liveState?.devices.filter(d=>d.role!=='base' && (d.connected || d.serial===probe)).map(d=>
+                <option value={d.serial} key={d.serial}>{d.serial}</option>)}
+            </select>
+            <HButton size="xs" variant="secondary" onClick={()=>setHeat(heat==='record'?'pause':'record')}>
+              {tr(heat==='record'?'暂停采样':'继续采样')}
+            </HButton>
+            <HButton size="xs" variant="secondary" onClick={()=>{survey.clear();requestDrawRef.current?.();}}>{tr('清空热力图')}</HButton>
+            <span className="flex items-center gap-1"><i className="size-2 rounded-full bg-emerald-500"/>{tr('多站')}</span>
+            <span className="flex items-center gap-1"><i className="size-2 rounded-full bg-amber-500"/>{tr('单站')}</span>
+            <span className="flex items-center gap-1"><i className="size-2 rounded-full bg-rose-500"/>{tr('弱覆盖')}</span>
+            <span className="text-zinc-500 dark:text-zinc-400">{tr('带着设备走动采样。每格 25 cm，空白处未采样。')}</span>
+          </div>}
           <div className="relative min-h-0 flex-1 overflow-hidden">
             <canvas ref={canvasRef} className="h-full w-full" />
           </div>
         </HCard>
 
         {/* Right: Driver Tracking Parameters */}
-        <HCard className="col-span-4 flex flex-col overflow-hidden">
+        <HCard className="col-span-4 flex max-h-full flex-col self-start overflow-hidden">
           <div className="glass-panel-header flex shrink-0 items-center justify-between gap-2 px-4 py-2.5">
             <span className="text-[13.5px] font-bold text-zinc-900 dark:text-white">
               {tr('追踪设置')}
@@ -667,6 +688,9 @@ export function RoomView({
                 disabled={!canEditSliders}
                 className="min-w-0 flex-1"
               />
+              <TrackingProfiles key={effectiveTarget} target={effectiveTarget} values={resolvedTuning.values}
+                disabled={!canEditSliders || isTargetOutputExempt || (!telemetryConnected && !savedTracking)}
+                apply={applyTrackingPreset} toast={toast} />
               {effectiveTarget === 'global' ? (
                 customDeviceCount > 0 ? (
                   <HBadge
@@ -744,49 +768,6 @@ export function RoomView({
                   disabled={!telemetryConnected || !isSteamvrHost}
                   onChange={(v) => void applySetting(STEAMVR_ROOMS_KEY, v)}
                 />
-              </div>
-            </div>
-
-            <div className="ml-9 h-px bg-zinc-900/[0.08] dark:bg-white/[0.08]" />
-
-            <div className="space-y-2.5">
-              <div className="grid grid-cols-[28px_minmax(0,1fr)] items-center gap-2">
-                <span
-                  aria-hidden="true"
-                  className="text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
-                >
-                  {fmtGutter(5)}
-                </span>
-                <HSwitchRow
-                  label={MIXED_LIGHT_LABEL}
-                  help="同一房间里同时有两代基站时再开启。可分别设置手柄和追踪器，头显仍只用 2.0 基站。"
-                  badge={<HBetaBadge />}
-                  accent
-                  checked={mixedLightOn}
-                  disabled={!telemetryConnected}
-                  onChange={(v) => void applySetting(MIXED_LIGHT_KEY, v)}
-                />
-              </div>
-
-              <div className="grid grid-cols-[28px_minmax(0,1fr)] items-start gap-2">
-                <span
-                  aria-hidden="true"
-                  className="pt-3 text-right font-mono text-[11px] tabular-nums text-zinc-400/80 select-none dark:text-zinc-600"
-                >
-                  {fmtGutter(6)}
-                </span>
-                <div className="glass-well space-y-1.5 rounded-xl p-3">
-                  {MIXED_LIGHT_SUB_ITEMS.map((sub) => (
-                    <HSwitchRow
-                      key={sub.key}
-                      label={sub.label}
-                      help={sub.help}
-                      checked={boolVal(sub.key, sub.defaultChecked)}
-                      disabled={!telemetryConnected || !mixedLightOn}
-                      onChange={(v) => void applySetting(sub.key, v)}
-                    />
-                  ))}
-                </div>
               </div>
             </div>
           </div>

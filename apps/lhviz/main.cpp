@@ -219,6 +219,7 @@ int main(int argc, char** argv) {
   std::map<std::string, Trail> trails;
   std::deque<lh::SessionEvent> log;
   std::string selected = initialSelection, follow;
+  std::string resetRoomId, resetError;
   bool showTrails = true, showSensors = true, showHead = false, showFrustums = true, autoScroll = true;
   float floorHeight = -2.6f;
   bool floorAuto = true;
@@ -416,7 +417,33 @@ int main(int argc, char** argv) {
                 snap.roomId.empty() ? "-" : snap.roomId.c_str(), static_cast<unsigned long long>(snap.roomRevision),
                 snap.hostTime);
     if (session->Finished()) { ImGui::SameLine(); ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "  replay finished"); }
-    if (ImGui::Button("Reset room")) session->ResetRoom();
+    constexpr const char* resetTitle = "Reset base station layouts?";
+    if (ImGui::Button("Reset room")) {
+      resetRoomId = snap.roomId;
+      resetError.clear();
+      ImGui::OpenPopup(resetTitle);
+    }
+    if (ImGui::BeginPopupModal(resetTitle, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+      ImGui::TextUnformatted("Tracking will pause while the layout is learned again.");
+      const bool current = !resetRoomId.empty() && resetRoomId == snap.roomId;
+      if (current) ImGui::Text("Current room: %s", resetRoomId.c_str());
+      else ImGui::TextUnformatted("Current room unavailable or changed. Reopen to refresh.");
+      auto reset = [&](const char* action) {
+        if (session->ChangeRoomLayout(action, resetRoomId, &resetError)) {
+          trails.clear();
+          ImGui::CloseCurrentPopup();
+        }
+      };
+      ImGui::BeginDisabled(!current);
+      if (ImGui::Button("Relearn current room")) reset("current");
+      ImGui::EndDisabled();
+      ImGui::SameLine();
+      if (ImGui::Button("Clear ALL room layouts")) reset("all");
+      ImGui::SameLine();
+      if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+      if (!resetError.empty()) ImGui::TextWrapped("%s", resetError.c_str());
+      ImGui::EndPopup();
+    }
     ImGui::SameLine();
     if (ImGui::Button("Save room")) {
       std::string err;

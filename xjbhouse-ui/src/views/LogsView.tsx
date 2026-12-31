@@ -1,3 +1,4 @@
+import { DriverReport } from '../components/TrackingTools';
 import { hasTauri } from '../runtime';
 import { tr, useLocale } from '../i18n';
 import { ControlHelp } from '../components/ControlHelp';
@@ -19,10 +20,12 @@ import type { TelemetryLog } from '../types';
 const logMetadataColor = 'text-zinc-600 dark:text-zinc-400';
 
 export function LogsView({
+  settings,
   logs,
   onClearLogs,
   toast,
 }: {
+  settings: import('../types').TelemetryState['settings'];
   logs: TelemetryLog[];
   onClearLogs: () => void;
   toast: (msg: string, err?: boolean) => void;
@@ -82,14 +85,16 @@ export function LogsView({
             <HButton
               variant="secondary"
               size="xs"
+              disabled={!settings || settings.reportBusy === true}
               title={tr('请驱动生成报告，可能包含近期录制和追踪配置。分享前请检查内容。')}
               onClick={async () => {
-                try { await sendTelemetryCmd({cmd:'saveReport'}); toast('已请求驱动生成报告，录制内容以实际文件为准'); }
+                try { await sendTelemetryCmd({cmd:'saveReport'}, true); toast('已请求驱动生成报告，录制内容以实际文件为准'); }
                 catch(e){toast(String(e),true);}
               }}
             >
               {tr('生成驱动报告')}
             </HButton>
+            <DriverReport settings={settings} toast={toast} />
             <HButton
               variant="primary"
               size="sm"

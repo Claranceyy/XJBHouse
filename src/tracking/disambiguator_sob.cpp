@@ -138,7 +138,7 @@ void SobDisambiguator::OnBeamWord(double t, int channel, int ootxBit, int genera
   if (revs > 1) std::erase_if(c.hits, [&](const Hit& h) { return h.time < c.sync; });
 }
 
-void SobDisambiguator::OnSensorWord(double t, int channel, int sensor, bool sorted) {
+void SobDisambiguator::OnSensorWord(double t, int channel, int sensor) {
   if (channel < 0 || channel >= kChannels || sensor < 0 || sensor >= 32) return;
   latest_ = std::max(latest_, t);
   Channel& c = channels_[size_t(channel)];
@@ -154,7 +154,7 @@ void SobDisambiguator::OnSensorWord(double t, int channel, int sensor, bool sort
     Skip(c, k);
     std::erase_if(c.hits, [&](const Hit& h) { return h.time < c.sync; });  // unseen revolutions
   }
-  c.hits.push_back({t, sensor, sorted});
+  c.hits.push_back({t, sensor});
 }
 
 void SobDisambiguator::Advance(double t) {
@@ -234,7 +234,6 @@ void SobDisambiguator::Emit(Channel& c, int channel, double next, bool nextReal)
     s.width = kHitWidth;
     s.angle = (h.time - c.sync) * kTwoPi / span;
     s.axis = s.angle >= kTwoPi / 2 ? 1 : 0;  // first half turn: plane 0
-    if (h.sorted) s.flags2 |= kSampleSorted;
     f[s.axis].samples.push_back(s);
   }
   for (auto& frame : f) {
@@ -256,14 +255,6 @@ bool SobDisambiguator::PopFrame(OpticalFrame* out) {
   frames_.pop_front();
   return true;
 }
-
-bool SobDisambiguator::OldestFrameTime(double* t) const {
-  if (frames_.empty()) return false;
-  *t = FirstHit(frames_.front());
-  return true;
-}
-
-double SobDisambiguator::SettledUpTo() const { return latest_ - kHold; }
 
 bool SobDisambiguator::PopBaseConfig(BaseConfig* cfg, BaseDynamicState* dyn) {
   if (configs_.empty()) return false;

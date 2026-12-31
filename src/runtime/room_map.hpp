@@ -88,10 +88,6 @@ class RoomMap {
   void SetConflictedBases(std::set<uint32_t> bases);
   bool Conflicted(uint32_t serial) const { return conflictedBases_.contains(serial); }
   const RoomBase* Base(uint32_t serial) const;
-  // Placed but not trusted (relearning, or 1 cm+ uncertain) for kStuckFor running (host time, SetClock):
-  // only a room solve places it again. Mixing light, keyframes are taken for it then (DeviceTracker).
-  bool Stuck(uint32_t serial);
-  void SetClock(double now) { clock_ = now; }
   std::vector<RoomBase> Bases() const;
   bool Empty() const;
   // Locked: placed well (100+ keyframes, this session or saved), and not bumped. Only a
@@ -162,8 +158,6 @@ class RoomMap {
   // The room's level has stopped changing (no new level for a minute) and is applied: nothing gliding in.
   bool LevelSettled() const;
   // An origin's level from a base accelerometer or from SteamVR's database: devices will refine it.
-  std::map<uint32_t, double> untrustedSince_;  // Stuck
-  double clock_ = 0;
   static constexpr double kImportedLevelVariance = 1.5e-4;
   static constexpr int kSettledSamples = 30;   // device tilt estimates (one per 2 s) before the level counts as settled
   // The other bases of a room imported from SteamVR: a starting guess (3 cm, 1 deg), refined by the light.
@@ -174,17 +168,20 @@ class RoomMap {
               double rotationVariance) const;
   // Bases whose pose was thrown away (moved); keyframes using them are stale.
   std::vector<uint32_t> TakeRelearned() { std::vector<uint32_t> out; out.swap(relearned_); return out; }
-  // Drops all base poses of the active room.
+  // Drop the active layout, preserving other rooms and hardware calibration.
   void ResetActive();
   // Drops every room and all session learning (as a fresh start without a file); base
   // calibrations and OOTX frames are kept. The next OnBaseSeen starts a new room.
   void ForgetAll();
+  bool ChangeLayout(const std::string& action, const std::string& expectedRoom,
+                    const std::string& path, std::string* error);
 
   std::vector<std::string> TakeLogs();
   // Diagnostics: a frozen room is never learned from or refined.
   void SetFrozen(bool frozen) { frozen_ = frozen; }
 
  private:
+  void ClearLearning();
   Room* ActiveRoom() { return active_ < 0 ? nullptr : &rooms_[size_t(active_)]; }
   void Log(std::string text) { logs_.push_back(std::move(text)); }
   // The origin seen for the first time this session: the room re-levelled from its

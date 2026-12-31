@@ -2,10 +2,11 @@
 
 [Back to the README](../README.md)
 
+Use one generation of base stations in each tracking space. Turn on either the 1.0 stations or the 2.0 stations. If you previously used the experimental switching mode, update the driver and restart the runtime. Your saved room calibration is preserved.
+
 - [lhbs: up to 4 Lighthouse 1.0 base stations](#lhbs-up-to-4-lighthouse-10-base-stations)
   - [Flashing](#flashing)
   - [Setting the channels](#setting-the-channels)
-- [Mixed 1.0 and 2.0 base stations (experimental)](#mixed-10-and-20-base-stations-experimental)
 
 ## lhbs: up to 4 Lighthouse 1.0 base stations
 
@@ -38,16 +39,3 @@ Press the button on the back of the base station to change its channel. With lhb
 - Don't mix the normal and the multi-station channels in one room. Either all of them are on `A`/`b`/`c`, or all of them are on `1`-`4`.
 
 openhouse detects the multi-station mode by itself, nothing needs to be set in the driver. The stock SteamVR driver can't use the multi-station channels, so switch back to `A`/`b`/`c` if you go back to it.
-
-## Mixed 1.0 and 2.0 base stations (experimental)
-
-openhouse can use HTC Vive 1.0 and 2.0 base stations together in one room, which SteamVR can't. Turn it on with **Mixed basestations > Enabled** in openhouse-overlay's Settings, or `"mixedLight": true` in `settings.json`. Things to know:
-
-- **Devices that don't work with 2.0 base stations can't be used.** That includes the original HTC Vive headset, the Vive wands and the 2017 Vive trackers (the ones with a grey power button instead of a blue one).
-- **The headset stays in 2.0 mode at all times.** It times the 2.0 base stations for the other devices (the **Headset times the 2.0 stations** toggle), so controllers and trackers have to switch less often. Turning that toggle off makes the headset blank the view every time a switch happens.
-- **The headset also measures the 2.0 base stations' timing for the other devices** (the **Rotor reference** toggle, on by default). A 2.0 base station's rotor doesn't spin perfectly evenly, and in mixed mode that shows up as a small wobble on controllers and trackers. The headset sees the real timing, so the others take that wobble off while the headset can see the same base station.
-- **1.0 as fallback only** is a test, off by default: devices stay on 2.0 light while they can, which is steadier, and only read the 1.0 base stations when the 2.0 ones don't cover them.
-- **Controllers and trackers can be turned off separately** for this mode, so you can only use it on the kind of device you want.
-- **The first few minutes might be a bit rough**, as openhouse has to work out whether you're in a mixed room at all.
-- **It takes longer to settle.** Learning the room takes a bit more time than with one kind of base station. That's normal, give it some time.
-- If you run into a problem with the room or tracking, click **Reset room** in openhouse-overlay, or delete `roommap.json` ([Configuration](configuration.md#files)).

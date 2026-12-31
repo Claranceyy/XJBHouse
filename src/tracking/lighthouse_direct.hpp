@@ -12,22 +12,13 @@
 
 #include "lh/tracker.hpp"
 #include "direct_filter.hpp"
-#include "rotor_wobble.hpp"
 #include "sample_history.hpp"
 #include "tracked_object.hpp"
 
 namespace lh {
 
-struct ExpectedHit;
-
-// Not stock: the filter has four slots, the primary base and three others, and a room of 1.0 and 2.0
-// stations has more to see (two 1.0 and three 2.0 here). Whichever lit the device first took the last slot
-// and kept it for as long as tracking held, lit or not. A 2018 tracker's last slot went to a 1.0 station that
-// then gave it 1-3 frames a second, none used, while the other 1.0 station's 60 frames a second (2-3
-// sensors) had no slot and went unread: on one plane of one rotor besides, lying still, it slid 1.8 m in 9 s
-// with every frame taken (replay of 2026-11-11 13:02). Which of two 1.0 stations came first hung on a pulse.
-//
-// So with every slot taken, a base lighting three sensors or more takes the place of the other base whose
+// The filter has four slots. When full, a base lighting three sensors or more
+// can replace the least recently used secondary base. Choose the one whose
 // light was last used longest ago (lastUsed, per slot: the last frame of three hits or more the filter
 // took), if that is more than kSlotDark ago. The one put out comes back the same way when it lights the
 // device again. Returns the slot to give up, 1-3; 0: none.
@@ -75,19 +66,6 @@ class LighthouseDirect {
     if (disabled) imu_.clear();
   }
   bool ImuDisabled() const { return imuDisabled_; }
-  // Not stock, off by default (0, 0): in a room with both kinds of base station, light in LH1 mode
-  // sits about twice as far from the pose as an LH2 word, and weighted as one it shakes the pose.
-  // sortedSeconds: added to the timing scatter of a 2.0 hit picked out of LH1 pulses
-  // (kSampleSorted); lh1Radians: to the angle scatter of a 1.0 station's hit.
-  // wobbleRadians: how far a 2.0 rotor's sorted hits wander off the pose all alike, which is followed
-  // per rotor and taken out of them (rotor_wobble.hpp), over wobbleSeconds; 0: not followed.
-  void SetMixedLightScatter(double sortedSeconds, double lh1Radians, double wobbleRadians = 0, double wobbleSeconds = 0) {
-    sortedScatter_ = sortedSeconds;
-    lh1Scatter_ = lh1Radians;
-    wobbleSpread_ = wobbleSeconds > 0 ? wobbleRadians : 0;
-    wobbleMemory_ = wobbleSeconds;
-    if (wobbleSpread_ <= 0) wobbles_.clear();
-  }
   void OnBaseConfig(const BaseConfig&, const BaseDynamicState&);
   void SetRecordedTilt(uint32_t serial, std::array<double, 2> tilt, double variance);
   void OnImu(const ImuSample&);
@@ -115,10 +93,8 @@ class LighthouseDirect {
   // Optional antiOvershootStrength (0..1): applies smooth damping and soft radial tether
   // during clipped/long-lag IMU open-loop extrapolation (for non-HMD output only; 0 = untouched).
   Predicted PredictNow(double antiOvershootStrength = 0.0) const;
-  // Not stock, for sorting LH1 pulses (tracking/pulse_sorter.hpp): where the pose, carried
-  // forward like PredictNow's, puts this sensor's hit at time t, for both planes of every base
-  // in the filter. Returns how many entries (8 at most); none without a pose worth asking.
-  int ExpectedHits(int sensor, double t, ExpectedHit* out) const;
+  // Predict just the 1.0 sweep being checked for interference.
+  std::optional<double> ExpectedLh1Angle(uint32_t base, int axis, int sensor, double t) const;
   DeviceTrackingInfo Info() const;
   const direct::DirectFilter& Filter() const { return filter_; }
   // Mutable access for deterministic fault-injection tests only.
@@ -190,8 +166,6 @@ class LighthouseDirect {
   double BaseDistance(const double* state, int slot) const;
   std::vector<OpticalSample> Gather(const std::vector<OpticalSample>&) const;
   void FilterOutliers(std::vector<OpticalSample>* samples, double distance) const;
-  void FollowRotorWobble(uint32_t serial, double time, const std::vector<direct::Residual>& residuals,
-                         const std::vector<bool>& sorted, bool referenced, std::vector<double>* z, const direct::Mat& R);
 
   TrackedObjectModel model_;
   direct::DirectFilter filter_;
@@ -230,10 +204,7 @@ class LighthouseDirect {
   size_t primarySwitches_ = 0, secondaryBases_ = 0;
   uint64_t altGateUntil_ = 0;  // after a reseed: the other bases' light isn't frame-gated before this
   double lastWellLit_ = -1e300;  // the last frame of four sensors or more that was used
-  double sortedScatter_ = 0, lh1Scatter_ = 0;  // SetMixedLightScatter
-  double wobbleSpread_ = 0, wobbleMemory_ = 0;
-  std::map<uint32_t, direct::RotorWobble> wobbles_;  // per 2.0 station (FollowRotorWobble)
-  // ExpectedHits: the state carried forward, kept for a moment since it's asked per pulse.
+  // Cache the predicted state for nearby samples of the same sweep.
   mutable double expectedState_[direct::kStateSize] = {};
   mutable double expectedTime_ = 0, expectedFilterTime_ = -1;
 };

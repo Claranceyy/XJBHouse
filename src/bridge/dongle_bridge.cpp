@@ -555,6 +555,7 @@ char* StartOtaBatch(const json& params) {
         if (skipped) ++counts.skipped;
       }
       if (!ok) throw std::runtime_error(job.Snapshot().value("error", std::string("升级失败")));
+      job.OtaStepDone(counts.skipped > oldSkipped ? "current" : counts.staged > oldStaged ? "staged" : "verified");
       job.Log(label + (counts.skipped > oldSkipped ? " · 已跳过，无需升级" :
                         counts.staged > oldStaged ? " · 已暂存，待开机" : " · 已验证版本"));
     });
@@ -711,8 +712,11 @@ char* DongleCommand(const std::string& method, const json& params) {
 
   if (method == "dongles.power_off") {
     const std::string serial = params.value("serial", std::string{});
-    const int slot = params.value("slot", 0);
-    return RunDongleAction(serial, [=](auto d, auto done) { d->PowerOff(slot, std::move(done)); });
+    const int slot = params.value("slot", -1);
+    const std::string expected = params.value("expectedPairId", std::string{});
+    if (params.contains("expectedPairId") && expected.size() != 16)
+      return Err("无法确认关机设备的配对身份");
+    return RunDongleAction(serial, [=](auto d, auto done) { d->PowerOff(slot, std::move(done), expected); });
   }
 
   if (method == "dongles.identify") {

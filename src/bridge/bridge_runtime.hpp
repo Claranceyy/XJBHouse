@@ -60,6 +60,7 @@ class BackgroundJob {
     error_.clear();
     logs_.clear();
     wiredChecks_.clear();
+    otaSteps_.clear();
   }
 
   using Permit = lh::platform::OfflineFlash::Permit;
@@ -89,6 +90,7 @@ class BackgroundJob {
       error_.clear();
       logs_.clear();
       wiredChecks_.clear();
+      otaSteps_.clear();
       jobId_ = ++sequence_;
       running_.store(true);
     }
@@ -129,12 +131,19 @@ class BackgroundJob {
 
   void BeginStep(size_t index, size_t count, const std::string& label) {
     std::lock_guard lock(mu_);
+    otaSteps_.resize(count, "pending");
+    otaSteps_.at(index) = "running";
     step_ = index;
     steps_ = count;
     stepLabel_ = std::to_string(index + 1) + "/" + std::to_string(count) + " · " + label + " · ";
     progress_ = float(index) / count;
     status_ = stepLabel_ + "正在核对设备";
     logs_.push_back(status_);
+  }
+
+  void OtaStepDone(const std::string& result) {
+    std::lock_guard lock(mu_);
+    otaSteps_.at(step_) = result;
   }
 
   void FinishBatch(const std::string& summary) {
@@ -177,6 +186,7 @@ class BackgroundJob {
   void Fail(const std::string& err) {
     std::lock_guard lock(mu_);
     error_ = err;
+    if (step_ < otaSteps_.size() && otaSteps_[step_] == "running") otaSteps_[step_] = "failed";
   }
 
   void RecordWiredCheck(json check) {
@@ -194,6 +204,7 @@ class BackgroundJob {
       state = {{"jobId", jobId_}, {"logOffset", offset}, {"running", running_.load()},
                {"finished", finished_}, {"ok", ok_}, {"progress", progress_},
                {"statusText", status_}, {"error", error_}};
+      if ((finished_ || !error_.empty()) && !otaSteps_.empty()) state["otaSteps"] = otaSteps_;
       if (finished_ && !wiredChecks_.empty()) state["wiredChecks"] = wiredChecks_;
     }
     state["logs"] = std::move(lines);
@@ -215,6 +226,7 @@ class BackgroundJob {
   std::string error_;
   std::vector<std::string> logs_;
   std::vector<json> wiredChecks_;
+  std::vector<std::string> otaSteps_;
   std::thread thread_;
 };
 

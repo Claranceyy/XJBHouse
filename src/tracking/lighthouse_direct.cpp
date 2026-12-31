@@ -9,7 +9,6 @@
 #include <cstdio>
 
 #include "pose_solver.hpp"
-#include "pulse_sorter.hpp"
 
 namespace lh {
 namespace {
@@ -447,62 +446,6 @@ bool LighthouseDirect::Bootstrap(const OpticalFrame& frame, const BaseConfig& ba
   return true;
 }
 
-// Not stock (rotor_wobble.hpp): what a frame's sorted hits have in common against the predicted state goes
-// to their rotor's wobble, as far as the state is known better than the wobble, and comes off the hits.
-// z and R are the update's, R already filled in.
-//
-// The hits' weights stay as they were. At first what was left unsure of the wobble went onto them as scatter
-// they share (its variance on every pair of the rotor's rows), which makes a frame's mean count for less:
-// by 0.3 mrad while the wobble isn't followed (a fresh pose, thin light), 0.12-0.15 mrad while it is. A
-// frame's mean is what holds a pose that little else lights. A 2018 tracker with one rotor's 3-4 sensors a
-// frame and a 1.0 station just added had its IMU calibration run off (15 deg) and reset 1 s after its first
-// LH1 mode, in 8 replays of 8 with the shared scatter (capped at 0.15 mrad too) and 0 of 9 without. The
-// steadiness is all from taking the offset out: still jitter 0.25, 0.23, 0.23 mm (3.0 tracker,
-// Knuckles) to 0.16, 0.11, 0.12 with both, 0.17, 0.12, 0.12 without the shared scatter, 0.24, 0.22, 0.21
-// with it alone.
-void LighthouseDirect::FollowRotorWobble(uint32_t serial, double time, const std::vector<Residual>& residuals,
-                                         const std::vector<bool>& sorted, bool referenced, std::vector<double>* z, const Mat& R) {
-  std::vector<int> rows;
-  for (size_t i = 0; i < sorted.size(); ++i)
-    if (sorted[i]) rows.push_back(int(i));
-  if (rows.empty()) return;
-  // The rotor's wobble already taken off by a device in LH2 mode (kSampleReferenced): nothing to follow. Followed
-  // as well, a 2018 tracker lying still had 0.37 mm of still jitter against 0.23 not (0.27 before either), with a
-  // follower of their own for such frames too. It starts over where the reference ends.
-  if (referenced) {
-    wobbles_.erase(serial);
-    return;
-  }
-  RotorWobble& wobble = wobbles_[serial];
-  wobble.Predict(time, wobbleSpread_, wobbleMemory_);
-  const int n = filter_.n;
-  Jet state[kStateSize];
-  for (int i = 0; i < kStateSize; ++i) state[i] = Jet(filter_.xLin[i], i);
-  std::vector<double> off(rows.size());
-  std::vector<Eigen::RowVectorXd> jacobian(rows.size());
-  for (size_t k = 0; k < rows.size(); ++k) {
-    Jet predicted;
-    residuals[size_t(rows[k])].evalJet(state, &predicted);
-    off[k] = (*z)[size_t(rows[k])] - predicted.a;
-    jacobian[k] = predicted.v.head(n).transpose();
-  }
-  const std::vector<size_t> common = direct::HitsInCommon(off);
-  if (!common.empty()) {
-    Eigen::RowVectorXd mean = Eigen::RowVectorXd::Zero(n);
-    double sum = 0, scatter = 0;
-    for (const size_t k : common) {
-      sum += off[k];
-      mean += jacobian[k];
-      scatter += R(rows[k], rows[k]);
-    }
-    const double used = double(common.size());
-    mean /= used;
-    const double pose = (mean * filter_.Ppred.topLeftCorner(n, n) * mean.transpose())(0, 0);
-    wobble.Update(sum / used, pose, scatter / (used * used));
-  }
-  for (const int i : rows) (*z)[size_t(i)] -= wobble.value;
-}
-
 bool LighthouseDirect::OpticalUpdate(const OpticalFrame& frame, const BaseConfig& base, int slot, int* rejectedRows) {
   return ApplyOpticalResiduals(frame, base, slot, rejectedRows);
 }
@@ -518,16 +461,13 @@ bool LighthouseDirect::ApplyOpticalResiduals(const OpticalFrame& frame, const Ba
   const int alt = slot == 0 ? -1 : kAltBaseIndex[slot - 1];
   std::vector<Residual> residuals;
   std::vector<double> z, facing;
-  std::vector<bool> sorted;
   residuals.reserve(samples.size() + 1);
   z.reserve(samples.size() + 1);
   facing.reserve(samples.size());
-  sorted.reserve(samples.size());
   // All residuals are consumed synchronously below while the model and the
   // station calibration are alive. Avoid copying their data for every diode.
   const auto* cal = base.cal.data();
   const int baseModel = base.model;
-  bool referenced = false;  // FollowRotorWobble
   for (const auto& s : samples) {
     const int idx = model_.IndexOf(s.sensor);
     const auto* point = model_.points[size_t(idx)].data();
@@ -544,8 +484,6 @@ bool LighthouseDirect::ApplyOpticalResiduals(const OpticalFrame& frame, const Ba
     };
     residuals.push_back({1, evaluate, evaluate});
     z.push_back(s.angle); facing.push_back(cos);
-    sorted.push_back((s.flags2 & kSampleSorted) != 0);
-    referenced |= (s.flags2 & kSampleReferenced) != 0;
   }
   // 0x36f740: when every sample fails the facing cutoff it skips the update but
   // still returns PredictTo's result (true); x, P and time are left untouched.
@@ -570,17 +508,8 @@ bool LighthouseDirect::ApplyOpticalResiduals(const OpticalFrame& frame, const Ba
       grazing = std::atan(arg);
     }
     R(i, i) = variance + grazing * grazing;
-    // Not stock (SetMixedLightScatter): light in LH1 mode in a room with both kinds of station.
-    if (sorted[size_t(i)]) {
-      const double period = frame.averagePeriod > 0 ? frame.averagePeriod : 0.02;
-      const double angle = sortedScatter_ * 6.283185307179586 / period;
-      R(i, i) += angle * angle;
-    } else if (base.model == 1) {
-      R(i, i) += lh1Scatter_ * lh1Scatter_;
-    }
   }
   R(m - 1, m - 1) = 1e-8;
-  if (wobbleSpread_ > 0) FollowRotorWobble(base.serial, time, residuals, sorted, referenced, &z, R);
   // Not stock: right after a reseed (reacquired with a carried calibration, so already
   // at 201 updates) the other bases' light isn't frame-gated: it is what corrects the
   // new pose, and gated, the device tracked from one base on a pose the others never fit
@@ -798,13 +727,13 @@ LighthouseDirect::Predicted LighthouseDirect::PredictNow(double antiOvershootStr
   return out;
 }
 
-int LighthouseDirect::ExpectedHits(int sensor, double t, ExpectedHit* out) const {
+std::optional<double> LighthouseDirect::ExpectedLh1Angle(uint32_t base, int axis, int sensor, double t) const {
   // A pose is only worth asking if light has pinned it down lately. A frame of a sensor or two
   // doesn't: on those alone a still headset slid 3 m, refusing what would have held it.
   constexpr double kTooOld = 0.25;
-  if (!slots_[0] || observedTime_.value_or(time_) - lastWellLit_ > kTooOld) return 0;
+  if (!slots_[0] || observedTime_.value_or(time_) - lastWellLit_ > kTooOld) return std::nullopt;
   const int idx = model_.IndexOf(sensor);
-  if (idx < 0) return 0;
+  if (idx < 0) return std::nullopt;
   if (expectedFilterTime_ != time_ || (!imu_.empty() && imu_.back().time - expectedTime_ > 0.002)) {
     const Predicted now = PredictNow();
     std::copy(filter_.x, filter_.x + direct::kStateSize, expectedState_);
@@ -819,38 +748,13 @@ int LighthouseDirect::ExpectedHits(int sensor, double t, ExpectedHit* out) const
     expectedFilterTime_ = time_;
   }
   const double dt = t - expectedTime_;
-  if (std::fabs(dt) > 0.1) return 0;
-  const auto point = model_.points[size_t(idx)], normal = model_.normals[size_t(idx)];
-  // How far the pose may have drifted since light last corrected it: a share of how far it has
-  // gone since, as a hard swing runs past what the accelerometer reads.
-  constexpr double kShare = 0.5;
-  constexpr double kMostWindow = 0.15;  // any wider and a hit often fits more than one station
-  const double sinceLight = std::max(0.0, t - time_);
-  const double speed = Eigen::Vector3d(expectedState_ + 3).norm();
-  const double accel = Eigen::Vector3d(expectedState_ + 6).norm();
-  const double adrift = kShare * (speed * sinceLight + 0.5 * accel * sinceLight * sinceLight);
-  int n = 0;
-  for (int slot = 0; slot < 4; ++slot) {
-    if (!slots_[slot]) continue;
-    const auto base = bases_.find(slots_[slot]);
-    if (base == bases_.end()) continue;
-    const int alt = slot == 0 ? -1 : kAltBaseIndex[slot - 1];
-    const auto& config = base->second.config;
-    const double facing = SensorNormalCosAngle(expectedState_, dt, point.data(), normal.data(), alt);
-    double inBase[3];
-    SensorInBase(expectedState_, dt, point.data(), alt, inBase);
-    const double distance = std::max(0.3, Eigen::Vector3d(inBase).norm());
-    for (int axis = 0; axis < 2; ++axis) {
-      ExpectedHit& e = out[n++];
-      e.base = slots_[slot];
-      e.lh2 = config.model != 1;
-      e.axis = axis;
-      e.angle = SensorAngular(expectedState_, dt, point.data(), axis, config.cal.data(), alt, config.model);
-      e.facing = facing > 0 && std::isfinite(e.angle);
-      e.window = std::min(kMostWindow, adrift / distance);
-    }
-  }
-  return n;
+  if (std::fabs(dt) > 0.1 || axis < 0 || axis > 1) return std::nullopt;
+  const int slot = Slot(base);
+  const auto station = bases_.find(base);
+  if (slot < 0 || station == bases_.end() || station->second.config.model != 1) return std::nullopt;
+  const int alt = slot == 0 ? -1 : kAltBaseIndex[slot - 1];
+  const auto& config = station->second.config;
+  return SensorAngular(expectedState_, dt, model_.points[size_t(idx)].data(), axis, config.cal.data(), alt, config.model);
 }
 
 DeviceTrackingInfo LighthouseDirect::Info() const {

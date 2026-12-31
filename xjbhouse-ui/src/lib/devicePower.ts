@@ -1,7 +1,7 @@
 import type { BridgeDongle, TelemetryState } from '../types';
 import { receiverMatchesDongleSlot } from './mergeDongleTelemetry.ts';
 
-type PowerTarget = { device: string } | { receiver: string; slot: number };
+export type PowerTarget = { device: string } | { receiver: string; slot: number; expectedPairId?: string };
 
 export function collectPowerOffTargets(
   dongles: readonly BridgeDongle[],
@@ -44,7 +44,7 @@ export function collectPowerOffTargets(
   // the bridge can address an active slot without a Lighthouse serial.
   const pairs = new Set<string>();
   for (const d of dongles) {
-    if (!d.open || !d.serial || d.role === 'repeater') continue;
+    if (!d.open || !d.serial || d.pairing || d.role === 'repeater') continue;
     for (const s of d.slots) {
       if (!s.used || !s.active) continue;
       const key = (s.serial ?? '').trim().toUpperCase();
@@ -71,7 +71,8 @@ export async function powerOffDevices(
       if ('device' in target) {
         await telemetry({ cmd: 'powerOff', serial: target.device }, true);
       } else {
-        await bridge('dongles.power_off', { serial: target.receiver, slot: target.slot });
+        await bridge('dongles.power_off', { serial: target.receiver, slot: target.slot,
+          ...(target.expectedPairId ? {expectedPairId:target.expectedPairId} : {}) });
       }
     } catch {
       failed.push('device' in target ? target.device : `${target.receiver} / S${target.slot}`);
@@ -85,4 +86,67 @@ export async function powerOffDevices(
   }
   await Promise.all(pending);
   return { sent: targets.length - failed.length, failed };
+}
+
+export type PowerTicket = { target: PowerTarget; label: string; serial: string; pair: string };
+export function identifyTargets(
+  targets: PowerTarget[],
+  dongles: readonly BridgeDongle[],
+  names: Record<string, string> = {},
+): PowerTicket[] {
+  return targets.map((target) => {
+    const slot =
+      'receiver' in target
+        ? dongles.find((d) => d.serial === target.receiver)?.slots.find((s) => s.slot === target.slot)
+        : dongles.flatMap((d) => d.slots).find((s) => s.serial && s.serial === target.device);
+    const serial = 'device' in target ? target.device : slot?.serial || '';
+    const pair = slot?.pairId || '';
+    const id = serial || pair || ('receiver' in target ? target.receiver + ' / S' + target.slot : '');
+    const name = slot?.nickname || names[serial];
+    const guarded =
+      'receiver' in target && /^[0-9a-f]{16}$/i.test(pair) ? { ...target, expectedPairId: pair } : target;
+    return { target: guarded, serial, pair, label: name ? name + ' (' + id + ')' : id };
+  });
+}
+
+export function powerResults(
+  tickets: PowerTicket[],
+  dongles: readonly BridgeDongle[] | null,
+  live: TelemetryState | null,
+) {
+  const offline: string[] = [],
+    unknown: string[] = [],
+    online: PowerTicket[] = [],
+    skipped: string[] = [];
+  const allowed = collectPowerOffTargets(dongles ?? [], live);
+  for (const ticket of tickets) {
+    const { target, label, pair, serial } = ticket;
+    if ('device' in target) {
+      const d = live?.devices.find((d) => d.serial === target.device);
+      if (!d) unknown.push(label);
+      else if (!d.connected) offline.push(label);
+      else if (allowed.some((a) => 'device' in a && a.device === target.device)) online.push(ticket);
+      else skipped.push(label);
+      continue;
+    }
+    const receiver = dongles?.find((d) => d.serial === target.receiver);
+    const s = receiver?.slots.find((s) => s.slot === target.slot);
+    if (
+      !receiver?.open ||
+      !s?.used ||
+      (!pair && !serial) ||
+      (pair && pair !== s.pairId) ||
+      (serial && s.serial && serial !== s.serial) ||
+      (!pair && serial !== s.serial)
+    )
+      unknown.push(label);
+    else if (!s.active) offline.push(label);
+    else if (
+      !receiver.pairing &&
+      allowed.some((a) => 'receiver' in a && a.receiver === target.receiver && a.slot === target.slot)
+    )
+      online.push(ticket);
+    else skipped.push(label);
+  }
+  return { offline, unknown, online, skipped };
 }

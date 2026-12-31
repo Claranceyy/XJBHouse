@@ -194,25 +194,13 @@ struct SessionEvent {
   LogLevel level = LogLevel::Info;
 };
 
-// Not stock: 1.0 and 2.0 base stations in one room, used together (ai/driver/mixed_stations.md).
-// Devices that do switch to LH1 mode, where they see both kinds, and their 2.0 stations' hits are
-// picked out of the LH1 pulses; now and then they visit LH2 mode to time the 2.0 stations again.
-// Off by default: only for rooms with both kinds.
+// Compatibility with older clients only. Mixed-generation tracking has been retired.
+// Keep this layout for SessionOptions and the existing Session virtual methods.
 struct MixedLightOptions {
   bool enabled = false;
-  // Which kinds of device read both; the others stay on 2.0 light (LH2 mode), as the headset
-  // always does. Trackers are everything that isn't a headset or a controller.
   bool controllers = true, trackers = true;
-  // The headset, in LH2 mode, times each 2.0 station for the others, so they visit LH2 mode half as
-  // often while it covers every station they use.
   bool scout = true;
-  // On (a test): a device stays in LH2 mode while the 2.0 stations light it well, and reads the 1.0
-  // stations (LH1 mode) only while they don't. In LH2 mode a hit carries its own angle, and a tracker
-  // lying still swayed a third as much (runtime/mixed_light.hpp, Lh2LightEnough).
   bool preferLh2 = false;
-  // The devices in LH2 mode (the headset, mostly) measure each 2.0 rotor's timing wobble from its beam
-  // words, and the devices in LH1 mode take it off their sorted hits of that rotor
-  // (runtime/rotor_reference.hpp). It's the station's own, the same for every device that sees it.
   bool rotorReference = true;
   bool operator==(const MixedLightOptions&) const = default;
 };
@@ -289,10 +277,8 @@ struct SessionOptions {
   // Driver startup fast-path (vrserver): caps synchronous USB lock/open waits during Start()
   // and hands slow endpoints to the background probe thread so Init() never trips SteamVR's watchdog.
   bool fastStartup = false;
-  // 1.0 and 2.0 base stations together, from the start (SetMixedLight changes it). In a replay
-  // it sorts the recorded LH1 pulses; the light modes are the recording's.
+  // Legacy fields, ignored for both live sessions and replays.
   MixedLightOptions mixedLight;
-  // Replay: capture times (s, as replayFrom) at which that switch flips, as it did live.
   std::vector<double> replayMixedSwitch;
 };
 
@@ -444,10 +430,8 @@ class Session {
   // 标记当前作为空间校准基准的追踪器序列号（如绑头持续校准 TK、静态采样目标 TK）：
   // 这些设备与 HMD 一样自动豁免手感滑条的平滑、静止锁与抑过冲限幅，避免相位滞后或静止锁污染对齐解算。
   virtual void SetCalibrationExemptDevices(const std::vector<std::string>& serials) { (void)serials; }
-  // Applied at once: devices that stop reading both kinds of base station go back to the
-  // usual choice of light mode, and those that start go to LH2 mode to time the 2.0 stations.
-  virtual void SetMixedLight(const MixedLightOptions& options) = 0;
-  // What's in force: settings.json "mixedLight" (or SessionOptions) until SetMixedLight.
+  // Retained for existing clients. The runtime always uses a single optical mode.
+  virtual void SetMixedLight(const MixedLightOptions&) {}
   virtual MixedLightOptions MixedLight() const { return {}; }
   // Applied at once on live USB: restricts Doorman Dongle hop channels via cmd 0x36.
   virtual void SetDoormanChannelPolicy(const DoormanChannelPolicy& policy) { (void)policy; }
@@ -560,6 +544,12 @@ class Session {
   virtual std::vector<KnownBase> KnownRoomBases() const { return {}; }
   virtual void SetBaseBluetooth(const std::string& serial, const std::string& name, const std::string& id) {
     (void)serial; (void)name; (void)id;
+  }
+
+  // Explicit, fail-closed layout management. Never emulate "current" with ResetRoom().
+  virtual bool ChangeRoomLayout(const std::string&, const std::string&, std::string* error) {
+    if (error) *error = "Room layout control is unavailable";
+    return false;
   }
 };
 
